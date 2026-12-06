@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from "vitest";
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import { clientCapabilities, requestAgent, requireAgentCapability, sdkRequest, sdkValue } from "../../server/universal/acp-sdk";
 import { FsGuard } from "../../server/universal/fs-guard";
 import { InteractionManager } from "../../server/universal/interaction";

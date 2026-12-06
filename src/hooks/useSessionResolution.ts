@@ -45,11 +45,16 @@ export function useSessionResolution({
   /** In-flight session creations, keyed by agent id; see ensureSession. */
   const ensureInFlight = useRef(new Map<string, Promise<string | null>>());
   /**
-   * Non-mutating local-auth probe: session/list succeeds without any
-   * authenticate call iff the agent reuses local login state.
+   * Native history can be listed even when the runtime cannot start a turn.
    */
   const probeAuth = useCallback(async (agentId: string) => {
     try {
+      const runtimeId = agentsRef.current.find(agent => agent.id === agentId)?.runtimeId;
+      if (runtimeId) {
+        const { status } = await connectAgent(agentId);
+        useStudioStore.getState().setAuthOk(agentId, status?.authMethods?.length ? false : null);
+        return;
+      }
       await sessionRpc(agentId, "list", {});
       useStudioStore.getState().setAuthOk(agentId, true);
     } catch (e: any) {
@@ -58,7 +63,7 @@ export function useSessionResolution({
       const isAgy = agentId === "antigravity-stdio" || agentId === "agy";
       useStudioStore.getState().setAuthOk(agentId, isAuthErr ? false : (isAgy ? true : null));
     }
-  }, []);
+  }, [agentsRef]);
 
   /**
    * The actual session/new round trip; see ensureSession for the dedup policy.

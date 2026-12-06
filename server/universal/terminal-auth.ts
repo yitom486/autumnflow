@@ -14,12 +14,13 @@ export class TerminalAuthentication {
   available(executable: string): boolean {
     return isPtyAvailable() && !(process.platform === "win32" && /\.(cmd|bat)$/i.test(executable));
   }
-  start(executable: string, method: AuthMethodTerminal): { ptyId: string; cwd: string } {
+  start(executable: string, method: AuthMethodTerminal, args?: string[]): { ptyId: string; cwd: string } {
     if (!this.available(executable)) throw RequestError.methodNotFound("Interactive terminal authentication unavailable for this invocation");
     const directory = resolvePtyCwd(this.profile.defaultCwd || process.cwd());
     if (!directory.ok) throw RequestError.invalidParams(undefined, directory.error);
     const id = `acp-auth-${randomUUID()}`;
-    const session = createPtySession(id, directory.cwd, { cols: 80, rows: 18 }, undefined, terminalAuthInvocation(this.profile, executable, method));
+    const invocation = terminalAuthInvocation(this.profile, executable, method);
+    const session = createPtySession(id, directory.cwd, { cols: 80, rows: 18 }, undefined, args ? { ...invocation, args } : invocation);
     let history = "";
     session.onData(data => { history = (history + data).slice(-65536); });
     session.initialOutput = () => history;

@@ -1,7 +1,11 @@
-import * as acp from "@agentclientprotocol/sdk";
-import schema from "@agentclientprotocol/sdk/schema/schema.json";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import schema from "@agentclientprotocol/sdk/schema/v1/schema.unstable.json";
 import Ajv2020 from "ajv/dist/2020.js";
 import addFormats from "ajv-formats";
+
+export interface AgentConnectionRpc {
+  agent: Pick<acp.ClientConnection["agent"], "request" | "notify">;
+}
 
 // Discover method payloads from SDK metadata rather than maintaining a second
 // protocol schema or a hand-written table of required fields.
@@ -49,7 +53,7 @@ export function sdkRequest<M extends acp.AgentRequestMethod>(method: M, value: u
 
 /** Preserve the SDK's method/params/response relation (its custom overload is intentionally broad). */
 export function requestAgent<M extends acp.AgentRequestMethod>(
-  connection: acp.ClientConnection, method: M, params: acp.AgentRequestParamsByMethod[M],
+  connection: AgentConnectionRpc, method: M, params: acp.AgentRequestParamsByMethod[M],
 ): Promise<acp.AgentRequestResponsesByMethod[M]> {
   return connection.agent.request(method, sdkRequest(method, params));
 }

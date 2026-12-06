@@ -32,9 +32,7 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({ isOpen, 
   if (!isOpen) return null;
   const methods = agent?.status?.authMethods || [];
   const activeMethod = methodId || methods[0]?.id || "";
-  // Codex runs against an app-owned CODEX_HOME, so it is the one agent whose
-  // local login can be out of date: the user may have signed in again in
-  // their own Codex CLI.
+  const nativeCodex = agent?.runtimeId === "codex-native";
   const canRefreshLocalLogin = agent?.id === "codex" || /codex-acp/i.test(agent?.command || "");
 
   const refreshLocalLogin = async () => {
@@ -44,7 +42,7 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({ isOpen, 
     try {
       const { refreshed } = await refreshAgentLogin(agent.id);
       const what = [refreshed.auth && "登录态", refreshed.config && "配置"].filter(Boolean).join("与");
-      setMsg(what ? `已从本机同步${what}并重连，可以开始会话。` : "本机登录态已是最新，已重连。");
+      setMsg(nativeCodex ? "已重新连接本机 Codex。" : what ? `已从本机同步${what}并重连。` : "本机登录态已是最新，已重连。");
       onAuthenticated();
     } catch (e: any) {
       setMsg("同步本机登录态失败: " + e.message);
@@ -90,7 +88,7 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({ isOpen, 
 
         {authOk === true && (
           <div className="p-3 rounded-xl bg-success/10 border border-success/30 text-xs text-success">
-            本地登录态复用成功：该 Agent 可直接创建会话，无需再走 authenticate（如 codex 会自动读取你本地 ~/.codex/auth.json）。
+            当前认证已通过，可以创建会话。
           </div>
         )}
         {agent?.authHint && (
@@ -100,23 +98,24 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({ isOpen, 
         )}
         {authOk === false && (
           <div className="p-3 rounded-xl bg-warning/30 border border-warning/30 text-xs text-warning">
-            本地暂无可用登录态（探测 session/list 返回需认证），请在下方选择一种方式完成 authenticate。
+            当前运行时需要认证。请按下方提示完成配置，再重新连接。
           </div>
         )}
         {canRefreshLocalLogin && (
           <div className="p-3 rounded-xl border border-border bg-background text-xs space-y-2">
             <p className="text-muted-foreground">
-              Codex 跑在应用独占的 <code className="font-mono">CODEX_HOME</code> 上。如果你刚在本机 Codex 里登录过，
-              这里可以把本机的登录态同步进来并重连。
+              {nativeCodex
+                ? "原生 Codex 使用本机的登录和会话。终端登录完成后，点击重新连接。"
+                : "此 Codex 桥使用应用自己的登录副本。本机登录更新后，可以在这里同步并重连。"}
             </p>
             <Button size="sm" variant="outline" onClick={refreshLocalLogin} disabled={refreshing || busy} className="text-xs gap-1.5">
-              <HardDriveDownload className="w-3.5 h-3.5" /> {refreshing ? "同步中…" : "同步本机登录态并重连"}
+              <HardDriveDownload className="w-3.5 h-3.5" /> {refreshing ? "正在连接…" : nativeCodex ? "重新连接 Codex" : "同步本机登录态并重连"}
             </Button>
           </div>
         )}
 
         {methods.length === 0 ? (
-          <p className="text-xs text-muted-foreground">该 Agent 未声明 authMethods（initialize.authMethods 为空），通常可直接创建会话。若实际遇到 auth_required，请在 Agent 文档中确认登录方式（如 codex 需先 `codex login` 或配置 OPENAI_API_KEY 后重连）。</p>
+          !agent?.authHint && <p className="text-xs text-muted-foreground">此运行时由自身管理凭据。请按其官方文档完成认证。</p>
         ) : (
           <div className="space-y-2">
             {methods.map((m) => (

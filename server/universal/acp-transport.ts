@@ -1,279 +1,280 @@
-/**
- * One long-lived stdio connection to a generic ACP agent.
- *
- * This class owns *how to talk to the process*: spawn, the NDJSON stream, the
- * initialize handshake, stderr capture and teardown. It deliberately owns no
- * session, prompt or permission semantics — those handlers are injected by
- * `UniversalAgentConnection`, which keeps the facade free of process plumbing.
- *
- * The split is what makes the long-lived host tractable: a transport restart or
- * exit is a local concern here, while session/prompt state lives above.
- */
-import { type ChildProcess } from "node:child_process";
-import { Readable, Writable } from "node:stream";
-import * as fs from "node:fs";
-import * as acp from "@agentclientprotocol/sdk";
-import { clientCapabilities, requestAgent } from "./acp-sdk";
+import type { ChildProcess } from "node:child_process";
+import { existsSync } from "node:fs";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import type { AcpPromptContentBlock, AppError, Result } from "@yitom/acp-client";
+import {
+  AcpClientEngine, createDefaultAcpPorts, getRuntimePlugin,
+  type AgentTransportPort, type ManagedAgentProcess,
+} from "@yitom/acp-client/plugin";
+import { clientCapabilities, sdkValue, type AgentConnectionRpc } from "./acp-sdk";
+import { createStudioAcpTransport } from "./acp-host-transport";
+import { nativeCodexHome, nativeRuntime, withNativePolicy } from "./native-agent-transport";
+import { resolveAppHome } from "./app-paths";
+import { studioRuntimeId } from "./studio-agent-resources";
+import { findHeadlessLauncher, isRuntimeBinary, whichCommand } from "./platform/spawn";
 import type { AgentProfile } from "./types";
-import { spawnCrossPlatform, whichCommand } from "./platform/spawn";
 
-/** Client-side ACP surface the connection plugs into the transport stream. */
+/** User interaction and workspace-scoped host operations supplied to the SDK. */
 export interface AcpClientHandlers {
   requestPermission(params: acp.RequestPermissionRequest, signal: AbortSignal): Promise<acp.RequestPermissionResponse>;
   readTextFile(params: acp.ReadTextFileRequest): Promise<acp.ReadTextFileResponse>;
   writeTextFile(params: acp.WriteTextFileRequest): Promise<acp.WriteTextFileResponse>;
   createTerminal(params: acp.CreateTerminalRequest): Promise<acp.CreateTerminalResponse>;
   terminalOutput(params: acp.TerminalOutputRequest): acp.TerminalOutputResponse;
-  terminalRelease(params: acp.ReleaseTerminalRequest): any;
+  terminalRelease(params: acp.ReleaseTerminalRequest): Record<string, never>;
   terminalWaitForExit(params: acp.WaitForTerminalExitRequest): Promise<acp.WaitForTerminalExitResponse>;
-  terminalKill(params: acp.KillTerminalRequest): any;
+  terminalKill(params: acp.KillTerminalRequest): Record<string, never>;
   createElicitation(params: acp.CreateElicitationRequest, signal: AbortSignal): Promise<acp.CreateElicitationResponse>;
-  sessionUpdate(params: acp.SessionNotification): void | Promise<void>;
+  sessionUpdate(params: acp.SessionNotification): void;
   elicitationComplete(params: acp.CompleteElicitationNotification): void;
 }
 
 export interface AcpTransportHooks {
-  /** Extra env prepared per spawn (rules / skills / MCP snapshot). */
-  prepareEnv?: (ctx: {
-    cwd: string;
-    resolvedCommand: string;
-    env: Record<string, string>;
-  }) =>
-    | Promise<Record<string, string | undefined> | void>
-    | Record<string, string | undefined>
-    | void;
-  /** Whether the client can offer terminal authentication for this command. */
+  prepareEnv?: (ctx: { cwd: string; resolvedCommand: string; env: Record<string, string> }) =>
+    Promise<Record<string, string | undefined> | void> | Record<string, string | undefined> | void;
   terminalAuthAvailable?: (resolvedCommand: string) => boolean;
-  /** Process exited; the connection fails pending interactions here. */
   onExit?: (code: number | null, signal: NodeJS.Signals | null) => void;
-  /** initialize succeeded, before connect() resolves (resource handshake, quota probe). */
   onInitialized?: (init: acp.InitializeResponse) => void;
 }
 
+function unwrap<T>(result: Result<T, AppError>): T {
+  if (result.ok) return result.value;
+  const { error } = result;
+  const rpcCode = error.rpcCode ?? (error.code === "UNAUTHORIZED" ? -32000
+    : error.code === "INVALID_ARGUMENT" ? -32602
+    : error.code === "ACP_UNSUPPORTED" ? -32601
+    : error.code === "CANCELLED" ? -32800 : undefined);
+  if (rpcCode !== undefined) throw new acp.RequestError(rpcCode, error.message);
+  throw new Error(error.message);
+}
+
+function sdkConnection(client: AcpClientEngine): AgentConnectionRpc {
+  return {
+    agent: {
+      async request<T>(method: string, params?: unknown) {
+        if (method === acp.methods.agent.session.prompt) {
+          const { sessionId, prompt } = params as acp.PromptRequest;
+          return unwrap(await client.promptSession(sessionId, "", { blocks: prompt as AcpPromptContentBlock[] })) as T;
+        }
+        return unwrap(await client.requestAgent(method, params)) as T;
+      },
+      async notify(method: string, params?: unknown) {
+        if (method !== acp.methods.agent.session.cancel) throw acp.RequestError.methodNotFound(method);
+        unwrap(await client.cancelSession((params as acp.CancelNotification).sessionId));
+      },
+    },
+  };
+}
+
+/** Adds the existing Studio handshake capabilities to the SDK's initialize request. */
+function studioCapabilities(transport: AgentTransportPort, terminalAuth: boolean): AgentTransportPort {
+  return {
+    ...transport,
+    connect(input) {
+      const connection = transport.connect(input);
+      const { endpoint } = connection;
+      return { ...connection, endpoint: {
+        ...endpoint,
+        request: (method, params, options) => {
+          if (method === acp.methods.agent.initialize) {
+            const init = params as acp.InitializeRequest;
+            params = {
+              ...init,
+              clientCapabilities: { ...init.clientCapabilities, ...clientCapabilities, auth: { terminal: terminalAuth } },
+            };
+          }
+          return endpoint.request(method, params, options);
+        },
+      } };
+    },
+  };
+}
+
+function childRunning(child: ChildProcess): boolean {
+  return child.pid !== undefined && child.exitCode === null && child.signalCode === null;
+}
+
+function quoteBatchArgument(arg: string): string {
+  return /[\s"]/.test(arg) || !arg ? `"${arg.replace(/"/g, '""')}"` : arg;
+}
+
+/** Owns the application's connection identity. acp-client owns the Agent lifecycle. */
 export class AcpTransport {
-  /**
-   * Resolved per call, not captured: the registry swaps a connection's profile
-   * to keep custom env overrides live, and a respawn must see the new one.
-   */
-  private readonly profileOf: () => AgentProfile;
-  private proc: ChildProcess | null = null;
-  private stoppingProc: ChildProcess | null = null;
-  private conn: acp.ClientConnection | null = null;
+  private client: AcpClientEngine | null = null;
+  private processHandle: ManagedAgentProcess | null = null;
+  private conn: AgentConnectionRpc | null = null;
+  private executable: string | null = null;
   private initResult: acp.InitializeResponse | null = null;
   private startedAtIso: string | null = null;
   private lastErrorText: string | null = null;
   private stderrTail: string[] = [];
   private connectInFlight: Promise<acp.InitializeResponse> | null = null;
-  private readonly hooks: AcpTransportHooks;
+  private generation = 0;
 
-  constructor(profile: () => AgentProfile, hooks: AcpTransportHooks = {}) {
-    this.profileOf = profile;
-    this.hooks = hooks;
+  constructor(private readonly profileOf: () => AgentProfile, private readonly hooks: AcpTransportHooks = {}) {}
+
+  get profile(): AgentProfile { return this.profileOf(); }
+  get connected(): boolean { return this.client?.isConnected === true && !!this.conn; }
+  get resolvedExecutable(): string | null { return this.executable; }
+  get pid(): number | null { return this.processHandle?.pid ?? null; }
+  get init(): acp.InitializeResponse | null { return this.initResult; }
+  get startedAt(): string | null { return this.startedAtIso; }
+  get lastError(): string | null { return this.lastErrorText; }
+  get stderrTailLines(): string[] { return this.stderrTail; }
+  setError(message: string | null): void { this.lastErrorText = message; }
+  connectionOrNull(): AgentConnectionRpc | null { return this.connected ? this.conn : null; }
+
+  ensureConnection(): AgentConnectionRpc {
+    const conn = this.connectionOrNull();
+    if (!conn) throw new Error(`Agent ${this.profile.id} is not connected`);
+    return conn;
   }
 
-  get profile(): AgentProfile {
-    return this.profileOf();
-  }
-
-  get connected(): boolean {
-    return !!this.conn && !!this.proc && this.proc.exitCode === null && !(this.proc.killed ?? false);
-  }
-
-  get pid(): number | null {
-    return this.proc?.pid ?? null;
-  }
-
-  get init(): acp.InitializeResponse | null {
-    return this.initResult;
-  }
-
-  get startedAt(): string | null {
-    return this.startedAtIso;
-  }
-
-  get lastError(): string | null {
-    return this.lastErrorText;
-  }
-
-  /** Recent stderr lines, already trimmed and capped. */
-  get stderrTailLines(): string[] {
-    return this.stderrTail;
-  }
-
-  setError(message: string | null): void {
-    this.lastErrorText = message;
-  }
-
-  connectionOrNull(): acp.ClientConnection | null {
-    return this.conn;
-  }
-
-  ensureConnection(): acp.ClientConnection {
-    if (!this.conn || !this.connected) {
-      throw new Error(`Agent ${this.profile.id} is not connected`);
-    }
-    return this.conn;
-  }
-
-  /** Idempotent: concurrent callers share one spawn+initialize. */
+  /** Concurrent callers share the SDK connect operation. */
   async connect(handlers: AcpClientHandlers): Promise<acp.InitializeResponse> {
     if (this.connected && this.initResult) return this.initResult;
     if (this.connectInFlight) return this.connectInFlight;
 
-    this.connectInFlight = (async () => {
-      try {
-        return await this.start(handlers);
-      } catch (err) {
-        await this.stop().catch(() => undefined);
-        throw err;
-      } finally {
-        this.connectInFlight = null;
+    const generation = ++this.generation;
+    this.connectInFlight = this.start(handlers, generation).catch(async error => {
+      if (generation === this.generation) {
+        this.lastErrorText = [error instanceof Error ? error.message : String(error), ...this.stderrTail.slice(-3)].join(" | ");
+        await this.shutdown();
       }
-    })();
-
+      throw error;
+    }).finally(() => { this.connectInFlight = null; });
     return this.connectInFlight;
   }
 
-  /**
-   * Kill the process and wait for it to go. Returns true when it is definitely
-   * gone, false when a resource snapshot must be retained for later cleanup.
-   */
   async stop(): Promise<boolean> {
-    const proc = this.proc || this.stoppingProc;
-    this.stoppingProc = proc;
-    this.proc = null;
-    this.conn = null;
-    this.initResult = null;
-    this.startedAtIso = null;
-    if (proc?.pid && proc.exitCode === null && proc.signalCode === null) {
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          resolve();
-        };
-        const timer = setTimeout(() => {
-          proc.removeListener("close", done);
-          resolve();
-        }, 2000);
-        proc.once("close", done);
-        try {
-          proc.kill();
-        } catch {
-          clearTimeout(timer);
-          proc.removeListener("close", done);
-          resolve();
-        }
+    ++this.generation;
+    return this.shutdown();
+  }
+
+  /** Retain Studio resource snapshots until the SDK-owned child has exited. */
+  private async shutdown(): Promise<boolean> {
+    const client = this.client;
+    this.client = this.conn = this.initResult = null;
+    this.executable = this.startedAtIso = null;
+    const handle = this.processHandle;
+    const child = handle?.rawHandle as ChildProcess | undefined;
+    await client?.disconnect();
+    if (child && childRunning(child)) {
+      await new Promise<void>(resolve => {
+        const done = () => { clearTimeout(timer); child.removeListener("close", done); resolve(); };
+        const timer = setTimeout(done, 2000);
+        child.once("close", done);
+        if (!childRunning(child)) done();
       });
     }
-    const gone = !proc?.pid || proc.exitCode !== null || proc.signalCode !== null;
-    if (gone) this.stoppingProc = null;
+    const gone = !child || !childRunning(child);
+    if (gone && this.processHandle === handle) this.processHandle = null;
     return gone;
   }
 
-  private async start(handlers: AcpClientHandlers): Promise<acp.InitializeResponse> {
-    await this.stop();
+  private async start(host: AcpClientHandlers, generation: number): Promise<acp.InitializeResponse> {
+    if (!await this.shutdown()) throw new Error("Previous Agent process is still shutting down");
+    if (generation !== this.generation) throw new Error("Agent connection cancelled");
     this.lastErrorText = null;
     this.stderrTail = [];
+    const profile = this.profile;
+    const installedRuntime = nativeRuntime(profile);
+    const installed = installedRuntime?.manifest.command === profile.command
+      ? installedRuntime.spawn?.resolveCommand?.()?.command : undefined;
+    const executable = whichCommand(installed ?? profile.command);
+    if (!executable) throw new Error(`命令 '${profile.command}' 不在 PATH 中。${profile.installHint ?? ""}`.trim());
 
-    const env = { ...process.env, ...(this.profile.env || {}) } as Record<string, string>;
-    // Ensure NO_PROXY for localhost so local MCP/servers never go through proxy
-    env.NO_PROXY = env.NO_PROXY || "localhost,127.0.0.1,::1";
-    env.no_proxy = env.no_proxy || "localhost,127.0.0.1,::1";
-
-    const cwd = this.profile.defaultCwd && fs.existsSync(this.profile.defaultCwd) ? this.profile.defaultCwd : process.cwd();
-    // Shell principle: fail fast with install guidance when the vendor CLI
-    // is missing, instead of a cryptic spawn ENOENT/EINVAL.
-    const resolved = whichCommand(this.profile.command);
-    if (!resolved) {
-      const hint = this.profile.installHint ? ` ${this.profile.installHint}` : "";
-      throw new Error(`命令 '${this.profile.command}' 不在 PATH 中。${hint}`.trim());
+    const cwd = profile.defaultCwd && existsSync(profile.defaultCwd) ? profile.defaultCwd : process.cwd();
+    const env = { ...process.env, ...profile.env } as Record<string, string>;
+    env.NO_PROXY ||= "localhost,127.0.0.1,::1";
+    env.no_proxy ||= env.NO_PROXY;
+    if (profile.runtimeId === "codex-native") {
+      const home = nativeCodexHome(env);
+      if (home) env.CODEX_HOME = home;
     }
-    const prepared = await this.hooks.prepareEnv?.({ cwd, resolvedCommand: resolved, env });
-    if (prepared) Object.assign(env, prepared);
-    console.log(`[UniversalACP:${this.profile.id}] spawn: ${this.profile.command} ${(this.profile.args || []).join(" ")}`);
+    Object.assign(env, await this.hooks.prepareEnv?.({ cwd, resolvedCommand: executable, env }));
+    if (generation !== this.generation) throw new Error("Agent connection cancelled");
 
-    const proc = spawnCrossPlatform(this.profile.command, this.profile.args || [], {
-      cwd,
+    const runtime = nativeRuntime(profile, executable) ?? getRuntimePlugin(studioRuntimeId(profile.id));
+    const transport = profile.runtimeId && runtime.transport
+      ? withNativePolicy(runtime.transport, profile.runtimeId, env)
+      : studioCapabilities(createStudioAcpTransport(host), this.hooks.terminalAuthAvailable?.(executable) ?? false);
+    const ports = createDefaultAcpPorts();
+    const launcher = ports.processLauncher;
+    const client = new AcpClientEngine({
+      runtime: {
+        ...runtime,
+        manifest: { ...runtime.manifest, command: executable, args: profile.args ?? [] },
+        spawn: { ...runtime.spawn, resolveCommand: undefined },
+        transport,
+      },
+      workspaceRoot: cwd,
       env,
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
+      dataDir: resolveAppHome(),
+      clientInfo: { name: "autumnflow-universal", version: "1.0.0" },
+      hostCapabilities: { readTextFile: true, writeTextFile: true, terminal: true, elicitation: { form: true, url: true } },
+      callbacks: {
+        onSessionUpdate: params => host.sessionUpdate(params as unknown as acp.SessionNotification),
+        onPermissionRequest: async ({ sessionId, params, signal }) => {
+          if (!sessionId) return { outcome: "cancelled" };
+          const request = sdkValue<acp.RequestPermissionRequest>("RequestPermissionRequest", {
+            ...params, sessionId,
+          });
+          return (await host.requestPermission(request, signal)).outcome;
+        },
+        onElicitationRequest: async ({ sessionId, mode, message, params, signal }) => {
+          const request = sdkValue<acp.CreateElicitationRequest>("CreateElicitationRequest", { ...params, mode, message, sessionId });
+          const response = await host.createElicitation(request, signal);
+          if (acp.CreateElicitationResponse.isAccept(response)) return { action: "accept", content: response.content, _meta: response._meta };
+          if (acp.CreateElicitationResponse.isDecline(response)) return { action: "decline" };
+          return { action: "cancel" };
+        },
+        onElicitationComplete: params => host.elicitationComplete(params),
+        onStderrLine: (line) => {
+          this.stderrTail.push(line);
+          if (this.stderrTail.length > 50) this.stderrTail.shift();
+        },
+      },
+    }, {
+      ...ports,
+      // Studio already supplies its process environment, including proxy variables.
+      proxyStore: { ...ports.proxyStore, buildSpawnEnv: () => ({ env: {}, envRemove: [] }) },
+      processLauncher: {
+        ...launcher,
+        launch: request => {
+          const command = request.runtime.command;
+          const shim = process.platform === "win32" && !isRuntimeBinary(command) ? findHeadlessLauncher() : null;
+          const launchRuntime = shim && shim !== command && /\.(exe|cmd|bat)$/i.test(command)
+            ? { ...request.runtime, command: shim, args: [command, ...request.runtime.args] }
+            : process.platform === "win32" && /\.(cmd|bat)$/i.test(command)
+              ? { ...request.runtime, command: quoteBatchArgument(command), args: request.runtime.args.map(quoteBatchArgument) }
+              : request.runtime;
+          const handle = launcher.launch({ ...request, runtime: launchRuntime, onExit: (code, signal) => {
+            if (generation === this.generation) {
+              this.hooks.onExit?.(code, signal as NodeJS.Signals | null);
+              if (code !== 0 || signal) this.lastErrorText = this.stderrTail.at(-1) || `Agent exited (${signal || code})`;
+            }
+            request.onExit?.(code, signal);
+          } });
+          const child = handle.rawHandle as ChildProcess;
+          child.on("error", error => {
+            if (generation === this.generation) this.lastErrorText = error.message;
+          });
+          this.processHandle = handle;
+          return handle;
+        },
+      },
     });
-    this.proc = proc;
+    this.client = client;
+    this.executable = executable;
     this.startedAtIso = new Date().toISOString();
 
-    proc.on("error", (err) => {
-      this.lastErrorText = `spawn error: ${(err as Error).message}`;
-      console.error(`[UniversalACP:${this.profile.id}]`, this.lastErrorText);
-    });
-    proc.on("exit", (code, signal) => {
-      console.warn(`[UniversalACP:${this.profile.id}] exited code=${code} signal=${signal} stderrTail=${this.stderrTail.slice(-3).join(" | ")}`);
-      // Only clear the stream we own: a stale exit must not orphan a new process.
-      if (this.proc === proc) this.conn = null;
-      // Fail pending permission/elicitation so prompt turns don't hang forever
-      this.hooks.onExit?.(code, signal);
-      if (!this.lastErrorText && (code !== 0 || signal)) {
-        const details = this.stderrTail.length ? `: ${this.stderrTail.slice(-3).join(" | ")}` : "";
-        this.lastErrorText = `Agent process exited unexpectedly (code ${code}, signal ${signal})${details}`;
-      }
-    });
-    proc.stderr?.on("data", (chunk: Buffer) => {
-      const text = chunk.toString("utf8");
-      for (const line of text.split("\n")) {
-        const t = line.trim();
-        if (!t) continue;
-        this.stderrTail.push(t);
-        if (this.stderrTail.length > 50) this.stderrTail.shift();
-      }
-      process.stderr.write(`[ACP:${this.profile.id}] ${text}`);
-    });
-
-    if (!proc.stdin || !proc.stdout) {
-      throw new Error(`Failed to open stdio pipes for ${this.profile.id}`);
-    }
-
-    const toWebWritable = Writable.toWeb(proc.stdin) as unknown as WritableStream<Uint8Array>;
-    const toWebReadable = Readable.toWeb(proc.stdout) as unknown as ReadableStream<Uint8Array>;
-    const stream = acp.ndJsonStream(toWebWritable, toWebReadable);
-
-    const app = acp
-      .client({ name: "autumnflow-universal" })
-      .onRequest(acp.methods.client.session.requestPermission, ctx => handlers.requestPermission(ctx.params, ctx.signal))
-      .onRequest(acp.methods.client.fs.readTextFile, ctx => handlers.readTextFile(ctx.params))
-      .onRequest(acp.methods.client.fs.writeTextFile, ctx => handlers.writeTextFile(ctx.params))
-      .onRequest(acp.methods.client.terminal.create, ctx => handlers.createTerminal(ctx.params))
-      .onRequest(acp.methods.client.terminal.output, ctx => handlers.terminalOutput(ctx.params))
-      .onRequest(acp.methods.client.terminal.release, ctx => handlers.terminalRelease(ctx.params))
-      .onRequest(acp.methods.client.terminal.waitForExit, ctx => handlers.terminalWaitForExit(ctx.params))
-      .onRequest(acp.methods.client.terminal.kill, ctx => handlers.terminalKill(ctx.params))
-      .onRequest(acp.methods.client.elicitation.create, ctx => handlers.createElicitation(ctx.params, ctx.signal))
-      .onNotification(acp.methods.client.session.update, ctx => handlers.sessionUpdate(ctx.params))
-      .onNotification(acp.methods.client.elicitation.complete, ctx => handlers.elicitationComplete(ctx.params));
-
-    this.conn = app.connect(stream);
-
-    // initialize handshake with full client capabilities (ACP v1)
-    try {
-      const res = await requestAgent(this.conn, acp.methods.agent.initialize, {
-        protocolVersion: acp.PROTOCOL_VERSION,
-        clientCapabilities: {
-          ...clientCapabilities,
-          auth: { terminal: this.hooks.terminalAuthAvailable?.(resolved) ?? false },
-        },
-        clientInfo: { name: "autumnflow-universal", title: "AutumnFlow Universal", version: "1.0.0" },
-      });
-      if (res.protocolVersion !== acp.PROTOCOL_VERSION) throw new Error(`Unsupported ACP protocol version: ${res.protocolVersion}`);
-      this.initResult = res;
-      this.hooks.onInitialized?.(res);
-      console.log(`[UniversalACP:${this.profile.id}] initialize ok protocol=${this.initResult.protocolVersion}`);
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? "ACP connection failed");
-      const stderr = this.stderrTail.length ? `. stderr: ${this.stderrTail.slice(-5).join(" | ")}` : "";
-      this.lastErrorText = `initialize failed: ${msg}${stderr}`;
-      console.error(`[UniversalACP:${this.profile.id}]`, this.lastErrorText);
-      await this.stop().catch(() => undefined);
-      throw new Error(this.lastErrorText);
-    }
-
+    const { init } = unwrap(await client.connect());
+    if (generation !== this.generation) throw new Error("Agent connection cancelled");
+    if (init.protocolVersion !== acp.PROTOCOL_VERSION) throw new Error(`Unsupported ACP protocol version: ${init.protocolVersion}`);
+    this.initResult = init as unknown as acp.InitializeResponse;
+    this.conn = sdkConnection(client);
+    this.hooks.onInitialized?.(this.initResult);
     return this.initResult;
   }
 }

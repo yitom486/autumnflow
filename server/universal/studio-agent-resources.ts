@@ -1,10 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
-  getAcpRuntimeAdapter, readAppResourcesDir, digestAppResources,
+  getRuntimePlugin, readAppResourcesDir, digestAppResources,
   prepareCompatibilityResources, isSupportedBridgeVersion,
-  type AppResourcePrep, type AcpRuntimeAdapter,
-} from "@yitom/acp-client";
+  type AppResourcePrep, type AcpRuntimePlugin,
+} from "@yitom/acp-client/plugin";
 import { getStudioResourcesDir } from "./studio-resource-path";
 import { getBundledStudioSkillsDir } from "./studio-skills";
 import { isSkillEnabled } from "./capability-registry";
@@ -72,7 +72,7 @@ export class StudioAgentResources {
   private snapshot: string | null = null;
   private source: string | null = null;
   private runtime = "";
-  private adapter: AcpRuntimeAdapter | null = null;
+  private plugin: AcpRuntimePlugin | null = null;
   private prep: AppResourcePrep | null = null;
   private rules = "";
   private mcpServers: unknown[] = [];
@@ -82,7 +82,7 @@ export class StudioAgentResources {
 
   constructor(private readonly defaultRules: string) {}
 
-  async prepare(id: string, cwd: string, command: string, env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+  async prepare(id: string, cwd: string, command: string, env: NodeJS.ProcessEnv, runtimeId = studioRuntimeId(id)): Promise<NodeJS.ProcessEnv> {
     if (this.snapshot) throw new Error("Dispose the previous resource snapshot before reconnecting");
     this.source = await ensureStudioResources(this.defaultRules);
     const snapshots = path.join(this.source, "sessions");
@@ -103,10 +103,11 @@ export class StudioAgentResources {
         if (!server || typeof server.name !== "string" || !server.name.trim()) throw new Error("Each configured MCP server needs a name");
       }
       this.mcpServers = config.mcpServers;
-      this.runtime = studioRuntimeId(id);
-      this.adapter = getAcpRuntimeAdapter(this.runtime);
-      this.prep = this.adapter.prepareAppResources
-        ? await this.adapter.prepareAppResources({ directory: this.snapshot, workspaceRoot: cwd, command, env })
+      this.runtime = runtimeId;
+      this.plugin = getRuntimePlugin(this.runtime);
+      const prepareOverlay = this.plugin.resources?.prepareOverlay;
+      this.prep = prepareOverlay
+        ? await prepareOverlay({ directory: this.snapshot, workspaceRoot: cwd, command, env })
         : prepareCompatibilityResources(this.snapshot, "runtime-not-supported");
       // agy gets resource paths only after its bridge version is verified at handshake.
       // Its native config is then session-scoped, not a process-wide/global registration.
@@ -124,7 +125,7 @@ export class StudioAgentResources {
 
   sessionMeta(): Record<string, unknown> | undefined {
     if (!this.snapshot || !this.supported()) return undefined;
-    return this.adapter?.appResourceSessionMeta?.(this.snapshot);
+    return this.plugin?.resources?.sessionMeta?.(this.snapshot);
   }
 
   configuredMcpServers(): unknown[] { return [...this.mcpServers]; }

@@ -86,6 +86,7 @@ export class UniversalRegistry {
       description: p.description ?? prev?.description,
       homepage: p.homepage ?? prev?.homepage,
       command: p.command,
+      runtimeId: p.runtimeId,
       args: p.args || [],
       env: p.env || {},
       defaultCwd: p.defaultCwd ?? prev?.defaultCwd,
@@ -126,7 +127,7 @@ export class UniversalRegistry {
     // but user customizations of the same id always win.
     const freshBuiltin = resolveBuiltin(id);
     const effective: AgentProfile = freshBuiltin
-      ? { ...freshBuiltin, ...profile, env: { ...(freshBuiltin.env || {}), ...(profile.env || {}) } }
+      ? { ...freshBuiltin, ...profile, runtimeId: profile.runtimeId, env: { ...(freshBuiltin.env || {}), ...(profile.env || {}) } }
       : profile;
     let c = this.conns.get(id);
     if (!c || c.profile.id !== id) {

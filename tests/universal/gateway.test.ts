@@ -26,13 +26,9 @@ afterAll(() => {
 });
 
 describe("Universal ACP gateway (v1)", () => {
-  it("ships codex-acp preset via package runner pinned to latest", () => {
-    const codex = resolveBuiltin("codex");
-    expect(codex).toBeDefined();
-    const cmd = codex!.command.toLowerCase();
-    expect(cmd.includes("bunx") || cmd.includes("npx")).toBe(true);
-    const argsNormalized = codex!.args!.join(" ").replace(/\\/g, "/");
-    expect(argsNormalized).toContain("@agentclientprotocol/codex-acp@latest");
+  it("ships Codex and Claude Code with provider-native transports", () => {
+    expect(resolveBuiltin("codex")).toMatchObject({ runtimeId: "codex-native", args: ["app-server", "--listen", "stdio://"] });
+    expect(resolveBuiltin("claude")).toMatchObject({ runtimeId: "claude-sdk", command: "claude", args: [] });
   });
 
   it("ships all expected builtins (official CLI entries)", () => {

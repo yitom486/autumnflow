@@ -3,17 +3,12 @@ import * as path from "node:path";
 import {
   AcpClient,
   AcpSessionHandle,
-  AcpTerminalManager,
   BUILTIN_ACP_RUNTIMES,
-  getAcpRuntimeAdapter,
-  codexAdapter,
-  claudeAdapter,
-  cursorAdapter,
-  deepseekAdapter,
-  geminiAdapter,
-  copilotAdapter,
-  opencodeAdapter,
-  agyAdapter,
+  type AcpRuntimeInfo,
+} from "@yitom/acp-client";
+import {
+  AcpTerminalManager,
+  getRuntimePlugin,
   getAcpProviderCodexHome,
   resolveCodexHome,
   runConnectAuthGate,
@@ -21,17 +16,16 @@ import {
   readAcpProxySettings,
   buildAcpProxySpawnEnv,
   getDefaultAgentDataDir,
-  listLiveAcpRuntimeIds,
-  type AcpRuntimeInfo,
-} from "@yitom/acp-client";
+} from "@yitom/acp-client/internal";
 
 describe("@yitom/acp-client integration in antigravity-acp", () => {
-  it("exports BUILTIN_ACP_RUNTIMES with 9 official runtime definitions", () => {
+  it("exports built-in native and ACP runtime definitions", () => {
     expect(Array.isArray(BUILTIN_ACP_RUNTIMES)).toBe(true);
-    expect(BUILTIN_ACP_RUNTIMES.length).toBe(9);
 
     const runtimeIds = BUILTIN_ACP_RUNTIMES.map((r) => r.id);
     expect(runtimeIds).toContain("codex-acp");
+    expect(runtimeIds).toContain("codex-native");
+    expect(runtimeIds).toContain("claude-sdk");
     expect(runtimeIds).toContain("claude");
     expect(runtimeIds).toContain("cursor-cli");
     expect(runtimeIds).toContain("deepseek");
@@ -49,26 +43,9 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     }
   });
 
-  it("provides runtime adapters for all 8 runtimes", () => {
-    const adapters = [
-      codexAdapter,
-      claudeAdapter,
-      cursorAdapter,
-      deepseekAdapter,
-      geminiAdapter,
-      copilotAdapter,
-      opencodeAdapter,
-      agyAdapter,
-    ];
-
-    for (const a of adapters) {
-      expect(a).toBeDefined();
-      expect(typeof a.id).toBe("string");
-      expect(typeof a.probeAuth).toBe("function");
-
-      const lookup = getAcpRuntimeAdapter(a.id);
-      expect(lookup.id).toBe(a.id);
-    }
+  it("selects actual transports for the native runtime plugins", () => {
+    expect(getRuntimePlugin("codex-native").transport?.connect).toBeTypeOf("function");
+    expect(getRuntimePlugin("claude-sdk").transport?.launch).toBeTypeOf("function");
   });
 
   it("can probe auth state for each runtime without throwing", () => {
@@ -84,8 +61,7 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     ];
 
     for (const id of runtimes) {
-      const adapter = getAcpRuntimeAdapter(id);
-      const preflight = adapter.probeAuth();
+      const preflight = getRuntimePlugin(id).auth?.probeAuth();
       expect(preflight).toBeDefined();
       expect(typeof preflight.looksLoggedIn).toBe("boolean");
       expect(typeof preflight.hasAuthFile).toBe("boolean");
@@ -137,7 +113,7 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     expect(Array.isArray(env.envRemove)).toBe(true);
   });
 
-  it("tracks terminal management and live processes", () => {
+  it("tracks terminal management", () => {
     const tm = new AcpTerminalManager();
     expect(tm).toBeDefined();
     expect(typeof tm.create).toBe("function");
@@ -145,8 +121,6 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     expect(typeof tm.kill).toBe("function");
     expect(typeof tm.release).toBe("function");
 
-    const live = listLiveAcpRuntimeIds();
-    expect(Array.isArray(live)).toBe(true);
   });
 
   it("instantiates headless AcpClient cleanly and manages life cycle", () => {

@@ -9,8 +9,8 @@
  * Release is token-checked, so a cancelled turn can never free the lease of the
  * turn that replaced it.
  */
-import * as acp from "@agentclientprotocol/sdk";
-import { requestAgent, requireAgentCapability, sdkRequest } from "./acp-sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import { requestAgent, requireAgentCapability, sdkRequest, type AgentConnectionRpc } from "./acp-sdk";
 import { PromptLock } from "./prompt-lock";
 import { STUDIO_MCP_DISCOVERY_HINT } from "./studio-tool-guidance";
 import type { SessionState } from "./session-state";
@@ -22,7 +22,7 @@ export type PromptSink = (evt: Record<string, unknown>) => void;
 
 export interface PromptTurnDeps {
   agentId: () => string;
-  ensureConnection: () => acp.ClientConnection;
+  ensureConnection: () => AgentConnectionRpc;
   init: () => acp.InitializeResponse | null;
   state: SessionState;
   subscribe: (sessionId: string, send: PromptSink) => () => void;

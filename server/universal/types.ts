@@ -11,6 +11,8 @@ export interface AgentCommand {
 
 export interface AgentProfile extends AgentCommand {
   id: string;
+  /** Uses a provider-native transport from acp-client when set. */
+  runtimeId?: "codex-native" | "claude-sdk";
   name: string;
   title: string;
   description?: string;

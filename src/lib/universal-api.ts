@@ -170,6 +170,7 @@ export function mergePromptUsage(previous: UsageUpdate | null | undefined, respo
 
 export interface AgentSummary {
   id: string;
+  runtimeId?: "codex-native" | "claude-sdk";
   name: string;
   title: string;
   description?: string;

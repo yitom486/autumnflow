@@ -73,8 +73,8 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 | 预设 ID | 名称 | 启动命令 | 登录方式 |
 | --- | --- | --- | --- |
-| `codex` | Codex | `bunx @agentclientprotocol/codex-acp@latest`（无 bun 时 `npx -y`） | 复用 `~/.codex/auth.json`，或 `OPENAI_API_KEY` / `CODEX_API_KEY` |
-| `claude` | Claude Code | `bunx @agentclientprotocol/claude-agent-acp@latest` | 复用 Claude Code 本地登录 |
+| `codex` | Codex | `codex app-server --listen stdio://` | 通过 `codex login` 登录，复用本机 Codex 账户与会话目录 |
+| `claude` | Claude Code | Anthropic Claude Agent SDK + 本机 `claude` | `ANTHROPIC_API_KEY` 或官方支持的云提供商 |
 | `gemini` | Gemini CLI | `gemini --acp` | 复用 Gemini CLI 登录 |
 | `cursor-cli` | Cursor CLI | `agent acp` | 复用 Cursor CLI 登录 |
 | `copilot` | Copilot CLI | `copilot --acp --stdio` | 复用 Copilot CLI 登录 |
@@ -84,6 +84,8 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 需要先自行安装对应的官方 CLI 并完成登录；未安装时连接会直接报错并给出安装提示。
 
+在 Codex 的「导入外部历史」中可以分页浏览本机 Codex 会话，包括 CLI 和 App Server 写入的记录。ChatGPT 网页上的普通对话属于另一个产品历史。之前通过 ACP 桥写入 AutumnFlow 专用 `codex-home` 的会话仍保存在原处，如需打开这些会话，可将自定义 Codex 配置的 `CODEX_HOME` 指向该目录。
+
 ## 架构
 
 ```mermaid
@@ -92,14 +94,16 @@ flowchart LR
   UI -- "WebSocket（PTY）" --> GW
   GW --> REG["智能体注册表<br/>registry.ts"]
   REG --> C1["AgentConnection<br/>（每个智能体一个）"]
-  C1 -- "ACP JSON-RPC over stdio" --> A["Codex / Claude / Gemini / …<br/>官方 CLI 子进程"]
-  C1 -- "fs/* · terminal/*" --> FS["本地文件与进程"]
+  C1 --> SDK["acp-client · AcpClientEngine"]
+  SDK -- "原生协议" --> N["Codex App Server / Claude Agent SDK"]
+  SDK -- "ACP stdio" --> A["Gemini / OpenCode / 自定义 ACP Agent"]
+  SDK -- "宿主回调" --> FS["AutumnFlow 工作区规则 · 终端权限"]
   E["Electron 主进程<br/>desktop/main.ts"] -. "进程内启动网关并加载前端" .-> GW
 ```
 
 - **前端**（`src/`）：React 19、assistant-ui、zustand（客户端状态）+ TanStack Query（服务端状态）、Tailwind CSS v4、xterm.js。
 - **网关**（`server/`）：同一个 Hono 应用有两个入口——`server/index.ts`（Bun，开发默认）和 `server/node.ts`（Node，支持真 PTY）。只监听 `127.0.0.1:3004`。
-- **ACP 客户端层**（`server/universal/AgentConnection.ts`）：基于 `@agentclientprotocol/sdk`，为每个智能体托管一个 stdio 子进程，并把权限请求、表单请求转给前端。
+- **Agent 客户端层**（`server/universal/acp-transport.ts`）：所有内置及自定义 Agent 的连接、请求、流式输出和断开由 `@yitom/acp-client` 处理。AutumnFlow 通过宿主回调执行工作区文件校验、终端归属校验和用户确认，并维护会话索引。
 - **桌面端**（`desktop/`）：Electron 主进程内启动 Node 网关，同源加载打包好的前端。
 
 ## 快速开始

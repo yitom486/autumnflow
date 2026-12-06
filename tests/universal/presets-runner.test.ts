@@ -6,7 +6,7 @@ describe("presets runner-mode (offline)", () => {
   test("antigravity-stdio resolves to a package runner, never the agy exe", () => {
     const p = resolveBuiltin("antigravity-stdio");
     expect(p).toBeDefined();
-    // bunx (or npx fallback) + pinned @latest, same as codex. The runner
+    // bunx (or npx fallback) + pinned @latest. The runner
     // binary itself may be an .exe on Windows — what matters is we never
     // point at the bridge exes.
     const base = path.basename(p!.command).toLowerCase().replace(/\.(exe|cmd|bat)$/, "");
@@ -16,9 +16,4 @@ describe("presets runner-mode (offline)", () => {
     expect(`${p!.command} ${p!.args.join(" ")}`.toLowerCase()).not.toContain("agy-headless");
   });
 
-  test("codex stays runner-based (regression guard)", () => {
-    const p = resolveBuiltin("codex");
-    expect(p).toBeDefined();
-    expect(p!.args.join(" ")).toContain("@agentclientprotocol/codex-acp@latest");
-  });
 });

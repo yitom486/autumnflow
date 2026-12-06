@@ -1,9 +1,10 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { getAcpRuntime } from "@yitom/acp-client";
 import type { AgentProfile } from "./types";
 
 /**
- * Built-in agent presets (ACP v1 stdio) — shell principle:
+ * Built-in agent presets — shell principle:
  * every preset shells out to the vendor's OFFICIAL CLI entry point and
  * reuses the CLI's own local credentials (env passthrough + same HOME).
  * We never store secrets; log in once with the official CLI and the
@@ -22,8 +23,6 @@ import type { AgentProfile } from "./types";
 export const ANTIGRAVITY_EXE_MISSING_HINT =
   "Antigravity 桥需要 bun（bunx）或 Node.js（npx）二选一：都没装就连不上。首次连接会下载最新版桥（thin 包，约数 MB），之后走 runner 缓存。另需本地装好 Antigravity CLI（agy）并完成登录。";
 function resolveAntigravity(): { command: string; args: string[] } {
-  // Same as codex: bunx first, npx fallback, pinned @latest (see runnerArgs).
-  // No managed-install gate — the runner cache owns the bytes now.
   return runnerArgs("@yitom/agy-acp-map");
 }
 
@@ -121,15 +120,17 @@ export function resolveNpxOrLocal(pkg: string, extra: string[] = []): { command:
 export const BUILTIN_AGENTS: AgentProfile[] = [
   {
     id: "codex",
-    name: "codex-acp",
+    runtimeId: "codex-native",
+    name: "codex-native",
     title: "Codex",
-    description: "OpenAI Codex via @agentclientprotocol/codex-acp (stdio). Supports modes, models, slash commands.",
-    homepage: "https://github.com/agentclientprotocol/codex-acp",
+    description: "直连 OpenAI Codex App Server，使用本机 Codex 登录与会话记录。",
+    homepage: "https://learn.chatgpt.com/docs/app-server",
     builtin: true,
-    ...resolveNpxOrLocal("@agentclientprotocol/codex-acp"),
+    command: getAcpRuntime("codex-native")!.command,
+    args: ["app-server", "--listen", "stdio://"],
     env: {},
-    authHint: "复用本地 ChatGPT 登录（~/.codex/auth.json）或 CODEX_API_KEY / OPENAI_API_KEY（环境透传）。",
-    installHint: "npm i -g @agentclientprotocol/codex-acp，或先装 Codex CLI 并完成登录。",
+    authHint: "复用本机 Codex 的 ChatGPT 登录。可在终端运行 codex login，完成后重新连接。",
+    installHint: "请安装或更新官方 Codex CLI（npm i -g @openai/codex），然后运行 codex login。",
   },
   {
     id: "antigravity-stdio",
@@ -196,14 +197,16 @@ export const BUILTIN_AGENTS: AgentProfile[] = [
   },
   {
     id: "claude",
-    name: "claude-agent-acp",
+    runtimeId: "claude-sdk",
+    name: "claude-sdk",
     title: "Claude Code",
-    description: "Claude Code via @agentclientprotocol/claude-agent-acp。",
+    description: "通过 Anthropic 官方 Claude Agent SDK 使用本机 Claude Code。",
     builtin: true,
-    ...resolveNpxOrLocal("@agentclientprotocol/claude-agent-acp"),
+    command: getAcpRuntime("claude-sdk")!.command,
+    args: [],
     env: {},
-    authHint: "复用本地 Claude Code 登录态或 ANTHROPIC_API_KEY（环境透传）。",
-    installHint: "先装好 Claude Code 并完成一次登录。",
+    authHint: "请配置 ANTHROPIC_API_KEY，或为 Claude Code 配置官方支持的云提供商。",
+    installHint: "请安装或更新官方 Claude Code CLI。",
   },
   {
     id: "copilot",
@@ -232,6 +235,7 @@ function toProfile(x: any): AgentProfile | null {
     description: x.description,
     homepage: x.homepage,
     command: String(x.command),
+    ...(x.runtimeId === "codex-native" || x.runtimeId === "claude-sdk" ? { runtimeId: x.runtimeId } : {}),
     args: Array.isArray(x.args) ? x.args.map(String) : [],
     env: x.env && typeof x.env === "object" ? x.env : {},
     defaultCwd: x.defaultCwd,

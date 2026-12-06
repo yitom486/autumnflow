@@ -1,6 +1,6 @@
 import * as fs from "node:fs";
-import * as acp from "@agentclientprotocol/sdk";
-import { requestAgent, sdkRequest, sdkValue, requireAgentCapability } from "./acp-sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import { requestAgent, sdkRequest, sdkValue, requireAgentCapability, type AgentConnectionRpc } from "./acp-sdk";
 import { applyArtifactUpdate } from "../../shared/acp-session-state";
 import { TerminalAuthentication } from "./terminal-auth";
 import { AcpTransport, type AcpClientHandlers } from "./acp-transport";
@@ -9,14 +9,9 @@ import { SessionService } from "./session-service";
 import {
   QuotaCache,
   type AcpAgentQuota,
-  AcpTerminalManager,
-  codexAdapter,
-  agyAdapter,
-  claudeAdapter,
-  opencodeAdapter,
-  cursorAdapter,
-  deepseekAdapter,
+  probeRuntimeQuota,
 } from "@yitom/acp-client";
+import { AcpTerminalManager } from "@yitom/acp-client/internal";
 import type { AgentProfile, PendingElicitation, PendingPermission } from "./types";
 import {
   findHeadlessLauncher,
@@ -28,9 +23,9 @@ import { InteractionManager } from "./interaction";
 import { FsGuard } from "./fs-guard";
 import { PromptTurn } from "./prompt-turn";
 import { SessionState } from "./session-state";
-import { probeLiveAgyQuota } from "./runtimes/agy-quota";
-import { StudioAgentResources } from "./studio-agent-resources";
+import { StudioAgentResources, studioRuntimeId } from "./studio-agent-resources";
 import { studioSessions, childAssociation } from "./session-index";
+import { nativeCodexHome } from "./native-agent-transport";
 
 // Re-export platform helpers for external consumers & test compatibility
 export {
@@ -62,15 +57,13 @@ export const CLIENT_GENERATIVE_UI_HINT = [
 /**
  * One long-lived ACP connection: the facade that ties transport to semantics.
  *
- * `AcpTransport` owns the process, NDJSON stream, initialize handshake and
- * teardown; `SessionService` owns session RPCs and their bookkeeping;
- * `PromptTurn` owns the prompt lease and cancellation. This class decides what
- * the remaining protocol events *mean* (permissions, filesystem guards,
- * terminals, subagents, quota, broadcasting) and forwards the rest.
+ * acp-client handles transport and the Agent lifecycle. SessionService manages
+ * Studio references and request context. PromptTurn ties Studio's SSE stream to
+ * an SDK turn. Host callbacks apply permissions and workspace policy here.
  */
 export class UniversalAgentConnection {
   readonly profile: AgentProfile;
-  /** Process, stream and handshake live here; this class owns the semantics. */
+  /** Binds the SDK connection to the Studio profile. */
   private transport: AcpTransport;
   /** Session RPCs and their bookkeeping; the only owner of session reclamation. */
   private sessions: SessionService;
@@ -92,8 +85,9 @@ export class UniversalAgentConnection {
     this.profile = profile;
     this.transport = new AcpTransport(() => this.profile, {
       prepareEnv: async ({ cwd, resolvedCommand, env }) => {
-        const prepared = await this.resources.prepare(profile.id, cwd, resolvedCommand, env);
-        if (!isCodexProfile(profile) || profile.env?.CODEX_HOME?.trim()) return prepared;
+        const profile = this.profile;
+        const prepared = await this.resources.prepare(profile.id, cwd, resolvedCommand, env, profile.runtimeId);
+        if (profile.runtimeId || !isCodexProfile(profile) || env.CODEX_HOME?.trim()) return prepared;
         // Codex runs against an app-owned CODEX_HOME seeded from the user's
         // home (auth + config, copied once), so `features.code_mode` is on
         // without writing ~/.codex. Any failure falls back to the user's home.
@@ -149,11 +143,6 @@ export class UniversalAgentConnection {
     this.probeQuotaBackground();
   }
 
-  /** Transport views, kept private so call sites read like connection state. */
-  private get conn(): acp.ClientConnection | null {
-    return this.transport.connectionOrNull();
-  }
-
   private get initResult(): acp.InitializeResponse | null {
     return this.transport.init;
   }
@@ -161,32 +150,22 @@ export class UniversalAgentConnection {
   async probeQuotaBackground(): Promise<AcpAgentQuota | null> {
     try {
       const id = this.profile.id;
-      let q: AcpAgentQuota | null = null;
-      if (id === "codex") {
-        q = (await codexAdapter.probeQuota?.()) ?? null;
-        if (q) q.runtimeId = "codex";
-      } else if (id === "antigravity-stdio" || id === "agy") {
-        const live = await probeLiveAgyQuota(id);
-        console.log(`[probeQuotaBackground] live agy quota:`, live ? "SUCCESS" : "NULL");
-        q = live ?? (await agyAdapter.probeQuota?.()) ?? null;
-        if (q) q.runtimeId = id;
-      } else if (id === "claude") {
-        q = (await claudeAdapter.probeQuota?.()) ?? null;
-      } else if (id === "opencode" || id === "opencode-v2") {
-        q = (await opencodeAdapter.probeQuota?.()) ?? null;
-      } else if (id === "cursor-cli") {
-        q = (await cursorAdapter.probeQuota?.()) ?? null;
-      } else if (id === "deepseek") {
-        // DSH's ACP surface has no account/quota channel; the adapter probes the
-        // official /user/balance endpoint with DEEPSEEK_API_KEY (no rate windows).
-        q = (await deepseekAdapter.probeQuota?.()) ?? null;
-        if (q) q.runtimeId = "deepseek";
-      }
+      const runtimeId = this.profile.runtimeId ?? studioRuntimeId(id);
+      const endpoint = this.transport.connectionOrNull()?.agent;
+      const env = { ...process.env, ...this.profile.env };
+      if (runtimeId === "codex-native") env.CODEX_HOME = nativeCodexHome(env);
+      // Claude SDK sessions report their own rate limits. Its static probe can
+      // use Claude Code subscription credentials, which this host doesn't use.
+      if (runtimeId === "claude-sdk") return this.lastQuota;
+      const q = await probeRuntimeQuota(runtimeId, {
+        env,
+        ...(this.profile.runtimeId && endpoint ? { requestAgent: endpoint.request.bind(endpoint) } : {}),
+      });
       if (q) {
-        this.lastQuota = q;
-        this.quotaCache.set(q);
+        this.lastQuota = { ...q, runtimeId: id };
+        this.quotaCache.set(this.lastQuota);
       }
-      return q;
+      return q ? this.lastQuota : null;
     } catch {
       return null;
     }
@@ -517,7 +496,7 @@ export class UniversalAgentConnection {
     }
   }
 
-  private ensureConn(): acp.ClientConnection {
+  private ensureConn(): AgentConnectionRpc {
     return this.transport.ensureConnection();
   }
 
@@ -526,6 +505,10 @@ export class UniversalAgentConnection {
     const method = this.initResult?.authMethods?.find(candidate => candidate.id === methodId);
     if (!method) throw acp.RequestError.invalidParams(undefined, "Authentication method was not advertised by this agent");
     if ("type" in method && method.type === "terminal") {
+      if (this.profile.runtimeId === "codex-native") {
+        const home = nativeCodexHome({ ...process.env, ...this.profile.env });
+        return { terminal: this.terminalAuth.start(this.transport.resolvedExecutable!, { ...method, env: home ? { CODEX_HOME: home } : {} }, ["login"]) };
+      }
       const descriptor = sdkValue<acp.AuthMethodTerminal>("AuthMethodTerminal", method);
       return { terminal: this.terminalAuth.start(whichCommand(this.profile.command) || this.profile.command, descriptor) };
     }

@@ -9,7 +9,6 @@ import type { TerminalOutputRequest } from "@agentclientprotocol/sdk";
 import { sdkValue } from "../acp-sdk";
 import { universalRegistry } from "../registry";
 import { anyBody, gatewayError, json, jsonBody, optStr } from "./shared";
-import { probeLiveAgyQuota } from "../runtimes/agy-quota";
 import { readDeepseekCredentialState, saveDeepseekApiKey } from "../runtimes/deepseek-credentials";
 import { isCodexProfile, provisionCodexCodeModeHome } from "../codex-code-mode-home";
 import { turnRegistry } from "../turn-registry";
@@ -50,6 +49,7 @@ const profileBody = z.looseObject({
   title: optStr,
   description: optStr,
   homepage: optStr,
+  runtimeId: z.enum(["codex-native", "claude-sdk"]).optional(),
   command: optStr,
   args: z.array(z.unknown()).nullish(),
   env: z.record(z.string(), z.string()).nullish(),
@@ -67,6 +67,7 @@ agentsRouter.post("/", jsonBody(profileBody), (c) => {
       title: String(body.title || body.id || ""),
       description: body.description ?? undefined,
       homepage: body.homepage ?? undefined,
+      runtimeId: body.runtimeId,
       command: String(body.command || ""),
       args: Array.isArray(body.args) ? body.args.map(String) : [],
       env: body.env || {},
@@ -184,16 +185,16 @@ agentsRouter.post("/:agentId/refresh-login", async (c) => {
     if (running.length > 0) {
       return json({ ok: false, error: `该智能体还有 ${running.length} 个运行中的对话，结束或取消后再刷新` }, 409);
     }
-    const home = await provisionCodexCodeModeHome();
-    for (const warning of home.warnings) console.warn(`[agents] codex home: ${warning}`);
+    const home = profile.runtimeId === "codex-native" ? undefined : await provisionCodexCodeModeHome();
+    for (const warning of home?.warnings ?? []) console.warn(`[agents] codex home: ${warning}`);
     const conn = universalRegistry.connFor(agentId);
     await conn.disconnect().catch((err: Error) => console.debug(`[agents] refresh-login disconnect failed ${agentId}:`, err));
     await conn.connect();
     return json({
       ok: true,
       status: conn.status(),
-      refreshed: { auth: home.authCopied, config: home.configCopied },
-      home: home.home,
+      refreshed: { auth: home?.authCopied ?? false, config: home?.configCopied ?? false },
+      ...(home ? { home: home.home } : {}),
     });
   } catch (err) {
     return json({ ok: false, error: (err as Error).message }, 500);
@@ -203,16 +204,6 @@ agentsRouter.post("/:agentId/refresh-login", async (c) => {
 agentsRouter.get("/:agentId/quota", async (c) => {
   const agentId = c.req.param("agentId");
   try {
-    if (agentId === "antigravity-stdio" || agentId === "agy") {
-      const live = await probeLiveAgyQuota(agentId);
-      if (live) {
-        try {
-          const conn = universalRegistry.connFor(agentId);
-          (conn as any).lastQuota = live;
-        } catch {}
-        return json({ ok: true, quota: live });
-      }
-    }
     const conn = universalRegistry.connFor(agentId);
     const quota = await conn.probeQuotaBackground();
     return json({ ok: true, quota: quota || conn.status().quota });

@@ -9,10 +9,10 @@
  * The connection keeps the public surface and forwards; state reclamation has
  * exactly one owner: `releaseSessionState`.
  */
-import * as acp from "@agentclientprotocol/sdk";
+import * as acp from "@agentclientprotocol/sdk/unstable";
 import { parseMcpHttpSupported } from "@yitom/acp-client";
 import { supportsCodeMode } from "../../shared/acp-code-mode";
-import { requestAgent, requireAgentCapability, sdkRequest, sdkValue } from "./acp-sdk";
+import { requestAgent, requireAgentCapability, sdkRequest, sdkValue, type AgentConnectionRpc } from "./acp-sdk";
 import type { AgentProfile } from "./types";
 import type { FsGuard } from "./fs-guard";
 import type { SessionState } from "./session-state";
@@ -23,7 +23,7 @@ import { childAssociation, studioSessions } from "./session-index";
 export interface SessionServiceDeps {
   /** Re-resolved on use: the registry swaps the profile to keep env overrides live. */
   profile: () => AgentProfile;
-  ensureConnection: () => acp.ClientConnection;
+  ensureConnection: () => AgentConnectionRpc;
   init: () => acp.InitializeResponse | null;
   state: SessionState;
   resources: StudioAgentResources;
@@ -34,7 +34,7 @@ export interface SessionServiceDeps {
 
 export class SessionService {
   /** Short-lived first-page session/list cache: the sidebar polls every 5s. */
-  private listedSessionsCache: { at: number; result: unknown } | null = null;
+  private listedSessionsCache: { connection: AgentConnectionRpc; cwd: unknown; at: number; result: unknown } | null = null;
 
   constructor(private readonly deps: SessionServiceDeps) {}
 
@@ -136,6 +136,7 @@ export class SessionService {
       ...(additionalDirectories.length > 0 ? { additionalDirectories } : {}),
     });
     const newSid = result.sessionId;
+    this.listedSessionsCache = null;
     if (typeof newSid === "string") {
       studioSessions.remember(this.agentId, newSid, "created", { cwd });
       this.deps.state.turnCounts.set(newSid, 0);
@@ -244,8 +245,9 @@ export class SessionService {
     const conn = this.deps.ensureConnection();
     requireAgentCapability("session.list", this.deps.init()?.agentCapabilities?.sessionCapabilities?.list);
     const firstPage = !args.cursor;
-    if (firstPage && this.listedSessionsCache && Date.now() - this.listedSessionsCache.at < 15_000) {
-      return this.listedSessionsCache.result;
+    const cache = this.listedSessionsCache;
+    if (firstPage && cache?.connection === conn && cache.cwd === args.cwd && Date.now() - cache.at < 15_000) {
+      return cache.result;
     }
     const result = await requestAgent(conn, acp.methods.agent.session.list, sdkRequest(acp.methods.agent.session.list, args));
     const rows = Array.isArray(result.sessions) ? result.sessions : [];
@@ -271,7 +273,7 @@ export class SessionService {
         this.deps.state.childParents.set(association.sessionId, association.parentSessionId);
       }
     }
-    if (firstPage) this.listedSessionsCache = { at: Date.now(), result };
+    if (firstPage) this.listedSessionsCache = { connection: conn, cwd: args.cwd, at: Date.now(), result };
     return result;
   }
 

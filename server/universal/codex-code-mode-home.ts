@@ -18,11 +18,11 @@ import {
   provisionCodexCodeModeHome as provisionWithSdk,
   resolveCodexHome,
   type CodexCodeModeHomeResult,
-} from "@yitom/acp-client";
+} from "@yitom/acp-client/internal";
 import { resolveAppHome } from "./app-paths";
 
-export { withCodeModeEnabled } from "@yitom/acp-client";
-export type { CodexCodeModeHomeResult } from "@yitom/acp-client";
+export { withCodeModeEnabled } from "@yitom/acp-client/internal";
+export type { CodexCodeModeHomeResult } from "@yitom/acp-client/internal";
 
 /** Subdirectory that holds the isolated Codex home. */
 const APP_CODEX_HOME_DIR = "codex-home";

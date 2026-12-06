@@ -141,8 +141,8 @@ WOFF/TTF）。`electron-dist/host.cjs` 会按 `asarUnpack` 解包到
   （bun 打包时会把它内联成编译期绝对路径）。
 - 前端静态目录必须经 `ACP_PUBLIC_DIR` 环境变量覆盖（main 内指向
   `<app>/dist`），**禁止依赖 `process.cwd()`**。
-- `spawn` 跨运行时走 `spawnCrossPlatform`（`server/universal/AgentConnection.ts`）：
-  Node 在 Windows 下直接 exec `.cmd` 会 `EINVAL`，须经 shell 中转。
+- Agent 进程由 `acp-client` 的进程启动器和运行时插件管理。Windows 可通过
+  `AGY_HEADLESS_LAUNCHER` 为非包运行器配置隐藏控制台启动器。
 - **真 PTY（node-pty）是 native 模块**（`server/universal/pty.ts`）：
   `package.json#build.asarUnpack` 含 `**/*.node`（asar 内 native 不可加载，
   必须解包）；打包机上 electron-builder 默认 `npmRebuild` 会按 Electron ABI

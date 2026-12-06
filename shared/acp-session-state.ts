@@ -1,12 +1,19 @@
-import type { CompactionUpdate, ContentBlock, PlanUpdateContent, SessionMessage, SessionUpdate, SubagentUpdate } from "@agentclientprotocol/sdk";
+import type { CompactionUpdate, ContentBlock, PlanUpdateContent, SessionMessage, SessionUpdate, SubagentUpdate } from "@agentclientprotocol/sdk/unstable";
+
+// These fields can still occur in older runtime notifications and stored replay.
+type FilePlan = { type: "file"; planId: string; uri: string };
+type UpdateKind = "plan_update" | "plan_removed" | "compaction_update" | "compaction_summary_chunk" | "session_message" | "session_message_chunk" | "subagent_update";
+type MessageChunk = Extract<SessionUpdate, { sessionUpdate: "session_message_chunk" }> &
+  Pick<SessionMessage, "senderSessionId" | "recipientSessionId">;
 
 export type SessionArtifact =
-  | { kind: "plan"; value: PlanUpdateContent }
+  | { kind: "plan"; value: PlanUpdateContent | FilePlan }
   | { kind: "compaction"; value: CompactionUpdate }
   | { kind: "message"; value: SessionMessage }
   | { kind: "subagent"; value: SubagentUpdate };
-export type ArtifactUpdate = Extract<SessionUpdate, { sessionUpdate: "plan_update" | "plan_removed" | "compaction_update" | "compaction_summary_chunk" | "session_message" | "session_message_chunk" | "subagent_update" }>;
-export function isArtifactUpdate(update: SessionUpdate): update is ArtifactUpdate {
+export type ArtifactUpdate = Extract<SessionUpdate, { sessionUpdate: Exclude<UpdateKind, "session_message_chunk"> }> |
+  MessageChunk | { sessionUpdate: "plan_update"; plan: FilePlan };
+export function isArtifactUpdate(update: SessionUpdate | ArtifactUpdate): update is ArtifactUpdate {
   return ["plan_update", "plan_removed", "compaction_update", "compaction_summary_chunk", "session_message", "session_message_chunk", "subagent_update"].includes(update.sessionUpdate);
 }
 export function artifactKey(entry: SessionArtifact): string {
