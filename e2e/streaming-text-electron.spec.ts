@@ -37,3 +37,47 @@ test("tool events keep revealed text and a matching prefix streams only its suff
     await launched.cleanup();
   }
 });
+
+test("a long stream keeps the reader position until jump-to-latest resumes following", async () => {
+  const launched = await launchElectronApp();
+  const { page } = launched;
+  try {
+    const input = page.locator("textarea").first();
+    await expect(input).toBeVisible({ timeout: 15000 });
+    await input.fill("E2E_LONG_STREAM");
+    await input.press("Enter");
+
+    await expect(page.getByText(/长响应前半段完成/)).toBeAttached({ timeout: 15000 });
+    const viewport = page.locator('[aria-label="会话消息"]');
+    await viewport.evaluate((element) => {
+      element.dispatchEvent(new WheelEvent("wheel", { deltaY: -160, bubbles: true }));
+      element.scrollTop = 0;
+      element.dispatchEvent(new Event("scroll"));
+    });
+
+    const before = await viewport.evaluate((element) => ({
+      top: element.scrollTop,
+      height: element.scrollHeight,
+    }));
+    await page.getByText(/长响应完成/).waitFor({ state: "attached", timeout: 20000 });
+    await page.waitForTimeout(300);
+    const after = await viewport.evaluate((element) => ({
+      top: element.scrollTop,
+      height: element.scrollHeight,
+    }));
+
+    expect(after.height).toBeGreaterThan(before.height);
+    expect(Math.abs(after.top - before.top)).toBeLessThanOrEqual(2);
+
+    const jump = page.getByRole("button", { name: "跳到最新" });
+    await expect(jump).toBeVisible();
+    await jump.click();
+    await expect.poll(() =>
+      viewport.evaluate((element) =>
+        Math.max(0, element.scrollHeight - element.scrollTop - element.clientHeight),
+      ),
+    ).toBeLessThanOrEqual(2);
+  } finally {
+    await launched.cleanup();
+  }
+});

@@ -82,11 +82,12 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.innerHTML).toContain("窗口总量");
     expect(el.innerHTML).toContain("219,399");
     expect(el.innerHTML).toContain("agent 未提供");
-    // 工具调用收进折叠组：摘要可见、明细默认收起，点击展开
-    expect(html).toContain("工具调用 · 1");
+    // 工具调用收进工作记录：摘要可见、明细默认收起，点击展开
+    expect(html).toContain("工作记录");
+    expect(html).toContain("成功 1");
     expect(html).not.toContain("read src/App.tsx");
     const groupBtn = Array.from(el.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("工具调用")
+      b.textContent?.includes("工作记录")
     );
     expect(groupBtn).toBeTruthy();
     await act(async () => {
@@ -335,7 +336,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       );
     });
     const btn = Array.from(el.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("回到底部")
+      b.textContent?.includes("跳到最新")
     );
     expect(btn).toBeTruthy();
     // 浮层：不占文档流，显隐不再挤压上方消息
@@ -514,9 +515,9 @@ describe("assistant-ui ACP thread (client smoke)", () => {
           h(AssistantChatView, { agentName: "Codex", onSelectSuggestion: () => {} } as any))
       );
     });
-    // 展示 2/3 成功比例，而不是纯吓人的“有失败”
-    expect(el.innerHTML).toContain("2/3 成功");
-    expect(el.innerHTML).toContain("1 次失败/重试");
+    // 工作记录按真实终态汇总，失败不再被算成成功。
+    expect(el.innerHTML).toContain("成功 2");
+    expect(el.innerHTML).toContain("失败 1");
     expect(el.innerHTML).toContain("data-state=\"closed\"");
     root.unmount();
     el.remove();
@@ -554,9 +555,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
           h(AssistantChatView, { agentName: "Codex", onSelectSuggestion: () => {} } as any))
       );
     });
-    // 流式输出期间应处于工作状态，展示工具列表与计数
+    // 流式输出期间应处于工作状态，展示工具列表与真实状态计数
     expect(el.innerHTML).toContain("data-state=\"working\"");
-    expect(el.innerHTML).toContain("工具调用 · 6");
+    expect(el.innerHTML).toContain("执行中 1");
+    expect(el.innerHTML).toContain("成功 5");
     expect(el.innerHTML).toContain("read file 6");
     root.unmount();
     el.remove();

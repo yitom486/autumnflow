@@ -12,8 +12,18 @@ import {
   type CitationItem,
 } from "@/components/primitives/Citations";
 import { AcpMarkdownText } from "@/components/assistant/AcpMarkdown";
+import { toolActivityStatus } from "@/components/assistant/tool-widget-utils";
 
 describe("Stage 2: beUI AgentActivity & Citations", () => {
+  it("keeps approvals, cancellations and unknown tool states distinct from success", () => {
+    expect(toolActivityStatus("pending", true)).toBe("approval");
+    expect(toolActivityStatus("in_progress", false)).toBe("running");
+    expect(toolActivityStatus("completed", true)).toBe("completed");
+    expect(toolActivityStatus("failed", false)).toBe("failed");
+    expect(toolActivityStatus("cancelled", true)).toBe("cancelled");
+    expect(toolActivityStatus("unrecognized", false)).toBe("unknown");
+  });
+
   beforeAll(() => {
     if (typeof Element !== "undefined") {
       Element.prototype.animate = () =>
@@ -78,6 +88,7 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
         target: "launch-plan.ts",
         additions: 42,
         deletions: 8,
+        expandedContent: "完整操作输出",
       },
       {
         id: "search-1",
@@ -111,6 +122,14 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
     expect(el.textContent).toContain("−8");
     expect(el.textContent).toContain("launch-plan.ts");
     expect(el.textContent).toContain("beUI motion primitives");
+    const disclosure = Array.from(el.querySelectorAll("button[aria-expanded]")).find((button) =>
+      button.textContent?.includes("launch-plan.ts"));
+    expect(disclosure?.getAttribute("aria-expanded")).toBe("false");
+    const details = document.getElementById(disclosure!.getAttribute("aria-controls")!);
+    expect(details?.hidden).toBe(true);
+    await act(async () => disclosure!.click());
+    expect(disclosure?.getAttribute("aria-expanded")).toBe("true");
+    expect(details?.hidden).toBe(false);
 
     await act(async () => {
       root.unmount();

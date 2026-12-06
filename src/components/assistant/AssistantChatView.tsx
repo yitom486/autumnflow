@@ -53,7 +53,6 @@ import {
   FileReadCard,
   LiveElapsed,
   SearchCard,
-  StatusDot,
   TerminalCard,
   type WidgetTool,
 } from "@/components/assistant/AcpToolWidgets";
@@ -72,9 +71,10 @@ import {
   toolPath,
   toolCommand,
   toolText,
-  firstLines,
   strField,
   isToolActive,
+  toolActivityStatus,
+  TOOL_ACTIVITY_LABELS,
 } from "@/components/assistant/tool-widget-utils";
 import type { Message } from "@/lib/message-types";
 import { partitionTurnContent } from "@/lib/threads";
@@ -149,13 +149,13 @@ const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }
     <div className="rounded-card border border-line bg-surface/90 px-3.5 py-1.5 shadow-card backdrop-blur-xs transition-all duration-300 w-fit max-w-md flex items-center gap-2.5 text-[12px] text-ink-2 font-medium select-none">
       {hasPendingPermission ? (
         <>
-          <span className="size-2 rounded-full shrink-0 bg-amber-500 animate-ping" />
-          <span className="text-amber-500 font-medium">等待用户确认授权…</span>
+          <span className="size-2 rounded-full shrink-0 bg-warning animate-ping" />
+          <span className="text-warning font-medium">等待用户确认授权…</span>
         </>
       ) : hasPendingElicitation ? (
         <>
-          <span className="size-2 rounded-full shrink-0 bg-blue-500 animate-ping" />
-          <span className="text-blue-500 font-medium">等待用户回应提问…</span>
+          <span className="size-2 rounded-full shrink-0 bg-primary animate-ping" />
+          <span className="text-primary font-medium">等待用户回应提问…</span>
         </>
       ) : (
         <ReasoningText
@@ -637,8 +637,21 @@ const AssistantMessageView: React.FC<{
     () => regularTools.filter((t) => isToolActive(t.status)),
     [regularTools]
   );
+  const pendingPerms = useStudioStore((s) => s.pendingPerms);
+  const activeAgentId = useStudioStore((s) => s.activeAgentId);
+  const activeSessionId = useStudioStore((s) => s.sessionId);
+  const toolStates = React.useMemo(() => {
+    const awaitingApproval = new Set(pendingPerms
+      .filter((p) => permissionInScope(p, activeAgentId, activeSessionId))
+      .map((p) => p.toolCall?.toolCallId));
+    return regularTools.map((tool) => toolActivityStatus(tool.status, Boolean(tool.id && awaitingApproval.has(tool.id))));
+  }, [activeAgentId, activeSessionId, pendingPerms, regularTools]);
+  const toolSummary = Object.entries(TOOL_ACTIVITY_LABELS).flatMap(([state, label]) => {
+    const count = toolStates.filter((toolState) => toolState === state).length;
+    return count ? [`${label} ${count}`] : [];
+  }).join(" · ");
   const latestTool = activeTools.length > 0 ? activeTools[activeTools.length - 1] : null;
-  const liveLabel = latestTool
+  const liveLabel = toolStates.includes("approval") ? "正在等待工具审批" : latestTool
     ? `正在调用 ${resolveToolDisplayTitle(latestTool)}…`
     : (acp?.statusHint || "模型思考与工具执行推进中…");
 
@@ -692,7 +705,7 @@ const AssistantMessageView: React.FC<{
     }
 
     // 3. 常规工具调用 (Regular Tools)
-    for (const tc of regularTools) {
+    for (const [index, tc] of regularTools.entries()) {
       const displayTitle = resolveToolDisplayTitle(tc);
       const targetFile = extractFileFromTool(displayTitle) || toolPath(tc);
       const widgetKey = resolveWidgetKey(tc);
@@ -742,7 +755,7 @@ const AssistantMessageView: React.FC<{
           <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
             {shortId && (
               <span
-                className="text-[10px] text-ink-3/60 font-mono select-all cursor-default"
+                className="hidden lg:inline text-xs text-muted-foreground font-mono select-all cursor-default"
                 title={`调用 ID: ${tc.id}`}
               >
                 {shortId}
@@ -758,10 +771,10 @@ const AssistantMessageView: React.FC<{
                 title="在终端中打开（只填入、不自动执行）"
               >
                 <Terminal className="w-3 h-3" />
-                <span>终端打开</span>
+                <span className="sr-only lg:not-sr-only">终端打开</span>
               </button>
             )}
-            <StatusDot status={tc.status} />
+            <span className="text-xs text-muted-foreground whitespace-nowrap">{TOOL_ACTIVITY_LABELS[toolStates[index]]}</span>
           </div>
         ),
         expandedContent:
@@ -771,15 +784,16 @@ const AssistantMessageView: React.FC<{
               {(output || err) && (
                 <div className="rounded-control border border-line bg-inset/70 overflow-hidden font-mono text-[11px]">
                   {output && (
-                    <pre className="px-2.5 py-2 overflow-x-auto text-ink whitespace-pre-wrap break-words max-h-[160px]">
-                      <code>{firstLines(output, 10).shown}</code>
+                    <pre className="max-h-40 overflow-auto overscroll-contain px-3 py-2 text-ink whitespace-pre-wrap break-words">
+                      <code>{output}</code>
                     </pre>
                   )}
-                  {err && (
-                    <pre className="px-2.5 py-2 overflow-x-auto text-red whitespace-pre-wrap break-words max-h-[120px] border-t border-red/30">
-                      <code>{firstLines(err, 8).shown}</code>
+                  {err && <div className="border-t border-destructive/30">
+                    <div className="px-3 pt-2 text-xs font-medium text-ink">错误输出</div>
+                    <pre className="max-h-32 overflow-auto overscroll-contain px-3 py-2 text-ink whitespace-pre-wrap break-words">
+                      <code>{err}</code>
                     </pre>
-                  )}
+                  </div>}
                 </div>
               )}
             </div>
@@ -788,33 +802,19 @@ const AssistantMessageView: React.FC<{
     }
 
     return items;
-  }, [acp?.thought, acp?.thoughtTiming, progress, regularTools, running, messageId]);
+  }, [acp?.thought, acp?.thoughtTiming, progress, regularTools, running, messageId, toolStates]);
 
   const activitySummary = React.useMemo(() => {
-    const total = regularTools.length;
-    const failedCount = regularTools.filter((t) => t.status === "failed").length;
-    const successCount = Math.max(0, total - failedCount);
     const thoughtMs =
       acp?.thoughtTiming?.startedAt != null && acp.thoughtTiming.completedAt != null
         ? acp.thoughtTiming.completedAt - acp.thoughtTiming.startedAt
         : null;
 
-    if (total > 0) {
+    if (toolSummary) {
       return (
-        <span className="flex items-center gap-1.5 flex-wrap">
-          <span>工具调用 · {total}</span>
-          {failedCount > 0 ? (
-            <span className="font-mono text-[10px] text-ink-3">
-              <span className={cn(successCount > 0 ? "text-amber-500 font-semibold" : "text-red font-semibold")}>
-                {successCount}/{total} 成功
-              </span>
-              <span className="opacity-70">({failedCount} 次失败/重试)</span>
-            </span>
-          ) : (
-            <span className="font-mono text-[10px] text-muted-foreground">
-              （全部成功 {total}/{total}）
-            </span>
-          )}
+        <span className="flex items-baseline gap-x-2 gap-y-1 flex-wrap text-xs">
+          <span className="text-foreground">工作记录</span>
+          <span className="font-mono tabular-nums">{toolSummary}</span>
           {thoughtMs != null && (
             <span className="text-[10px] text-muted-foreground font-mono">
               · 思考用时 {fmtElapsed(thoughtMs)}
@@ -826,8 +826,8 @@ const AssistantMessageView: React.FC<{
     if (acp?.thought) {
       return <span>思考过程{thoughtMs != null ? ` · 用时 ${fmtElapsed(thoughtMs)}` : ""}</span>;
     }
-    return undefined;
-  }, [regularTools, acp?.thought, acp?.thoughtTiming]);
+    return <span>工作记录</span>;
+  }, [toolSummary, acp?.thought, acp?.thoughtTiming]);
 
   const citations: CitationItem[] = React.useMemo(() => {
     if (acp?.citations && Array.isArray(acp.citations) && acp.citations.length > 0) {
@@ -1048,7 +1048,7 @@ const AssistantMessageView: React.FC<{
                 }
                 summary={activitySummary}
                 renderWorkingStatus={({ label, duration }) => (
-                  <div className="flex items-center gap-2 text-xs min-w-0">
+                  <div className="flex w-full items-center gap-x-2 gap-y-1 flex-wrap text-xs min-w-0">
                     <Loader
                       variant="ascii-braille"
                       size={13}
@@ -1066,9 +1066,9 @@ const AssistantMessageView: React.FC<{
                         label
                       )}
                     </span>
-                    {regularTools.length > 0 && (
-                      <span className="shrink-0 whitespace-nowrap font-mono text-[10px] text-muted-foreground">
-                        · 工具调用 · {regularTools.length}
+                    {toolSummary && (
+                      <span className="basis-full sm:basis-auto font-mono tabular-nums text-muted-foreground">
+                        {toolSummary}
                       </span>
                     )}
                     {duration > 0 && (
@@ -1316,7 +1316,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   cwd,
   onGenerativeAction,
 }) => {
-  const { viewportRef, contentRef, restoreTo, position } = useStickToBottom<HTMLDivElement>();
+  const { viewportRef, contentRef, restoreTo, position, pauseFollowing } = useStickToBottom<HTMLDivElement>();
   const [dragOver, setDragOver] = React.useState(false);
 
   // 滚动位置是会话的：切走时记下，切回来原样放回（新会话的内容晚一两帧才铺上，
@@ -1374,14 +1374,21 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
       <MessageScroller
         navigation="rail"
         externalViewportRef={viewportRef}
+        autoScroll={false}
+        onItemSelect={pauseFollowing}
         showScrollToBottom={false}
         railClassName="right-2.5 z-20"
       >
         <ThreadPrimitive.Viewport
           ref={viewportRef}
-          turnAnchor="top"
+          turnAnchor="bottom"
           autoScroll={false}
-          className="flex-1 overflow-y-auto [scrollbar-gutter:stable] p-4 md:p-6"
+          scrollToBottomOnInitialize={false}
+          scrollToBottomOnRunStart={false}
+          scrollToBottomOnThreadSwitch={false}
+          tabIndex={0}
+          aria-label="会话消息"
+          className="flex-1 overflow-y-auto [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           <ThreadPrimitive.Empty>
             <AssistantWelcome
@@ -1409,14 +1416,16 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
             </ThreadPrimitive.Messages>
           </div>
           <ThreadPrimitive.ViewportFooter className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto sticky bottom-0 z-10 flex justify-center pointer-events-none h-0 overflow-visible">
-            <ThreadPrimitive.ScrollToBottom asChild>
-              <button
-                className="absolute bottom-3 pointer-events-auto flex items-center gap-1.5 h-7 px-2.5 rounded-md border border-border bg-popover text-xs text-muted-foreground hover:text-foreground shadow-md transition-colors disabled:invisible"
-                title="回到底部"
+            <ThreadPrimitive.ScrollToBottom asChild behavior="instant">
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => restoreTo(null)}
+                className="absolute bottom-4 h-9 pointer-events-auto rounded-full border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 disabled:invisible"
               >
-                <ArrowDown className="w-3.5 h-3.5" />
-                回到底部
-              </button>
+                <ArrowDown className="size-4 text-primary-foreground" />
+                跳到最新
+              </Button>
             </ThreadPrimitive.ScrollToBottom>
           </ThreadPrimitive.ViewportFooter>
         </ThreadPrimitive.Viewport>

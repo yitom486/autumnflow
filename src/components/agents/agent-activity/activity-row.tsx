@@ -13,7 +13,8 @@ import {
   Wrench,
 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { useState } from "react";
+import { useId, useState } from "react";
+import { Button } from "@/components/ui/button";
 import { EASE_OUT, SPRING_LAYOUT } from "@/lib/ease";
 import { cn } from "@/lib/utils";
 import type {
@@ -180,50 +181,52 @@ function ActionIcon({ action }: { action: string }) {
 
 function ToolRow({ item }: { item: AgentActivityTool }) {
   const [expanded, setExpanded] = useState(false);
+  const detailsId = useId();
   const action = item.action.charAt(0).toUpperCase() + item.action.slice(1);
   const hasDetails = Boolean(item.expandedContent);
+  const label = (
+    <>
+      <span aria-hidden="true" className="grid size-4 shrink-0 place-items-center text-muted-foreground">
+        <ActionIcon action={item.action} />
+      </span>
+      <span className="shrink-0 font-medium text-foreground">{action}</span>
+      <span className="min-w-0 flex-1 truncate text-left font-mono text-xs text-muted-foreground" title={typeof item.target === "string" ? item.target : undefined}>
+        {item.target}
+      </span>
+    </>
+  );
 
   return (
     <div className="flex flex-col">
-      <div
-        onClick={() => hasDetails && setExpanded((e) => !e)}
-        className={cn(
-          "flex min-h-8 min-w-0 items-center gap-2.5 rounded-md px-1.5 py-0.5 leading-5 transition-colors",
-          hasDetails && "cursor-pointer hover:bg-muted/50",
+      <div className="flex min-h-8 min-w-0 items-center gap-2 leading-5">
+        {hasDetails ? (
+          <Button
+            variant="ghost"
+            className="min-w-0 flex-1 justify-start gap-2 px-2"
+            aria-expanded={expanded}
+            aria-controls={detailsId}
+            onClick={() => setExpanded(!expanded)}
+          >
+            {label}
+            <ChevronDown aria-hidden="true" className={cn("size-3.5 text-muted-foreground motion-safe:transition-transform", expanded && "rotate-180")} />
+          </Button>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-2 px-2">{label}</div>
         )}
-      >
-        <span
-          aria-hidden="true"
-          className="grid size-4 shrink-0 place-items-center text-muted-foreground/70"
-        >
-          <ActionIcon action={item.action} />
-        </span>
-        <span className="shrink-0 whitespace-nowrap font-medium text-foreground/90">{action}</span>
-        <span className="min-w-0 flex-1 truncate rounded-lg bg-muted/80 px-2.5 py-1 font-mono text-xs text-muted-foreground/70" title={typeof item.target === "string" ? item.target : undefined}>
-          {item.target}
-        </span>
         {typeof item.additions === "number" || typeof item.deletions === "number" ? (
           <span className="flex shrink-0 items-center gap-2 font-mono tabular-nums">
             {typeof item.additions === "number" ? (
-              <span className="text-emerald-500">+{item.additions}</span>
+              <span className="text-success">+{item.additions}</span>
             ) : null}
             {typeof item.deletions === "number" ? (
-              <span className="text-rose-500">−{item.deletions}</span>
+              <span className="text-destructive">−{item.deletions}</span>
             ) : null}
           </span>
         ) : null}
         {item.extra && <div className="shrink-0 flex items-center gap-1.5">{item.extra}</div>}
-        {hasDetails && (
-          <ChevronDown
-            className={cn(
-              "size-3.5 shrink-0 text-muted-foreground transition-transform duration-200",
-              expanded && "rotate-180",
-            )}
-          />
-        )}
       </div>
-      {item.expandedContent && (
-        <div className={cn("pl-6 pr-1 pt-1 pb-1.5 animate-fade-slide-in", !expanded && "hidden")}>
+      {hasDetails && (
+        <div id={detailsId} hidden={!expanded} className="py-1 pl-6 pr-1">
           {item.expandedContent}
         </div>
       )}

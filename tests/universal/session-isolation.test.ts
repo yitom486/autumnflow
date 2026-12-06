@@ -78,6 +78,21 @@ describe("session isolation", () => {
     expect(running()["s-2"]).toBe(true);
   });
 
+  it("keeps each session's loaded history page isolated", () => {
+    useStudioStore.getState().newThread("codex");
+    const first = activeKey(useStudioStore.getState());
+    useStudioStore.getState().setVisibleMessageCount(first, 90);
+
+    useStudioStore.getState().newThread("codex");
+    const second = activeKey(useStudioStore.getState());
+    expect(sessionOf(useStudioStore.getState(), second).ui.visibleMessageCount).toBeUndefined();
+
+    useStudioStore.getState().setVisibleMessageCount(second, 60);
+    const state = useStudioStore.getState();
+    expect(sessionOf(state, first).ui.visibleMessageCount).toBe(90);
+    expect(sessionOf(state, second).ui.visibleMessageCount).toBe(60);
+  });
+
   it("an agent switch leaves the other agent's running session alone", () => {
     useStudioStore.getState().setActiveAgentId("codex");
     useStudioStore.getState().newThread("codex");

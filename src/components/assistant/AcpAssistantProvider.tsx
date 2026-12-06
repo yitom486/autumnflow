@@ -80,11 +80,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
   // Pagination: long ACP histories (session replay can be hundreds of
   // messages) only expose the latest page to the runtime. Older pages load
   // on demand via hasEarlier/onLoadEarlier ("加载更早的消息").
-  const [visibleCount, setVisibleCount] = useState(ACP_THREAD_PAGE_SIZE);
-  const headId = messages.length > 0 ? messages[0].id : null;
-  useEffect(() => {
-    setVisibleCount(ACP_THREAD_PAGE_SIZE);
-  }, [headId]);
+  const visibleCount = useActiveSession((session) => session.ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE);
   const visibleMessages =
     messages.length > visibleCount
       ? messages.slice(messages.length - visibleCount)
@@ -147,7 +143,9 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
     isRunning: isStreaming,
     hasEarlier: messages.length > visibleMessages.length,
     onLoadEarlier: async () => {
-      setVisibleCount((c) => c + ACP_THREAD_PAGE_SIZE);
+      const studio = useStudioStore.getState();
+      const count = sessionOf(studio, viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
+      studio.setVisibleMessageCount(viewKey, count + ACP_THREAD_PAGE_SIZE);
     },
     queue: queue.adapter,
     onNew: async (message: AppendMessage) => {

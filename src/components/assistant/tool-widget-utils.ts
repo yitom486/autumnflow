@@ -28,6 +28,23 @@ export function isToolTerminal(status?: string): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
 }
 
+export const TOOL_ACTIVITY_LABELS = {
+  approval: "待审批",
+  failed: "失败",
+  running: "执行中",
+  pending: "待执行",
+  completed: "成功",
+  cancelled: "已取消",
+  unknown: "状态未知",
+} as const;
+
+export function toolActivityStatus(status: string | undefined, awaitingApproval: boolean) {
+  if (awaitingApproval && !isToolTerminal(status)) return "approval";
+  if (status === "in_progress" || status === "running") return "running";
+  if (status === "pending" || status === "completed" || status === "failed" || status === "cancelled") return status;
+  return "unknown";
+}
+
 export type WidgetKey = "terminal" | "file-read" | "file-edit" | "search";
 
 /** Human-readable text out of unknown tool payloads, capped. */

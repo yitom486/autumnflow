@@ -7,6 +7,17 @@ export function distanceFromBottom(el: { scrollHeight: number; scrollTop: number
   return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
 }
 
+function nestedScrollHandles(target: EventTarget | null, viewport: HTMLElement, delta: number): boolean {
+  for (let node = target instanceof Element ? target : null; node && node !== viewport; node = node.parentElement) {
+    if (!(node instanceof HTMLElement) || node.scrollHeight <= node.clientHeight) continue;
+    const style = getComputedStyle(node);
+    if (style.overflowY !== "auto" && style.overflowY !== "scroll") continue;
+    if (style.overscrollBehaviorY === "contain" || style.overscrollBehaviorY === "none") return true;
+    if (delta === 0 || (delta < 0 ? node.scrollTop > 0 : distanceFromBottom(node) > 1)) return true;
+  }
+  return false;
+}
+
 /**
  * 流式输出跟随：用户在底部时，内容变高（ResizeObserver）就贴住底部；
  * 用户往上滚了就绝不强制滚动，直到他自己回到底部（或点“回到底部”）。
@@ -58,35 +69,55 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>() {
     []
   );
 
+  const pauseFollowing = useCallback(() => {
+    pinned.current = false;
+    pendingTop.current = null;
+    if (viewportRef.current) lastTop.current = viewportRef.current.scrollTop;
+  }, []);
+
   useEffect(() => {
     const el = viewportRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
 
     const onScroll = () => {
-      const movedUp = el.scrollTop < lastTop.current - 1;
+      const delta = el.scrollTop - lastTop.current;
       lastTop.current = el.scrollTop;
-      const near = distanceFromBottom(el) <= STICK_THRESHOLD_PX;
-      // 滚轮 / 键盘向上已在各自监听里立即放手；这里兜住拖滚动条：向上且离开阈值才放手。
-      // 内容变矮时浏览器会把 scrollTop 往回夹，那种“向上”仍贴着底，不算用户意图。
-      if (movedUp && !near) pinned.current = false;
-      else if (near && !movedUp) pinned.current = true;
-    };
-    const release = () => {
-      pinned.current = false;
-      pendingTop.current = null;
+      if (pendingTop.current !== null) return;
+      const remaining = distanceFromBottom(el);
+      // Layout-only scroll events must not reattach a paused reader near the bottom.
+      if (delta < -1 && remaining > 1) pauseFollowing();
+      else if (delta > 0 && remaining <= 1) pinned.current = true;
     };
     const onWheel = (e: WheelEvent) => {
-      if (e.deltaY < 0) release();
+      if (e.ctrlKey || nestedScrollHandles(e.target, el, e.deltaY)) return;
+      if (e.deltaY < 0 && (el.scrollTop > 0 || pendingTop.current !== null)) pauseFollowing();
+      if (e.deltaY > 0 && distanceFromBottom(el) <= 1) restoreTo(null);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (["ArrowUp", "PageUp", "Home"].includes(e.key)) release();
+      if (e.defaultPrevented || !(e.target instanceof Element) ||
+          e.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
+      const up = ["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey);
+      const down = ["ArrowDown", "PageDown", "End"].includes(e.key);
+      if (up && !nestedScrollHandles(e.target, el, -1)) pauseFollowing();
+      if (down && !nestedScrollHandles(e.target, el, 1) && distanceFromBottom(el) <= 1) restoreTo(null);
+    };
+    const onTouchMove = (e: TouchEvent) => {
+      if (!nestedScrollHandles(e.target, el, 0)) pauseFollowing();
+    };
+    const onDisclosure = (e: MouseEvent) => {
+      if (!(e.target instanceof Element)) return;
+      const control = e.target.closest('button[aria-expanded="false"], summary');
+      if (!control?.closest("[data-message-id]") || control.hasAttribute("aria-haspopup")) return;
+      if (control.tagName === "SUMMARY" && control.parentElement?.hasAttribute("open")) return;
+      pauseFollowing();
     };
 
     el.addEventListener("scroll", onScroll, { passive: true });
     el.addEventListener("wheel", onWheel, { passive: true });
-    el.addEventListener("touchmove", release, { passive: true });
+    el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("keydown", onKey);
+    el.addEventListener("click", onDisclosure, true);
     // Dedupe on whole-pixel sizes: sub-pixel / no-op notifications (composer
     // growing, scrollbars, DPI rounding) must not trigger a scroll each time.
     const lastSize = new WeakMap<Element, string>();
@@ -109,11 +140,12 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>() {
     return () => {
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("wheel", onWheel);
-      el.removeEventListener("touchmove", release);
+      el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("keydown", onKey);
+      el.removeEventListener("click", onDisclosure, true);
       ro.disconnect();
     };
-  }, [follow, applyPending]);
+  }, [follow, applyPending, pauseFollowing, restoreTo]);
 
-  return { viewportRef, contentRef, pinned, restoreTo, position };
+  return { viewportRef, contentRef, restoreTo, position, pauseFollowing };
 }

@@ -65,6 +65,7 @@ export interface SessionSlice {
   setRevealed: (key: SessionKey, id: string, length: number) => void;
   /** 记下切走时的滚动位置。 */
   setScroll: (key: SessionKey, scroll: SessionUi["scroll"]) => void;
+  setVisibleMessageCount: (key: SessionKey, count: number) => void;
   /** Clear the current session's state (its thread record is untouched). */
   resetThread: () => void;
   /**
@@ -149,6 +150,7 @@ export const createSessionSlice: StateCreator<StudioState, [], [], SessionSlice>
         : patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, revealed: { ...b.ui.revealed, [id]: length } } }))
     ),
   setScroll: (key, scroll) => set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, scroll } }))),
+  setVisibleMessageCount: (key, count) => set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, visibleMessageCount: count } }))),
   resetThread: () =>
     set((s) => ({
       models: null,

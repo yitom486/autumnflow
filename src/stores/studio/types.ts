@@ -60,6 +60,8 @@ export interface SessionUi {
   revealed: Record<string, number>;
   /** 切走时的滚动位置；null = 还没离开过，贴底。 */
   scroll: { top: number; pinned: boolean } | null;
+  /** 保留手动加载的历史页，切回会话时才能恢复到同一段消息。 */
+  visibleMessageCount?: number;
 }
 
 /**

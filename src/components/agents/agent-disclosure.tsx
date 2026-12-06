@@ -22,8 +22,9 @@ export function AgentDisclosure({
     <div
       {...props}
       aria-hidden={!open}
+      inert={!open}
       className={cn(
-        "grid transition-[grid-template-rows,opacity] duration-300 ease-out",
+        "grid motion-safe:transition-[grid-template-rows,opacity] motion-safe:duration-300 ease-out",
         open ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0",
         className,
       )}

@@ -82,6 +82,21 @@ const app = acp.agent({ name: "e2e-agent" })
       await text(ctx, sessionId, "FIRST_TOKEN_WAIT_FINISHED");
       return { stopReason: "end_turn" };
     }
+    if (fullText === "E2E_LONG_STREAM") {
+      const paragraph = (index: number) =>
+        `\n\n流式段落 ${index}：这里持续输出用于验证长会话阅读位置。用户向上滚动后，末尾新增内容不得把视口抢回底部。`;
+      for (let index = 0; index < 16; index++) {
+        await text(ctx, sessionId, paragraph(index));
+      }
+      await text(ctx, sessionId, "\n\n长响应前半段完成。");
+      await new Promise(resolve => setTimeout(resolve, 3200));
+      for (let index = 16; index < 32; index++) {
+        await text(ctx, sessionId, paragraph(index));
+        await new Promise(resolve => setTimeout(resolve, 45));
+      }
+      await text(ctx, sessionId, "\n\n长响应完成。");
+      return { stopReason: "end_turn" };
+    }
     if (fullText === "E2E_STABLE_TEXT") {
       await text(ctx, sessionId, "阶段输出：已经定位消息更新路径，接下来核对工具事件。");
       await new Promise(resolve => setTimeout(resolve, 1200));
