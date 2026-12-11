@@ -165,10 +165,10 @@ describe("Markdown HTML and GitHub Alert Callouts", () => {
     expect(smooth60.maxCharIntervalMs).toBe(14);
     expect(smooth180.maxCharIntervalMs).toBe(14);
     expect(smooth240.maxCharIntervalMs).toBe(14);
-    expect(smooth60.minCommitMs).toBeGreaterThan(smooth180.minCommitMs);
-    expect(smooth180.minCommitMs).toBeGreaterThanOrEqual(smooth240.minCommitMs);
-    expect(smooth60.drainMs).toBeGreaterThan(smooth180.drainMs);
-    expect(smooth180.drainMs).toBeGreaterThan(smooth240.drainMs);
+    expect(smooth60.minCommitMs!).toBeGreaterThan(smooth180.minCommitMs!);
+    expect(smooth180.minCommitMs!).toBeGreaterThanOrEqual(smooth240.minCommitMs!);
+    expect(smooth60.drainMs!).toBeGreaterThan(smooth180.drainMs!);
+    expect(smooth180.drainMs!).toBeGreaterThan(smooth240.drainMs!);
   });
 
   it("renders block math even when $$ is followed by inline prose or not on its own line", async () => {

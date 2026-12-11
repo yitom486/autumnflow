@@ -127,6 +127,7 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
         entries: [
           {
             id: 24,
+            conversationId: 1,
             kind: "af.turn",
             data: {
               turnId: "turn-24",
@@ -155,7 +156,7 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
           },
         ],
         hasEarlier: false,
-        nextBeforeId: null,
+        oldestEntryId: null,
       },
       undefined,
     );
@@ -270,7 +271,7 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
     // Bug #2 regression guard: collapsed ToolRow must NOT mount expandedContent in the DOM
     expect(document.getElementById(detailsId)).toBeNull();
     expect(el.textContent).not.toContain("完整操作输出");
-    await act(async () => disclosure!.click());
+    await act(async () => (disclosure as HTMLElement).click());
     expect(disclosure?.getAttribute("aria-expanded")).toBe("true");
     const details = document.getElementById(detailsId);
     expect(details).toBeTruthy();

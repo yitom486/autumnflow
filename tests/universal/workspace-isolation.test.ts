@@ -17,7 +17,9 @@ describe("WSL and Windows Environment Isolation", () => {
     setItem: (k: string, v: string) => store.set(k, String(v)),
     removeItem: (k: string) => store.delete(k),
     clear: () => store.clear(),
-  };
+    get length() { return store.size; },
+    key: (index: number) => [...store.keys()][index] ?? null,
+  } as Storage;
 
   beforeEach(() => {
     store.clear();

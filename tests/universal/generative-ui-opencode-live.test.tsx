@@ -253,7 +253,7 @@ describe("Generative UI - Live OpenCode End-to-End Simulation", () => {
     expect(args.title).toBe("Redis 缓存读写链路");
     expect(args.diagramType).toBe("flowchart");
     expect(args.accent).toBe("indigo");
-    expect(args.data?.steps).toHaveLength(6);
+    expect((args.data as { steps?: unknown[] } | undefined)?.steps).toHaveLength(6);
 
     await act(async () => {
       root.render(<AcpGenerativeToolCard tool={userScreenshotTool} />);
@@ -320,7 +320,7 @@ describe("Generative UI - Live OpenCode End-to-End Simulation", () => {
     expect(args.title).toBe("Redis 缓存读写穿透流程");
     expect(args.diagramType).toBe("flowchart");
     expect(args.accent).toBe("indigo");
-    expect(args.data?.steps).toHaveLength(3);
+    expect((args.data as { steps?: unknown[] } | undefined)?.steps).toHaveLength(3);
 
     await act(async () => {
       root.render(<AcpGenerativeToolCard tool={realExecuteTool} />);

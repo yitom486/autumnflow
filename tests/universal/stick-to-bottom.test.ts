@@ -43,7 +43,7 @@ describe("stick to bottom", () => {
 
     try {
       await act(async () => root.render(createElement(Harness)));
-      viewport = scroll.viewportRef.current!;
+      viewport = scroll.viewportRef.current as HTMLDivElement;
       Object.defineProperties(viewport, {
         clientHeight: { value: 400 },
         scrollHeight: { get: () => scrollHeight },

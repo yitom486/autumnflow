@@ -79,7 +79,7 @@ describe("useStudioStore (slim client-local UI store)", () => {
   });
 
   it("does not mirror server-authoritative collections (messages/threads/pendingPerms/models)", () => {
-    const cur = useStudioStore.getState() as Record<string, unknown>;
+    const cur = useStudioStore.getState() as unknown as Record<string, unknown>;
     expect("threads" in cur).toBe(false);
     expect("pendingPerms" in cur).toBe(false);
     expect("pendingElic" in cur).toBe(false);

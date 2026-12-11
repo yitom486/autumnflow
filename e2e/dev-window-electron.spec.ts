@@ -59,7 +59,7 @@ for (const gateway of ["bun", "node"]) test(`actual ${gateway} development launc
   };
   const stopLauncher = async (launcher: ReturnType<typeof spawn>) => {
     if (launcher.exitCode === null) {
-      const stopped = once(launcher, "exit"); launcher.stdin.write("\n");
+      const stopped = once(launcher, "exit"); launcher.stdin?.write("\n");
       await Promise.race([stopped, new Promise((_, reject) => setTimeout(() => reject(new Error("Launcher did not shut down")), 15000).unref())]);
     }
   };
@@ -81,8 +81,8 @@ for (const gateway of ["bun", "node"]) test(`actual ${gateway} development launc
         launcher = spawn("bun.exe", ["-e", 'process.stdin.once("data",()=>process.emit("SIGINT")); await import("./desktop/dev.ts");'], {
           cwd: root, env, windowsHide: true, stdio: "pipe",
         });
-        launcher.stdout.on("data", data => { logs += data.toString(); });
-        launcher.stderr.on("data", data => { logs += data.toString(); });
+        launcher.stdout?.on("data", data => { logs += data.toString(); });
+        launcher.stderr?.on("data", data => { logs += data.toString(); });
         try {
           // A cold Vite start on a loaded machine can take a while; the test's
           // own budget is 240s, so wait long enough before declaring failure.

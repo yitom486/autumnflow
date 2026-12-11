@@ -229,8 +229,11 @@ describe("Stage 3: beUI FileTree, AISidebar & SharedLayoutBg", () => {
         root.render(
           h(
             MarqueeLabel,
-            { active: true, className: "test-marquee" },
-            "Very long session title that describes complex codebase refactoring operations",
+            {
+              active: true,
+              className: "test-marquee",
+              children: "Very long session title that describes complex codebase refactoring operations",
+            },
           ),
         );
       });

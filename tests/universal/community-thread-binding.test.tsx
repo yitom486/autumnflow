@@ -28,7 +28,7 @@ describe("community component thread & session bindings", () => {
       { conversationId: 202, sessionId: "202", agentId: "codex", title: "测试会话 2" },
     ];
 
-    let probedAui: Aui | null = null;
+    const probe: { current: Aui | null } = { current: null };
     const el = document.createElement("div");
     document.body.appendChild(el);
     const root = createRoot(el);
@@ -46,26 +46,30 @@ describe("community component thread & session bindings", () => {
             onStop: vi.fn(),
             onNewSession,
             onOpenConversation,
+            children: [
+              h(ThreadRuntimeProbe, { onProbe: (aui) => { probe.current = aui; } }),
+              h(AssistantChatView, {
+                messages,
+                agentName: "Codex",
+                onSelectSuggestion: vi.fn(),
+                onNewSession,
+              }),
+            ],
           },
-          h(ThreadRuntimeProbe, { onProbe: (aui) => { probedAui = aui; } }),
-          h(AssistantChatView, {
-            messages,
-            agentName: "Codex",
-            onSelectSuggestion: vi.fn(),
-            onNewSession,
-          }),
         ),
       );
     });
 
-    expect(probedAui).not.toBeNull();
+    expect(probe.current).not.toBeNull();
+    const aui = probe.current;
+    if (!aui) throw new Error("runtime probe did not run");
     await act(async () => {
-      await probedAui.threads().switchToThread("202");
+      await aui.threads().switchToThread("202");
     });
     expect(onOpenConversation).toHaveBeenCalledWith(202);
 
     await act(async () => {
-      await probedAui.threads().switchToNewThread();
+      await aui.threads().switchToNewThread();
     });
     expect(onNewSession).toHaveBeenCalled();
 
@@ -100,13 +104,13 @@ describe("community component thread & session bindings", () => {
             onSend: vi.fn(),
             onStop: vi.fn(),
             onNewSession,
+            children: h(AssistantChatView, {
+              messages,
+              agentName: "OpenCode",
+              onSelectSuggestion: vi.fn(),
+              onNewSession,
+            }),
           },
-          h(AssistantChatView, {
-            messages,
-            agentName: "OpenCode",
-            onSelectSuggestion: vi.fn(),
-            onNewSession,
-          }),
         ),
       );
     });

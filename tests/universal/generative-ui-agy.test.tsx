@@ -2,7 +2,7 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
-import { AcpGenerativeToolCard, extractToolArgs, inferDiagramType, isGenerativeTool, resolveGenerativeToolName } from "../../src/components/assistant/toolkit";
+import { AcpGenerativeToolCard, type AcpGenerativeTool, extractToolArgs, inferDiagramType, isGenerativeTool, resolveGenerativeToolName } from "../../src/components/assistant/toolkit";
 
 (globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -16,7 +16,7 @@ const tool = {
   rawOutput: '[Present: diagram-flowchart] 矢量图表数据已生成，等待客户端渲染呈现。',
 };
 
-function renderTool(input: unknown, check: (element: HTMLDivElement) => void) {
+function renderTool(input: AcpGenerativeTool, check: (element: HTMLDivElement) => void) {
   const element = document.createElement("div");
   document.body.appendChild(element);
   const root = createRoot(element);

@@ -54,6 +54,7 @@ describe("Prompt block normalization & missing-binary runtime safety", () => {
 
     // @ mention builds nested ACP SDK `{ type: "resource", resource: { uri, text, mimeType } }`
     const mentionAtt = buildMentionAttachment({
+      repo: "src",
       file: "src/App.tsx",
       mimeType: "text/typescript",
       size: 42,
@@ -125,7 +126,7 @@ describe("Prompt block normalization & missing-binary runtime safety", () => {
     });
 
     const chordHost = await StudioChordHost.start({ kernel, runtimeManager: manager });
-    const client = createHost<StudioPrincipal>({});
+    const client = createHost<StudioPrincipal>({ onError: () => {} });
     await client.load([], BACKGROUND_CONTEXT);
     const [linkServer, linkClient] = memoryLinkPair();
     chordHost.acceptLink(linkServer);
@@ -182,7 +183,7 @@ describe("Prompt block normalization & missing-binary runtime safety", () => {
       expect(uncaught).toHaveLength(0);
     } finally {
       process.off("uncaughtException", onUncaught);
-      await client.close();
+      await client.close(BACKGROUND_CONTEXT);
       await chordHost.close();
       await manager.shutdown();
       await kernel.close();

@@ -59,9 +59,9 @@ describe("Stage 5: beUI Animated ContextMenu & AISidebar for Universal Sidebar",
             ContextMenuContent,
             null,
             h(ContextMenuLabel, null, "会话操作"),
-            h(ContextMenuItem, { onSelect: onSelectAction }, "重命名"),
+            h(ContextMenuItem, { onSelect: onSelectAction, children: "重命名" }),
             h(ContextMenuSeparator, null),
-            h(ContextMenuItem, { tone: "destructive", onSelect: vi.fn() }, "删除")
+            h(ContextMenuItem, { tone: "destructive", onSelect: vi.fn(), children: "删除" })
           )
         )
       );

@@ -38,7 +38,6 @@ describe("active work inspection (Durable RuntimeManager)", () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-active-work-"));
     const core = await startStudioCore({
       dbPath: path.join(tmpDir, "test.sqlite"),
-      spoolDir: path.join(tmpDir, "spool"),
     });
     vi.spyOn(core.runtimeManager, "inspectActiveWork").mockReturnValue({
       runningConversations: [42],
@@ -46,6 +45,7 @@ describe("active work inspection (Durable RuntimeManager)", () => {
       pendingPermissions: 1,
       pendingElicitations: 0,
       connectedAgents: ["codex"],
+      draining: false,
     });
 
     const res = await activeWorkRouter.request("http://localhost/");

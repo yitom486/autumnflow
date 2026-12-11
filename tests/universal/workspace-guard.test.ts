@@ -33,7 +33,6 @@ beforeAll(async () => {
   for (const d of [workspace, extraDir, outside, dbDir]) fs.mkdirSync(d, { recursive: true });
   core = await startStudioCore({
     dbPath: path.join(dbDir, "test.sqlite"),
-    spoolDir: path.join(dbDir, "spool"),
   });
   await core.runtimeManager.upsertCustomAgent({
     id: agentId,

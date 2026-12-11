@@ -19,7 +19,6 @@ beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-routes-val-"));
   await startStudioCore({
     dbPath: path.join(tmpDir, "test.sqlite"),
-    spoolDir: path.join(tmpDir, "spool"),
   });
 });
 

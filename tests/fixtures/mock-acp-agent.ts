@@ -23,7 +23,7 @@ const sessionAdditionalDirs = new Map<string, string[]>();
 const sessionModes = new Map<string, string>();
 const sessionThoughtLevels = new Map<string, string>();
 
-function buildMockConfigOptions(sessionId: string) {
+function buildMockConfigOptions(sessionId: string): acp.SessionConfigOption[] {
   const thoughtLevel = sessionThoughtLevels.get(sessionId) ?? "high";
   sessionThoughtLevels.set(sessionId, thoughtLevel);
   return [
@@ -31,7 +31,7 @@ function buildMockConfigOptions(sessionId: string) {
       id: "model",
       name: "Model",
       category: "model",
-      type: "select",
+      type: "select" as const,
       currentValue: "mock-default",
       options: [
         { value: "mock-default", name: "Mock Default Model" },
@@ -44,7 +44,7 @@ function buildMockConfigOptions(sessionId: string) {
             id: "thought_level",
             name: "Thinking Level",
             category: "thought_level",
-            type: "select",
+            type: "select" as const,
             currentValue: thoughtLevel,
             options: [
               { value: "low", name: "Low" },
@@ -58,7 +58,7 @@ function buildMockConfigOptions(sessionId: string) {
           {
             id: "thought_mode",
             name: "Thought Mode",
-            type: "boolean",
+            type: "boolean" as const,
             category: "thought",
             currentValue: true,
           },
@@ -89,7 +89,7 @@ function buildMockModes(sessionId: string) {
 
 
 const app = acp
-  .agent({ name: "mock-acp-agent", version: "1.0.0" })
+  .agent({ name: "mock-acp-agent" })
   .onRequest(acp.methods.agent.initialize, async (ctx) => {
     return {
       protocolVersion: 1,
@@ -134,7 +134,7 @@ const app = acp
   .onRequest(acp.methods.agent.session.list, async () => {
     return {
       sessions: [
-        { sessionId: `mock-session-active`, createdAt: new Date().toISOString() },
+        { sessionId: `mock-session-active`, cwd: process.cwd(), createdAt: new Date().toISOString() },
       ],
     };
   })
@@ -982,7 +982,7 @@ process.stdin.resume();
 
 const stream = acp.ndJsonStream(
   Writable.toWeb(process.stdout) as WritableStream<Uint8Array>,
-  Readable.toWeb(process.stdin) as ReadableStream<Uint8Array>
+  Readable.toWeb(process.stdin) as unknown as ReadableStream<Uint8Array>
 );
 
 app.connect(stream);

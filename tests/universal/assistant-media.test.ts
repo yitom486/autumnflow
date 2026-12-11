@@ -20,12 +20,17 @@ async function renderChat(messages: Message[]) {
     root.render(
       h(
         AcpAssistantProvider,
-        { messages, isRunning: false, onSend: () => {}, onStop: () => {} },
-        h(AssistantChatView, {
+        {
           messages,
-          agentName: "Codex",
-          onSelectSuggestion: () => {},
-        }),
+          isRunning: false,
+          onSend: () => {},
+          onStop: () => {},
+          children: h(AssistantChatView, {
+            messages,
+            agentName: "Codex",
+            onSelectSuggestion: () => {},
+          }),
+        },
       ),
     );
     await new Promise((r) => setTimeout(r, 50));

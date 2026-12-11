@@ -65,8 +65,9 @@ describe("git inspection routes", () => {
     // 定时器必须先于 git 响应跑出来。
     if (!hasGit || !repo) return;
     const order: string[] = [];
-    const pending = handleUniversal(req(`/api/universal/git/status?cwd=${encodeURIComponent(repo)}`))!
+    const pending = handleUniversal(req(`/api/universal/git/status?cwd=${encodeURIComponent(repo)}`))
       .then(async (res) => {
+        if (!res) throw new Error("expected git response");
         await res.json();
         order.push("response");
       });

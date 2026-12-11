@@ -47,7 +47,7 @@ it("keeps the same text runtime and DOM across tool insertions, then appends onl
   const renderCurrent = () =>
     root!.render(
       <AcpAssistantProvider messages={[currentMsg]} isRunning={true} onSend={() => {}} onStop={() => {}}>
-        <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView }} />
+        <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView, UserMessage: () => null }} />
       </AcpAssistantProvider>,
     );
 

@@ -51,8 +51,6 @@ describe("Quota UI components and StudioHeader integration", () => {
         quota: mockQuota,
         agentTitle: "Codex",
         agentId: "codex",
-        canSendStatus: true,
-        onSendStatus: () => {},
       })
     );
 
@@ -90,10 +88,12 @@ describe("Quota UI components and StudioHeader integration", () => {
             id: "codex",
             name: "Codex",
             title: "Codex (OpenAI)",
+            command: "codex",
             status: {
               connected: true,
               quota: {
                 runtimeId: "codex-acp",
+                updatedAt: Date.now(),
                 primaryWindow: {
                   label: "5-hour limit",
                   percentLeft: 60,

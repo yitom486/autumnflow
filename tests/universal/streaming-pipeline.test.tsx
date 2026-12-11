@@ -222,7 +222,7 @@ describe("AcpMarkdown streaming Mermaid placeholder", () => {
     await act(async () => {
       root.render(
         <AcpAssistantProvider messages={[streamingMsg]} isRunning={true} onSend={() => {}} onStop={() => {}}>
-          <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView }} />
+          <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView, UserMessage: () => null }} />
         </AcpAssistantProvider>,
       );
     });
@@ -238,7 +238,7 @@ describe("AcpMarkdown streaming Mermaid placeholder", () => {
     await act(async () => {
       root.render(
         <AcpAssistantProvider messages={[closedMsg]} isRunning={true} onSend={() => {}} onStop={() => {}}>
-          <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView }} />
+          <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView, UserMessage: () => null }} />
         </AcpAssistantProvider>,
       );
     });
@@ -296,7 +296,7 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
     function Harness() {
       scroll = useStickToBottom({ smoothFollow: true, instantThresholdPx: 120 });
       return (
-        <div ref={scroll.viewportRef}>
+        <div ref={scroll.viewportRef as React.RefObject<HTMLDivElement>}>
           <div ref={scroll.contentRef} data-message-id="m1" />
         </div>
       );
@@ -308,7 +308,7 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
 
     try {
       await act(async () => root.render(<Harness />));
-      viewport = scroll.viewportRef.current!;
+      viewport = scroll.viewportRef.current as HTMLDivElement;
       Object.defineProperties(viewport, {
         clientHeight: { value: 400 },
         scrollHeight: { get: () => scrollHeight },

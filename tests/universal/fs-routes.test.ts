@@ -60,7 +60,7 @@ describe("fs routes", () => {
   it("marks symlinks that leave the workspace as non-expandable", async () => {
     if (!linked) return;
     const r = await get(`/list?${q({ dir: "" })}`);
-    expect(r.data.entries.find((e) => e.name === "escape").type).toBe("other");
+    expect(r.data.entries.find((e) => e.name === "escape")?.type).toBe("other");
     expect((await get(`/list?${q({ dir: "escape" })}`)).status).toBe(403);
     expect((await get(`/read?${q({ path: "escape/secret.txt" })}`)).status).toBe(403);
   });
@@ -92,9 +92,11 @@ describe("fs routes", () => {
 
   it("writes with optimistic mtime check (409 on conflict, force overrides)", async () => {
     const r = await get(`/read?${q({ path: "src/a.ts" })}`);
-    const ok = await post("/write", { path: "src/a.ts", text: "export const a = 2;\n", baseMtimeMs: r.data.mtimeMs });
+    const mtimeMs = r.data.mtimeMs;
+    if (typeof mtimeMs !== "number") throw new Error("expected mtimeMs");
+    const ok = await post("/write", { path: "src/a.ts", text: "export const a = 2;\n", baseMtimeMs: mtimeMs });
     expect(ok.status).toBe(200);
-    const stale = await post("/write", { path: "src/a.ts", text: "stale", baseMtimeMs: r.data.mtimeMs - 5000 });
+    const stale = await post("/write", { path: "src/a.ts", text: "stale", baseMtimeMs: mtimeMs - 5000 });
     expect(stale.status).toBe(409);
     expect(stale.data.conflict).toBe(true);
     expect(stale.data.text).toBe("export const a = 2;\n");
@@ -111,7 +113,7 @@ describe("fs routes", () => {
     const del = await post("/delete", { path: "docs/renamed.md" });
     expect(del.status).toBe(200);
     expect(fs.existsSync(path.join(root, "docs/renamed.md"))).toBe(false);
-    expect(fs.existsSync(del.data.trashed)).toBe(true);
+    expect(fs.existsSync(del.data.trashed as string)).toBe(true);
     expect((await post("/write", { path: ".git/config", text: "x" })).status).toBe(403);
     expect((await post("/rename", { from: "README.md", to: ".git/README.md" })).status).toBe(403);
   });
@@ -126,7 +128,7 @@ describe("fs routes", () => {
     // Keep ONE in-flight read: racing a fresh reader.read() against a timeout
     // each loop orphans the previous read, and the chunk it later resolves
     // with (e.g. the watch event) is silently dropped — flaky on slow runners.
-    let pending: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+    let pending: ReturnType<typeof reader.read> | null = null;
     const readUntil = async (pred: (s: string) => boolean, ms: number) => {
       const end = Date.now() + ms;
       while (Date.now() < end && !pred(buf)) {
@@ -157,7 +159,7 @@ describe("fs routes", () => {
     const reader = res.body!.getReader();
     const dec = new TextDecoder();
     let buf = "";
-    let pending: Promise<ReadableStreamReadResult<Uint8Array>> | null = null;
+    let pending: ReturnType<typeof reader.read> | null = null;
     const readUntil = async (pred: (s: string) => boolean, ms: number) => {
       const end = Date.now() + ms;
       while (Date.now() < end && !pred(buf)) {

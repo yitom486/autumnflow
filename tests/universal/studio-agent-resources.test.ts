@@ -115,7 +115,6 @@ describe("application-owned configuration", () => {
 
     const core = await startStudioCore({
       dbPath: path.join(root, "test.sqlite"),
-      spoolDir: path.join(root, "spool"),
     });
     await core.kernel.setCapabilityEnabled("skills", "diagram-design", false);
     try {

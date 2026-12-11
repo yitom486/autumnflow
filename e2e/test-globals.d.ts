@@ -12,5 +12,5 @@ declare global {
     };
   }
 
-  var __diagramClipboard: ClipboardItem[] | undefined;
+  var __diagramClipboard: Electron.ClipboardItem[] | undefined;
 }

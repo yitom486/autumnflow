@@ -9,7 +9,7 @@ function ok(): Response {
 describe("dev server readiness", () => {
   it("returns as soon as one url answers", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(ok());
-    await expect(waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl })).resolves.toBe(true);
+    await expect(waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl: fetchImpl as unknown as typeof fetch })).resolves.toBe(true);
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
@@ -23,7 +23,7 @@ describe("dev server readiness", () => {
     });
     const hints: number[] = [];
     await expect(
-      waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl, hintEveryMs: 1, onHint: (s) => hints.push(s) })
+      waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl: fetchImpl as unknown as typeof fetch, hintEveryMs: 1, onHint: (s) => hints.push(s) })
     ).resolves.toBe(true);
     expect(attempts).toBeGreaterThanOrEqual(3);
     expect(hints.length).toBeGreaterThan(0);
@@ -35,7 +35,7 @@ describe("dev server readiness", () => {
     const fetchImpl = vi.fn().mockRejectedValue(new Error("aborted"));
     const started = Date.now();
     await expect(
-      waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl, timeoutMs: 1500 })
+      waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl: fetchImpl as unknown as typeof fetch, timeoutMs: 1500 })
     ).resolves.toBe(false);
     expect(Date.now() - started).toBeGreaterThanOrEqual(1400);
   });
@@ -43,7 +43,7 @@ describe("dev server readiness", () => {
   it("treats a server error as not ready yet", async () => {
     const fetchImpl = vi.fn().mockResolvedValue(new Response("boom", { status: 503 }));
     await expect(
-      waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl, timeoutMs: 400 })
+      waitForServer({ urls: ["http://127.0.0.1:1/"], fetchImpl: fetchImpl as unknown as typeof fetch, timeoutMs: 400 })
     ).resolves.toBe(false);
   });
 
@@ -53,7 +53,7 @@ describe("dev server readiness", () => {
       return ok();
     });
     await expect(
-      waitForServer({ urls: ["http://localhost:1/", "http://127.0.0.1:1/"], fetchImpl })
+      waitForServer({ urls: ["http://localhost:1/", "http://127.0.0.1:1/"], fetchImpl: fetchImpl as unknown as typeof fetch })
     ).resolves.toBe(true);
   });
 });

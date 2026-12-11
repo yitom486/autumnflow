@@ -150,8 +150,13 @@ describe("tool widget utils & Bug #1/#2 regression guards", () => {
       root.render(
         h(
           AcpAssistantProvider,
-          { messages, isRunning: false, onSend: () => {}, onStop: () => {} },
-          h(AssistantChatView, { messages, agentName: "Codex", onSelectSuggestion: () => {} }),
+          {
+            messages,
+            isRunning: false,
+            onSend: () => {},
+            onStop: () => {},
+            children: h(AssistantChatView, { messages, agentName: "Codex", onSelectSuggestion: () => {} }),
+          },
         ),
       );
     });

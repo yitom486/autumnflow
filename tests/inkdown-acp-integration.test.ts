@@ -61,8 +61,11 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     ];
 
     for (const id of runtimes) {
-      const preflight = getRuntimePlugin(id).auth?.probeAuth();
+      const auth = getRuntimePlugin(id).auth;
+      expect(auth).toBeDefined();
+      const preflight = auth?.probeAuth?.();
       expect(preflight).toBeDefined();
+      if (!preflight) continue;
       expect(typeof preflight.looksLoggedIn).toBe("boolean");
       expect(typeof preflight.hasAuthFile).toBe("boolean");
       expect(typeof preflight.hasApiKeyEnv).toBe("boolean");
@@ -154,8 +157,10 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     const mockRuntime: AcpRuntimeInfo = {
       id: "mock-acp-agent",
       name: "Mock Agent",
+      description: "Mock ACP agent for integration tests",
       command: "bun",
       args: ["run", mockAgentScript],
+      requiredEnvKeys: [],
     };
 
     const updates: unknown[] = [];
@@ -168,7 +173,7 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
       },
       callbacks: {
         onSessionUpdate: (u) => updates.push(u),
-        onPermissionRequest: async () => ({ outcome: "approved" }),
+        onPermissionRequest: async () => ({ outcome: "cancelled" as const }),
       },
     });
 
@@ -196,8 +201,10 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     const mockRuntime: AcpRuntimeInfo = {
       id: "mock-acp-agent",
       name: "Mock Agent",
+      description: "Mock ACP agent for integration tests",
       command: "bun",
       args: ["run", mockAgentScript],
+      requiredEnvKeys: [],
     };
 
     let sessionReport = "";
@@ -210,9 +217,14 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
       },
       callbacks: {
         onSessionUpdate: (u) => {
-          const upd = u?.update ?? u;
-          if (upd?.sessionUpdate === "agent_message_chunk" && upd?.content?.type === "text") {
-            sessionReport += upd.content.text;
+          type SessionUpdateLike = {
+            sessionUpdate?: string;
+            content?: { type?: string; text?: string };
+          };
+          const record = u as { update?: SessionUpdateLike } & SessionUpdateLike;
+          const upd = record.update ?? record;
+          if (upd.sessionUpdate === "agent_message_chunk" && upd.content?.type === "text") {
+            sessionReport += upd.content.text ?? "";
           }
         },
       },
@@ -255,8 +267,10 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
     const mockRuntime: AcpRuntimeInfo = {
       id: "mock-acp-agent",
       name: "Mock Agent",
+      description: "Mock ACP agent for integration tests",
       command: "bun",
       args: ["run", mockAgentScript],
+      requiredEnvKeys: [],
     };
 
     const client = new AcpClient({

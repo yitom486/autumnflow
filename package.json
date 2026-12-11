@@ -126,7 +126,7 @@
     "acp:stdio": "bunx @yitom/agy-acp-map@latest",
     "build": "tsc && vite build",
     "audit:ui": "bun scripts/audit-ui.ts",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.desktop.json",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.desktop.json && tsc --noEmit -p tsconfig.test.json",
     "check:any": "bun scripts/check-no-any.ts",
     "build:electron": "bun desktop/build.ts",
     "stage:desktop": "bun desktop/stage.ts",
@@ -143,7 +143,8 @@
     "release:patch": "bun scripts/release.ts patch",
     "release:minor": "bun scripts/release.ts minor",
     "release:major": "bun scripts/release.ts major",
-    "release:notes": "bun scripts/release-notes.ts"
+    "release:notes": "bun scripts/release-notes.ts",
+    "typecheck:test": "tsc --noEmit -p tsconfig.test.json"
   },
   "dependencies": {
     "@agentclientprotocol/sdk": "^2.9.1",

@@ -16,7 +16,6 @@ beforeAll(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-gateway-catalog-"));
   kernel = await AutumnFlowDurableKernel.open({
     dbPath: path.join(tmpDir, "test.sqlite"),
-    spoolDir: path.join(tmpDir, "spool"),
   });
   manager = new RuntimeManager(kernel);
   await manager.init();

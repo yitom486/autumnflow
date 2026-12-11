@@ -117,7 +117,7 @@ test.describe("ACP reverse interactions", () => {
     await expect(page.locator("textarea").first()).toBeVisible({ timeout: 15000 });
 
     // Open a second independent conversation via Chord WebSocket client and trigger a pending approval there.
-    const host = createHost({});
+    const host = createHost({ onError: () => {} });
     await host.load([], BACKGROUND_CONTEXT);
     const ws = new NodeWebSocket(`ws://127.0.0.1:${port}/api/chord?token=${encodeURIComponent(TEST_GATEWAY_TOKEN)}`);
     host.connect(webSocketLink(ws as unknown as WebSocketLike), { principal: { kind: "server" } }, BACKGROUND_CONTEXT);

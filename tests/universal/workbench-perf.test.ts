@@ -83,7 +83,7 @@ describe("saveTab saving state", () => {
   it("clears saving on error", async () => {
     const wb = useWorkbenchStore.getState();
     wb.openTab({ id: "c.txt", path: "c.txt", kind: "file", text: "new", savedText: "old", mtimeMs: 1, loading: false });
-    globalThis.fetch = (async () => Response.json({ ok: false, error: "boom" }, { status: 500 })) as typeof fetch;
+    globalThis.fetch = (async () => Response.json({ ok: false, error: "boom" }, { status: 500 })) as unknown as typeof fetch;
     expect(await saveTab("D:/r", "c.txt")).toBe("error");
     const t = useWorkbenchStore.getState().tabs[0];
     expect(t.saving).toBe(false);

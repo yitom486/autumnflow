@@ -36,7 +36,6 @@ beforeEach(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-caps-route-"));
   await startStudioCore({
     dbPath: path.join(tmpDir, "test.sqlite"),
-    spoolDir: path.join(tmpDir, "spool"),
   });
 });
 
@@ -70,7 +69,7 @@ describe("capabilities route (SQLite Durable CapabilitiesDoc)", () => {
     expect(body.ok).toBe(true);
     const after = (await (await get()).json()) as CapabilitiesBody;
     const tool = after.mcp.tools.find((entry: { name: string }) => entry.name === "show_interactive_card");
-    expect(tool.enabled).toBe(false);
+    expect(tool?.enabled).toBe(false);
   });
 
   it("refuses an unknown tool or skill with 404", async () => {

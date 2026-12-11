@@ -1,0 +1,7 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "types": ["bun-types", "node"]
+  },
+  "include": ["tests", "e2e", "src/vite-env.d.ts"]
+}

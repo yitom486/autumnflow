@@ -1,3 +1,4 @@
+import type { Attachment } from "@/lib/universal-api";
 import { describe, it, expect, afterEach } from "vitest";
 import { activeKey, sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { view } from "../helpers/studio";

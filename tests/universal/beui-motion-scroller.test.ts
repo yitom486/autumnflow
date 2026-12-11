@@ -111,7 +111,7 @@ describe("Stage 1: beUI Motion & MessageScroller & PreviewRail", () => {
         h(
           MagneticButton,
           { strength: 0.25 },
-          h(ActionSwap, { stateKey: "idle" }, "复制"),
+          h(ActionSwap, { stateKey: "idle", children: "复制" }),
         ),
       );
     });
@@ -126,7 +126,7 @@ describe("Stage 1: beUI Motion & MessageScroller & PreviewRail", () => {
         h(
           MagneticButton,
           { strength: 0.25 },
-          h(ActionSwap, { stateKey: "copied" }, "已复制"),
+          h(ActionSwap, { stateKey: "copied", children: "已复制" }),
         ),
       );
     });
@@ -204,7 +204,7 @@ describe("Stage 1: beUI Motion & MessageScroller & PreviewRail", () => {
       await act(async () => el.querySelector('[data-message-id="a2"]')!.setAttribute("data-preview-text", "继续回答，新增内容"));
       await act(async () => new Promise(resolve => setTimeout(resolve, 200)));
       await act(async () => button.click());
-      expect(select.mock.calls.at(-1)[0].description).toBe("第一段回答 继续回答，新增内容");
+      expect(select.mock.calls.at(-1)?.[0]?.description).toBe("第一段回答 继续回答，新增内容");
     } finally { await act(async () => root.unmount()); el.remove(); }
   });
 
