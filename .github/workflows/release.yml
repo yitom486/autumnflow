@@ -28,9 +28,6 @@ jobs:
     name: Preflight, Build App & Create Release
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
-      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
         with:
@@ -67,6 +64,9 @@ jobs:
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+        env:
+          ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+          electron_config_cache: ${{ runner.temp }}/electron-cache
 
       - name: UI semantic token audit
         run: bun run audit:ui
@@ -131,9 +131,6 @@ jobs:
               release/*.deb
               release/latest-linux.yml
     runs-on: ${{ matrix.os }}
-    env:
-      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
-      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
         with:
@@ -165,6 +162,9 @@ jobs:
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+        env:
+          ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+          electron_config_cache: ${{ runner.temp }}/electron-cache
 
       - name: Download shared release app build
         uses: actions/download-artifact@v8
@@ -181,6 +181,8 @@ jobs:
         run: bun run ${{ matrix.package_script }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+          electron_config_cache: ${{ runner.temp }}/electron-cache
 
       # 渐进式发布：preflight 已创建好 Release，各平台打包完成只需并发附加产物
       - name: Attach ${{ matrix.name }} assets to GitHub Release

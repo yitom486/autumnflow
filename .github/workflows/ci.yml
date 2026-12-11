@@ -20,9 +20,6 @@ jobs:
     name: Build & Static Checks (ubuntu-latest)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
-      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
 
@@ -30,7 +27,7 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Cache Bun install cache
+      - name: Cache Bun & Electron (Linux)
         uses: actions/cache@v6
         with:
           path: |
@@ -42,6 +39,9 @@ jobs:
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+        env:
+          ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+          electron_config_cache: ${{ runner.temp }}/electron-cache
 
       - name: UI semantic token audit
         run: bun run audit:ui
@@ -78,9 +78,6 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
-    env:
-      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
-      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
 
@@ -112,6 +109,9 @@ jobs:
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+        env:
+          ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+          electron_config_cache: ${{ runner.temp }}/electron-cache
 
       - name: Unit & integration tests
         run: bunx vitest run
@@ -124,9 +124,6 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    env:
-      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
-      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
 
@@ -146,6 +143,9 @@ jobs:
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+        env:
+          ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+          electron_config_cache: ${{ runner.temp }}/electron-cache
 
       - name: Download shared app build artifacts
         uses: actions/download-artifact@v8
@@ -187,9 +187,6 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    env:
-      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
-      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
 
@@ -207,6 +204,9 @@ jobs:
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+        env:
+          ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+          electron_config_cache: ${{ runner.temp }}/electron-cache
 
       - name: Download shared app build artifacts
         uses: actions/download-artifact@v8
