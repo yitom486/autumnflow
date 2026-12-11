@@ -300,6 +300,7 @@ export type ConversationCatalogRow = {
   running: boolean;
   awaitingInteraction: boolean;
   queuedCount: number;
+  lastTurnStatus?: TurnTerminalStatus | null;
   createdAt: number;
   updatedAt: number;
 };

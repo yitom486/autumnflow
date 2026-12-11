@@ -146,6 +146,10 @@ export class RuntimeManager {
   private readonly sessionToConversation = new Map<string, number>();
   /** `conversationId` -> currently opened `externalSessionId` on the live runtime */
   private readonly openedSessions = new Map<number, string>();
+  /** `conversationId` -> `agentId` for currently opened runtime sessions */
+  private readonly openedSessionAgents = new Map<number, string>();
+  private readonly attachedListeners = new Set<(ids: number[]) => void>();
+  private lastEmittedAttachedKey = "";
   /** Temporary replay collectors for `importRemoteSession` */
   private readonly replayCollectors = new Map<string, ReplayEntryCollector>();
 
@@ -174,8 +178,7 @@ export class RuntimeManager {
       ensureSessionOpen: (conversationId) => this.ensureSessionOpen(conversationId),
       getOpenedSessionId: (conversationId) => this.openedSessions.get(conversationId),
       registerOpenedSession: (agentId, conversationId, externalSessionId) => {
-        this.openedSessions.set(conversationId, externalSessionId);
-        this.sessionToConversation.set(`${agentId}:${externalSessionId}`, conversationId);
+        this.markSessionAttached(agentId, conversationId, externalSessionId);
       },
     });
   }
@@ -230,6 +233,8 @@ export class RuntimeManager {
       onStatusChange: (agentId, status) => {
         if (!status.connected) {
           this.handleRuntimeDisconnected(agentId);
+        } else {
+          this.emitAttachedSessions();
         }
         for (const listener of this.statusListeners) {
           try {
@@ -252,14 +257,56 @@ export class RuntimeManager {
     return runtime;
   }
 
+  private markSessionAttached(agentId: string, conversationId: number, externalSessionId: string): void {
+    this.openedSessions.set(conversationId, externalSessionId);
+    this.openedSessionAgents.set(conversationId, agentId);
+    this.sessionToConversation.set(`${agentId}:${externalSessionId}`, conversationId);
+    this.emitAttachedSessions();
+  }
+
+  private emitAttachedSessions(): void {
+    const ids = this.listAttachedConversationIds();
+    const key = ids.join(",");
+    if (key === this.lastEmittedAttachedKey) return;
+    this.lastEmittedAttachedKey = key;
+    for (const listener of this.attachedListeners) {
+      try {
+        listener(ids);
+      } catch (err) {
+        console.warn("[RuntimeManager] Attached-sessions listener error:", err);
+      }
+    }
+  }
+
+  listAttachedConversationIds(): number[] {
+    const ids: number[] = [];
+    for (const [convId, agentId] of this.openedSessionAgents.entries()) {
+      const rt = this.runtimes.get(agentId);
+      if (rt?.connected && this.openedSessions.has(convId)) {
+        ids.push(convId);
+      }
+    }
+    ids.sort((a, b) => a - b);
+    return ids;
+  }
+
+  onAttachedSessionsChange(listener: (ids: number[]) => void): () => void {
+    this.attachedListeners.add(listener);
+    return () => {
+      this.attachedListeners.delete(listener);
+    };
+  }
+
   private handleRuntimeDisconnected(agentId: string): void {
     // Drop opened-session mappings for this disconnected agent so next turn re-opens/restores.
     for (const [key, convId] of [...this.sessionToConversation.entries()]) {
       if (key.startsWith(`${agentId}:`)) {
         this.sessionToConversation.delete(key);
         this.openedSessions.delete(convId);
+        this.openedSessionAgents.delete(convId);
       }
     }
+    this.emitAttachedSessions();
     this.interactions.cancelPendingForAgent(agentId);
   }
 
@@ -401,8 +448,7 @@ export class RuntimeManager {
     });
 
     const sessionId = opened.sessionId;
-    this.openedSessions.set(conversationId, sessionId);
-    this.sessionToConversation.set(`${meta.agentId}:${sessionId}`, conversationId);
+    this.markSessionAttached(meta.agentId, conversationId, sessionId);
 
     // Re-apply persisted conversation mode via standard ACP `session/set_mode`
     // only when the session opened in a different mode.
@@ -482,6 +528,8 @@ export class RuntimeManager {
       const key = `${meta.agentId}:${meta.externalSessionId}`;
       this.sessionToConversation.delete(key);
       this.openedSessions.delete(conversationId);
+      this.openedSessionAgents.delete(conversationId);
+      this.emitAttachedSessions();
       if (deleteRemote && this.runtimes.has(meta.agentId)) {
         const rt = this.getRuntime(meta.agentId);
         if (rt.connected) {
@@ -530,8 +578,7 @@ export class RuntimeManager {
         origin: "imported",
       });
 
-      this.openedSessions.set(conversationId, opened.sessionId);
-      this.sessionToConversation.set(`${agentId}:${opened.sessionId}`, conversationId);
+      this.markSessionAttached(agentId, conversationId, opened.sessionId);
 
       const commands = await runtime.waitForAvailableCommands(opened.sessionId, 150);
       const parsedConfigs = parseAcpConfigOptions(
@@ -1386,6 +1433,8 @@ export class RuntimeManager {
     );
     this.sessionToConversation.clear();
     this.openedSessions.clear();
+    this.openedSessionAgents.clear();
+    this.emitAttachedSessions();
     this.interactions.clear();
   }
 }

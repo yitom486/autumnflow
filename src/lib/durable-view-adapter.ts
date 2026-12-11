@@ -394,8 +394,10 @@ export function runtimeDtoToAgentSummary(dto: AgentRuntimeStatusDto): AgentSumma
 export function catalogToSessionItems(
   catalog: ConversationCatalogState | undefined,
   agentTitle: (agentId: string) => string,
+  options?: { attachedIds?: readonly number[] },
 ): SessionItem[] {
   if (!catalog) return [];
+  const attachedSet = options?.attachedIds ? new Set(options.attachedIds) : null;
   const rows: ConversationCatalogRow[] = Object.values(catalog.byId)
     .filter((row) => row.origin !== "subagent")
     .sort((a, b) => b.updatedAt - a.updatedAt);
@@ -413,6 +415,8 @@ export function catalogToSessionItems(
     running: row.running,
     awaitingInteraction: row.awaitingInteraction,
     queuedCount: row.queuedCount,
+    lastTurnStatus: row.lastTurnStatus ?? null,
+    attached: attachedSet ? attachedSet.has(row.conversationId) : false,
     origin: row.origin,
     parentConversationId: row.parentConversationId,
   }));

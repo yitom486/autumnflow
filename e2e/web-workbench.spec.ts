@@ -137,13 +137,22 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(input).toBeVisible({ timeout: 15_000 });
 
     // 1. Trigger a real ACP permission request and approve it from the browser modal.
+    const sidebar = page.locator("aside").first();
     await input.fill("trigger_permission");
     await input.press("Enter");
     const permDialog = page.getByRole("dialog", { name: "等待你的选择" });
     await expect(permDialog).toBeVisible({ timeout: 15_000 });
+    // Sidebar must reflect `awaiting` while permission is pending.
+    await expect(sidebar.locator('[data-session-liveness="awaiting"]').first()).toBeVisible({
+      timeout: 10_000,
+    });
     await permDialog.getByRole("button", { name: /Allow|批准执行/ }).first().click();
     await expect(page.locator('[data-from="assistant"]').last()).toContainText("allow", {
       timeout: 15_000,
+    });
+    // After settling, the live runtime handle stays hot-attached in Daemon (`attached`).
+    await expect(sidebar.locator('[data-session-liveness="attached"]').first()).toBeVisible({
+      timeout: 10_000,
     });
 
     // 2. Restart ONLY the HTTP Gateway — detached Chord Daemon keeps conversation alive!
@@ -190,6 +199,10 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     const interruptedBanner = page.locator('[data-turn-status="interrupted"]').last();
     await expect(interruptedBanner).toBeVisible({ timeout: 15_000 });
     await expect(page.getByText("已中断", { exact: true }).last()).toBeVisible();
+    // Sidebar clearly surfaces the interrupted session status until resumed.
+    await expect(sidebar.locator('[data-session-liveness="interrupted"]').first()).toBeVisible({
+      timeout: 10_000,
+    });
 
     const resumeBtn = interruptedBanner.getByRole("button", { name: "继续执行" });
     await expect(resumeBtn).toBeVisible();
@@ -202,6 +215,9 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
       "All stream segments delivered successfully.",
       { timeout: 15_000 },
     );
+    await expect(sidebar.locator('[data-session-liveness="attached"]').first()).toBeVisible({
+      timeout: 10_000,
+    });
   });
 
   test("renders native thinking level selector, separates Reasoning from Tool calls, and renders Streamdown markdown", async () => {
@@ -297,5 +313,45 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await toolCard.locator('[data-slot="collapsible-trigger"]').click();
     await expect(toolCard.locator('[data-slot="af-tool-terminal"]')).toContainText("echo hello-120fps");
     await expect(toolCard.locator('[data-slot="af-tool-terminal"]')).toContainText("hello-120fps");
+
+    // 3. Verify `跳到最新` button switches theme cleanly across dark & light modes with WCAG AAA contrast
+    // (no dark:bg-input/30 dark-on-dark collision from outline variant).
+    const scrollBtn = page.getByTestId("scroll-to-bottom");
+    await expect(scrollBtn).toBeAttached();
+    const readButtonContrast = () =>
+      scrollBtn.evaluate((el) => {
+        const cs = getComputedStyle(el);
+        const parse = (rgb: string) => {
+          const m = rgb.match(/\d+(\.\d+)?/g);
+          return m ? m.slice(0, 3).map(Number) : [0, 0, 0];
+        };
+        const lum = ([r, g, b]: number[]) => {
+          const toLin = (c: number) => {
+            const s = c / 255;
+            return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+          };
+          return 0.2126 * toLin(r) + 0.7152 * toLin(g) + 0.0722 * toLin(b);
+        };
+        const l1 = lum(parse(cs.color));
+        const l2 = lum(parse(cs.backgroundColor));
+        const ratio = (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
+        return { color: cs.color, bg: cs.backgroundColor, ratio };
+      });
+
+    const darkContrast = await readButtonContrast();
+    expect(darkContrast.ratio).toBeGreaterThan(7);
+
+    // Toggle to light theme via the real UI button and verify both fg & bg invert cleanly.
+    const themeToggle = page.getByRole("button", { name: /切换深色 \/ 浅色/ });
+    await themeToggle.click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+    await expect.poll(async () => (await readButtonContrast()).color).not.toBe(darkContrast.color);
+    const lightContrast = await readButtonContrast();
+    expect(lightContrast.ratio).toBeGreaterThan(7);
+    expect(lightContrast.bg).not.toBe(darkContrast.bg);
+
+    // Restore dark theme cleanly.
+    await themeToggle.click();
+    await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   });
 });

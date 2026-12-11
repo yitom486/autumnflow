@@ -339,6 +339,7 @@ const ConversationCatalogRowSchema = obj({
   running: bool(),
   awaitingInteraction: bool(),
   queuedCount: int(),
+  lastTurnStatus: opt(union([oneOf("done", "error", "cancelled", "interrupted"), nul()])),
   createdAt: num(),
   updatedAt: num(),
 });
@@ -588,6 +589,7 @@ export const ConversationList = remote("autumnflow.conversation-list", {
   hostAddress: () => StudioServer({}),
   state: {
     catalog: ConversationCatalogSchema,
+    attachedConversationIds: arr(int()),
   },
   methods: {
     create: method(

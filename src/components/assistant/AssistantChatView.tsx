@@ -1537,10 +1537,11 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           <ThreadPrimitive.ViewportFooter className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto sticky bottom-0 z-10 flex justify-center pointer-events-none h-0 overflow-visible">
             <ThreadPrimitive.ScrollToBottom asChild behavior="instant">
               <Button
-                variant="outline"
+                variant="default"
                 size="sm"
+                data-testid="scroll-to-bottom"
                 onClick={() => restoreTo(null)}
-                className="absolute bottom-4 h-9 pointer-events-auto rounded-full border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 disabled:invisible"
+                className="absolute bottom-4 h-9 pointer-events-auto rounded-full border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 hover:text-primary-foreground disabled:invisible"
               >
                 <ArrowDown className="size-4 text-primary-foreground" />
                 跳到最新

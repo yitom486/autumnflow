@@ -28,10 +28,17 @@ import type { AgentSummary } from "@/lib/universal-api";
 import { getWorkspaceEnv, isPosixEnvironment, type RecentWorkspace, useStudioStore } from "@/stores/useStudioStore";
 import { SPRING_LAYOUT, SPRING_SWAP } from "@/lib/motion-primitives";
 import { AISidebar, type SidebarResource, MarqueeLabel } from "@/components/primitives/AISidebar";
-import { SessionRow, type SessionRowProps, type SessionItem, compactTimeAgo } from "./SessionRow";
+import {
+  SessionRow,
+  type SessionRowProps,
+  type SessionItem,
+  type SessionLivenessKind,
+  compactTimeAgo,
+  resolveSessionLiveness,
+} from "./SessionRow";
 import { ProjectSessionsModal, type ProjectSessionsModalProps } from "./ProjectSessionsModal";
 
-export { SessionRow, type SessionRowProps, type SessionItem, compactTimeAgo };
+export { SessionRow, type SessionRowProps, type SessionItem, type SessionLivenessKind, compactTimeAgo, resolveSessionLiveness };
 export { ProjectSessionsModal, type ProjectSessionsModalProps };
 
 export interface SidebarProps {
@@ -355,34 +362,47 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
         }
       }
 
-      const sessionChildren: SidebarResource[] = visibleItems.map((s) => ({
-        id: s.sessionId,
-        label: s.title || "未命名会话",
-        kind: "session",
-        metadata: { session: s, project: grp },
-        badge: (
-          <span className="flex items-center gap-1.5 shrink-0">
-            {s.running && (
-              <span
-                className="size-1.5 rounded-full bg-success animate-pulse"
-                title="正在运行"
-                aria-label="正在运行"
-              />
-            )}
-            {(s.agentLabel || s.agentTitle) && (
-              <span
-                className="rounded bg-muted px-1 py-px font-mono text-[9px] text-muted-foreground/80 max-w-[68px] truncate"
-                title={`绑定运行时：${s.agentLabel || s.agentTitle}`}
-              >
-                {s.agentLabel || s.agentTitle}
+      const sessionChildren: SidebarResource[] = visibleItems.map((s) => {
+        const liveness = resolveSessionLiveness(s);
+        const queuedCount = s.queuedCount ?? 0;
+        return {
+          id: s.sessionId,
+          label: s.title || "未命名会话",
+          kind: "session",
+          metadata: { session: s, project: grp, liveness },
+          badge: (
+            <span className="flex items-center gap-1.5 shrink-0">
+              {liveness.kind === "interrupted" && (
+                <span
+                  className="rounded bg-warning/15 px-1 py-px font-mono text-[9px] font-medium text-warning shrink-0"
+                  title={liveness.description}
+                >
+                  中断
+                </span>
+              )}
+              {queuedCount > 0 && (
+                <span
+                  className="rounded bg-primary/15 px-1 py-px font-mono text-[9px] font-medium text-primary tabular-nums shrink-0"
+                  title={`排队等待发送：${queuedCount} 条`}
+                >
+                  +{queuedCount}
+                </span>
+              )}
+              {(s.agentLabel || s.agentTitle) && (
+                <span
+                  className="rounded bg-muted px-1 py-px font-mono text-[9px] text-muted-foreground/80 max-w-[68px] truncate"
+                  title={`绑定运行时：${s.agentLabel || s.agentTitle}`}
+                >
+                  {s.agentLabel || s.agentTitle}
+                </span>
+              )}
+              <span className="font-mono text-[10px] text-muted-foreground/60">
+                {compactTimeAgo(s.updatedAt)}
               </span>
-            )}
-            <span className="font-mono text-[10px] text-muted-foreground/60">
-              {compactTimeAgo(s.updatedAt)}
             </span>
-          </span>
-        ),
-      }));
+          ),
+        };
+      });
 
       if (total > MAX_VISIBLE_SESSIONS) {
         sessionChildren.push({
@@ -613,7 +633,25 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
               if (item.id.endsWith("_empty")) {
                 return <PlusCircle className="w-3.5 h-3.5 text-primary/70 shrink-0" />;
               }
-              return <MessageSquare className="w-3.5 h-3.5 text-muted-foreground shrink-0" />;
+              const session = item.metadata?.session as SessionItem | undefined;
+              const liveness = session ? resolveSessionLiveness(session) : null;
+              return (
+                <span
+                  className="relative inline-flex shrink-0 items-center justify-center"
+                  data-session-liveness={liveness?.kind ?? "idle"}
+                  title={liveness ? `${liveness.label} · ${liveness.description}` : undefined}
+                  aria-label={liveness?.label}
+                >
+                  <MessageSquare
+                    className={`w-3.5 h-3.5 shrink-0 ${liveness?.iconClass ?? "text-muted-foreground"}`}
+                  />
+                  {liveness?.dotClass && (
+                    <span
+                      className={`absolute -right-0.5 -bottom-0.5 size-1.5 rounded-full ring-1 ring-sidebar ${liveness.dotClass}`}
+                    />
+                  )}
+                </span>
+              );
             }}
             renderMenu={(item, controls) => {
               if (item.kind === "project") {

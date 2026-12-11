@@ -208,8 +208,13 @@ describe("Chord multi-client real-time delta sync & WebSocket transport", () => 
     );
     expect(sendRes.outcome).toBe("started");
 
-    // Client B sees the pending permission live over Chord without polling!
-    await waitUntil(() => viewB.interactions.value.permissions.length === 1);
+    // Client B sees the pending permission AND catalog awaitingInteraction + attachedConversationIds live!
+    await waitUntil(
+      () =>
+        viewB.interactions.value.permissions.length === 1 &&
+        listB.catalog.value.byId[String(created.conversationId)]?.awaitingInteraction === true &&
+        listB.attachedConversationIds.value.includes(created.conversationId),
+    );
     const perm = viewB.interactions.value.permissions[0];
     expect(perm.kind).toBe("permission");
 
@@ -224,8 +229,10 @@ describe("Chord multi-client real-time delta sync & WebSocket transport", () => 
       () =>
         !viewA.live.value.active &&
         viewA.transcript.value.entries.some((e) => e.kind === "af.turn") &&
-        viewB.transcript.value.entries.some((e) => e.kind === "af.turn"),
+        viewB.transcript.value.entries.some((e) => e.kind === "af.turn") &&
+        listB.catalog.value.byId[String(created.conversationId)]?.lastTurnStatus === "done",
     );
+    expect(listB.attachedConversationIds.value).toContain(created.conversationId);
 
     const turnA = viewA.transcript.value.entries.find((e) => e.kind === "af.turn");
     const turnB = viewB.transcript.value.entries.find((e) => e.kind === "af.turn");

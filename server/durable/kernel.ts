@@ -204,7 +204,12 @@ function finalizeSettledToolCalls(
 function catalogRowFromMeta(
   conversationId: number,
   meta: Readonly<ConversationMetaState>,
-  flags: { running: boolean; awaitingInteraction: boolean; queuedCount: number },
+  flags: {
+    running: boolean;
+    awaitingInteraction: boolean;
+    queuedCount: number;
+    lastTurnStatus?: TurnTerminalStatus | null;
+  },
 ): ConversationCatalogRow {
   return {
     conversationId,
@@ -217,6 +222,7 @@ function catalogRowFromMeta(
     running: flags.running,
     awaitingInteraction: flags.awaitingInteraction,
     queuedCount: flags.queuedCount,
+    lastTurnStatus: flags.lastTurnStatus ?? null,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
   };
@@ -383,6 +389,9 @@ export class AutumnFlowDurableKernel {
           catDraft.byId[key].running = false;
           catDraft.byId[key].awaitingInteraction = false;
           catDraft.byId[key].queuedCount = inboxDraft.items.length;
+          if (needsLiveRecovery) {
+            catDraft.byId[key].lastTurnStatus = "interrupted";
+          }
           catDraft.byId[key].updatedAt = metaDraft.updatedAt || ts;
         }
       }, ctx);
@@ -775,6 +784,7 @@ export class AutumnFlowDurableKernel {
       if (catRow) {
         catRow.title = metaDraft.title;
         catRow.running = true;
+        catRow.lastTurnStatus = null;
         catRow.queuedCount = inboxDraft.items.length;
         catRow.updatedAt = ts;
       }
@@ -902,6 +912,7 @@ export class AutumnFlowDurableKernel {
       if (catRow) {
         catRow.running = false;
         catRow.awaitingInteraction = interDraft.elicitations.length > 0;
+        catRow.lastTurnStatus = input.status;
         catRow.queuedCount = inboxDraft.items.length;
         catRow.updatedAt = ts;
       }

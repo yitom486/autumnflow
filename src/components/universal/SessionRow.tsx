@@ -19,6 +19,8 @@ import {
   ContextMenuShortcut,
 } from "@/components/motion/ContextMenu";
 
+import type { TurnTerminalStatus } from "../../../shared/durable-types";
+
 export interface SessionItem {
   /** Canonical Durable conversation ID (integer). */
   conversationId?: number;
@@ -43,7 +45,70 @@ export interface SessionItem {
   awaitingInteraction?: boolean;
   /** 队列中等待发送的提示数量。 */
   queuedCount?: number;
+  /** 最近一轮结束状态（用于提示中断待继续）。 */
+  lastTurnStatus?: TurnTerminalStatus | null;
+  /** 后端常驻 Daemon 中该会话当前处于热连接存活态（对应运行时在线且已挂载）。 */
+  attached?: boolean;
   _meta?: Record<string, unknown> | null;
+}
+
+export type SessionLivenessKind = "awaiting" | "running" | "interrupted" | "attached" | "idle";
+
+export interface SessionLivenessDescriptor {
+  readonly kind: SessionLivenessKind;
+  readonly label: string;
+  readonly description: string;
+  readonly dotClass: string | null;
+  readonly iconClass: string;
+}
+
+export function resolveSessionLiveness(session: SessionItem): SessionLivenessDescriptor {
+  if (session.awaitingInteraction) {
+    return {
+      kind: "awaiting",
+      label: "等待确认",
+      description: "等待权限审批或提问确认",
+      dotClass: "bg-warning animate-pulse",
+      iconClass: "text-warning",
+    };
+  }
+  if (session.running) {
+    return {
+      kind: "running",
+      label: "运行中",
+      description:
+        session.queuedCount && session.queuedCount > 0
+          ? `正在运行（排队 ${session.queuedCount} 条）`
+          : "正在运行",
+      dotClass: "bg-success animate-pulse",
+      iconClass: "text-success",
+    };
+  }
+  if (session.lastTurnStatus === "interrupted") {
+    return {
+      kind: "interrupted",
+      label: "已中断",
+      description: "上一轮异常中断未完成，点击可继续执行",
+      dotClass: "bg-warning",
+      iconClass: "text-warning/85",
+    };
+  }
+  if (session.attached) {
+    return {
+      kind: "attached",
+      label: "连接存活",
+      description: "后台 ACP 会话热连接存活，发消息立即响应",
+      dotClass: "bg-success/80",
+      iconClass: "text-foreground/80",
+    };
+  }
+  return {
+    kind: "idle",
+    label: "已休眠",
+    description: "未占用活跃子进程，历史已持久化，发消息自动唤醒恢复",
+    dotClass: null,
+    iconClass: "text-muted-foreground/65",
+  };
 }
 
 export function compactTimeAgo(iso?: string | null): string {
@@ -80,6 +145,10 @@ export const SessionRow = React.memo<SessionRowProps>(
     const time = compactTimeAgo(session.updatedAt);
     const [hovered, setHovered] = useState(false);
     const sessionTitle = session.title || "未命名会话";
+    const liveness = resolveSessionLiveness(
+      running !== undefined ? { ...session, running } : session,
+    );
+    const queuedCount = session.queuedCount ?? 0;
 
     return (
       <ContextMenu>
@@ -92,6 +161,7 @@ export const SessionRow = React.memo<SessionRowProps>(
             onMouseLeave={() => setHovered(false)}
             data-slot="session-row"
             data-session-id={session.sessionId}
+            data-session-liveness={liveness.kind}
             className={`group relative flex items-center justify-between rounded-md px-2 py-1.5 cursor-pointer text-xs transition-colors select-none ${
               active
                 ? "bg-accent text-foreground font-medium"
@@ -100,11 +170,11 @@ export const SessionRow = React.memo<SessionRowProps>(
           >
             {/* 彻底去除原生 title 属性，告别生硬白底遮挡 tooltip */}
             <div className="min-w-0 flex-1 pr-1.5 flex items-center gap-1.5 overflow-hidden">
-              {running && (
+              {liveness.dotClass && (
                 <span
-                  className="size-1.5 shrink-0 rounded-full bg-success animate-pulse"
-                  title="正在运行"
-                  aria-label="正在运行"
+                  className={`size-1.5 shrink-0 rounded-full ${liveness.dotClass}`}
+                  title={`${liveness.label} · ${liveness.description}`}
+                  aria-label={liveness.label}
                 />
               )}
               {agentLabel && (
@@ -121,6 +191,14 @@ export const SessionRow = React.memo<SessionRowProps>(
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {queuedCount > 0 && (
+                <span
+                  className="rounded bg-primary/15 px-1 py-px font-mono text-[9px] font-medium text-primary tabular-nums shrink-0 group-hover:hidden"
+                  title={`排队等待发送：${queuedCount} 条`}
+                >
+                  +{queuedCount}
+                </span>
+              )}
               {/* Action icons on hover */}
               <span className="hidden group-hover:flex items-center gap-1">
                 {supportsFork && (

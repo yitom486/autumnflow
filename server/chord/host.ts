@@ -192,8 +192,15 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           kernel.observeCatalog(observer, ctx),
         );
 
+        const attachedConversationIds = followPolledOrEvented(
+          self,
+          () => runtimeManager.listAttachedConversationIds(),
+          (push) => runtimeManager.onAttachedSessionsChange((next) => push(next)),
+        );
+
         return {
           catalog,
+          attachedConversationIds,
           create: async (args) => {
             return runtimeManager.createConversation({
               agentId: args.agentId,

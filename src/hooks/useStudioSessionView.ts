@@ -91,8 +91,9 @@ export function useStudioSessionView(s: StudioShallow) {
       catalogToSessionItems(
         convList.catalog,
         (agentId) => agents.find((a) => a.id === agentId)?.title || agentId,
+        { attachedIds: convList.attachedConversationIds },
       ),
-    [convList.catalog, agents],
+    [convList.catalog, convList.attachedConversationIds, agents],
   );
 
   // Sync externalSessionId into thin UI store so leaf widgets (e.g. AcpToolContents) can read it.

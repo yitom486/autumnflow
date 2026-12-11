@@ -119,6 +119,7 @@ export function useConversationList() {
   const ref = useHold(ConversationList, EMPTY_PARAMS);
   const refState = useRefState(ref);
   const catalog = useWatch(ref?.catalog);
+  const attachedConversationIds = useWatch(ref?.attachedConversationIds);
 
   const createConversation = useCallback(
     async (args: {
@@ -177,6 +178,7 @@ export function useConversationList() {
     ref,
     refState,
     catalog,
+    attachedConversationIds: attachedConversationIds ?? [],
     createConversation,
     deleteConversation,
     renameConversation,
