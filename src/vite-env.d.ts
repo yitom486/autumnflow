@@ -15,6 +15,7 @@ interface Window {
     isMaximized?: () => Promise<boolean>;
     updates?: {
       getInfo: () => Promise<AcpUpdateInfo>;
+      getState?: () => Promise<unknown>;
       check: () => Promise<void>;
       setAutoCheck: (v: boolean) => Promise<AcpUpdateInfo>;
       download: () => Promise<void>;
@@ -34,11 +35,17 @@ interface Window {
   };
 }
 
+type AcpUpdateInstallMode = "silent" | "elevated" | "manual";
+type AcpLinuxPackageType = "appimage" | "deb" | "rpm" | "pacman";
+
 interface AcpUpdateInfo {
   version: string;
   enabled: boolean;
   isDev: boolean;
   canAutoInstall: boolean;
+  installMode?: AcpUpdateInstallMode;
+  linuxPackageType?: AcpLinuxPackageType;
+  autoDownload?: boolean;
   autoCheck: boolean;
   lastChecked: number | null;
   platform: string;

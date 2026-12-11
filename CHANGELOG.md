@@ -11,6 +11,7 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **默认后台自动下载更新与 Linux `.deb` 原地更新**：开启自动更新后，在支持原地安装的平台（Windows NSIS / Linux AppImage / Linux `.deb`·`.rpm`·`.pacman` / 已签名 macOS）发现新版即默认后台自动下载并弹出「重启并更新」（支持新窗口状态同步与可关闭进度提示）；新增通过 `resources/package-type` 识别 Linux `.deb`/`.rpm`/`.pacman` 并启用 `electron-updater` 原生原地安装重启，不再强制跳转浏览器手动下载。
 
 ## [0.2.1] - 2026-12-11
 

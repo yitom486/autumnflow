@@ -241,6 +241,20 @@ export const AboutPanel: React.FC = () => {
   }, [refreshInfo]);
   const dev = !info || info.isDev || !info.enabled;
   const checking = state.phase === "checking";
+  const installMode = (state.phase === "ready" || state.phase === "downloading" || state.phase === "available"
+    ? state.installMode
+    : undefined) ?? info?.installMode ?? (info?.canAutoInstall ? "silent" : "manual");
+  const linuxPkgLabel = info?.linuxPackageType ? `${info.linuxPackageType} 包` : "系统安装包";
+  const installDesc =
+    installMode === "silent"
+      ? "发现新版后自动后台下载，点击“重启并更新”或在退出应用时静默原地安装。"
+      : installMode === "elevated"
+        ? `发现新版后自动后台下载（${linuxPkgLabel}），点击“重启并更新”经系统授权后原地覆盖安装并重启。`
+        : "当前平台暂不支持原地自动安装（macOS 未签名 / 非受管 Linux 安装形态），发现新版后将打开下载页。";
+  const autoCheckTitle = info?.canAutoInstall ? "自动检查并下载更新" : "自动检查更新";
+  const autoCheckDesc = info?.canAutoInstall
+    ? "启动 10 秒后检查一次，之后每 4 小时一次；发现新版自动后台下载，就绪后一键重启原地更新。"
+    : "启动 10 秒后检查一次，之后每 4 小时一次；发现新版会提示并引导打开下载页。";
 
   let status: React.ReactNode;
   switch (state.phase) {
@@ -256,13 +270,19 @@ export const AboutPanel: React.FC = () => {
     case "downloading":
       status = (
         <div className="w-64">
-          <div className="mb-1.5">正在下载 {state.version}… {state.percent}%</div>
+          <div className="mb-1.5">正在后台下载 {state.version}… {state.percent}%</div>
           <div className="h-1 rounded bg-muted overflow-hidden"><div className="h-full bg-primary transition-[width]" style={{ width: `${state.percent}%` }} /></div>
         </div>
       );
       break;
     case "ready":
-      status = <span className="text-foreground">{state.version} 已下载，重启即可完成更新</span>;
+      status = (
+        <span className="text-foreground">
+          {installMode === "elevated"
+            ? `${state.version} 已下载就绪，点击重启并更新将通过系统授权原地安装`
+            : `${state.version} 已下载就绪，重启即可完成更新`}
+        </span>
+      );
       break;
     case "error":
       status = <span className="inline-flex items-center gap-1.5 text-destructive"><AlertTriangle className="h-3.5 w-3.5" />{state.message}</span>;
@@ -320,10 +340,10 @@ export const AboutPanel: React.FC = () => {
           当前是开发版（或浏览器模式），不会检查更新。只有 GitHub Releases 下载的安装包会自动更新。
         </div>
       )}
-      <Row title="自动检查更新" desc="启动 10 秒后检查一次，之后每 4 小时一次；发现新版会提示，不会自动下载。">
-        <Switch checked={!!info?.autoCheck} onChange={(v) => void setAutoCheck(v)} disabled={dev} label="自动检查更新" />
+      <Row title={autoCheckTitle} desc={autoCheckDesc}>
+        <Switch checked={!!info?.autoCheck} onChange={(v) => void setAutoCheck(v)} disabled={dev} label={autoCheckTitle} />
       </Row>
-      <Row title="安装方式" desc={info?.canAutoInstall ? "后台下载，重启或下次打开时静默安装。" : "当前平台只提示新版并打开下载页（macOS 未签名 / deb 包）。"} />
+      <Row title="安装方式" desc={installDesc} />
       <div className="mt-4 flex gap-2">
         <a className={btn} href={CHANGELOG_URL} target="_blank" rel="noreferrer"><ExternalLink className="h-3.5 w-3.5" /> 更新日志</a>
         <a className={btn} href="https://github.com/yitom486/autumnflow" target="_blank" rel="noreferrer"><ExternalLink className="h-3.5 w-3.5" /> GitHub</a>

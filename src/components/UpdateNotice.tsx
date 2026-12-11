@@ -5,10 +5,12 @@ import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 
 /**
  * 右下角更新 toast（前台）。窗口在后台时主进程另发系统通知。
- * 发现新版 → [更新] 后台下载 → [重启并更新]；手动检查无新版 → “已是最新版本”，几秒后自动消失。
+ * 发现新版且支持原地更新时默认后台自动下载 → [重启并更新]；
+ * 手动检查无新版 → “已是最新版本”，几秒后自动消失。
  */
 export const UpdateNotice: React.FC = () => {
   const state = useUpdateStore((s) => s.state);
+  const info = useUpdateStore((s) => s.info);
   const dispatch = useUpdateStore((s) => s.dispatch);
   const check = useUpdateStore((s) => s.check);
   const api = typeof window !== "undefined" ? window.autumnflow?.updates : undefined;
@@ -82,28 +84,38 @@ export const UpdateNotice: React.FC = () => {
         </>,
       );
     case "downloading":
+      if (state.dismissed) return null;
       return card(
         <>
-          <div className="mb-2">正在下载 {state.version}… {state.percent}%</div>
+          <div className="mb-2 flex items-start justify-between gap-2">
+            <span>正在后台下载 {state.version}… {state.percent}%</span>
+            {close}
+          </div>
           <div className="h-1 w-full overflow-hidden rounded bg-muted">
             <div className="h-full bg-primary transition-[width]" style={{ width: `${state.percent}%` }} />
           </div>
         </>,
       );
-    case "ready":
+    case "ready": {
       if (state.dismissed) return null;
+      const installMode = state.installMode ?? info?.installMode;
+      const readyDesc =
+        installMode === "elevated"
+          ? "已自动下载完成，点击重启并更新将经系统授权原地安装。"
+          : "已自动下载完成，重启即可更新；不重启也会在退出应用时静默安装。";
       return card(
         <>
           <div className="mb-1 flex items-start justify-between">
             <span className="font-medium">{state.version} 已就绪</span>
             {close}
           </div>
-          <div className="mb-2 text-muted-foreground">重启即可完成更新；不重启也会在下次打开时自动安装。</div>
+          <div className="mb-2 text-muted-foreground">{readyDesc}</div>
           <button className={primary} onClick={() => void api?.install()}>
             <RotateCw className="h-3.5 w-3.5" /> 重启并更新
           </button>
         </>,
       );
+    }
     case "error":
       return card(
         <>
