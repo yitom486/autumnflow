@@ -1,39 +1,26 @@
-# 状态管理规范（zustand + TanStack Query）
+# 状态管理规范（SQLite Durable + Chord + 瘦 zustand）
 
-客户端状态与服务端状态必须分开存放，禁止在 `App.tsx` 里堆 `useState`
-与手写轮询。 transients（AbortController、StrictMode 防重 key）可用 `useRef`。
+服务端会话事实源、实时状态同步与客户端本地 UI 状态严格分层，禁止在 `App.tsx` 里手写轮询、SSE reducer 或 `localStorage` 聊天缓存。
 
-## 一、客户端状态 → zustand（`src/stores/useStudioStore.ts`）
+## 一、持久化事实源 → SQLite Durable Kernel（`server/durable/`）
 
-1. 所有 UI 与会话视图状态（activeAgentId、sessionId、modes/models/config、
-   messages、input、attachments、pending 审批、各类弹窗开关、authOk）
-   全部进 store，组件用选择器订阅：`useStudioStore((s) => s.messages)`。
-2. 异步编排里**禁止闭包读 state**：一律经 `useStudioStore.getState()` 现读，
-   写经 store action（`appendMessage` / `patchMessage` / `applySessionResult` …）。
-3. 新增共享状态时同步加 action；纯派生值（capabilities 判定、当前 agent）
-   在消费处现算，禁止 duplicative 镜像 state。
-4. 消息更新必须按 id 定向 patch，禁止整树重建导致流式閃爍。
+1. 所有会话目录、元数据、轮次 transcript（`af.user` / `af.turn` / `af.compaction` / `af.rewind` / `af.notice` / `af.system`）、流式快照（`LiveTurnDoc`）、待发送队列（`InboxDoc`）、待处理审批与表单（`PendingInteractionsDoc`）、MCP 与技能开关（`CapabilitiesDoc`）、自定义 Agent 与工作区记录统一落盘在 `~/.autumnflow/autumnflow.sqlite`（WAL 模式，基于 `@earendil-works/pi-durable` + `@earendil-works/chord` `Store`）。
+2. 所有写路径遵循 **commit-before-emit**：先提交 Durable 事务，再通过 `observeDoc` / `observeCommits` 推送给 Chord 订阅者；大工具输出溢写到 `~/.autumnflow/tool-output/`，数据库仅存有界预览与溢写指针。
 
-## 二、服务端状态 → TanStack Query（`src/lib/acp-queries.ts`）
+## 二、实时状态同步 → Chord（`shared/contracts/` + `server/chord/` + `src/hooks/useChordStudio.ts`）
 
-1. `agents` 列表、`sessions` 列表只能经 `useAgentsQuery` / `useSessionsQuery`
-   获取，key 统一收敛在 `acpKeys`。轮询用 `refetchInterval`，禁止手写
-   `setInterval` 拉数据。
-2. 写操作成功后用 `invalidateAgents` / `invalidateSessions` 失效对应 key，
-   禁止手动 `setSessions([...])` 拼凑服务端视图。
-3. QueryClient 全局配置：`staleTime 5s`、`retry 1`、
-   `refetchOnWindowFocus false`（见 `src/main.tsx`）。
-4. SSE 流式传输不进 Query：`consumeUniversalChat` 回调里写 store。
+1. 前端经 `/api/chord` WebSocket 连接 `StudioChordHost`，使用 `useStudioCatalog`、`useConversationList`、`useConversationView(conversationId)`、`useAgentRuntime(agentId)` 订阅增量同步（`chord/delta` + `chord/react`）。
+2. 所有会话操作（发送、排队、插话 steer、取消、撤回队列、Fork/检查点 Fork、Rewind、压缩上下文、模型族/思考档位切换、审批、表单回应、信任 MCP 工具）一律走 Chord typed RPC，不再维护手写 SSE 循环、重试状态机或定时轮询。
+3. 视图模型（`Message[]`、`UsageState`、`SessionItem[]`、`QueuedPrompt[]`、`PendingPermission[]`、`PendingElicitation[]`）经 `src/lib/durable-view-adapter.ts` 纯函数派生，禁止在 zustand 里复制一份镜像。
+4. 创建 WebSocket 连接时必须把 `new WebSocket(url)` **同步**传给 `webSocketLink(ws)`（在 `open` 之前），确保首帧 `hello` 绝不丢失。
 
-## 三、传输层保持哑巴（`src/lib/universal-api.ts`）
+## 三、瘦客户端 UI 状态 → zustand（`src/stores/useStudioStore.ts`）
 
-fetch/SSE 封装只做协议与解析，不持有任何状态；
-`buildTranscriptFromReplay`、`parseModelId`、`findConfigOption` 等纯函数
-就近测试（见 `tests/universal/`）。
+1. zustand 仅保留纯客户端本地视图状态：`activeConversationId`、`activeAgentId`、草稿（`draft`）、待发送附件（`attachments`）、折叠/展开状态（`ui.open`）、滚动位置（`ui.scroll`）、弹窗开关与本地工作区选择。
+2. 禁止把聊天记录、排队队列或审批状态持久化到 `localStorage`。
+3. 组件按需用细粒度 selector 或 `useStudioShallow` 订阅；异步编排里通过 `useStudioStore.getState()` 现读最新状态。
 
-## 四、线程持久化与自动续聊（`src/lib/threads.ts` + store 线程镜像）
+## 四、无状态工作区工具接口 → TanStack Query / HTTP（`src/lib/acp-queries.ts` & `src/lib/universal-api.ts`）
 
-1. 对话记录按 agent 隔离存 `localStorage`（`acp_threads_v1`，40 线程/200 条/2 万字截断，空线程丢弃，`isStreaming` 落盘前冻结）。读写只经 `threads.ts` 纯函数，便于单测。
-2. 打开即渲染缓存（零网络），重连后用缓存里的 `sessionId` 调 `session/resume` 续模型上下文；缓存为空才用 `session/load` 回放，避免气泡重复。
-3. `sessionId` 绝不跨 agent：写入只发生在当前 agent 活跃时（`bindThreadSession` 校验归属），读取只取本 agent 最新线程；`resume` 失败必须落一条 system 消息并清绑定（可见降级，见 no-silent-fallbacks.md），下一次 prompt 惰性建新会话。
-4. 快照节流 1500ms trailing + 会话事件即时写；`sessionId` 等 live 视图保持原样，线程只做镜像，不替代。
+1. 无状态本地工具端点（文件系统 `/fs/*`、Git `/git/*`、工作区搜索 `/search`、工作区校验、凭证存储、真 PTY WebSocket `/terminal/pty`）继续走 `/api/universal/*` 与 `acp-queries.ts`。
+2. `universal-api.ts` 保持无状态纯工具封装，不持有会话或流式状态。

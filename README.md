@@ -1,11 +1,12 @@
 # AutumnFlow（秋水）
 
-> **English summary** — AutumnFlow (秋水) is a modern, high-precision desktop (Electron) and web workbench for any coding agent that speaks the
-> [Agent Client Protocol (ACP)](https://agentclientprotocol.com) over stdio. It ships presets for Codex, Claude Code,
-> Gemini CLI, Cursor CLI, GitHub Copilot CLI, OpenCode, DeepSeek Harness and Google Antigravity, reuses each CLI's own
-> local login (no API keys stored), and features beUI agent activity feeds, real-time thinking trace, permission-approval flow,
-> publishing-grade editorial diagrams, an integrated PTY terminal, @-file mentions and git diff review/undo for each agent turn.
-> Stack: React 19 + Vite + Tailwind v4 + beUI front end, Hono gateway (Bun or Node), Electron shell.
+> **English summary** — AutumnFlow (秋水) is a modern, high-precision desktop (Electron) and web workbench for coding agents powered by
+> `@yitom/acp-client`, a SQLite WAL durable kernel (`@earendil-works/pi-durable` + `@earendil-works/chord`), and real-time delta-synced
+> WebSocket state (`/api/chord`). It ships 9 single-best built-in runtimes (Codex, Claude Code, Antigravity, OpenCode, Cursor CLI,
+> GitHub Copilot CLI, Gemini CLI, DeepSeek Harness, and Pi), reuses each CLI's own local login (no API keys stored), and supports native
+> dialect capabilities (mid-turn steering, checkpoint fork, file/conversation rewind, context compaction, model family + reasoning effort
+> selectors, session-trusted MCP tools, spilled large tool output viewer), integrated PTY terminal, @-file mentions, and git diff review.
+> Stack: React 19 + Vite + Tailwind v4 + Base UI / beUI front end, Hono + Chord gateway (Bun or Node), SQLite durable kernel, Electron shell.
 
 AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面工作台**：把任何支持 ACP（Agent Client Protocol）的命令行编码智能体接进同一个高密度、高精度的现代图形界面，
 在桌面端（Electron）或浏览器里与它们对话、审批操作、查看文件变更及交互式矢量图表。
@@ -16,29 +17,29 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 以下功能都已在代码中实现（括号内为主要实现位置）：
 
-**多智能体接入**
-- 内置 8 个预设，统一走各家官方 CLI，复用其本地登录态，Studio 不保存任何密钥（`server/universal/presets.ts`）
-- 自定义智能体：界面里添加，或用 `ACP_AGENTS_JSON` 环境变量 / `~/.autumnflow/agents.json` 配置 `{id, command, args, env}`（`server/universal/registry.ts`、`src/components/universal/CustomAgentModal.tsx`）
-- 连接时做 `initialize` 能力协商，按智能体实际能力开关界面功能（fork、providers、附加目录、图片输入等）
+**多智能体接入（同一智能体只保留最佳运行时）**
+- 内置 9 个单最佳运行时预设，全部经 `@yitom/acp-client` 的 `AcpClientEngine` 统一驱动，完整支持原生工具与方言能力（`server/runtime/catalog.ts`、`server/runtime/agent-runtime.ts`）
+- 自定义智能体：界面里添加（存入 SQLite Durable `CustomAgentsDoc`），或用 `ACP_AGENTS_JSON` 环境变量注入（`src/components/universal/CustomAgentModal.tsx`）
+- 连接时自动协商 `AcpClientEngine` 能力与方言（`steering`、`fork`、`rewind`、`compaction`、`modelVariantFamilies`、`trustedMcpTools`、`McpConnectionHealth`），按智能体实际能力开关界面控件
 
-**会话**
-- 新建 / 加载（历史回放）/ 恢复 / 列表 / 关闭 / 删除 / fork 会话；可设置 cwd、附加目录、MCP servers（`src/hooks/useSessionLifecycle.ts`、`src/components/universal/SessionSettingsModal.tsx`）
-- 本地会话记录（按智能体隔离，存浏览器 localStorage，`src/lib/threads.ts`）
-- 模式切换、模型 / 思考等级等配置项、Providers 面板（`ModelBrowserModal.tsx`、`ProvidersModal.tsx`）
+**持久化与实时同步（SQLite Durable + Chord）**
+- 单一事实源：`~/.autumnflow/autumnflow.sqlite`（WAL 模式），通过 `@earendil-works/pi-durable` 与 `@earendil-works/chord` 持久化全部会话目录、每轮完整 transcript（含思考、工具调用、计划、用量、产物）、流式快照、排队收件箱（`InboxDoc`）与待处理审批/表单，多窗口与刷新零丢失（`server/durable/`）
+- 实时增量同步：前后端经 `/api/chord` WebSocket 同步四大契约（`StudioCatalog`、`ConversationList`、`ConversationView`、`AgentRuntime`），彻底告别 SSE 断线重连循环与前端轮询（`shared/contracts/`、`server/chord/`、`src/hooks/useChordStudio.ts`）
+- 原生会话控制：支持新建、导入外部历史、分页加载更早消息、普通/检查点 Fork、对话与文件回滚（含 Dry-Run 预演）、上下文压缩（含聚焦指令）、模型族 + 思考档位分组选择、模式与配置项切换
 
 **对话与可视化**
-- 流式渲染正文、思考过程（可折叠）、工具调用状态、计划（plan）、slash 命令联想、token 用量与费用（`src/lib/universal-api.ts`、`src/components/assistant/`）
+- 流式渲染正文、思考过程（可折叠）、工具调用流、计划（plan）、会话目标（goal）、提议方案（planProposed）、slash 命令联想、结构化限额/重试/压缩/回滚记录、token 用量与缓存命中率（`src/lib/durable-view-adapter.ts`、`src/components/assistant/`）
+- 超大工具输出自动溢写至 `~/.autumnflow/tool-output/` 并支持按段分页展开读取，避免大输出卡死渲染或撑爆数据库（`server/durable/output-spool.ts`、`AcpToolContents.tsx`）
 - Markdown + 代码高亮（Shiki）+ Mermaid 图（按需加载）
-- 附件：文本、图片、文件拖拽 / 粘贴
-- `@` 引用工作区文件（只读搜索，限定在 cwd 内，`/api/universal/workspace/files`）
-- 生成中继续发送会进入队列；支持“插队”；传输类错误自动重试（默认 2 次）（`src/hooks/useChatSend.ts`）
+- 附件：文本、图片、文件拖拽 / 粘贴；`@` 引用工作区文件（只读搜索，限定在 cwd 内）
+- 生成中支持 **排队**（落盘至 SQLite `InboxDoc`，本轮完成后自动消费，可随时撤回）与 **原生插话（Steer）**（支持方言的运行时直接向本轮实时注入新指令，不支持时自动中断并发送）
 
 **审批与表单**
-- 智能体请求权限（`session/request_permission`）时弹出独立审批弹窗（`InteractionPanel.tsx`），阻塞当前这一轮
-- 智能体请求结构化输入（`elicitation/create`）时按 JSON Schema 渲染表单（`ElicitationCard.tsx`）
+- 智能体请求权限（`session/request_permission`）时弹出独立审批弹窗（`InteractionPanel.tsx`），支持 Antigravity 安全警告横幅、提问型交互文案，以及 MCP 工具 **「本会话信任并批准」** 一键写入 `trustedMcpTools`
+- 智能体请求结构化输入（`elicitation/create`）时按 JSON Schema 渲染表单（`ElicitationCard.tsx`），待处理请求随 Durable 持久化并在多窗口同步
 
 **代码相关**
-- 代替智能体读写文件（ACP `fs/read_text_file`、`fs/write_text_file`）、托管其终端命令（ACP `terminal/*`）（`server/universal/AgentConnection.ts`）
+- 宿主安全守卫（`server/runtime/host-fs.ts`）：按会话 `cwd` 隔离 `fs/read_text_file`（流式字节上限 + 防符号链接逃逸）、`fs/write_text_file`（严格限定工作区内）与 `terminal/*` 会话级终端托管
 - 集成终端：Node 网关下为真 PTY（`node-pty` + WebSocket，可跑 vim / ssh），Bun 网关下回落为单次命令执行；浮动面板、搜索、导出日志（`server/universal/pty.ts`、`TerminalDrawer.tsx`）
 - Git 改动查看：工作区状态、逐文件 diff（左右对照 / 统一 diff）、暂存、还原（`GitChangesModal.tsx`、`/api/universal/git/*`）
 - 本轮改动撤销：每条回复下方显示“改动 N”，可逐个文件查看 diff 或 `git restore` 还原（`src/components/assistant/TurnChanges.tsx`）
@@ -71,16 +72,17 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 ## 支持的智能体
 
-| 预设 ID | 名称 | 启动命令 | 登录方式 |
+| 预设 ID | 名称 | 运行时 / 启动方式 | 登录方式 |
 | --- | --- | --- | --- |
-| `codex` | Codex | `codex app-server --listen stdio://` | 通过 `codex login` 登录，复用本机 Codex 账户与会话目录 |
-| `claude` | Claude Code | Anthropic Claude Agent SDK + 本机 `claude` | `ANTHROPIC_API_KEY` 或官方支持的云提供商 |
-| `gemini` | Gemini CLI | `gemini --acp` | 复用 Gemini CLI 登录 |
-| `cursor-cli` | Cursor CLI | `agent acp` | 复用 Cursor CLI 登录 |
-| `copilot` | Copilot CLI | `copilot --acp --stdio` | 复用 Copilot CLI 登录 |
-| `opencode` | OpenCode | `opencode acp` | 复用 OpenCode 配置 |
-| `deepseek` | DeepSeek Harness | `bunx @deepseek-ai/dsh@latest --profile acp` | 见 dsh 文档 |
-| `antigravity-stdio` | Antigravity | `bunx @yitom/agy-acp-map@latest` | 需先安装并登录 Google Antigravity CLI（`agy`） |
+| `codex` | Codex | `codex-native`（`codex app-server --listen stdio://`） | 通过 `codex login` 登录，复用本机 Codex 账户与会话目录 |
+| `claude` | Claude Code | `claude-sdk`（Anthropic Claude Agent SDK + 本机 `claude`） | `ANTHROPIC_API_KEY` 或官方支持的云提供商 |
+| `antigravity` | Antigravity | `antigravity-cli`（`bunx @yitom/agy-acp-map@latest`） | 需先安装并登录 Google Antigravity CLI（`agy`） |
+| `opencode` | OpenCode | `opencode`（`opencode acp`） | 复用 OpenCode 配置 |
+| `cursor` | Cursor CLI | `cursor-cli`（`agent acp`） | 复用 Cursor CLI 登录 |
+| `copilot` | Copilot CLI | `copilot`（`copilot --acp --stdio`） | 复用 Copilot CLI 登录 |
+| `gemini` | Gemini CLI | `gemini`（`gemini --acp`） | 复用 Gemini CLI 登录 |
+| `deepseek` | DeepSeek Harness | `deepseek`（`bunx @deepseek-ai/dsh@latest --profile acp`） | 见 dsh 文档 |
+| `pi` | Pi Coding Agent | `pi-native`（`pi --mode rpc`） | 复用本机 Pi 配置与登录态 |
 
 需要先自行安装对应的官方 CLI 并完成登录；未安装时连接会直接报错并给出安装提示。
 
@@ -90,21 +92,22 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 ```mermaid
 flowchart LR
-  UI["前端 React 19 + Vite<br/>src/"] -- "HTTP + SSE<br/>/api/universal/*" --> GW["网关 Hono<br/>server/gateway.ts"]
-  UI -- "WebSocket（PTY）" --> GW
-  GW --> REG["智能体注册表<br/>registry.ts"]
-  REG --> C1["AgentConnection<br/>（每个智能体一个）"]
-  C1 --> SDK["acp-client · AcpClientEngine"]
-  SDK -- "原生协议" --> N["Codex App Server / Claude Agent SDK"]
-  SDK -- "ACP stdio" --> A["Gemini / OpenCode / 自定义 ACP Agent"]
-  SDK -- "宿主回调" --> FS["AutumnFlow 工作区规则 · 终端权限"]
-  E["Electron 主进程<br/>desktop/main.ts"] -. "进程内启动网关并加载前端" .-> GW
+  UI["前端 React 19 + Vite<br/>src/ (Chord Client + 瘦 zustand)"] -- "Chord WebSocket<br/>/api/chord (Delta Sync + RPC)" --> CH["StudioChordHost<br/>server/chord/"]
+  UI -- "HTTP / PTY WS<br/>/api/universal/*" --> GW["网关 Hono<br/>server/gateway.ts"]
+  CH --> DK["SQLite Durable Kernel<br/>server/durable/ (WAL)"]
+  CH --> RM["RuntimeManager<br/>server/runtime/"]
+  RM --> DK
+  RM --> SDK["@yitom/acp-client<br/>AcpClientEngine (原生工具 & 方言)"]
+  SDK -- "原生协议 / ACP stdio" --> A["Codex / Claude / Antigravity / Pi / OpenCode / Cursor / Copilot / Gemini / DeepSeek"]
+  SDK -- "宿主守卫回调" --> FS["StudioHostGuard<br/>工作区边界 · 终端托管"]
+  E["Electron 主进程<br/>desktop/main.ts + host.ts"] -. "托管网关、Chord 与 Durable 内核" .-> GW
 ```
 
-- **前端**（`src/`）：React 19、assistant-ui、zustand（客户端状态）+ TanStack Query（服务端状态）、Tailwind CSS v4、xterm.js。
-- **网关**（`server/`）：同一个 Hono 应用有两个入口——`server/index.ts`（Bun，开发默认）和 `server/node.ts`（Node，支持真 PTY）。只监听 `127.0.0.1:3004`。
-- **Agent 客户端层**（`server/universal/acp-transport.ts`）：所有内置及自定义 Agent 的连接、请求、流式输出和断开由 `@yitom/acp-client` 处理。AutumnFlow 通过宿主回调执行工作区文件校验、终端归属校验和用户确认，并维护会话索引。
-- **桌面端**（`desktop/`）：Electron 主进程内启动 Node 网关，同源加载打包好的前端。
+- **前端**（`src/`）：React 19、assistant-ui、`@earendil-works/chord/react` 实时增量订阅、瘦 zustand（仅管本地 UI/草稿/弹窗）、Tailwind CSS v4、Base UI / beUI、xterm.js。
+- **网关与 Chord 宿主**（`server/`）：Hono 应用提供 `/api/chord` WebSocket 实时契约同步与无状态 `/api/universal/*` 工作区/Git/PTY 接口；支持 Bun（`server/index.ts`）、Node（`server/node.ts`）与 Electron（`desktop/host.ts`）。
+- **持久化内核**（`server/durable/`）：基于 `@earendil-works/chord` `Store` 与 `@earendil-works/pi-durable` `Session`，单一 `~/.autumnflow/autumnflow.sqlite` WAL 数据库统一托管会话、轮次、排队队列、审批与大输出溢写。
+- **Agent 运行时层**（`server/runtime/`）：统一经 `@yitom/acp-client` `AcpClientEngine` 驱动 9 大最佳内置运行时与自定义智能体，完整接入方言能力、会话级文件系统守卫与 `McpConnectionHealth`。
+- **桌面端**（`desktop/`）：Electron 主进程内启动宿主服务，同源加载打包好的前端。
 
 ## 快速开始
 
@@ -173,38 +176,39 @@ Antigravity 桥接（`@yitom/agy-acp-map`）本身就是标准 ACP stdio 服务�
 
 ```text
 autumnflow/
+├── shared/
+│   ├── durable-types.ts         # SQLite Durable 条目与文档强类型契约
+│   └── contracts/index.ts       # Chord 远程契约（StudioCatalog / ConversationList / ConversationView / AgentRuntime）
 ├── server/
 │   ├── index.ts / node.ts       # Bun / Node 网关入口
+│   ├── studio-core.ts           # 统一装配 DurableKernel + RuntimeManager + StudioChordHost
 │   ├── gateway.ts               # Hono 应用：鉴权、/api/universal/*、静态文件
-│   └── universal/
-│       ├── routes.ts            # /api/universal/* 入口：鉴权 + 组装各子路由
-│       ├── http/                # Hono 子路由（agents、sessions、interactions、chat、workspace、terminal、git）+ 请求校验
-│       ├── AgentConnection.ts   # 单个智能体的 ACP stdio 连接
-│       ├── registry.ts          # 智能体定义与活动连接
-│       ├── presets.ts           # 内置预设
-│       ├── pty.ts               # node-pty + WebSocket 终端
-│       └── security.ts          # 令牌、CORS、工作区白名单
+│   ├── durable/                 # SQLite WAL 持久化内核、文档、溢写与流式投影器
+│   ├── runtime/                 # 9 大单最佳运行时目录、AcpClientEngine 封装、StudioHostGuard、RuntimeManager、McpConnectionHealth
+│   ├── chord/                   # StudioChordHost、Bun/Node WebSocket 桥接
+│   └── universal/               # 无状态工作区 / 文件 / Git / 搜索 / PTY / studio-ui MCP 服务
 ├── src/
-│   ├── App.tsx                  # 主界面
-│   ├── hooks/                   # 会话生命周期、发送、配置、启动
-│   ├── stores/                  # zustand 状态
-│   ├── lib/universal-api.ts     # 前端 API 与 SSE 解析
-│   └── components/              # 聊天、侧边栏、终端、git、审批等组件
-├── desktop/                     # Electron 主进程、preload、构建脚本
-├── tests/                       # Vitest 测试（含离线 mock ACP agent）
+│   ├── App.tsx                  # 主界面（纯 Chord 驱动）
+│   ├── lib/chord-client.ts      # 浏览器 Chord 客户端与自动重连 WS
+│   ├── lib/durable-view-adapter.ts # Durable/Chord 快照到前端视图模型的纯投影
+│   ├── hooks/useChordStudio.ts  # Chord 实时订阅与 RPC Hooks
+│   ├── stores/                  # 瘦 zustand UI 状态
+│   └── components/              # 聊天、侧边栏、终端、git、审批、原生方言控件等组件
+├── desktop/                     # Electron 主进程、preload、host、构建脚本
+├── tests/                       # Vitest 测试（durable / runtime / chord / universal / desktop）
 └── docs/                        # 协议、Zed 集成、认证等文档
 ```
 
 ## 路线图
 
 - [x] 网关令牌真正生效：前端和非浏览器调用都必须带令牌
-- [x] 智能体写文件限制在会话工作区内
-- [ ] 读文件、终端、git 也限制在工作区内；智能体进程沙箱
-- [ ] 会话历史持久化到本地数据库（目前只存 localStorage，且不保存工具调用）
+- [x] 智能体读写文件与终端限制在会话工作区内
+- [x] 会话历史、工具调用、排队队列与审批持久化到本地 SQLite WAL 数据库（Durable Kernel）
+- [x] 前后端实时增量同步（Chord WebSocket，多窗口实时一致）
 - [x] 文件树与代码查看 / 编辑器
-- [ ] 基于检查点的撤销（不依赖 git）
+- [x] 基于检查点的 Fork 与回滚（支持方言的运行时，含 Dry-Run 预演）
 - [ ] 提交、分支、PR 等 Git 操作
-- [ ] 多个会话并行运行
+- [x] 多个会话并行运行与跨会话状态隔离
 - [ ] 跨会话的用量与费用统计
 
 ## 应用配置目录、长期指令与 Skills
