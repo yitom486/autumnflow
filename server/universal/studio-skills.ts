@@ -24,8 +24,25 @@ export function getStudioSkillsDir(): string {
 }
 
 export function getBundledStudioSkillsDir(): string {
-  const directory = typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(directory, "skills");
+  const candidates: string[] = [];
+  if (typeof process.argv[1] === "string" && process.argv[1].trim()) {
+    candidates.push(path.resolve(path.dirname(process.argv[1]), "skills"));
+  }
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  if (typeof resourcesPath === "string" && resourcesPath.trim()) {
+    candidates.push(path.resolve(resourcesPath, "app.asar.unpacked", "electron-dist", "skills"));
+    candidates.push(path.resolve(resourcesPath, "app.asar.unpacked", "skills"));
+  }
+  candidates.push(path.resolve(process.cwd(), "electron-dist", "skills"));
+  candidates.push(path.resolve(process.cwd(), "server", "universal", "skills"));
+  const fallbackDir =
+    typeof __dirname === "string" ? __dirname : path.dirname(fileURLToPath(import.meta.url));
+  candidates.push(path.resolve(fallbackDir, "skills"));
+
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return candidates[0];
 }
 
 /**

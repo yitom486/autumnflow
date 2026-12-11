@@ -265,6 +265,8 @@ const DurableUsageSchema = obj({
   maxTokens: nullableNum,
   inputTokens: nullableNum,
   outputTokens: nullableNum,
+  totalTokens: opt(nullableNum),
+  thoughtTokens: opt(nullableNum),
   cachedReadTokens: nullableNum,
   cachedWriteTokens: nullableNum,
   costUsd: nullableNum,

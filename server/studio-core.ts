@@ -10,9 +10,11 @@ import {
   type RestartRecoveryReport,
 } from "./durable";
 import {
+  CLIENT_GENERATIVE_UI_HINT,
   RuntimeManager,
   type ResumePersistedWorkReport,
 } from "./runtime";
+import { ensureStudioResources } from "./universal/studio-agent-resources";
 import { StudioChordHost } from "./chord";
 
 export interface StartStudioCoreOptions extends OpenDurableKernelOptions {
@@ -51,6 +53,12 @@ export async function startStudioCore(
           `[StudioCore] Restart recovery: settled ${recovery.recoveredConversations.length} interrupted turn(s), preserved ${recovery.preservedInboxItems} queued inbox item(s).`,
         );
       }
+
+      const defaultRules =
+        process.env.ACP_DISABLE_UI_PROMPT_HINT === "1" ? "" : CLIENT_GENERATIVE_UI_HINT;
+      await ensureStudioResources(defaultRules).catch((err) => {
+        console.warn("[StudioCore] Failed to initialize studio resources:", err);
+      });
 
       const runtimeManager = new RuntimeManager(kernel);
       await runtimeManager.init();

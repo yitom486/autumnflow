@@ -338,7 +338,9 @@ export class ManagedAgentRuntime {
   }
 
   private async buildEngine(workspaceRoot: string): Promise<AcpClientEngine> {
-    const resourcesDir = await ensureStudioResources(CLIENT_GENERATIVE_UI_HINT);
+    const defaultRules =
+      process.env.ACP_DISABLE_UI_PROMPT_HINT === "1" ? "" : CLIENT_GENERATIVE_UI_HINT;
+    const resourcesDir = await ensureStudioResources(defaultRules);
     this.configuredMcpServers = await readConfiguredMcpServers(resourcesDir);
 
     const effectiveEnv = { ...process.env, ...this.buildExtraEnv() };
@@ -374,6 +376,12 @@ export class ManagedAgentRuntime {
         runtime: decoratedPlugin,
         workspaceRoot,
         clientInfo: { name: "autumnflow", version: "0.2.0" },
+        hostCapabilities: {
+          readTextFile: true,
+          writeTextFile: true,
+          terminal: true,
+          elicitation: { form: true, url: true },
+        },
         env: this.buildExtraEnv(),
         resources: {
           directory: resourcesDir,

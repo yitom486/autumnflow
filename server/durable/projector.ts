@@ -231,15 +231,39 @@ export class TurnEventProjector {
       }
 
       case "context_usage": {
+        const rawRec = asRecord((event as { raw?: unknown }).raw);
+        const rawPromptUsage =
+          asRecord(rawRec?.usage) ?? asRecord(asRecord(rawRec?._meta)?.usage);
+        const isPromptResponseUsage = Boolean(
+          rawPromptUsage && event.maxTokens === undefined && rawRec?.sessionUpdate !== "usage_update",
+        );
+        const totalTokens =
+          typeof rawPromptUsage?.totalTokens === "number"
+            ? rawPromptUsage.totalTokens
+            : typeof rawPromptUsage?.total_tokens === "number"
+              ? rawPromptUsage.total_tokens
+              : isPromptResponseUsage
+                ? (event.usedTokens ?? null)
+                : null;
+        const thoughtTokens =
+          typeof rawPromptUsage?.thoughtTokens === "number"
+            ? rawPromptUsage.thoughtTokens
+            : typeof rawPromptUsage?.thought_tokens === "number"
+              ? rawPromptUsage.thought_tokens
+              : null;
+
         const usage: Partial<DurableUsage> = {
-          usedTokens: event.usedTokens ?? null,
-          maxTokens: event.maxTokens ?? null,
-          inputTokens: event.inputTokens ?? null,
-          outputTokens: event.outputTokens ?? null,
-          cachedReadTokens: event.cachedReadTokens ?? null,
-          cachedWriteTokens: event.cachedWriteTokens ?? null,
-          costUsd: event.costUsd ?? null,
-          currency: event.costUsd !== undefined ? "USD" : null,
+          // Prompt response totals (e.g. OpenCode multi-step totalTokens) are per-turn
+          // billing totals and must never overwrite the context-window occupancy (`used`).
+          ...(isPromptResponseUsage ? {} : { usedTokens: event.usedTokens ?? null }),
+          ...(event.maxTokens !== undefined ? { maxTokens: event.maxTokens } : {}),
+          ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
+          ...(event.outputTokens !== undefined ? { outputTokens: event.outputTokens } : {}),
+          ...(totalTokens !== null ? { totalTokens } : {}),
+          ...(thoughtTokens !== null ? { thoughtTokens } : {}),
+          ...(event.cachedReadTokens !== undefined ? { cachedReadTokens: event.cachedReadTokens } : {}),
+          ...(event.cachedWriteTokens !== undefined ? { cachedWriteTokens: event.cachedWriteTokens } : {}),
+          ...(event.costUsd !== undefined ? { costUsd: event.costUsd, currency: "USD" } : {}),
         };
         this.enqueueStructural(async () => {
           await this.kernel.patchLiveTurn(

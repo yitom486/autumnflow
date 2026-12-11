@@ -54,14 +54,19 @@ export function ExternalHistoryDialog({
   const [error, setError] = useState("");
   const { catalog } = useConversationList();
 
-  const existingExternalIds = useMemo(() => {
-    const set = new Set<string>();
+  const { existingExternalIds, subagentExternalIds } = useMemo(() => {
+    const existing = new Set<string>();
+    const subagents = new Set<string>();
     for (const row of Object.values(catalog?.byId ?? {})) {
       if (row.agentId === agentId && row.externalSessionId) {
-        set.add(row.externalSessionId);
+        if (row.origin === "subagent") {
+          subagents.add(row.externalSessionId);
+        } else {
+          existing.add(row.externalSessionId);
+        }
       }
     }
-    return set;
+    return { existingExternalIds: existing, subagentExternalIds: subagents };
   }, [catalog, agentId]);
 
   const query = useQuery({
@@ -76,6 +81,7 @@ export function ExternalHistoryDialog({
   const sessions = normalizeSessions(query.data).filter(
     (row) =>
       row.kind !== "subagent" &&
+      !subagentExternalIds.has(row.sessionId) &&
       (row.title || row.sessionId).toLowerCase().includes(filter.toLowerCase()),
   );
 

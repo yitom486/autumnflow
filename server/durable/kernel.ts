@@ -121,6 +121,8 @@ export interface BeginTurnInput {
   /** Existing queued submission to promote into this turn (if popping from inbox). */
   fromSubmissionId?: number;
   statusHint?: string | null;
+  /** Skip appending a user prompt entry (used for delegated subagent turns). */
+  omitUserEntry?: boolean;
 }
 
 export interface SettleTurnInput {
@@ -736,17 +738,21 @@ export class AutumnFlowDurableKernel {
         submissionId = sub.id;
       }
 
-      const userData: UserEntryData = {
-        requestId,
-        text: input.text,
-        displayText: input.displayText ?? input.text,
-        blocks: input.blocks,
-        images: input.images ?? [],
-        externalMessageId: null,
-        createdAt: ts,
-      };
-      const userEntry = await tx.appendEntry(AfUserEntry, convId, { data: userData });
-      tx.placeSubmission(submissionId, userEntry.id);
+      let userEntryId = 0;
+      if (!input.omitUserEntry) {
+        const userData: UserEntryData = {
+          requestId,
+          text: input.text,
+          displayText: input.displayText ?? input.text,
+          blocks: input.blocks,
+          images: input.images ?? [],
+          externalMessageId: null,
+          createdAt: ts,
+        };
+        const userEntry = await tx.appendEntry(AfUserEntry, convId, { data: userData });
+        tx.placeSubmission(submissionId, userEntry.id);
+        userEntryId = Number(userEntry.id);
+      }
 
       if (!metaDraft.title) {
         const derived = deriveTitleFromText(input.text);
@@ -758,7 +764,7 @@ export class AutumnFlowDurableKernel {
       freshLive.active = true;
       freshLive.turnId = turnId;
       freshLive.submissionId = Number(submissionId);
-      freshLive.userEntryId = Number(userEntry.id);
+      freshLive.userEntryId = userEntryId || null;
       freshLive.status = "starting";
       freshLive.startedAt = ts;
       freshLive.statusHint = input.statusHint ?? "等待响应…";
@@ -775,7 +781,7 @@ export class AutumnFlowDurableKernel {
 
       return {
         turnId,
-        userEntryId: Number(userEntry.id),
+        userEntryId,
         submissionId: Number(submissionId),
         duplicate: false,
       };
@@ -887,12 +893,15 @@ export class AutumnFlowDurableKernel {
 
       Object.assign(liveDraft, emptyLiveTurnState());
       interDraft.permissions = [];
-      interDraft.elicitations = [];
+      // Preserve accepted URL elicitations until `elicitation/complete` arrives or the user dismisses them.
+      interDraft.elicitations = interDraft.elicitations.filter(
+        (e) => e.mode === "url" && e.status === "accepted",
+      );
 
       const catRow = catDraft.byId[String(conversationId)];
       if (catRow) {
         catRow.running = false;
-        catRow.awaitingInteraction = false;
+        catRow.awaitingInteraction = interDraft.elicitations.length > 0;
         catRow.queuedCount = inboxDraft.items.length;
         catRow.updatedAt = ts;
       }

@@ -27,7 +27,15 @@ interface PendingElicitationResolver {
   agentId: string;
   sessionId: string | null;
   mode: "form" | "url";
+  accepted?: boolean;
   resolve: (response: AcpElicitationResponse) => void;
+}
+
+function resolvePermissionTimeoutMs(): number {
+  const raw = process.env.ACP_PERMISSION_TIMEOUT_MS;
+  if (!raw) return 300_000;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 300_000;
 }
 
 export interface InteractionBrokerDeps {
@@ -116,9 +124,14 @@ export class InteractionBroker {
 
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false;
+      let timer: ReturnType<typeof setTimeout> | null = null;
       const finish = (outcome: AcpPermissionOutcome) => {
         if (settled) return;
         settled = true;
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
         payload.signal.removeEventListener("abort", onAbort);
         this.pendingPermissions.delete(permissionId);
         void this.kernel.removePermission(convId, permissionId).catch(() => {});
@@ -131,6 +144,14 @@ export class InteractionBroker {
         return;
       }
       payload.signal.addEventListener("abort", onAbort, { once: true });
+
+      const timeoutMs = resolvePermissionTimeoutMs();
+      if (timeoutMs > 0) {
+        timer = setTimeout(() => {
+          finish({ outcome: "cancelled" });
+        }, timeoutMs);
+        timer.unref?.();
+      }
 
       this.pendingPermissions.set(permissionId, {
         permissionId,
@@ -169,15 +190,31 @@ export class InteractionBroker {
       typeof rawId === "string" && rawId.trim() ? rawId.trim() : `elicit-${randomUUID()}`;
     const mode: "form" | "url" = payload.mode === "url" ? "url" : "form";
 
+    const rawSchema: Record<string, unknown> =
+      mode === "url"
+        ? {
+            sessionId: sessionId ?? "",
+            mode: "url",
+            elicitationId,
+            message: payload.message || "",
+            url: typeof payload.params.url === "string" ? payload.params.url : "",
+          }
+        : {
+            sessionId: sessionId ?? "",
+            mode: "form",
+            message: payload.message || "",
+            requestedSchema:
+              payload.params.requestedSchema ??
+              payload.params.schema ?? { type: "object", properties: {} },
+          };
+
     const state: PendingElicitationState = {
       elicitationId,
       agentId,
       sessionId,
       mode,
       message: payload.message || "",
-      schema: toStrictJson(
-        payload.params.requestedSchema ?? payload.params.schema ?? payload.params.url ?? null,
-      ),
+      schema: toStrictJson(rawSchema),
       status: "pending",
       createdAt: this.kernel.now(),
     };
@@ -204,21 +241,33 @@ export class InteractionBroker {
       }
       payload.signal.addEventListener("abort", onAbort, { once: true });
 
-      this.pendingElicitations.set(elicitationId, {
+      const resolverEntry: PendingElicitationResolver = {
         elicitationId,
         conversationId: convId,
         agentId,
         sessionId,
         mode,
+        accepted: false,
         resolve: (response) => {
           if (mode === "url" && response.action === "accept") {
-            void this.kernel.updateElicitationStatus(convId, elicitationId, "accepted").catch(() => {});
-            finish(response, true);
+            resolverEntry.accepted = true;
+            // Commit "accepted" before resolving the ACP request so a rapid `end_turn`
+            // settleTurn preserves this accepted URL elicitation until `elicitation/complete`.
+            void this.kernel.updateElicitationStatus(convId, elicitationId, "accepted").then(
+              () => finish(response, true),
+              () => finish(response, true),
+            );
           } else {
+            if (settled) {
+              this.pendingElicitations.delete(elicitationId);
+              void this.kernel.removeElicitation(convId, elicitationId).catch(() => {});
+              return;
+            }
             finish(response, false);
           }
         },
-      });
+      };
+      this.pendingElicitations.set(elicitationId, resolverEntry);
     });
   }
 
@@ -244,6 +293,16 @@ export class InteractionBroker {
     return true;
   }
 
+  hasPendingForConversation(conversationId: number): boolean {
+    for (const pending of this.pendingPermissions.values()) {
+      if (pending.conversationId === conversationId) return true;
+    }
+    for (const pending of this.pendingElicitations.values()) {
+      if (pending.conversationId === conversationId && !pending.accepted) return true;
+    }
+    return false;
+  }
+
   cancelPendingForConversation(conversationId: number): void {
     for (const [, pending] of [...this.pendingPermissions.entries()]) {
       if (pending.conversationId === conversationId) {
@@ -251,7 +310,7 @@ export class InteractionBroker {
       }
     }
     for (const [elicitId, pending] of [...this.pendingElicitations.entries()]) {
-      if (pending.conversationId === conversationId) {
+      if (pending.conversationId === conversationId && !pending.accepted) {
         this.pendingElicitations.delete(elicitId);
         pending.resolve({ action: "cancel" });
         void this.kernel.removeElicitation(conversationId, elicitId).catch(() => {});

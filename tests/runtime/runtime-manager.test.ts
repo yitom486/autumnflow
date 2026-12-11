@@ -11,6 +11,7 @@ import {
   RuntimeManager,
   studioMcpHealth,
 } from "../../server/runtime";
+import { normalizePromptBlocks } from "../../server/runtime/replay-fold";
 import { startMcpUiServer, stopMcpUiServer } from "../../server/universal/mcp-ui-server";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -535,6 +536,45 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
       expect(codexResult.supported).toBe(true);
       expect(codexResult.families.length).toBe(1);
       expect(codexResult.families[0].efforts.length).toBeGreaterThanOrEqual(2);
+    }
+  });
+
+  it("normalizes prompt blocks with attachments and never duplicates user prompt text on the ACP wire", async () => {
+    // 1. Text + attachment block preserves both without duplication.
+    const withAtt = normalizePromptBlocks({
+      text: "describe this image",
+      blocks: [{ type: "image", data: "AAAA", mimeType: "image/png", name: "a.png" }],
+    });
+    expect(withAtt).toEqual([
+      { type: "text", text: "describe this image" },
+      { type: "image", data: "AAAA", mimeType: "image/png", name: "a.png" },
+    ]);
+
+    // 2. Already-leading text block is not duplicated.
+    const alreadyLeading = normalizePromptBlocks({
+      text: "hello",
+      blocks: [{ type: "text", text: "hello" }],
+    });
+    expect(alreadyLeading).toEqual([{ type: "text", text: "hello" }]);
+
+    // 3. End-to-end wire check via mock-acp trigger_inspect_prompt: text arrives exactly once.
+    const { conversationId } = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspaceA,
+    });
+    await manager.sendMessage(conversationId, { text: "trigger_inspect_prompt UNIQUE_ONCE_TOKEN" });
+    await manager.waitForTurn(conversationId);
+    const win = await kernel.readEntriesWindow(conversationId);
+    const turn = win.entries.find((e) => e.kind === "af.turn");
+    expect(turn?.kind).toBe("af.turn");
+    if (turn?.kind === "af.turn") {
+      const parsed = JSON.parse(turn.data.text) as {
+        promptBlocks: Array<{ type: string; text?: string }>;
+      };
+      const userTextBlocks = parsed.promptBlocks.filter(
+        (b) => b.type === "text" && b.text?.includes("UNIQUE_ONCE_TOKEN"),
+      );
+      expect(userTextBlocks).toHaveLength(1);
     }
   });
 });

@@ -84,11 +84,21 @@ export type {
   SendMessageResult,
 };
 
+interface ActiveSubagentTurn {
+  childExternalId: string;
+  conversationId: number | null;
+  turnId: string | null;
+  projector: TurnEventProjector | null;
+  pending: Record<string, unknown>[];
+  ready: Promise<void>;
+}
+
 interface ActiveTurnHandle {
   conversationId: number;
   agentId: string;
   turnId: string;
   projector: TurnEventProjector;
+  subagents?: Map<string, ActiveSubagentTurn>;
   cancelled: boolean;
   /** True when cancellation came from daemon/host shutdown rather than an explicit user stop. */
   interruptedByShutdown?: boolean;
@@ -573,9 +583,11 @@ export class RuntimeManager {
         if (!extSessionId) {
           throw new Error("Cannot steer before the remote session is established");
         }
-        const steerRes = await runtime.steerSession(extSessionId, input.text, {
-          blocks: toAcpPromptBlocks(blocks),
-        });
+        const acpBlocks = toAcpPromptBlocks(blocks);
+        const steerRes =
+          acpBlocks.length > 0
+            ? await runtime.steerSession(extSessionId, "", { blocks: acpBlocks })
+            : await runtime.steerSession(extSessionId, input.text);
         if (!steerRes.ok) {
           throw new Error(steerRes.error.message);
         }
@@ -614,6 +626,15 @@ export class RuntimeManager {
         blocks,
         images,
       });
+      // Typing a new message while the active turn is blocked on an approval/form
+      // cancels that pending interaction so the blocked turn can settle and drain the queue.
+      // Yield briefly so Chord delivers the queued InboxDoc frame before the blocked turn drains.
+      if (this.interactions.hasPendingForConversation(conversationId)) {
+        const timer = setTimeout(() => {
+          this.cancelPendingForConversation(conversationId);
+        }, 200);
+        timer.unref?.();
+      }
       return {
         outcome: "queued",
         submissionId: queued.item.submissionId,
@@ -733,9 +754,11 @@ export class RuntimeManager {
           "immediate",
         );
 
-        const res = await runtime.promptSession(externalSessionId, text, {
-          blocks: toAcpPromptBlocks(blocks),
-        });
+        const acpBlocks = toAcpPromptBlocks(blocks);
+        const res =
+          acpBlocks.length > 0
+            ? await runtime.promptSession(externalSessionId, "", { blocks: acpBlocks })
+            : await runtime.promptSession(externalSessionId, text);
 
         if (handle.cancelled) {
           applyCancelledOutcome();
@@ -780,6 +803,26 @@ export class RuntimeManager {
       this.cancelPendingForConversation(conversationId);
       await projector.flush().catch(() => {});
       projector.dispose();
+
+      if (handle.subagents && handle.subagents.size > 0) {
+        for (const sub of handle.subagents.values()) {
+          await sub.ready.catch(() => {});
+          if (sub.projector) {
+            await sub.projector.flush().catch(() => {});
+            sub.projector.dispose();
+          }
+          if (sub.conversationId !== null && sub.turnId !== null) {
+            await this.kernel
+              .settleTurn(sub.conversationId, {
+                turnId: sub.turnId,
+                status,
+                stopReason,
+              })
+              .catch(() => {});
+          }
+        }
+        handle.subagents.clear();
+      }
 
       let nextQueued: InboxItemState | null = null;
       try {
@@ -971,17 +1014,53 @@ export class RuntimeManager {
     const convId = this.resolveConversationIdForSession(agentId, sessionId);
     if (convId === null) return;
 
+    const update =
+      params.update && typeof params.update === "object"
+        ? (params.update as Record<string, unknown>)
+        : params;
+    const updateMeta =
+      update._meta && typeof update._meta === "object" && !Array.isArray(update._meta)
+        ? (update._meta as Record<string, unknown>)
+        : null;
+    const childSessionMeta =
+      updateMeta?.["opencode/child-session"] &&
+      typeof updateMeta["opencode/child-session"] === "object" &&
+      !Array.isArray(updateMeta["opencode/child-session"])
+        ? (updateMeta["opencode/child-session"] as Record<string, unknown>)
+        : null;
+
     const active = this.activeTurns.get(convId);
+    if (
+      active &&
+      childSessionMeta &&
+      typeof childSessionMeta.id === "string" &&
+      childSessionMeta.id.trim() &&
+      typeof childSessionMeta.parentID === "string" &&
+      childSessionMeta.parentID.trim()
+    ) {
+      this.routeChildSessionUpdate(
+        agentId,
+        convId,
+        active,
+        {
+          childExternalId: childSessionMeta.id.trim(),
+          parentExternalId: childSessionMeta.parentID.trim(),
+          title:
+            typeof childSessionMeta.title === "string" && childSessionMeta.title.trim()
+              ? childSessionMeta.title.trim()
+              : null,
+        },
+        params,
+      );
+      return;
+    }
+
     if (active) {
       active.projector.handleRawUpdate(params);
       return;
     }
 
     // Idle-time metadata updates (mode, config_options, available_commands, title).
-    const update =
-      params.update && typeof params.update === "object"
-        ? (params.update as Record<string, unknown>)
-        : params;
     const kind = String(update.sessionUpdate ?? update.type ?? "");
     if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
       const modeId = update.currentModeId;
@@ -996,6 +1075,87 @@ export class RuntimeManager {
       const title = update.title.trim();
       void this.kernel.updateMeta(convId, (draft) => { draft.title = title; }).catch(() => {});
     }
+  }
+
+  private routeChildSessionUpdate(
+    agentId: string,
+    parentConversationId: number,
+    active: ActiveTurnHandle,
+    child: { childExternalId: string; parentExternalId: string; title: string | null },
+    params: Record<string, unknown>,
+  ): void {
+    const map = (active.subagents ??= new Map<string, ActiveSubagentTurn>());
+    const existing = map.get(child.childExternalId);
+    if (existing) {
+      if (existing.projector) {
+        existing.projector.handleRawUpdate(params);
+      } else {
+        existing.pending.push(params);
+      }
+      return;
+    }
+
+    const slot: ActiveSubagentTurn = {
+      childExternalId: child.childExternalId,
+      conversationId: null,
+      turnId: null,
+      projector: null,
+      pending: [params],
+      ready: Promise.resolve(),
+    };
+    map.set(child.childExternalId, slot);
+
+    slot.ready = (async () => {
+      const parentMeta = await this.kernel.snapshotMeta(parentConversationId);
+      const found = await this.kernel.findByExternalSession(agentId, child.childExternalId);
+      let childConvId: number;
+      if (found) {
+        childConvId = found.conversationId;
+        if (child.title && !found.title) {
+          await this.kernel.updateMeta(childConvId, (draft) => {
+            draft.title = child.title;
+          });
+        }
+      } else {
+        const created = await this.kernel.createConversation({
+          agentId,
+          externalSessionId: child.childExternalId,
+          cwd: parentMeta?.cwd ?? null,
+          title: child.title,
+          origin: "subagent",
+          parentConversationId,
+          parentExternalSessionId: child.parentExternalId,
+        });
+        childConvId = created.conversationId;
+      }
+
+      const begun = await this.kernel.beginTurn(childConvId, {
+        text: "",
+        displayText: "",
+        blocks: [],
+        omitUserEntry: true,
+      });
+
+      const childProjector = new TurnEventProjector({
+        kernel: this.kernel,
+        conversationId: childConvId,
+        turnId: begun.turnId,
+        onError: (err) => {
+          console.error(`[RuntimeManager] Subagent projector error on conv ${childConvId}:`, err);
+        },
+      });
+
+      slot.conversationId = childConvId;
+      slot.turnId = begun.turnId;
+      slot.projector = childProjector;
+
+      for (const buffered of slot.pending.splice(0)) {
+        childProjector.handleRawUpdate(buffered);
+      }
+      await childProjector.flush().catch(() => {});
+    })().catch((err) => {
+      console.error(`[RuntimeManager] Failed to route subagent update (${child.childExternalId}):`, err);
+    });
   }
 
   respondPermission(

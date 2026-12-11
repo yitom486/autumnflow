@@ -1,4 +1,4 @@
-import { useCallback } from "react";
+import { useCallback, useRef } from "react";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SessionItem } from "@/components/universal/Sidebar";
 import type { SessionSettings } from "@/components/universal/SessionSettingsModal";
@@ -72,6 +72,7 @@ export function useStudioActions({
     supportsCompaction,
     supportsSteeringInject,
   } = view;
+  const sendChainRef = useRef<Promise<void>>(Promise.resolve());
 
   const handleSelectWorkspace = useCallback(
     (path: string, name?: string) => {
@@ -414,53 +415,62 @@ export function useStudioActions({
       st.setAttachments([]);
       setSessionError(null);
 
-      try {
-        let targetConvId = st.activeConversationId;
-        if (targetConvId == null) {
-          const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
-          const created = await convList.createConversation({
-            agentId: st.activeAgentId,
-            cwd: effectiveCwd,
-            codeMode: draftCodeMode,
-            modeId: preferredModeId,
-            openImmediately: true,
-          });
-          targetConvId = created.conversationId;
-          autoSelectedRef.current = true;
-          st.setActiveConversationId(created.conversationId, {
-            agentId: st.activeAgentId,
-            sessionId: created.externalSessionId,
-          });
-        }
+      const dispatch = async () => {
+        try {
+          const cur = useStudioStore.getState();
+          let targetConvId = cur.activeConversationId;
+          if (targetConvId == null) {
+            const preferredModeId = cur.agentPrefs?.[cur.activeAgentId]?.modeId ?? null;
+            const created = await convList.createConversation({
+              agentId: cur.activeAgentId,
+              cwd: effectiveCwd,
+              codeMode: draftCodeMode,
+              modeId: preferredModeId,
+              openImmediately: true,
+            });
+            targetConvId = created.conversationId;
+            autoSelectedRef.current = true;
+            cur.setActiveConversationId(created.conversationId, {
+              agentId: cur.activeAgentId,
+              sessionId: created.externalSessionId,
+            });
+          }
 
-        const payload = {
-          requestId: makeRequestId(),
-          text,
-          ...(opts?.displayText ? { displayText: opts.displayText } : {}),
-          blocks,
-          images,
-          delivery: opts?.delivery ?? "auto",
-        };
+          const payload = {
+            requestId: makeRequestId(),
+            text,
+            ...(opts?.displayText ? { displayText: opts.displayText } : {}),
+            blocks,
+            images,
+            delivery: opts?.delivery ?? "auto",
+          };
 
-        if (targetConvId === activeConversationId && convView.ref) {
-          await convView.send(payload);
-        } else {
-          await withChordRef(
-            ConversationView,
-            { conversationId: targetConvId },
-            (ref) => ref.send(payload, BACKGROUND_CONTEXT),
-          );
+          if (targetConvId === activeConversationId && convView.ref) {
+            await convView.send(payload);
+          } else {
+            await withChordRef(
+              ConversationView,
+              { conversationId: targetConvId },
+              (ref) => ref.send(payload, BACKGROUND_CONTEXT),
+            );
+          }
+        } catch (err) {
+          useStudioStore.getState().setAttachments(stagedAttachments);
+          if (isAuthRequiredError(err)) {
+            useStudioStore.getState().setAuthOk(st.activeAgentId, false);
+            useStudioStore.getState().setAuthOpen(true);
+          } else {
+            reportError("SendPrompt", err);
+            setSessionError(err instanceof Error ? err.message : String(err));
+          }
         }
-      } catch (err) {
-        useStudioStore.getState().setAttachments(stagedAttachments);
-        if (isAuthRequiredError(err)) {
-          useStudioStore.getState().setAuthOk(st.activeAgentId, false);
-          useStudioStore.getState().setAuthOpen(true);
-        } else {
-          reportError("SendPrompt", err);
-          setSessionError(err instanceof Error ? err.message : String(err));
-        }
-      }
+      };
+
+      // Serialize rapid send/queue dispatches in FIFO order so back-to-back submits on a
+      // blank draft create a single conversation and enqueue subsequent prompts cleanly.
+      const run = sendChainRef.current.then(dispatch, dispatch);
+      sendChainRef.current = run.catch(() => {});
+      await run;
     },
     [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError],
   );

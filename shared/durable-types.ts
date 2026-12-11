@@ -64,6 +64,8 @@ export type DurableUsage = {
   maxTokens: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
+  totalTokens?: number | null;
+  thoughtTokens?: number | null;
   cachedReadTokens: number | null;
   cachedWriteTokens: number | null;
   costUsd: number | null;
@@ -413,6 +415,12 @@ export function mergeDurableUsage(
     maxTokens: next.maxTokens ?? prev?.maxTokens ?? null,
     inputTokens: next.inputTokens ?? prev?.inputTokens ?? null,
     outputTokens: next.outputTokens ?? prev?.outputTokens ?? null,
+    ...(next.totalTokens !== undefined || prev?.totalTokens !== undefined
+      ? { totalTokens: next.totalTokens ?? prev?.totalTokens ?? null }
+      : {}),
+    ...(next.thoughtTokens !== undefined || prev?.thoughtTokens !== undefined
+      ? { thoughtTokens: next.thoughtTokens ?? prev?.thoughtTokens ?? null }
+      : {}),
     cachedReadTokens: next.cachedReadTokens ?? prev?.cachedReadTokens ?? null,
     cachedWriteTokens: next.cachedWriteTokens ?? prev?.cachedWriteTokens ?? null,
     costUsd: next.costUsd ?? prev?.costUsd ?? null,
@@ -423,6 +431,8 @@ export function mergeDurableUsage(
     merged.maxTokens === null &&
     merged.inputTokens === null &&
     merged.outputTokens === null &&
+    (merged.totalTokens ?? null) === null &&
+    (merged.thoughtTokens ?? null) === null &&
     merged.cachedReadTokens === null &&
     merged.cachedWriteTokens === null &&
     merged.costUsd === null

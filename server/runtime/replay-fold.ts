@@ -71,13 +71,22 @@ export interface ResumePersistedWorkReport {
 }
 
 export function normalizePromptBlocks(input: SendMessageInput): DurablePromptBlock[] {
-  if (input.blocks && input.blocks.length > 0) {
-    return input.blocks;
-  }
+  const incoming = input.blocks && input.blocks.length > 0 ? [...input.blocks] : [];
   const blocks: DurablePromptBlock[] = [];
-  if (input.text.length > 0) {
+  const hasLeadingText =
+    incoming.length > 0 &&
+    incoming[0].type === "text" &&
+    incoming[0].text === input.text;
+
+  if (input.text.length > 0 && !hasLeadingText) {
     blocks.push({ type: "text", text: input.text });
   }
+
+  if (incoming.length > 0) {
+    blocks.push(...incoming);
+    return blocks;
+  }
+
   for (const img of input.images ?? []) {
     blocks.push({
       type: "image",

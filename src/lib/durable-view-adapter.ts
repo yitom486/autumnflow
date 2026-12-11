@@ -43,10 +43,16 @@ function formatTime(epochMs: number): string {
 
 export function durableUsageToUsageState(usage: DurableUsage | null | undefined): UsageState | null {
   if (!usage) return null;
-  const used = usage.usedTokens ?? usage.inputTokens ?? 0;
+  const used = usage.usedTokens ?? 0;
   const size = usage.maxTokens ?? 0;
   const inputTokens = usage.inputTokens ?? undefined;
   const outputTokens = usage.outputTokens ?? undefined;
+  const totalTokens =
+    usage.totalTokens ??
+    (inputTokens !== undefined && outputTokens !== undefined
+      ? inputTokens + outputTokens
+      : undefined);
+  const thoughtTokens = usage.thoughtTokens ?? undefined;
   const cachedTokens = usage.cachedReadTokens ?? undefined;
   const cachedWriteTokens = usage.cachedWriteTokens ?? undefined;
   const promptTokens =
@@ -63,6 +69,8 @@ export function durableUsageToUsageState(usage: DurableUsage | null | undefined)
     size === 0 &&
     inputTokens === undefined &&
     outputTokens === undefined &&
+    totalTokens === undefined &&
+    thoughtTokens === undefined &&
     usage.costUsd === null
   ) {
     return null;
@@ -78,9 +86,8 @@ export function durableUsageToUsageState(usage: DurableUsage | null | undefined)
     ...(cachedWriteTokens !== undefined ? { cachedWriteTokens } : {}),
     ...(inputTokens !== undefined ? { inputTokens } : {}),
     ...(outputTokens !== undefined ? { outputTokens } : {}),
-    ...(inputTokens !== undefined && outputTokens !== undefined
-      ? { totalTokens: inputTokens + outputTokens }
-      : {}),
+    ...(totalTokens !== undefined ? { totalTokens } : {}),
+    ...(thoughtTokens !== undefined ? { thoughtTokens } : {}),
     ...(promptTokens !== undefined ? { promptTokens } : {}),
     ...(cacheHitRate !== undefined ? { cacheHitRate } : {}),
   };
@@ -317,17 +324,26 @@ export function interactionsToPending(
     createdAt: p.createdAt,
   }));
   const elicitations: PendingElicitation[] = interactions.elicitations.map((e) => {
+    const raw =
+      e.schema && typeof e.schema === "object" && !Array.isArray(e.schema)
+        ? (e.schema as Record<string, unknown>)
+        : null;
     const schema: CreateElicitationRequest =
-      e.schema && typeof e.schema === "object" && !Array.isArray(e.schema) && "mode" in e.schema
-        ? (e.schema as unknown as CreateElicitationRequest)
+      raw && "mode" in raw
+        ? ({
+            sessionId: e.sessionId ?? "",
+            ...raw,
+          } as unknown as CreateElicitationRequest)
         : e.mode === "url"
           ? ({
+              sessionId: e.sessionId ?? "",
               mode: "url",
               elicitationId: e.elicitationId,
               message: e.message,
               url: typeof e.schema === "string" ? e.schema : "",
             } as unknown as CreateElicitationRequest)
           : ({
+              sessionId: e.sessionId ?? "",
               mode: "form",
               message: e.message,
               requestedSchema: (e.schema ?? { type: "object", properties: {} }) as Record<string, unknown>,

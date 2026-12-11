@@ -69,7 +69,8 @@
       "**/*.node",
       "node_modules/node-pty/**/*",
       "electron-dist/host.cjs",
-      "electron-dist/daemon.cjs"
+      "electron-dist/daemon.cjs",
+      "electron-dist/skills/**/*"
     ],
     "npmRebuild": false,
     "electronLanguages": ["en-US", "zh-CN", "zh-TW"],
