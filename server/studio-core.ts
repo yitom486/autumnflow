@@ -74,10 +74,11 @@ export async function startStudioCore(
           if (
             resumed.drainedConversations.length > 0 ||
             resumed.resumedConversations.length > 0 ||
-            resumed.deferredInboxConversations.length > 0
+            resumed.deferredInboxConversations.length > 0 ||
+            resumed.circuitBrokenConversations.length > 0
           ) {
             console.log(
-              `[StudioCore] Durable boot resume: drained=${resumed.drainedConversations.length}, autoResumed=${resumed.resumedConversations.length}, deferredInbox=${resumed.deferredInboxConversations.length}.`,
+              `[StudioCore] Durable boot resume: drained=${resumed.drainedConversations.length}, autoResumed=${resumed.resumedConversations.length}, deferredInbox=${resumed.deferredInboxConversations.length}, circuitBroken=${resumed.circuitBrokenConversations.length}.`,
             );
           }
           return resumed;
@@ -88,6 +89,7 @@ export async function startStudioCore(
             drainedConversations: [],
             resumedConversations: [],
             deferredInboxConversations: [],
+            circuitBrokenConversations: [],
           };
         });
 

@@ -337,7 +337,7 @@ export class AutumnFlowDurableKernel {
             userEntryId: liveDraft.userEntryId,
             status: "interrupted",
             stopReason: "interrupted",
-            errorMessage: "宿主进程在本轮完成前重启；已保留重启前的全部进度，不会自动重发 prompt。",
+            errorMessage: "宿主进程在本轮完成前异常退出；已保留中断前的全部进度，重启后将自动接续或可手动「继续执行」。",
             errorKind: "interrupted",
             errorNextAction: "retry",
             text: liveDraft.text,

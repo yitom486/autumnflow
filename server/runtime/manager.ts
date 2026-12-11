@@ -60,6 +60,8 @@ import {
 } from "./agent-runtime";
 import { InteractionBroker } from "./interaction-broker";
 import {
+  buildAutoResumePrompt,
+  countConsecutiveInterruptedAutoResumes,
   foldReplayedUpdatesToEntries,
   normalizePromptBlocks,
   type ActiveWorkSummary,
@@ -106,9 +108,29 @@ interface ActiveTurnHandle {
 }
 
 const SHUTDOWN_INTERRUPTED_MESSAGE =
-  "后台守护进程重启，本轮任务已中断；已保留重启前的全部进度，不会自动重发 prompt。";
-const AUTO_RESUME_PROMPT =
-  "上一轮因后台守护进程重启而中断，请基于当前会话已保留的上下文继续完成剩余工作，不要重复已完成的步骤。";
+  "后台守护进程重启，本轮任务已中断；已保留重启前的全部进度，进程恢复后将自动接续或可点击「继续执行」。";
+const DEFAULT_MAX_AUTO_RESUME_ATTEMPTS = 2;
+const DEFAULT_MAX_INTERRUPTED_AGE_MS = 30 * 60 * 1000;
+
+function parseAutoResumeEnabled(explicit?: boolean): boolean {
+  if (explicit !== undefined) return explicit;
+  const raw = process.env.AUTUMNFLOW_AUTO_RESUME_INTERRUPTED;
+  if (raw === undefined || raw.trim() === "") return true;
+  const norm = raw.trim().toLowerCase();
+  return norm !== "0" && norm !== "false" && norm !== "off" && norm !== "no";
+}
+
+function parseMaxAutoResumeAttempts(explicit?: number): number {
+  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit >= 0) {
+    return Math.floor(explicit);
+  }
+  const raw = process.env.AUTUMNFLOW_MAX_AUTO_RESUMES;
+  if (raw) {
+    const parsed = Number.parseInt(raw, 10);
+    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
+  }
+  return DEFAULT_MAX_AUTO_RESUME_ATTEMPTS;
+}
 
 interface ReplayEntryCollector {
   updates: Record<string, unknown>[];
@@ -1238,18 +1260,22 @@ export class RuntimeManager {
       drainedConversations: [],
       resumedConversations: [],
       deferredInboxConversations: [],
+      circuitBrokenConversations: [],
     };
     if (this.draining) return report;
 
     const autoDrainInbox = options.autoDrainInbox ?? true;
-    const autoResumeInterrupted =
-      options.autoResumeInterrupted ?? process.env.AUTUMNFLOW_AUTO_RESUME_INTERRUPTED === "1";
+    const autoResumeInterrupted = parseAutoResumeEnabled(options.autoResumeInterrupted);
+    const maxAutoResumeAttempts = parseMaxAutoResumeAttempts(options.maxAutoResumeAttempts);
+    const maxInterruptedAgeMs = options.maxInterruptedAgeMs ?? DEFAULT_MAX_INTERRUPTED_AGE_MS;
     const recoveredSet = new Set(options.recoveredConversations ?? []);
+    const now = this.kernel.now();
 
     const catalog = await this.kernel.snapshotCatalog();
     if (!catalog) return report;
     for (const row of Object.values(catalog.byId)) {
       if (this.draining) break;
+      if (row.origin === "subagent") continue;
       const convId = row.conversationId;
       if (this.activeTurns.has(convId)) continue;
       if (!this.runtimes.has(row.agentId)) continue;
@@ -1257,27 +1283,51 @@ export class RuntimeManager {
       const inbox = await this.kernel.snapshotInbox(convId);
       const nextQueued = inbox?.items[0] ?? null;
 
-      let latestTurnId: string | null = null;
+      let latestTurn: TurnEntryData | null = null;
       let latestTurnInterrupted = recoveredSet.has(convId);
+      let recentEntries: Awaited<ReturnType<AutumnFlowDurableKernel["readEntriesWindow"]>>["entries"] = [];
       if (latestTurnInterrupted || nextQueued || autoResumeInterrupted) {
-        const tail = await this.kernel.readEntriesWindow(convId, { limit: 1 });
-        const latest = tail.entries[tail.entries.length - 1];
-        if (latest?.kind === "af.turn") {
-          latestTurnId = latest.data.turnId;
-          if (latest.data.status === "interrupted") {
-            latestTurnInterrupted = true;
+        const tail = await this.kernel.readEntriesWindow(convId, { limit: 12 });
+        recentEntries = tail.entries;
+        for (let i = tail.entries.length - 1; i >= 0; i -= 1) {
+          const entry = tail.entries[i];
+          if (entry.kind === "af.notice") continue;
+          if (entry.kind === "af.turn") {
+            latestTurn = entry.data;
+            if (entry.data.status === "interrupted") {
+              latestTurnInterrupted = true;
+            }
           }
+          break;
         }
       }
 
       if (latestTurnInterrupted) {
-        if (autoResumeInterrupted) {
+        const interruptedAt = latestTurn?.completedAt ?? latestTurn?.startedAt ?? row.updatedAt;
+        const withinRecencyWindow =
+          recoveredSet.has(convId) ||
+          (Number.isFinite(interruptedAt) && now - interruptedAt <= maxInterruptedAgeMs);
+
+        if (autoResumeInterrupted && withinRecencyWindow) {
+          const consecutiveAutoResumes = countConsecutiveInterruptedAutoResumes(recentEntries);
+          if (consecutiveAutoResumes >= maxAutoResumeAttempts) {
+            console.warn(
+              `[RuntimeManager] Auto-resume circuit breaker tripped for conv ${convId} after ${consecutiveAutoResumes} consecutive interrupted recoveries; awaiting manual resume.`,
+            );
+            report.circuitBrokenConversations.push(convId);
+            if (nextQueued) report.deferredInboxConversations.push(convId);
+            continue;
+          }
+
+          const resumePrompt = latestTurn
+            ? buildAutoResumePrompt(recentEntries, latestTurn)
+            : "上一轮因后台进程异常中断，系统已在进程重启后自动恢复执行。请基于当前会话上下文继续完成剩余任务。";
           try {
             await this.startTurnInternal(convId, {
-              requestId: `auto-resume-${convId}-${latestTurnId ?? "latest"}`,
-              text: AUTO_RESUME_PROMPT,
-              displayText: "继续执行（重启后自动接续）",
-              blocks: [{ type: "text", text: AUTO_RESUME_PROMPT }],
+              requestId: `auto-resume-${convId}-${latestTurn?.turnId ?? "latest"}`,
+              text: resumePrompt,
+              displayText: "继续执行（崩溃重启后自动恢复）",
+              blocks: [{ type: "text", text: resumePrompt }],
               images: [],
             });
             report.resumedConversations.push(convId);

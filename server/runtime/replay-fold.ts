@@ -6,6 +6,7 @@ import {
   type DurableImage,
   type DurablePromptBlock,
   type DurableToolCall,
+  type TranscriptEntryView,
   type TurnEntryData,
   type UserEntryData,
 } from "../../shared/durable-types";
@@ -60,14 +61,82 @@ export interface ResumePersistedWorkOptions {
   recoveredConversations?: readonly number[];
   /** Automatically drain queued `InboxDoc` prompts on non-interrupted conversations (default: true). */
   autoDrainInbox?: boolean;
-  /** Automatically resume turns interrupted by restart (default: false unless opted in). */
+  /** Automatically resume turns interrupted by crash/restart (default: true unless AUTUMNFLOW_AUTO_RESUME_INTERRUPTED=0). */
   autoResumeInterrupted?: boolean;
+  /** Maximum consecutive auto-resume crash retries before circuit-breaking to manual resume (default: 2). */
+  maxAutoResumeAttempts?: number;
+  /** Maximum age (ms) of an interrupted turn eligible for auto-resume when not freshly recovered from LiveTurnDoc (default: 30m). */
+  maxInterruptedAgeMs?: number;
 }
 
 export interface ResumePersistedWorkReport {
   drainedConversations: number[];
   resumedConversations: number[];
   deferredInboxConversations: number[];
+  circuitBrokenConversations: number[];
+}
+
+export function countConsecutiveInterruptedAutoResumes(entries: readonly TranscriptEntryView[]): number {
+  const userById = new Map<number, UserEntryData>();
+  for (const entry of entries) {
+    if (entry.kind === "af.user") userById.set(entry.id, entry.data);
+  }
+  let count = 0;
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry.kind !== "af.turn") continue;
+    if (entry.data.status !== "interrupted") break;
+    const user = entry.data.userEntryId !== null ? userById.get(entry.data.userEntryId) : undefined;
+    if (user?.requestId?.startsWith("auto-resume-")) {
+      count += 1;
+    } else {
+      break;
+    }
+  }
+  return count;
+}
+
+export function buildAutoResumePrompt(
+  entries: readonly TranscriptEntryView[],
+  interruptedTurn: TurnEntryData,
+): string {
+  // Find the last non-auto-resume user request so even if the remote session fell back
+  // to a fresh ACP session, the agent still knows the original user goal.
+  let originalGoal = "";
+  for (let i = entries.length - 1; i >= 0; i -= 1) {
+    const entry = entries[i];
+    if (entry.kind === "af.user" && !entry.data.requestId?.startsWith("auto-resume-")) {
+      originalGoal = entry.data.text.trim();
+      break;
+    }
+  }
+
+  const completedTools = interruptedTurn.toolCalls
+    .filter((tc) => tc.status === "completed")
+    .slice(-12)
+    .map((tc) => `- [已完成] ${tc.title || tc.name || tc.id}`);
+  const interruptedTools = interruptedTurn.toolCalls
+    .filter((tc) => tc.status !== "completed")
+    .slice(-8)
+    .map((tc) => `- [中断于 ${tc.status}] ${tc.title || tc.name || tc.id}`);
+
+  const partialTail = interruptedTurn.text.trim().slice(-400);
+  const lines: string[] = [
+    "上一轮因后台进程异常中断，系统已在进程重启后自动恢复执行。请基于当前会话上下文继续完成剩余任务，切勿重复已完成的步骤。",
+  ];
+  if (originalGoal) {
+    lines.push(`\n【原始任务目标】\n${originalGoal.slice(0, 800)}`);
+  }
+  if (completedTools.length > 0) {
+    lines.push(`\n【中断前已完成的工具调用】\n${completedTools.join("\n")}`);
+  }
+  if (interruptedTools.length > 0) {
+    lines.push(`\n【中断时未完成/被取消的工具调用（请先核对状态再决定是否重试）】\n${interruptedTools.join("\n")}`);
+  }
+  if (partialTail) {
+    lines.push(`\n【中断前已输出的末尾内容摘要】\n${partialTail}`);
+  }
+  return lines.join("\n");
 }
 
 export function normalizePromptBlocks(input: SendMessageInput): DurablePromptBlock[] {

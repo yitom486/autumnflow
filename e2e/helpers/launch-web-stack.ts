@@ -91,7 +91,9 @@ export interface LaunchedWebStack {
   http5xx: Array<{ url: string; status: number; body: string }>;
   appUrl: (cwd?: string) => string;
   restartGateway: () => Promise<void>;
-  restartDaemon: (opts?: { drain?: boolean }) => Promise<void>;
+  restartDaemon: (opts?: { drain?: boolean; extraEnv?: Record<string, string> }) => Promise<void>;
+  /** Hard-kill the daemon with SIGKILL (simulating an abrupt crash / OOM) and boot a fresh daemon on the same SQLite DB. */
+  crashAndRestartDaemon: (opts?: { extraEnv?: Record<string, string> }) => Promise<void>;
   cleanup: () => Promise<void>;
 }
 
@@ -164,10 +166,10 @@ export async function launchWebStack(options?: {
   let daemonProc: ChildProcess | null = null;
   let gatewayProc: ChildProcess | null = null;
 
-  const startDaemon = async () => {
+  const startDaemon = async (extraEnv?: Record<string, string>) => {
     daemonProc = spawn(bunBin, [path.join(projectRoot, "server/daemon-cli.ts"), "run"], {
       cwd: projectRoot,
-      env: sharedEnv,
+      env: { ...sharedEnv, ...(extraEnv ?? {}) },
       stdio: ["ignore", "pipe", "pipe"],
     });
     daemonProc.stderr?.on("data", (chunk) => {
@@ -247,7 +249,7 @@ export async function launchWebStack(options?: {
     await startGateway();
   };
 
-  const restartDaemon = async (opts?: { drain?: boolean }) => {
+  const restartDaemon = async (opts?: { drain?: boolean; extraEnv?: Record<string, string> }) => {
     await fetch(`http://127.0.0.1:${daemonPort}/daemon/shutdown`, {
       method: "POST",
       headers: {
@@ -262,7 +264,22 @@ export async function launchWebStack(options?: {
     }
     await killProcess(daemonProc);
     daemonProc = null;
-    await startDaemon();
+    await startDaemon(opts?.extraEnv);
+  };
+
+  const crashAndRestartDaemon = async (opts?: { extraEnv?: Record<string, string> }) => {
+    const proc = daemonProc;
+    daemonProc = null;
+    if (proc && proc.exitCode === null) {
+      const exited = new Promise<void>((resolve) => proc.once("exit", () => resolve()));
+      try {
+        proc.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+      await Promise.race([exited, new Promise((r) => setTimeout(r, 4_000))]);
+    }
+    await startDaemon(opts?.extraEnv);
   };
 
   const cleanup = async () => {
@@ -288,6 +305,7 @@ export async function launchWebStack(options?: {
     appUrl,
     restartGateway,
     restartDaemon,
+    crashAndRestartDaemon,
     cleanup,
   };
 }

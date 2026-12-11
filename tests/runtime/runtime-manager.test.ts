@@ -577,4 +577,123 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
       expect(userTextBlocks).toHaveLength(1);
     }
   });
+
+  it("auto-resumes hard-crashed turns by default with context summary and trips circuit breaker after max consecutive crashes", async () => {
+    const crashDir = await fsp.mkdtemp(path.join(os.tmpdir(), "af-crash-resume-"));
+    const dbPath = path.join(crashDir, "crash.sqlite");
+    const spoolDir = path.join(crashDir, "spools");
+
+    const kernel1 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+    await kernel1.upsertCustomAgent({
+      id: "mock-acp",
+      name: "mock-acp",
+      title: "Mock ACP Agent",
+      description: "Black-box mock ACP stdio agent",
+      homepage: null,
+      runtimeId: "mock-acp",
+      command: process.platform === "win32" ? "bun.exe" : "bun",
+      args: ["run", FIXTURE_AGENT],
+      env: {},
+      defaultCwd: workspaceA,
+      authHint: null,
+      installHint: null,
+    });
+    const conv = await kernel1.createConversation({ agentId: "mock-acp", cwd: workspaceA });
+
+    // Simulate a hard process crash (SIGKILL) mid-turn: LiveTurnDoc.active stays true in SQLite WAL.
+    const begun = await kernel1.beginTurn(conv.conversationId, {
+      requestId: "req-original-crash",
+      text: "Refactor payment gateway cleanly",
+      blocks: [{ type: "text", text: "Refactor payment gateway cleanly" }],
+    });
+    await kernel1.patchLiveTurn(
+      conv.conversationId,
+      (live) => {
+        live.status = "running";
+        live.text = "Finished step 1, moving to step 2...";
+        live.toolCalls.push({
+          id: "tc-done-1",
+          title: "read src/payment.ts",
+          kind: "read",
+          name: "read_file",
+          status: "completed",
+          startedAt: 1000,
+          completedAt: 1200,
+          rawInput: null,
+          locations: [],
+          rawOutput: null,
+          rawError: null,
+          content: [],
+          outputOverflow: null,
+          exitCode: null,
+          subagentId: null,
+          subagentLabel: null,
+        });
+      },
+      "immediate",
+    );
+    await kernel1.close();
+
+    // Boot #2: default resumePersistedWork() (autoResumeInterrupted defaults to true!) recovers & auto-resumes.
+    const kernel2 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+    const manager2 = new RuntimeManager(kernel2);
+    try {
+      const recovery2 = await kernel2.recoverAfterRestart();
+      expect(recovery2.recoveredConversations).toEqual([conv.conversationId]);
+
+      await manager2.init();
+      const resumed = await manager2.resumePersistedWork({
+        recoveredConversations: recovery2.recoveredConversations,
+      });
+      expect(resumed.resumedConversations).toEqual([conv.conversationId]);
+      expect(resumed.circuitBrokenConversations).toEqual([]);
+
+      await manager2.waitForTurn(conv.conversationId);
+      const win = await kernel2.readEntriesWindow(conv.conversationId, { limit: 20 });
+      const turns = win.entries.filter((e) => e.kind === "af.turn");
+      expect(turns).toHaveLength(2);
+      if (turns[0].kind === "af.turn") {
+        expect(turns[0].data.turnId).toBe(begun.turnId);
+        expect(turns[0].data.status).toBe("interrupted");
+      }
+      if (turns[1].kind === "af.turn") {
+        expect(turns[1].data.status).toBe("done");
+        expect(turns[1].data.text).toContain("Auto-resumed after crash");
+        expect(turns[1].data.text).toContain("contextIncluded=true");
+      }
+      const autoUser = win.entries.find(
+        (e) => e.kind === "af.user" && e.data.requestId?.startsWith("auto-resume-"),
+      );
+      expect(autoUser?.kind).toBe("af.user");
+      if (autoUser?.kind === "af.user") {
+        expect(autoUser.data.text).toContain("Refactor payment gateway cleanly");
+        expect(autoUser.data.text).toContain("[已完成] read src/payment.ts");
+      }
+
+      // Now test the anti-crash-loop circuit breaker: 2 consecutive interrupted auto-resumes MUST stop auto-resuming.
+      const poison = await kernel2.createConversation({ agentId: "mock-acp", cwd: workspaceA });
+      for (const reqId of ["req-poison-orig", `auto-resume-${poison.conversationId}-1`, `auto-resume-${poison.conversationId}-2`]) {
+        const b = await kernel2.beginTurn(poison.conversationId, {
+          requestId: reqId,
+          text: reqId,
+          blocks: [{ type: "text", text: reqId }],
+        });
+        await kernel2.settleTurn(poison.conversationId, {
+          turnId: b.turnId,
+          status: "interrupted",
+          stopReason: "interrupted",
+        });
+      }
+      const breakerReport = await manager2.resumePersistedWork({
+        recoveredConversations: [poison.conversationId],
+        maxAutoResumeAttempts: 2,
+      });
+      expect(breakerReport.resumedConversations).toEqual([]);
+      expect(breakerReport.circuitBrokenConversations).toEqual([poison.conversationId]);
+    } finally {
+      await manager2.shutdown();
+      await kernel2.close();
+      await fsp.rm(crashDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 20000);
 });

@@ -153,23 +153,48 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
       timeout: 15_000,
     });
 
-    // 3. Interrupt an active turn by force-restarting the Daemon, verify `已中断` badge + one-click「继续执行」.
+    // 3. Hard-crash the Daemon mid-turn via SIGKILL -> restart -> verify automatic zero-click continuation!
     await input.fill("trigger_cancel");
     await input.press("Enter");
     await expect(page.getByRole("button", { name: "停止" })).toBeVisible({ timeout: 15_000 });
 
-    await stack.restartDaemon({ drain: false });
+    await stack.crashAndRestartDaemon();
+
+    // Without reloading or clicking any button, Chord reconnects, shows the sealed `已中断` turn,
+    // automatically resumes & finishes the task, and hides any stale manual-resume banner!
+    await expect(page.getByText("已中断", { exact: true }).first()).toBeVisible({
+      timeout: 15_000,
+    });
+    await expect(page.locator('[data-from="user"]').last()).toContainText(
+      "继续执行（崩溃重启后自动恢复）",
+      { timeout: 15_000 },
+    );
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      "Auto-resumed after crash and completed remaining work. (contextIncluded=true)",
+      { timeout: 15_000 },
+    );
+    await expect(page.locator('[data-turn-status="interrupted"]')).toHaveCount(0);
+
+    // 4. When auto-resume is explicitly disabled (AUTUMNFLOW_AUTO_RESUME_INTERRUPTED=0),
+    // interrupting a turn still surfaces the `已中断` badge + one-click「继续执行」manual recovery.
+    await input.fill("trigger_cancel");
+    await input.press("Enter");
+    await expect(page.getByRole("button", { name: "停止" })).toBeVisible({ timeout: 15_000 });
+
+    await stack.restartDaemon({
+      drain: false,
+      extraEnv: { AUTUMNFLOW_AUTO_RESUME_INTERRUPTED: "0" },
+    });
     await page.reload({ waitUntil: "domcontentloaded" });
 
-    const interruptedBanner = page.locator('[data-turn-status="interrupted"]');
+    const interruptedBanner = page.locator('[data-turn-status="interrupted"]').last();
     await expect(interruptedBanner).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByText("已中断", { exact: true })).toBeVisible();
+    await expect(page.getByText("已中断", { exact: true }).last()).toBeVisible();
 
-    const resumeBtn = page.getByRole("button", { name: "继续执行" });
+    const resumeBtn = interruptedBanner.getByRole("button", { name: "继续执行" });
     await expect(resumeBtn).toBeVisible();
     await resumeBtn.click();
 
-    // User bubble shows clean `继续执行` displayText and agent finishes the resumed turn!
     await expect(page.locator('[data-from="user"]').last()).toContainText("继续执行", {
       timeout: 10_000,
     });

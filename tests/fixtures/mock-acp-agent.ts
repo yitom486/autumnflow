@@ -182,6 +182,21 @@ const app = acp
 
     cancelledSessions.delete(sessionId);
 
+    // Scenario: Automatic continuation prompt after daemon crash/restart
+    if (promptText.includes("上一轮因后台进程异常中断")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: `Auto-resumed after crash and completed remaining work. (contextIncluded=${promptText.includes("【原始任务目标】")})`,
+          },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
     // Scenario: Inspect Session CWD and McpServers
     if (promptText.includes("trigger_inspect_session")) {
       await ctx.client.notify(acp.methods.client.session.update, {
