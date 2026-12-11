@@ -910,7 +910,16 @@ export async function logoutAgent(agentId: string) {
   return withChordRef(AgentRuntime, { agentId }, (ref) => ref.logout(BACKGROUND_CONTEXT));
 }
 
-export async function getMcpInfo(): Promise<{ port: number; url: string; name: string } | null> {
+export type McpServerInfoView = {
+  port: number;
+  url: string;
+  name: string;
+  protocolVersion?: string;
+  supportedProtocolVersions?: readonly string[];
+  legacyProtocolVersions?: readonly string[];
+};
+
+export async function getMcpInfo(): Promise<McpServerInfoView | null> {
   try {
     const res = await apiFetch("/api/universal/mcp-info");
     const data = await res.json();

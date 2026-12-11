@@ -34,6 +34,7 @@ import {
   type LiveTurnState,
 } from "../../shared/durable-types";
 import type { AutumnFlowDurableKernel } from "./kernel";
+import type { TurnTelemetryEvent } from "../observability";
 
 const GENERATIVE_TOOL_NAMES = new Set([
   "show_interactive_card",
@@ -143,6 +144,8 @@ export interface TurnProjectorOptions {
   turnId: string;
   minCommitIntervalMs?: number;
   onError?: (err: unknown) => void;
+  /** Optional diagnostic events. Telemetry never participates in turn state. */
+  onTelemetryEvent?: (event: TurnTelemetryEvent) => void;
   context?: Context;
 }
 
@@ -165,8 +168,12 @@ export class TurnEventProjector {
   private pendingText = "";
   private pendingThought = "";
   private thoughtStartedAt: number | null = null;
+  private sawFirstText = false;
+  private sawFirstThought = false;
   private readonly pendingToolOutput = new Map<string, PendingToolDelta>();
+  private readonly lastToolStatus = new Map<string, DurableToolCall["status"]>();
   private disposed = false;
+  private readonly onTelemetryEvent?: (event: TurnTelemetryEvent) => void;
 
   /** Tracks `toolCallId`s seen in this turn for deduplicating normalized + raw streams. */
   private readonly seenNoticeKeys = new Set<string>();
@@ -177,6 +184,7 @@ export class TurnEventProjector {
     this.conversationId = options.conversationId;
     this.turnId = options.turnId;
     this.ctx = options.context ?? BACKGROUND_CONTEXT;
+    this.onTelemetryEvent = options.onTelemetryEvent;
 
     this.progress = new Progress(
       () => this.flushBufferedDeltas("deferred"),
@@ -382,6 +390,10 @@ export class TurnEventProjector {
       const content = u.content ?? u.text;
       const text = extractTextFromContent(content);
       if (text) {
+        if (!this.sawFirstText) {
+          this.sawFirstText = true;
+          this.onTelemetryEvent?.({ kind: "first_token", at: this.kernel.now() });
+        }
         this.pendingText += text;
         this.progress.mark();
       }
@@ -422,6 +434,10 @@ export class TurnEventProjector {
     if (kind === "agent_thought_chunk") {
       const text = extractTextFromContent(u.content ?? u.text);
       if (text) {
+        if (!this.sawFirstThought) {
+          this.sawFirstThought = true;
+          this.onTelemetryEvent?.({ kind: "first_thought", at: this.kernel.now() });
+        }
         if (this.thoughtStartedAt === null) this.thoughtStartedAt = this.kernel.now();
         this.pendingThought += text;
         this.progress.mark();
@@ -454,6 +470,24 @@ export class TurnEventProjector {
       const rawError = u.rawError !== undefined ? toStrictJson(u.rawError) : undefined;
       const rawContent = Array.isArray(u.content) ? u.content.map((c) => toStrictJson(c)) : undefined;
       const exitCode = typeof u.exitCode === "number" && Number.isFinite(u.exitCode) ? u.exitCode : null;
+      const telemetryStatus = mappedStatus ?? "running";
+      const previousStatus = this.lastToolStatus.get(callId) ?? null;
+      const becameTerminal =
+        mappedStatus !== null &&
+        isTerminalToolStatus(mappedStatus) &&
+        (previousStatus === null || !isTerminalToolStatus(previousStatus));
+      if (previousStatus === null || becameTerminal) {
+        this.onTelemetryEvent?.({
+          kind: becameTerminal ? "tool_end" : "tool_start",
+          at: this.kernel.now(),
+          toolId: callId,
+          toolName: rawName,
+          toolTitle: rawTitle || rawName || "Tool call",
+          toolKind: rawKind,
+          status: telemetryStatus,
+        });
+      }
+      this.lastToolStatus.set(callId, telemetryStatus);
 
       // Bound string rawOutput through ToolOutputSpool so massive results never blow up SQLite.
       let boundedOutput: { value: JsonValue; overflow: DurableToolCall["outputOverflow"] } | undefined;

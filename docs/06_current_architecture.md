@@ -1,6 +1,6 @@
 # AutumnFlow 0.2.x 当前架构
 
-> 适用版本：`0.2.x`（最后核对：2026-12-11）。
+> 适用版本：`0.2.x`（最后核对：2026-12-12）。
 > 本文描述当前实际落地的 **Durable Kernel + Chord + StudioCore Daemon** 架构。
 > `docs/00`–`05`、`docs/antigravity_*.md` 属于前身 Antigravity 适配器时期的历史资料，
 > 不代表现在的实现；查看历史设计时请以本文和 `README.md` 为准。
@@ -168,6 +168,41 @@ flowchart TB
 
 收益是 40 余个端点的路径/参数/响应类型自动对齐；成本是客户端类型依赖服务端实现，
 以及更大的类型推导开销。Chord 的会话命令不适用 Hono RPC，继续走 WebSocket 契约。
+
+### 6.2 本地可观测性与无状态 MCP
+
+运行时诊断采用 **本地优先** 链路，不要求部署 OTel Collector，也不会默认把遥测发往远端：
+
+- `@earendil-works/pi-telemetry` 定义 span / metric / event 契约，
+  `@earendil-works/chord/telemetry-sqlite` 负责落盘。
+- 默认数据库为 `~/.autumnflow/observability.sqlite`，保留 7 天，最多排队 10,000 个 span。
+  默认启用；`VITEST` 下自动关闭，`AUTUMNFLOW_TELEMETRY=0/1` 可显式覆盖。
+- 每轮 `autumnflow.turn` 记录 agent、turn、conversation、模型、审批模式、耗时与终态；
+  子 span 覆盖 session ensure、agent prompt、turn settle、MCP HTTP request 与重启恢复。
+- 隐私边界：只记录 ID、耗时、状态、工具名称/类型和错误类型；**不记录提示词正文、
+  工具输出正文、文件路径或错误 message 正文**。
+- HTTP 读模型：
+  - `GET /api/universal/observability/overview`
+  - `GET /api/universal/observability/traces`
+  - `GET /api/universal/observability/traces/:traceId`
+- 前端顶栏“运维”打开 AI 原生看板，展示 KPI、成功率、P50/P95、吞吐、Agent 对比、
+  最近错误、Trace 瀑布以及 Daemon / MCP / Telemetry 健康状态。“让 AI 诊断”只发送
+  聚合摘要，不发送提示词或工具输出正文。
+- 时间窗口统计按 SQLite cursor 分页扫描，单次总览最多 5,000 轮；超出时看板会明确标记
+  `truncated`，避免把截断样本伪装成完整总量。
+
+`studio-ui` MCP 已迁移到 MCP TypeScript SDK v2：
+
+- 使用 `@modelcontextprotocol/server` 的 `createMcpHandler`，每个 HTTP 请求独立构造
+  `McpServer`，没有 session map、连接复用、GET SSE 流或 DELETE 会话销毁。
+- 现代客户端经 `server/discover` 协商到 `2026-07-28`；旧 ACP 客户端走
+  `legacy: "stateless"` 兼容路径，同样不分配 `Mcp-Session-Id`。
+- 不支持的 `GET /mcp` / `DELETE /mcp` 返回 `405`；工具结果统一使用
+  `structuredContent`，不再维护旧 `data` 字段。
+- 能力开关以 Durable `CapabilitiesDoc` 为事实源，并同步本地 override；
+  下一次 `tools/list` / `tools/call` 立即反映开关，不需要重启 MCP 服务。
+- `/health` 暴露首选协议、支持协议列表、`mode: "stateless"` 与实时请求数；
+  `mcp-health` 分别统计发现、断连、累计请求、失败和活跃请求。
 
 ## 7. RuntimeManager 与 ACP 运行时
 

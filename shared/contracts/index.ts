@@ -71,6 +71,10 @@ export type McpHealthView = {
   discoveries: number;
   disconnects: number;
   activeClients: number;
+  requests: number;
+  failures: number;
+  activeRequests: number;
+  lastRequestAt: string | null;
   lastDiscoveredAt: string | null;
   hasDiscoveredClient: boolean;
 };
@@ -147,6 +151,10 @@ const McpHealthSchema = obj({
   discoveries: int(),
   disconnects: int(),
   activeClients: int(),
+  requests: int(),
+  failures: int(),
+  activeRequests: int(),
+  lastRequestAt: nullableStr,
   lastDiscoveredAt: nullableStr,
   hasDiscoveredClient: bool(),
 }) as Schema<McpHealthView>;

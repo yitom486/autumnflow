@@ -62,6 +62,10 @@ function makeCatalogState(overrides?: {
       discoveries: 2,
       disconnects: 0,
       activeClients: 1,
+      requests: 12,
+      failures: 1,
+      activeRequests: 3,
+      lastRequestAt: "2026-12-10T00:00:01.000Z",
       lastDiscoveredAt: "2026-12-10T00:00:00.000Z",
       hasDiscoveredClient: true,
     },
@@ -126,6 +130,8 @@ describe("capability panel (Chord StudioCatalog)", () => {
       expect(text).toContain("studio-ui");
       expect(text).toContain("25920");
       expect(text).toContain("已发现客户端");
+      expect(text).toContain("活跃请求 3");
+      expect(text).toContain("请求 12 · 失败 1");
       expect(text).toContain("tools/list 2 次");
       expect(text).toContain("富交互卡片");
       expect(text).toContain("出版级矢量图表设计");

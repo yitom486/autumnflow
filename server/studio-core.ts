@@ -16,6 +16,7 @@ import {
 } from "./runtime";
 import { ensureStudioResources } from "./universal/studio-agent-resources";
 import { StudioChordHost } from "./chord";
+import { getObservability } from "./observability";
 
 export interface StartStudioCoreOptions extends OpenDurableKernelOptions {
   /** Automatically drain persisted non-interrupted `InboxDoc` items on boot (default: true). */
@@ -47,7 +48,16 @@ export async function startStudioCore(
   startPromise = (async () => {
     const kernel = await AutumnFlowDurableKernel.open(options);
     try {
-      const recovery = await kernel.recoverAfterRestart();
+      const observability = getObservability();
+      await observability.ensureInit();
+      const recovery = await observability.runSpan(
+        "autumnflow.recovery",
+        { "autumnflow.recovery.phase": "restart" },
+        () => kernel.recoverAfterRestart(),
+      );
+      if (recovery.recoveredConversations.length > 0) {
+        observability.recordRecovery("restart");
+      }
       if (recovery.recoveredConversations.length > 0 || recovery.preservedInboxItems > 0) {
         console.log(
           `[StudioCore] Restart recovery: settled ${recovery.recoveredConversations.length} interrupted turn(s), preserved ${recovery.preservedInboxItems} queued inbox item(s).`,

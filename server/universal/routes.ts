@@ -16,6 +16,7 @@ import { filesRouter } from "./http/files";
 import { gitRouter } from "./http/git";
 import { searchRouter } from "./http/search";
 import { capabilitiesRouter } from "./http/capabilities";
+import { observabilityRouter } from "./http/observability";
 import { getMcpUiServerInfo } from "./mcp-ui-server";
 import { getStudioMcpHealthSnapshot } from "../runtime/mcp-health";
 import { getActiveDaemonClient } from "../daemon";
@@ -52,6 +53,14 @@ universal.all("/capabilities*", async (c, next) => {
   return daemon.proxyUniversalRequest(`/daemon/universal${suffix}`, c.req.raw);
 });
 
+universal.all("/observability*", async (c, next) => {
+  const daemon = getActiveDaemonClient();
+  if (!daemon) return next();
+  const pathname = new URL(c.req.url).pathname;
+  const suffix = pathname.slice("/api/universal".length);
+  return daemon.proxyUniversalRequest(`/daemon/universal${suffix}`, c.req.raw);
+});
+
 universal.route("/agents", agentsRouter);
 universal.route("/active-work", activeWorkRouter);
 universal.route("/workspace", workspaceRouter);
@@ -60,6 +69,7 @@ universal.route("/git", gitRouter);
 universal.route("/search", searchRouter);
 universal.route("/fs", filesRouter);
 universal.route("/capabilities", capabilitiesRouter);
+universal.route("/observability", observabilityRouter);
 universal.get("/mcp-info", async (c) => {
   const daemon = getActiveDaemonClient();
   if (daemon) {

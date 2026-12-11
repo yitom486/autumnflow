@@ -1,7 +1,9 @@
 import { Readable, Writable } from "node:stream";
 import * as acp from "@agentclientprotocol/sdk";
-import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import {
+  Client,
+  StreamableHTTPClientTransport,
+} from "@modelcontextprotocol/client";
 import { editorialCases, mermaidCases, mindmapCode, flowJoinCase } from "./diagram-cases";
 import { contextUsage, promptUsage } from "./usage-sample";
 
@@ -22,7 +24,10 @@ const modelState = {
 async function callStudio(sessionId: string, name: string, args: Record<string, unknown>) {
   const endpoint = sessions.get(sessionId)?.mcpServers.find((server) => server.name === "studio-ui");
   if (!endpoint?.url) throw new Error("studio-ui was not injected into session/new");
-  const client = new Client({ name: "e2e-studio-agent", version: "1.0.0" });
+  const client = new Client(
+    { name: "e2e-studio-agent", version: "1.0.0" },
+    { versionNegotiation: { mode: "auto" } },
+  );
   try {
     const headers = Object.fromEntries((endpoint.headers ?? []).map((h) => [h.name, h.value]));
     await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers } }));

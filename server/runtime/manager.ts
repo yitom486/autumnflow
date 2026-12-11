@@ -26,7 +26,11 @@ import {
   type AppError,
 } from "@yitom/acp-client";
 import type { AcpTerminalOutputSnapshot } from "@yitom/acp-client/internal";
-import { setMcpCapabilityHooks, setStudioToolEnabled } from "../universal/mcp-ui-server";
+import {
+  setMcpCapabilityHooks,
+  setStudioSkillEnabled,
+  setStudioToolEnabled,
+} from "../universal/mcp-ui-server";
 import { dangerousRootReason } from "../universal/security";
 import type { Observation } from "@earendil-works/pi-durable";
 import {
@@ -76,6 +80,11 @@ import {
   type SendMessageResult,
 } from "./replay-fold";
 import { ConversationSessionOps } from "./session-ops";
+import {
+  getObservability,
+  type TurnTelemetryEvent,
+  type TurnTelemetryHandle,
+} from "../observability";
 
 export type {
   ActiveWorkSummary,
@@ -207,6 +216,9 @@ export class RuntimeManager {
           };
           for (const [toolName, enabled] of Object.entries(next.tools)) {
             setStudioToolEnabled(toolName, Boolean(enabled));
+          }
+          for (const [skillName, enabled] of Object.entries(next.skills)) {
+            setStudioSkillEnabled(skillName, Boolean(enabled));
           }
         }
       },
@@ -708,7 +720,16 @@ export class RuntimeManager {
     }
 
     if (!admitted.duplicate) {
-      this.launchTurn(conversationId, meta.agentId, admitted.turnId, { text: input.text, blocks });
+      this.launchTurn(
+        conversationId,
+        meta.agentId,
+        admitted.turnId,
+        { text: input.text, blocks },
+        {
+          model: null,
+          approvalMode: meta.approvalMode ?? null,
+        },
+      );
     }
     return {
       outcome: "started",
@@ -723,13 +744,18 @@ export class RuntimeManager {
     agentId: string,
     turnId: string,
     input: { text: string; blocks: DurablePromptBlock[] },
+    traceContext: { model?: string | null; approvalMode?: string | null } = {},
   ): void {
+    let telemetry: TurnTelemetryHandle | null = null;
     const projector = new TurnEventProjector({
       kernel: this.kernel,
       conversationId,
       turnId,
       onError: (err) => {
         console.error(`[RuntimeManager] Projector error on conv ${conversationId}:`, err);
+      },
+      onTelemetryEvent: (event: TurnTelemetryEvent) => {
+        getObservability().recordEvent(telemetry, event);
       },
     });
 
@@ -743,13 +769,34 @@ export class RuntimeManager {
     };
     this.activeTurns.set(conversationId, handle);
 
-    handle.promise = this.runTurnLifecycle(handle, input.text, input.blocks);
+    handle.promise = getObservability()
+      .runTurn(
+        {
+          conversationId,
+          turnId,
+          agentId,
+          model: traceContext.model,
+          approvalMode: traceContext.approvalMode,
+        },
+        async (turnTelemetry) => {
+          telemetry = turnTelemetry;
+          try {
+            await this.runTurnLifecycle(handle, input.text, input.blocks, turnTelemetry);
+          } finally {
+            telemetry = null;
+          }
+        },
+      )
+      .catch((err) => {
+        console.error(`[RuntimeManager] Turn lifecycle failed on conv ${conversationId}:`, err);
+      });
   }
 
   private async runTurnLifecycle(
     handle: ActiveTurnHandle,
     text: string,
     blocks: DurablePromptBlock[],
+    telemetry: TurnTelemetryHandle,
   ): Promise<void> {
     const { conversationId, agentId, turnId, projector } = handle;
     let status: TurnEntryData["status"] = "done";
@@ -773,7 +820,15 @@ export class RuntimeManager {
 
     try {
       const runtime = this.getRuntime(agentId);
-      const { externalSessionId } = await this.ensureSessionOpen(conversationId);
+      const { externalSessionId } = await telemetry.span(
+        "autumnflow.session.ensure",
+        {
+          "autumnflow.conversation.id": conversationId,
+          "autumnflow.turn.id": turnId,
+          "autumnflow.agent.id": agentId,
+        },
+        () => this.ensureSessionOpen(conversationId),
+      );
       if (handle.cancelled) {
         applyCancelledOutcome();
       } else {
@@ -789,10 +844,19 @@ export class RuntimeManager {
         );
 
         const acpBlocks = toAcpPromptBlocks(blocks);
-        const res =
-          acpBlocks.length > 0
-            ? await runtime.promptSession(externalSessionId, "", { blocks: acpBlocks })
-            : await runtime.promptSession(externalSessionId, text);
+        const res = await telemetry.span(
+          "autumnflow.agent.prompt",
+          {
+            "autumnflow.conversation.id": conversationId,
+            "autumnflow.turn.id": turnId,
+            "autumnflow.agent.id": agentId,
+            "autumnflow.prompt.blocks": acpBlocks.length,
+          },
+          () =>
+            acpBlocks.length > 0
+              ? runtime.promptSession(externalSessionId, "", { blocks: acpBlocks })
+              : runtime.promptSession(externalSessionId, text),
+        );
 
         if (handle.cancelled) {
           applyCancelledOutcome();
@@ -859,15 +923,24 @@ export class RuntimeManager {
       }
 
       try {
-        const { nextTurn } = await this.kernel.settleTurn(conversationId, {
-          turnId,
-          status,
-          stopReason,
-          errorMessage,
-          errorKind,
-          errorNextAction,
-          shouldStartNext: () => !this.draining,
-        });
+        const { nextTurn } = await telemetry.span(
+          "autumnflow.turn.settle",
+          {
+            "autumnflow.conversation.id": conversationId,
+            "autumnflow.turn.id": turnId,
+            "autumnflow.turn.status": status,
+          },
+          () =>
+            this.kernel.settleTurn(conversationId, {
+              turnId,
+              status,
+              stopReason,
+              errorMessage,
+              errorKind,
+              errorNextAction,
+              shouldStartNext: () => !this.draining,
+            }),
+        );
         if (nextTurn) {
           this.launchTurn(conversationId, agentId, nextTurn.turn.turnId, nextTurn.prompt);
         }
@@ -881,6 +954,15 @@ export class RuntimeManager {
       if (this.activeTurns.size === 0) {
         this.notifyDrainWaiters();
       }
+      telemetry.setOutcome(
+        status === "done" ? "ok" : status,
+        {
+          "autumnflow.turn.stop.reason": stopReason ?? "unknown",
+          ...(errorKind ? { "autumnflow.turn.error.kind": errorKind } : {}),
+          ...(errorNextAction ? { "autumnflow.turn.error.next_action": errorNextAction } : {}),
+        },
+        errorMessage ? { name: errorKind ?? "RuntimeError", message: errorMessage } : null,
+      );
     }
   }
 

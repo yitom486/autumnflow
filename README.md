@@ -47,6 +47,8 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 - 本轮改动撤销：每条回复下方显示“改动 N”，可逐个文件查看 diff 或 `git restore` 还原（`src/components/assistant/TurnChanges.tsx`）
 
 **工作台**
+- AI 原生运维看板：顶栏“运维”或更多菜单进入，查看本地轮次成功率、P50/P95、吞吐、Agent 对比、错误类型、Trace span 瀑布，以及 Daemon / MCP / Telemetry 健康状态；“让 AI 诊断”只使用脱敏聚合摘要（`src/components/universal/ObservabilityDashboard.tsx`、`server/observability/`）
+- MCP 无状态服务：`studio-ui` 基于 MCP TypeScript SDK v2，现代客户端协商 `2026-07-28`，旧客户端走无状态兼容路径；每个请求独立构造 server，不分配会话 ID，能力开关在下一次请求立即生效（`server/universal/mcp-ui-server.ts`）
 - 文件树（react-arborist）：懒加载、虚拟滚动、键盘导航、拖拽移动、重命名、新建、删除进回收站、git 状态徽标，磁盘变化自动刷新（`src/components/workbench/FileTreePanel.tsx`）
 - 代码编辑器（CodeMirror 6）：预览 / 固定标签、未保存圆点、Ctrl/⌘+S 保存、冲突检测；`@codemirror/merge` 并排 / 统一对比；智能体改了已打开的文件会自动重载并高亮改动行（`src/components/workbench/EditorPane.tsx`）
 - 文件接口 `/api/universal/fs/*`（list / read / write / create / rename / delete / watch），全部限定在工作区内（`server/universal/http/files.ts`）
@@ -162,6 +164,12 @@ bun run package:win             # 或 package:mac / package:linux，产物在 re
 | `ACP_GATEWAY_TOKEN` | 网关访问令牌 | 自动生成，存于 `~/.autumnflow/.gateway-token` |
 | `ACP_PUBLIC_DIR` | 网关托管的前端目录 | `./dist` |
 | `ACP_GATEWAY` | `dev:desktop` 使用的网关（`bun` / `node`） | `bun` |
+| `AUTUMNFLOW_TELEMETRY` | 本地可观测性开关（`1` 开 / `0` 关） | 开启；测试环境关闭 |
+
+本地可观测性数据写入 `~/.autumnflow/observability.sqlite`，默认保留 7 天。只记录轮次、
+agent、耗时、状态、工具名称/类型与错误类型，不记录提示词正文、工具输出正文、文件路径或
+错误 message 正文。原始 trace 也可通过 `/api/universal/observability/overview`、
+`/traces`、`/traces/:traceId` 读取。
 
 ## 在 Zed 等编辑器中使用 Antigravity
 

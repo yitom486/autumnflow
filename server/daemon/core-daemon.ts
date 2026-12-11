@@ -17,10 +17,16 @@ import { attachNodeChordWebSocket } from "../chord";
 import type { OpenDurableKernelOptions } from "../durable";
 import { resolveAvailablePort } from "../port-availability";
 import { getStudioMcpHealthSnapshot } from "../runtime/mcp-health";
+import { getObservability } from "../observability";
 import { shutdownStudioCore, startStudioCore, type StudioCore } from "../studio-core";
 import { ensureAppHome, resolveAppHome } from "../universal/app-paths";
 import { agentsRouter } from "../universal/http/agents";
 import { capabilitiesRouter } from "../universal/http/capabilities";
+import {
+  observabilityRouter,
+  resetObservabilityHostState,
+  setObservabilityHostState,
+} from "../universal/http/observability";
 import { json } from "../universal/http/shared";
 import { getMcpUiServerInfo, startMcpUiServer, stopMcpUiServer } from "../universal/mcp-ui-server";
 import { ensureGatewayToken, requireAuth } from "../universal/security";
@@ -103,6 +109,7 @@ export async function startStudioDaemonServer(
   });
 
   const startedAt = Date.now();
+  setObservabilityHostState({ mode: "daemon", startedAtMs: startedAt });
   const requestedPort = options.port ?? runtime.daemonPort;
   const listenPort =
     requestedPort === 0
@@ -205,6 +212,7 @@ export async function startStudioDaemonServer(
 
   app.route("/daemon/universal/agents", agentsRouter);
   app.route("/daemon/universal/capabilities", capabilitiesRouter);
+  app.route("/daemon/universal/observability", observabilityRouter);
 
   app.notFound((c) =>
     json({ ok: false, error: `Unknown daemon route ${c.req.method} ${new URL(c.req.url).pathname}` }, 404),
@@ -285,6 +293,10 @@ export async function startStudioDaemonServer(
         console.warn("[Daemon] MCP UI shutdown failed:", err);
       });
     }
+    await getObservability().close().catch((err) => {
+      console.warn("[Daemon] Observability shutdown failed:", err);
+    });
+    resetObservabilityHostState();
   };
 
   const baseUrl = daemonHttpBaseUrl(descriptor);

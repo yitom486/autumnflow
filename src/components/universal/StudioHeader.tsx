@@ -2,6 +2,7 @@ import { cn } from "@/lib/utils";
 import React, { useState, useRef, useEffect, useCallback } from "react";
 import {
   Bot,
+  Activity,
   Plug,
   PlugZap,
   RefreshCw,
@@ -77,6 +78,7 @@ export interface StudioHeaderProps {
   onRewindSession?: (dryRun?: boolean) => void | Promise<void>;
   onOpenProviders: () => void;
   onOpenChanges: () => void;
+  onOpenObservability?: () => void;
   onCloseSession: () => void;
   onDeleteSession: () => void;
   onClearMessages: () => void;
@@ -419,6 +421,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   onRewindSession,
   onOpenProviders,
   onOpenChanges,
+  onOpenObservability = () => {},
   onCloseSession,
   onDeleteSession,
   onClearMessages,
@@ -549,6 +552,17 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           </Button>
         )}
 
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={onOpenObservability}
+          title="AI 原生运维看板（本地 trace、MCP、Daemon 健康）"
+          className="hidden @xl:inline-flex h-7 px-2 text-xs gap-1.5 rounded-md border border-border bg-transparent shadow-none text-foreground hover:bg-muted"
+        >
+          <Activity className="w-3.5 h-3.5" />
+          <span className="hidden @2xl:inline">运维</span>
+        </Button>
+
         {/* Primary New Session Button (Monochromatic High-Contrast) */}
         <button
           type="button"
@@ -582,6 +596,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
                 <MenuItem icon={FileDiff} label="变更" disabled={busy || !hasChangesCwd} onClick={() => { setMenuOpen(false); onOpenChanges(); }} />
                 <MenuItem icon={Terminal} label={terminalOpen ? "关闭终端" : "终端"} onClick={() => { setMenuOpen(false); onToggleTerminal(); }} />
                 {supportsProviders && <MenuItem icon={Cpu} label="通道" disabled={busy} onClick={() => { setMenuOpen(false); onOpenProviders(); }} />}
+                <MenuItem icon={Activity} label="运维看板" onClick={() => { setMenuOpen(false); onOpenObservability(); }} />
                 <div className="my-1 border-t border-border/60" />
               </div>
               {supportsFork && (

@@ -42,6 +42,7 @@ export default function App() {
   const [sessionLoading, setSessionLoading] = useState(false);
   const [draftCodeMode, setDraftCodeMode] = useState(false);
   const [systemBanner, setSystemBanner] = useState<string | null>(null);
+  const [observabilityOpen, setObservabilityOpen] = useState(false);
 
   const s = useStudioShallow();
   const activeConversationId = s.activeConversationId;
@@ -243,6 +244,7 @@ export default function App() {
               onRewindSession={(dryRun) => void actions.handleRewindSession({ numTurns: 1, dryRun })}
               onOpenProviders={() => s.setProvidersOpen(true)}
               onOpenChanges={() => s.setGitChangesOpen(true)}
+              onOpenObservability={() => setObservabilityOpen(true)}
               onCloseSession={() => actions.handleNewSession()}
               onDeleteSession={() => setDeleteTargetId(activeConversationId)}
               onClearMessages={() => !view.isStreaming && actions.handleNewSession()}
@@ -427,6 +429,7 @@ export default function App() {
         gitDiffFile={s.gitDiffFile}
         terminalOpen={s.terminalOpen}
         modelsOpen={s.modelsOpen}
+        observabilityOpen={observabilityOpen}
         onCloseAuth={() => s.setAuthOpen(false)}
         onCloseSettings={() => s.setSettingsOpen(false)}
         onCloseProviders={() => s.setProvidersOpen(false)}
@@ -434,6 +437,7 @@ export default function App() {
         onCloseGitChanges={() => s.setGitChangesOpen(false)}
         onCloseTerminal={() => s.setTerminalOpen(false)}
         onCloseModels={() => s.setModelsOpen(false)}
+        onCloseObservability={() => setObservabilityOpen(false)}
         onElicitationRespond={actions.handleElicRespond}
         onAuthenticated={actions.handleAuthenticated}
         onLogout={actions.handleLogout}
@@ -448,6 +452,10 @@ export default function App() {
         }}
         onEnsureSession={actions.handleEnsureSession}
         onApplyModel={actions.handleApplyModel}
+        onDiagnoseObservability={(prompt) => {
+          setObservabilityOpen(false);
+          void actions.handleSend(prompt, { delivery: "auto" });
+        }}
       />
     </div>
   );

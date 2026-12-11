@@ -1,5 +1,11 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
 import { getWorkspaceDefault, providersRpc, gitStatus, gitFile } from "@/lib/universal-api";
+import {
+  getObservabilityOverview,
+  getObservabilityTrace,
+  getObservabilityTraces,
+} from "@/lib/observability-api";
+import type { ObservabilityTraceQuery } from "../../shared/observability";
 import type { SessionItem } from "@/components/universal/SessionRow";
 
 export const acpKeys = {
@@ -7,6 +13,12 @@ export const acpKeys = {
   providers: (agentId: string) => ["universal", "providers", agentId] as const,
   gitStatus: (cwd: string) => ["universal", "git", "status", cwd] as const,
   gitFile: (cwd: string, file: string) => ["universal", "git", "file", cwd, file] as const,
+  observabilityOverview: (windowMs: number) =>
+    ["universal", "observability", "overview", windowMs] as const,
+  observabilityTraces: (query: ObservabilityTraceQuery) =>
+    ["universal", "observability", "traces", query] as const,
+  observabilityTrace: (traceId: string) =>
+    ["universal", "observability", "trace", traceId] as const,
 };
 
 export function normalizeSessions(res: unknown): SessionItem[] {
@@ -71,4 +83,40 @@ export function invalidateProviders(qc: QueryClient, agentId: string) {
 
 export function invalidateGit(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: ["universal", "git"], exact: false });
+}
+
+/** Live operations overview; polls only while the dashboard is mounted. */
+export function useObservabilityOverview(windowMs: number, enabled = true) {
+  return useQuery({
+    queryKey: acpKeys.observabilityOverview(windowMs),
+    queryFn: () => getObservabilityOverview(windowMs),
+    enabled,
+    refetchInterval: 5_000,
+    staleTime: 2_000,
+    retry: 1,
+  });
+}
+
+export function useObservabilityTraces(
+  query: ObservabilityTraceQuery = {},
+  enabled = true,
+) {
+  return useQuery({
+    queryKey: acpKeys.observabilityTraces(query),
+    queryFn: () => getObservabilityTraces(query),
+    enabled,
+    refetchInterval: 5_000,
+    staleTime: 2_000,
+    retry: 1,
+  });
+}
+
+export function useObservabilityTrace(traceId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: acpKeys.observabilityTrace(traceId ?? ""),
+    queryFn: () => getObservabilityTrace(traceId as string),
+    enabled: enabled && Boolean(traceId),
+    staleTime: 30_000,
+    retry: 1,
+  });
 }

@@ -11,6 +11,11 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **本地优先可观测性与 AI 原生运维看板**：接入 `@earendil-works/pi-telemetry` + Chord SQLite recorder，默认把 turn / session / prompt / settle / MCP / recovery 的 span、metric 与 event 写入 `~/.autumnflow/observability.sqlite`（保留 7 天）；新增顶栏“运维”看板、吞吐与 P50/P95、Agent 对比、最近错误、Trace 瀑布、服务健康与一键 AI 诊断。只采集 ID、耗时、状态、工具名称/类型与错误类型，不采集提示词、工具输出正文、路径或错误 message 正文。
+- **MCP v2 全链路无状态化**：`studio-ui` 迁移到 `@modelcontextprotocol/server` / `client` / `node`，使用 `createMcpHandler` 为每个 HTTP 请求独立构造 MCP server，现代客户端协商 `2026-07-28`，旧 ACP 客户端保持 `legacy: "stateless"` 兼容；移除 session map、GET/DELETE 会话生命周期和旧 `data` 结果字段，能力开关在下一请求立即生效。
+
+### Fixed
+- **修复可观测性数据完整性与隐私边界**：同进程 `close()` 后可重新初始化；错误正文不再落库；总览窗口改用 cursor 分页扫描并在超过 5,000 轮时标记截断；最近错误从完整窗口筛选；排队提示词数改为真实 `InboxDoc` 汇总；本地模式不再误报为 Daemon；MCP 活跃客户端与活跃请求计数拆分。
 
 ## [0.2.4] - 2026-12-11
 

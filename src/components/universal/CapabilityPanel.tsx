@@ -11,7 +11,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useStudioCatalog } from "@/hooks/useChordStudio";
-import { getMcpInfo } from "@/lib/universal-api";
+import { getMcpInfo, type McpServerInfoView } from "@/lib/universal-api";
 
 export interface CapabilityPanelProps {
   isOpen: boolean;
@@ -41,7 +41,7 @@ const CapabilityPanelDialog: React.FC<{ onClose: () => void; agentId: string }> 
     setCapability,
   } = useStudioCatalog();
 
-  const [serverInfo, setServerInfo] = useState<{ port: number; url: string; name: string } | null>(null);
+  const [serverInfo, setServerInfo] = useState<McpServerInfoView | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
 
@@ -56,6 +56,9 @@ const CapabilityPanelDialog: React.FC<{ onClose: () => void; agentId: string }> 
     | null
     | undefined;
   const stdioSupported = Boolean(rawCaps?.mcpCapabilities?.stdio);
+  const legacyProtocolCount = (serverInfo?.supportedProtocolVersions ?? []).filter(
+    (version) => version !== serverInfo?.protocolVersion,
+  ).length;
 
   const tools = toolDescriptors.map((t) => ({
     ...t,
@@ -119,7 +122,8 @@ const CapabilityPanelDialog: React.FC<{ onClose: () => void; agentId: string }> 
               <span className={mcpHealth.hasDiscoveredClient ? "text-success" : "text-muted-foreground"}>
                 {mcpHealth.hasDiscoveredClient ? "● 已发现客户端" : "○ 等待发现"}
               </span>
-              <span className="font-mono">活跃连接 {mcpHealth.activeClients}</span>
+              <span className="font-mono">活跃请求 {mcpHealth.activeRequests}</span>
+              <span className="font-mono">请求 {mcpHealth.requests} · 失败 {mcpHealth.failures}</span>
               <span className="font-mono">tools/list {mcpHealth.discoveries} 次</span>
               {mcpHealth.disconnects > 0 && (
                 <span className="font-mono text-warning">断连 {mcpHealth.disconnects} 次</span>
@@ -135,6 +139,16 @@ const CapabilityPanelDialog: React.FC<{ onClose: () => void; agentId: string }> 
               </span>
               {!httpSupported && !stdioSupported && (
                 <span className="text-muted-foreground">（该 Agent 未声明 MCP 能力，工具可能不会被挂载）</span>
+              )}
+            </dd>
+            <dt className="text-muted-foreground">协议</dt>
+            <dd className="flex flex-wrap items-center gap-2 font-mono">
+              <span className="text-foreground">{serverInfo?.protocolVersion ?? "—"}</span>
+              <span className="text-muted-foreground">stateless</span>
+              {legacyProtocolCount > 0 && (
+                <span className="text-muted-foreground">
+                  兼容 {legacyProtocolCount} 个旧版本
+                </span>
               )}
             </dd>
           </dl>
@@ -205,7 +219,7 @@ const CapabilityPanelDialog: React.FC<{ onClose: () => void; agentId: string }> 
         </section>
 
         <p className="text-[11px] text-muted-foreground">
-          工具开关立即生效并经 Chord 同步到所有窗口；被关闭的工具会立刻从 MCP 的 tools/list 中移除。
+          工具开关经 Chord 同步到所有窗口，并在下一次 MCP 请求中生效；被关闭的工具会从 tools/list 中移除。
         </p>
         <DialogFooter>
           <Button size="sm" variant="outline" onClick={onClose}>完成</Button>

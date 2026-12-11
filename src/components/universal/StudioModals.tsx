@@ -45,6 +45,10 @@ const ModelBrowserModal = lazyModal(
   "ModelBrowserModal",
   () => import("@/components/universal/ModelBrowserModal").then((m) => m.ModelBrowserModal as unknown as LazyModalComponent),
 );
+const ObservabilityDashboard = lazyModal(
+  "ObservabilityDashboard",
+  () => import("@/components/universal/ObservabilityDashboard").then((m) => m.ObservabilityDashboard as unknown as LazyModalComponent),
+);
 
 function LazyModalFallback() {
   return (
@@ -81,6 +85,7 @@ export interface StudioModalsProps {
   gitDiffFile: string | null;
   terminalOpen: boolean;
   modelsOpen: boolean;
+  observabilityOpen: boolean;
   onCloseAuth: () => void;
   onCloseSettings: () => void;
   onCloseProviders: () => void;
@@ -88,6 +93,7 @@ export interface StudioModalsProps {
   onCloseGitChanges: () => void;
   onCloseTerminal: () => void;
   onCloseModels: () => void;
+  onCloseObservability: () => void;
   onElicitationRespond: (
     elic: PendingElicitation,
     result: import("@agentclientprotocol/sdk").CreateElicitationResponse,
@@ -98,6 +104,7 @@ export interface StudioModalsProps {
   onSelectAgentKeepDraft: (agentId: string) => void;
   onEnsureSession: () => Promise<void>;
   onApplyModel: (modelId: string) => Promise<void>;
+  onDiagnoseObservability: (prompt: string) => void;
 }
 
 /** Lazy-mounted Studio modal suite kept out of the main `App.tsx` shell. */
@@ -191,6 +198,16 @@ export const StudioModals: React.FC<StudioModalsProps> = (p) => (
           discovering={p.sessionLoading}
           onRefresh={() => void p.onEnsureSession()}
           onApply={(modelId: string) => void p.onApplyModel(modelId)}
+        />
+      </Suspense>
+    </MountOnFirstOpen>
+
+    <MountOnFirstOpen isOpen={p.observabilityOpen}>
+      <Suspense fallback={p.observabilityOpen ? <LazyModalFallback /> : null}>
+        <ObservabilityDashboard
+          isOpen={p.observabilityOpen}
+          onClose={p.onCloseObservability}
+          onDiagnose={p.onDiagnoseObservability}
         />
       </Suspense>
     </MountOnFirstOpen>

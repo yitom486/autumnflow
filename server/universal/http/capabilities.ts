@@ -7,7 +7,11 @@ import { z } from "zod";
 import { json, jsonBody } from "./shared";
 import { startStudioCore } from "../../studio-core";
 import { getStudioMcpHealthSnapshot } from "../../runtime/mcp-health";
-import { getMcpUiServerInfo, setStudioToolEnabled } from "../mcp-ui-server";
+import {
+  getMcpUiServerInfo,
+  setStudioSkillEnabled,
+  setStudioToolEnabled,
+} from "../mcp-ui-server";
 import { STUDIO_UI_TOOLS, getStudioToolDescriptor } from "../studio-tools";
 import { listStudioSkills } from "../studio-skills";
 
@@ -81,5 +85,6 @@ capabilitiesRouter.post("/skill", jsonBody(toggleBody), async (c) => {
   }
   const core = await startStudioCore();
   await core.kernel.setCapabilityEnabled("skills", name, body.enabled);
+  setStudioSkillEnabled(name, body.enabled);
   return json({ ok: true, name, enabled: body.enabled });
 });

@@ -10,12 +10,21 @@
  * - `prompt_form`: Human-in-the-loop interactive form inputs.
  */
 import http from "node:http";
-import { randomUUID } from "node:crypto";
-import { McpServer, type RegisteredTool, type ToolCallback } from "@modelcontextprotocol/sdk/server/mcp.js";
-import type { AnySchema, ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-compat.js";
-import type { ToolAnnotations } from "@modelcontextprotocol/sdk/types.js";
-import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
-import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import {
+  LATEST_PROTOCOL_VERSION,
+  SUPPORTED_PROTOCOL_VERSIONS,
+  McpServer,
+  createMcpHandler,
+  type McpHttpHandler,
+  type RegisteredTool,
+  type ToolAnnotations,
+  type CallToolResult,
+} from "@modelcontextprotocol/server";
+import {
+  localhostHostValidation,
+  localhostOriginValidation,
+  toNodeHandler,
+} from "@modelcontextprotocol/node";
 import { z } from "zod";
 import { listStudioSkills, getStudioSkill } from "./studio-skills";
 import { STUDIO_MCP_INSTRUCTIONS } from "./studio-tool-guidance";
@@ -27,6 +36,7 @@ import {
   type PresentResultKind,
 } from "../../src/lib/present-result";
 import { errorMessage } from "./errors";
+import { getObservability } from "../observability";
 
 export interface CapabilityQueryHooks {
   isToolEnabled: (name: string) => boolean;
@@ -37,24 +47,22 @@ let capabilityHooks: CapabilityQueryHooks = {
   isToolEnabled: () => true,
   isSkillEnabled: () => true,
 };
+const toolOverrides = new Map<string, boolean>();
+const skillOverrides = new Map<string, boolean>();
 
 /** Bind Durable CapabilitiesDoc queries so MCP tools/skills obey SQLite state. */
 export function setMcpCapabilityHooks(hooks: CapabilityQueryHooks): void {
   capabilityHooks = hooks;
-  const runtime = activeRuntime;
-  if (runtime) {
-    for (const session of runtime.connections) {
-      applyToolSwitches(session.tools);
-    }
-  }
+  toolOverrides.clear();
+  skillOverrides.clear();
 }
 
 function isToolEnabled(name: string): boolean {
-  return capabilityHooks.isToolEnabled(name);
+  return toolOverrides.get(name) ?? capabilityHooks.isToolEnabled(name);
 }
 
 function isSkillEnabled(name: string): boolean {
-  return capabilityHooks.isSkillEnabled(name);
+  return skillOverrides.get(name) ?? capabilityHooks.isSkillEnabled(name);
 }
 
 function isToolsListRequest(body: unknown): boolean {
@@ -70,35 +78,38 @@ function isToolsListRequest(body: unknown): boolean {
   return (body as { method?: unknown }).method === "tools/list";
 }
 
+type ZodRawShapeCompat = Record<string, z.ZodType>;
+
 export interface McpServerInfo {
   port: number;
   url: string;
   name: string;
   version: string;
+  /** Preferred modern protocol advertised to capable clients. */
+  protocolVersion: string;
+  supportedProtocolVersions: readonly string[];
+  legacyProtocolVersions: readonly string[];
 }
 
-interface McpUiSession {
-  mcp: McpServer;
-  transport: StreamableHTTPServerTransport;
-  lastActivity: number;
-  requests: number;
-  closed: boolean;
-  closing?: Promise<void>;
-  /** Registered tools of this session, so switches apply without a restart. */
-  tools: Map<string, RegisteredTool>;
-}
+const MODERN_PROTOCOL_VERSION = "2026-07-28";
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
+  MODERN_PROTOCOL_VERSION,
+  ...SUPPORTED_PROTOCOL_VERSIONS.filter(
+    (version) => version !== MODERN_PROTOCOL_VERSION,
+  ),
+] as const;
 
 interface McpUiRuntime {
   server: http.Server;
   info: McpServerInfo | null;
-  sessions: Map<string, McpUiSession>;
-  connections: Set<McpUiSession>;
-  sweep?: ReturnType<typeof setInterval>;
+  handler: McpHttpHandler;
+  nodeHandler: ReturnType<typeof toNodeHandler>;
+  activeRequests: number;
   stopping: boolean;
 }
 
 export interface McpUiServerOptions {
-  /** Reclaim abandoned sessions with no active HTTP requests or SSE streams. */
+  /** Kept for API compatibility; stateless serving has no sessions to sweep. */
   sessionIdleTimeoutMs?: number;
   sessionSweepIntervalMs?: number;
 }
@@ -133,15 +144,17 @@ function applyToolSwitches(tools: Map<string, RegisteredTool>): void {
  */
 export function setStudioToolEnabled(name: string, enabled: boolean): boolean {
   if (!getStudioToolDescriptor(name)) return false;
-  const runtime = activeRuntime;
-  if (runtime) {
-    for (const session of runtime.connections) {
-      const tool = session.tools.get(name);
-      if (!tool) continue;
-      if (enabled) tool.enable();
-      else tool.disable();
-    }
-  }
+  // Stateless MCP constructs a fresh server for every request. Keep a local
+  // override so the next request sees the write immediately, while the Durable
+  // hook remains the persistent source of truth.
+  toolOverrides.set(name, enabled);
+  return true;
+}
+
+/** Apply a skill switch to the next stateless MCP request. */
+export function setStudioSkillEnabled(name: string, enabled: boolean): boolean {
+  if (!listStudioSkills().some((skill) => skill.name === name)) return false;
+  skillOverrides.set(name, enabled);
   return true;
 }
 
@@ -153,29 +166,36 @@ export function setStudioToolEnabled(name: string, enabled: boolean): boolean {
  */
 export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, RegisteredTool> } {
   const tools = new Map<string, RegisteredTool>();
-  const registerStudioTool = <
-    OutputArgs extends ZodRawShapeCompat | AnySchema,
-    InputArgs extends undefined | ZodRawShapeCompat | AnySchema = undefined
-  >(
-    name: string,
-    config: {
-      title?: string;
-      description?: string;
-      inputSchema?: InputArgs;
-      outputSchema?: OutputArgs;
-      annotations?: ToolAnnotations;
-      _meta?: Record<string, unknown>;
-    },
-    cb: ToolCallback<InputArgs>
-  ) => {
-    const tool = mcp.registerTool(name, config, cb);
-    tools.set(name, tool);
-    return tool;
-  };
   const mcp = new McpServer({
     name: "studio-ui",
     version: "1.0.0",
   }, { instructions: STUDIO_MCP_INSTRUCTIONS });
+  const registerStudioTool = <Shape extends ZodRawShapeCompat>(
+    name: string,
+    config: {
+      title?: string;
+      description?: string;
+      inputSchema: Shape;
+      annotations?: ToolAnnotations;
+      _meta?: Record<string, unknown>;
+    },
+    cb: (args: z.infer<z.ZodObject<Shape>>) => CallToolResult | Promise<CallToolResult>,
+  ) => {
+    const inputSchema = z.object(config.inputSchema);
+    const tool = mcp.registerTool(
+      name,
+      {
+        title: config.title,
+        description: config.description,
+        inputSchema,
+        annotations: config.annotations,
+        _meta: config._meta,
+      },
+      cb,
+    );
+    tools.set(name, tool);
+    return tool;
+  };
 
   // 1. 结构化富交互卡片（决策、指标、核对清单、表单）
   registerStudioTool(
@@ -232,7 +252,6 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
           },
         ],
         structuredContent: presentPayload,
-        data: presentPayload,
       };
     }
   );
@@ -272,7 +291,6 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
           },
         ],
         structuredContent: presentPayload,
-        data: presentPayload,
       };
     }
   );
@@ -324,7 +342,6 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
           },
         ],
         structuredContent: presentPayload,
-        data: presentPayload,
       };
     }
   );
@@ -379,7 +396,6 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
           },
         ],
         structuredContent: presentPayload,
-        data: presentPayload,
       };
     }
   );
@@ -402,7 +418,7 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
               skills.map((s) => `- **${s.name}**: ${s.title} — ${s.description}`).join("\n"),
           },
         ],
-        data: { skills },
+        structuredContent: { skills },
       };
     }
   );
@@ -436,11 +452,12 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
             text: skill.content,
           },
         ],
-        data: { name: skill.name, title: skill.title, path: skill.path },
+        structuredContent: { name: skill.name, title: skill.title, path: skill.path },
       };
     }
   );
 
+  applyToolSwitches(tools);
   return { mcp, tools };
 }
 
@@ -484,124 +501,103 @@ async function listenWithCascade(
   throw new Error(`[MCP Server] 无法在端口 ${startPort} 到 ${port} 范围内找到可用端口。`);
 }
 
-function forgetSession(runtime: McpUiRuntime, session: McpUiSession): void {
-  const id = session.transport.sessionId;
-  if (id && runtime.sessions.get(id) === session) runtime.sessions.delete(id);
-}
-
-function closeSession(runtime: McpUiRuntime, session: McpUiSession): Promise<void> {
-  if (session.closing) return session.closing;
-  session.closed = true;
-  forgetSession(runtime, session);
-  studioMcpHealth.closed(session);
-  // Protocol.close also closes its transport, terminating only this session's streams.
-  session.closing = session.mcp.close().finally(() => runtime.connections.delete(session));
-  return session.closing;
-}
-
 function rpcError(res: http.ServerResponse, status: number, code: number, message: string): void {
   res.writeHead(status, { "Content-Type": "application/json" });
   res.end(JSON.stringify({ jsonrpc: "2.0", error: { code, message }, id: null }));
 }
 
-function trackRequest(session: McpUiSession, res: http.ServerResponse): void {
-  session.lastActivity = Date.now();
-  session.requests++;
-  let completed = false;
-  const complete = () => {
-    if (completed) return;
-    completed = true;
-    session.requests--;
-    session.lastActivity = Date.now();
-    res.removeListener("finish", complete);
-    res.removeListener("close", complete);
-  };
-  // Track the response lifetime, including uploads and long-lived SSE streams.
-  res.once("finish", complete);
-  res.once("close", complete);
+function requestMethod(body: unknown): string {
+  if (Array.isArray(body)) {
+    const methods = body
+      .map((entry) =>
+        entry && typeof entry === "object" && typeof (entry as { method?: unknown }).method === "string"
+          ? ((entry as { method: string }).method)
+          : null,
+      )
+      .filter((method): method is string => method !== null);
+    return methods[0] ?? "batch";
+  }
+  return body && typeof body === "object" && typeof (body as { method?: unknown }).method === "string"
+    ? (body as { method: string }).method
+    : "unknown";
 }
 
-async function handleMcpRequest(runtime: McpUiRuntime, req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
-  let session: McpUiSession | undefined;
-  let created = false;
+async function readRequestBody(req: http.IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    bytes += buffer.byteLength;
+    if (bytes > 4 * 1024 * 1024) throw new Error("MCP request body exceeds 4 MiB");
+    chunks.push(buffer);
+  }
+  if (bytes === 0) return undefined;
+  return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
+}
+
+async function handleMcpRequest(
+  runtime: McpUiRuntime,
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+): Promise<void> {
+  if (runtime.stopping) {
+    rpcError(res, 503, -32000, "MCP server is stopping");
+    return;
+  }
+
+  const startedMs = Date.now();
+  let body: unknown;
+  let method = "unknown";
+  runtime.activeRequests += 1;
+  studioMcpHealth.requestStarted();
   try {
-    if (runtime.stopping) { rpcError(res, 503, -32000, "MCP server is stopping"); return; }
-    const id = req.headers["mcp-session-id"];
-    if (typeof id === "string") {
-      session = runtime.sessions.get(id);
-      if (!session || session.closed) { rpcError(res, 404, -32001, "MCP session not found"); return; }
-      // Protect the session from idle eviction while the request body is arriving.
-      trackRequest(session, res);
-    }
-    let body: unknown;
     if (req.method === "POST") {
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-      try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); }
-      catch { rpcError(res, 400, -32700, "Parse error"); return; }
+      try {
+        body = await readRequestBody(req);
+      } catch (err) {
+        rpcError(res, 400, -32700, errorMessage(err));
+        studioMcpHealth.requestFailed();
+        return;
+      }
     }
-
-    if (!session && req.method === "POST" && isInitializeRequest(body)) {
-      created = true;
-      const { mcp, tools } = createMcpUiServer();
-      applyToolSwitches(tools);
-      const transport = new StreamableHTTPServerTransport({
-        sessionIdGenerator: () => randomUUID(),
-        enableJsonResponse: true,
-        onsessioninitialized: sessionId => {
-          if (runtime.stopping || session!.closed) throw new Error("MCP server is stopping");
-          runtime.sessions.set(sessionId, session!);
-        },
-        onsessionclosed: () => forgetSession(runtime, session!),
-      });
-      session = { mcp, transport, lastActivity: Date.now(), requests: 0, closed: false, tools };
-      runtime.connections.add(session);
-      await mcp.connect(transport);
-      const protocolOnClose = transport.onclose;
-      // Preserve the SDK's protocol cleanup when removing our routing entry.
-      transport.onclose = () => {
-        session!.closed = true;
-        forgetSession(runtime, session!);
-        runtime.connections.delete(session!);
-        studioMcpHealth.closed(session!);
-        protocolOnClose?.();
-      };
-    } else if (!session) {
-      rpcError(res, 400, -32000, "Initialize a new MCP session or provide Mcp-Session-Id");
-      return;
+    method = requestMethod(body);
+    await getObservability().runSpan(
+      "autumnflow.mcp.request",
+      {
+        "autumnflow.mcp.method": method,
+        "autumnflow.mcp.transport": "streamable-http",
+        "autumnflow.mcp.mode": "stateless",
+      },
+      async () => {
+        await runtime.nodeHandler(req, res, body);
+      },
+    );
+    if (isToolsListRequest(body) && res.statusCode < 400) {
+      studioMcpHealth.discovered();
     }
-
-    if (runtime.stopping || session.closed) {
-      await closeSession(runtime, session);
-      rpcError(res, 503, -32000, "MCP server is stopping");
-      return;
-    }
-    if (created) trackRequest(session, res);
-    const listedTools = req.method === "POST" && isToolsListRequest(body);
-    await session.transport.handleRequest(req, res, body);
-    if (listedTools && !session.closed && res.statusCode < 400) {
-      studioMcpHealth.discovered(session);
-    }
+    if (res.statusCode >= 400) studioMcpHealth.requestFailed();
+    getObservability().recordMcpRequest({
+      method,
+      durationMs: Date.now() - startedMs,
+      ok: res.statusCode < 400,
+    });
   } catch (err) {
     console.error("[MCP Server] Streamable HTTP request error:", err);
+    studioMcpHealth.requestFailed();
     if (!res.headersSent && !res.destroyed) rpcError(res, 500, -32603, "Internal MCP error");
     else if (!res.writableEnded) res.end();
   } finally {
-    // Invalid/aborted handshakes must not leave an unrouteable server behind.
-    if (created && session && (!session.transport.sessionId || res.statusCode >= 400 || res.destroyed && !res.writableFinished)) {
-      await closeSession(runtime, session).catch(err => console.error("[MCP Server] Session cleanup failed:", err));
-    }
+    studioMcpHealth.requestFinished();
+    runtime.activeRequests = Math.max(0, runtime.activeRequests - 1);
   }
 }
 
 async function closeRuntime(runtime: McpUiRuntime): Promise<void> {
   runtime.stopping = true;
-  clearInterval(runtime.sweep);
-  // Stop accepting clients first; closing transports releases open SSE responses.
   const stopped = new Promise<void>(resolve => runtime.server.close(() => resolve()));
-  await Promise.allSettled([...runtime.connections].map(session => closeSession(runtime, session)));
-  runtime.sessions.clear();
-  runtime.connections.clear();
+  await runtime.handler.close().catch((err) => {
+    console.warn("[MCP Server] Handler close failed:", err);
+  });
   runtime.server.closeIdleConnections?.();
   runtime.server.closeAllConnections();
   await stopped;
@@ -609,29 +605,61 @@ async function closeRuntime(runtime: McpUiRuntime): Promise<void> {
 
 const DEFAULT_MCP_PORT = 25920;
 
-/** One HTTP listener, with independent MCP protocol state per client connection. */
+/** One HTTP listener serving the MCP 2026-07-28 stateless protocol. */
 export function startMcpUiServer(preferredPort?: number, options: McpUiServerOptions = {}): Promise<McpServerInfo> {
   return withLifecycle(async () => {
     if (activeRuntime?.info) return activeRuntime.info;
-    const idleTimeout = options.sessionIdleTimeoutMs ?? 60 * 60 * 1000;
-    const sweepInterval = options.sessionSweepIntervalMs ?? 60 * 1000;
-    if (![idleTimeout, sweepInterval].every(value => Number.isFinite(value) && value > 0)) {
-      throw new Error("MCP session timeouts must be positive finite numbers");
-    }
+    void options;
+    const handler = createMcpHandler(
+      () => createMcpUiServer().mcp,
+      {
+        legacy: "stateless",
+        responseMode: "auto",
+        onerror: (err) => console.error("[MCP Server] Handler error:", err),
+      },
+    );
+    const nodeHandler = toNodeHandler(handler, {
+      onerror: (err) => console.error("[MCP Server] Node adapter error:", err),
+    });
     const runtime: McpUiRuntime = {
-      server: http.createServer(), info: null, sessions: new Map(), connections: new Set(), stopping: false,
+      server: http.createServer(),
+      info: null,
+      handler,
+      nodeHandler,
+      activeRequests: 0,
+      stopping: false,
     };
+    const validateHost = localhostHostValidation();
+    const validateOrigin = localhostOriginValidation();
     runtime.server.on("request", (req, res) => {
-      res.setHeader("Access-Control-Allow-Origin", "*");
+      if (!validateHost(req, res)) return;
+      if (!validateOrigin(req, res)) return;
+      const origin = req.headers.origin;
+      if (typeof origin === "string") res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-      res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Accept, X-Requested-With, Mcp-Session-Id, Mcp-Protocol-Version");
-      res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, Mcp-Protocol-Version");
+      res.setHeader(
+        "Access-Control-Allow-Headers",
+        "Content-Type, Authorization, Accept, X-Requested-With, MCP-Protocol-Version, Mcp-Protocol-Version",
+      );
+      res.setHeader("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Protocol-Version");
       if (req.method === "OPTIONS") { res.writeHead(204).end(); return; }
       const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
       if (pathname === "/" || pathname === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: true, name: "studio-ui", version: "1.0.0", port: runtime.info?.port,
-          endpoint: runtime.info?.url, activeSessions: runtime.sessions.size }));
+        res.end(JSON.stringify({
+          ok: true,
+          name: "studio-ui",
+          version: "1.0.0",
+          port: runtime.info?.port,
+          endpoint: runtime.info?.url,
+          protocolVersion: MODERN_PROTOCOL_VERSION,
+          supportedProtocolVersions: SUPPORTED_MCP_PROTOCOL_VERSIONS,
+          legacyProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
+          transport: "streamable-http",
+          mode: "stateless",
+          activeRequests: runtime.activeRequests,
+        }));
       } else if (pathname === "/mcp") {
         void handleMcpRequest(runtime, req, res);
       } else res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
@@ -643,18 +671,19 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           : undefined;
       const port = preferredPort !== undefined ? preferredPort : (envPort ?? DEFAULT_MCP_PORT);
       const boundPort = await listenWithCascade(runtime.server, port);
-      runtime.info = { port: boundPort, url: `http://127.0.0.1:${boundPort}/mcp`, name: "studio-ui", version: "1.0.0" };
-      runtime.sweep = setInterval(() => {
-        const cutoff = Date.now() - idleTimeout;
-        for (const session of runtime.connections) {
-          if (!session.requests && session.lastActivity <= cutoff) {
-            void closeSession(runtime, session).catch(err => console.error("[MCP Server] Idle session cleanup failed:", err));
-          }
-        }
-      }, sweepInterval);
-      runtime.sweep.unref();
+      runtime.info = {
+        port: boundPort,
+        url: `http://127.0.0.1:${boundPort}/mcp`,
+        name: "studio-ui",
+        version: "1.0.0",
+        protocolVersion: MODERN_PROTOCOL_VERSION,
+        supportedProtocolVersions: SUPPORTED_MCP_PROTOCOL_VERSIONS,
+        legacyProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
+      };
       activeRuntime = runtime;
-      console.log(`[MCP Server] Studio UI MCP Server running at ${runtime.info.url} (Streamable HTTP)`);
+      console.log(
+        `[MCP Server] Studio UI MCP Server running at ${runtime.info.url} (${MODERN_PROTOCOL_VERSION} stateless; legacy ${LATEST_PROTOCOL_VERSION} compatibility)`,
+      );
       return runtime.info;
     } catch (err) {
       await closeRuntime(runtime);
@@ -663,13 +692,14 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
   });
 }
 
-/** Close every session and release the listener before permitting a restart. */
+/** Close the stateless handler and release the listener before permitting a restart. */
 export function stopMcpUiServer(): Promise<void> {
   return withLifecycle(async () => {
     const runtime = activeRuntime;
     if (!runtime) return;
     activeRuntime = null;
     await closeRuntime(runtime);
+    studioMcpHealth.closed();
     console.log("[MCP Server] Studio UI MCP Server stopped.");
   });
 }
