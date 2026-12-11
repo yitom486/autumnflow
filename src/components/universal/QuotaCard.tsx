@@ -45,7 +45,7 @@ export interface UniversalQuotaState {
   secondaryWindow?: QuotaLimitWindow;
   credits?: QuotaCredits;
   extraWindows?: QuotaLimitWindow[];
-  status?: "ok" | "warning" | "exhausted" | "banned" | "unauthorized" | "unknown";
+  status?: "ok" | "warning" | "exhausted" | "banned" | "unauthorized" | "unavailable" | "unknown";
   message?: string;
   rawText?: string;
   updatedAt?: number;

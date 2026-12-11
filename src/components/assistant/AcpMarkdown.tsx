@@ -36,6 +36,16 @@ const ReactArtifactCard = lazy(() =>
   import("./ReactArtifactCard").then((m) => ({ default: m.ReactArtifactCard }))
 );
 
+/** react-markdown / streamdown 共用：节点元数据 + 可继承的子节点。 */
+type MarkdownNodeProps = {
+  node?: unknown;
+  children?: React.ReactNode;
+};
+/** 多数 GFM 标签只用通用 HTML 属性；具体标签的属性是它的结构超集。 */
+type MdProps = React.HTMLAttributes<HTMLElement> & MarkdownNodeProps;
+type MdAnchorProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & MarkdownNodeProps;
+type MdImageProps = React.ImgHTMLAttributes<HTMLImageElement> & MarkdownNodeProps;
+
 export interface ExtendedCodeHeaderProps extends CodeHeaderProps {
   wrap?: boolean;
   onToggleWrap?: () => void;
@@ -253,15 +263,18 @@ const ALERT_STYLES: Record<string, {
   },
 };
 
-export const AcpBlockquote: React.FC<{ className?: string; children?: React.ReactNode }> = memo(({ className, children, ...props }) => {
+export const AcpBlockquote: React.FC<React.BlockquoteHTMLAttributes<HTMLQuoteElement> & MarkdownNodeProps> = memo(({ className, children, node: _node, ...props }) => {
   const childArray = React.Children.toArray(children);
   const contentChildren = childArray.filter(
     (c) => typeof c !== "string" || c.trim().length > 0
   );
   const firstChild = contentChildren[0];
+  const firstChildProps = React.isValidElement(firstChild)
+    ? (firstChild.props as { children?: React.ReactNode })
+    : undefined;
 
-  if (React.isValidElement(firstChild) && (firstChild.props as any)?.children) {
-    const pChildren = React.Children.toArray((firstChild.props as any).children);
+  if (firstChildProps?.children) {
+    const pChildren = React.Children.toArray(firstChildProps.children);
     const firstText = typeof pChildren[0] === "string" ? pChildren[0] : "";
     const match = firstText.match(/^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\]\s*(\n)?/i);
 
@@ -271,7 +284,7 @@ export const AcpBlockquote: React.FC<{ className?: string; children?: React.Reac
       const Icon = style.icon;
       const restText = firstText.slice(match[0].length);
       const remainingPChildren = restText ? [restText, ...pChildren.slice(1)] : pChildren.slice(1);
-      const newFirstChild = React.cloneElement(firstChild as React.ReactElement<any>, {}, ...remainingPChildren);
+      const newFirstChild = React.cloneElement(firstChild as React.ReactElement<{ children?: React.ReactNode }>, {}, ...remainingPChildren);
       const otherChildren = contentChildren.slice(1);
 
       return (
@@ -283,7 +296,6 @@ export const AcpBlockquote: React.FC<{ className?: string; children?: React.Reac
             style.bg,
             className
           )}
-          {...props}
         >
           <div className={cn("flex items-center gap-1.5 font-semibold text-[12px] mb-1 select-none", style.text)}>
             <Icon className="w-3.5 h-3.5 shrink-0" />
@@ -314,7 +326,15 @@ export const AcpBlockquote: React.FC<{ className?: string; children?: React.Reac
  * 仅深度比对节点类型、标签名、文本值、业务属性（className/href/src等）以及子节点语义树。
  * 这彻底杜绝了尾部追加新 token 导致前序已渲染块（段落、表格、代码块）因 position 偏移而无谓重渲染的问题。
  */
-export function areHastNodesSemanticallyEqual(prev: any, next: any, depth = 0): boolean {
+type HastLikeNode = {
+  type?: unknown;
+  tagName?: unknown;
+  value?: unknown;
+  properties?: Record<string, unknown>;
+  children?: unknown[];
+};
+
+export function areHastNodesSemanticallyEqual(prev: unknown, next: unknown, depth = 0): boolean {
   if (Object.is(prev, next)) return true;
   if (depth > 64) return false;
   if (!prev || !next || typeof prev !== "object" || typeof next !== "object") return false;
@@ -328,13 +348,15 @@ export function areHastNodesSemanticallyEqual(prev: any, next: any, depth = 0): 
   }
   if (Array.isArray(next)) return false;
 
-  if (prev.type !== next.type) return false;
-  if (prev.tagName !== next.tagName) return false;
-  if (prev.value !== next.value) return false;
+  const prevNode = prev as HastLikeNode;
+  const nextNode = next as HastLikeNode;
+  if (prevNode.type !== nextNode.type) return false;
+  if (prevNode.tagName !== nextNode.tagName) return false;
+  if (prevNode.value !== nextNode.value) return false;
 
   // 比对 properties（className、href、src、alt、align 等）
-  const prevProps = prev.properties || {};
-  const nextProps = next.properties || {};
+  const prevProps = prevNode.properties ?? {};
+  const nextProps = nextNode.properties ?? {};
   const prevPropKeys = Object.keys(prevProps);
   const nextPropKeys = Object.keys(nextProps);
   if (prevPropKeys.length !== nextPropKeys.length) return false;
@@ -343,8 +365,8 @@ export function areHastNodesSemanticallyEqual(prev: any, next: any, depth = 0): 
   }
 
   // 递归比对子节点语义，完全豁免 position/offset/data
-  const prevChildren = prev.children || [];
-  const nextChildren = next.children || [];
+  const prevChildren = prevNode.children ?? [];
+  const nextChildren = nextNode.children ?? [];
   if (prevChildren.length !== nextChildren.length) return false;
   for (let i = 0; i < prevChildren.length; i++) {
     if (!areHastNodesSemanticallyEqual(prevChildren[i], nextChildren[i], depth + 1)) return false;
@@ -353,59 +375,58 @@ export function areHastNodesSemanticallyEqual(prev: any, next: any, depth = 0): 
   return true;
 }
 
-export function memoizeStableMarkdownComponents(components: Record<string, any> = {}) {
-  return Object.fromEntries(
-    Object.entries(components).map(([key, value]) => {
-      if (!value) return [key, value];
-      const Component = value;
-      const WithoutNode = ({ node, ...props }: any) => {
-        return <Component {...props} />;
-      };
-      WithoutNode.displayName = `StableMemo(${key})`;
-      return [
-        key,
-        memo(WithoutNode, (prev, next) => {
-          return areHastNodesSemanticallyEqual(prev.node, next.node);
-        }),
-      ];
-    })
-  );
+export function memoizeStableMarkdownComponents<T extends Record<string, React.ElementType>>(components: T): T {
+  const entries = Object.entries(components).map(([key, value]) => {
+    if (!value) return [key, value] as const;
+    const Component = value;
+    const WithoutNode = ({ node: _node, ...props }: Record<string, unknown>) => {
+      return <Component {...props} />;
+    };
+    WithoutNode.displayName = `StableMemo(${key})`;
+    return [
+      key,
+      memo(WithoutNode, (prev, next) => {
+        return areHastNodesSemanticallyEqual(prev.node, next.node);
+      }),
+    ] as const;
+  });
+  return Object.fromEntries(entries) as unknown as T;
 }
 
 /** 结构语义 Memoized 组件映射，完整覆盖所有 GFM 标签并为表格赋予高稳定性布局 */
 const acpComponents = memoizeStableMarkdownComponents({
-  h1: ({ className, ...props }: any) => (
+  h1: ({ className, ...props }: MdProps) => (
     <h1 className={cn("text-base font-bold text-foreground mt-3 mb-1.5", className)} {...props} />
   ),
-  h2: ({ className, ...props }: any) => (
+  h2: ({ className, ...props }: MdProps) => (
     <h2 className={cn("text-[15px] font-bold text-foreground mt-3 mb-1.5", className)} {...props} />
   ),
-  h3: ({ className, ...props }: any) => (
+  h3: ({ className, ...props }: MdProps) => (
     <h3 className={cn("text-sm font-bold text-foreground mt-2.5 mb-1", className)} {...props} />
   ),
-  h4: ({ className, ...props }: any) => (
+  h4: ({ className, ...props }: MdProps) => (
     <h4 className={cn("text-[13px] font-bold text-foreground mt-2 mb-1", className)} {...props} />
   ),
-  h5: ({ className, ...props }: any) => (
+  h5: ({ className, ...props }: MdProps) => (
     <h5 className={cn("text-[12px] font-bold text-foreground mt-2 mb-1", className)} {...props} />
   ),
-  h6: ({ className, ...props }: any) => (
+  h6: ({ className, ...props }: MdProps) => (
     <h6 className={cn("text-[11px] font-bold text-foreground mt-1.5 mb-1 text-muted-foreground", className)} {...props} />
   ),
-  p: ({ className, ...props }: any) => (
+  p: ({ className, ...props }: MdProps) => (
     <p className={cn("my-1.5 leading-relaxed", className)} {...props} />
   ),
-  ul: ({ className, ...props }: any) => (
+  ul: ({ className, ...props }: MdProps) => (
     <ul className={cn("my-1.5 ml-4 list-disc space-y-1 marker:text-muted-foreground", className)} {...props} />
   ),
-  ol: ({ className, ...props }: any) => (
+  ol: ({ className, ...props }: MdProps) => (
     <ol className={cn("my-1.5 ml-4 list-decimal space-y-1 marker:text-muted-foreground", className)} {...props} />
   ),
-  li: ({ className, ...props }: any) => (
+  li: ({ className, ...props }: MdProps) => (
     <li className={cn("leading-relaxed", className)} {...props} />
   ),
   blockquote: AcpBlockquote,
-  a: ({ className, href, children, ...props }: any) => {
+  a: ({ className, href, children, ...props }: MdAnchorProps) => {
     if (!isSafeLinkHref(href)) {
       return <span className="text-muted-foreground">{children}</span>;
     }
@@ -435,43 +456,43 @@ const acpComponents = memoizeStableMarkdownComponents({
       </a>
     );
   },
-  strong: ({ className, ...props }: any) => (
+  strong: ({ className, ...props }: MdProps) => (
     <strong className={cn("font-semibold", className)} {...props} />
   ),
-  b: ({ className, ...props }: any) => (
+  b: ({ className, ...props }: MdProps) => (
     <b className={cn("font-semibold", className)} {...props} />
   ),
-  em: ({ className, ...props }: any) => (
+  em: ({ className, ...props }: MdProps) => (
     <em className={cn("italic", className)} {...props} />
   ),
-  i: ({ className, ...props }: any) => (
+  i: ({ className, ...props }: MdProps) => (
     <i className={cn("italic", className)} {...props} />
   ),
-  hr: ({ className, ...props }: any) => <hr className={cn("my-3 border-border", className)} {...props} />,
-  table: ({ className, ...props }: any) => (
+  hr: ({ className, ...props }: MdProps) => <hr className={cn("my-3 border-border", className)} {...props} />,
+  table: ({ className, ...props }: MdProps) => (
     <div className="my-2 overflow-x-auto rounded-lg border border-border bg-card/40 transition-[height] duration-75">
       <table className={cn("w-full text-xs border-collapse table-auto sm:table-fixed [contain:inline-size]", className)} {...props} />
     </div>
   ),
-  thead: ({ className, ...props }: any) => (
+  thead: ({ className, ...props }: MdProps) => (
     <thead className={cn("bg-muted/70 sticky top-0 z-1", className)} {...props} />
   ),
-  tbody: ({ className, ...props }: any) => (
+  tbody: ({ className, ...props }: MdProps) => (
     <tbody className={cn("divide-y divide-border/40", className)} {...props} />
   ),
-  tr: ({ className, ...props }: any) => (
+  tr: ({ className, ...props }: MdProps) => (
     <tr className={cn("transition-colors hover:bg-muted/30", className)} {...props} />
   ),
-  th: ({ className, ...props }: any) => (
+  th: ({ className, ...props }: MdProps) => (
     <th className={cn("px-3 py-2 text-left font-semibold text-foreground border-b border-border break-words [overflow-wrap:anywhere] min-w-[70px]", className)} {...props} />
   ),
-  td: ({ className, ...props }: any) => (
+  td: ({ className, ...props }: MdProps) => (
     <td className={cn("px-3 py-2 border-b border-border/60 align-top break-words [overflow-wrap:anywhere] min-w-[70px] tabular-nums", className)} {...props} />
   ),
-  pre: ({ className, ...props }: any) => (
+  pre: ({ className, ...props }: MdProps) => (
     <pre className={cn("overflow-x-auto rounded-b-lg border border-t-0 border-border bg-background/80 px-3 py-2.5 text-xs leading-relaxed font-mono text-foreground", className)} {...props} />
   ),
-  code: function AcpCode({ className, ...props }: any) {
+  code: function AcpCode({ className, ...props }: MdProps) {
     const isBlock = useIsMarkdownCodeBlock();
     if (!isBlock) {
       return (
@@ -480,7 +501,7 @@ const acpComponents = memoizeStableMarkdownComponents({
     }
     return <code className={className} {...props} />;
   },
-  img: function AcpImg({ src, alt }: any) {
+  img: function AcpImg({ src, alt }: MdImageProps) {
     if (!isSafeMediaSrc(src)) {
       return (
         <span className="text-muted-foreground text-xs">
@@ -490,7 +511,7 @@ const acpComponents = memoizeStableMarkdownComponents({
     }
     return <AcpImageView src={src} alt={typeof alt === "string" ? alt : undefined} />;
   },
-  kbd: ({ className, ...props }: any) => (
+  kbd: ({ className, ...props }: MdProps) => (
     <kbd
       className={cn(
         "inline-flex items-center justify-center font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded border border-border bg-muted/80 text-foreground shadow-xs select-all mx-0.5 align-middle tracking-tight",
@@ -499,34 +520,34 @@ const acpComponents = memoizeStableMarkdownComponents({
       {...props}
     />
   ),
-  mark: ({ className, ...props }: any) => (
+  mark: ({ className, ...props }: MdProps) => (
     <mark className={cn("bg-primary/20 text-foreground px-1 py-0.5 rounded font-medium", className)} {...props} />
   ),
-  del: ({ className, ...props }: any) => (
+  del: ({ className, ...props }: MdProps) => (
     <del className={cn("line-through opacity-70", className)} {...props} />
   ),
-  s: ({ className, ...props }: any) => (
+  s: ({ className, ...props }: MdProps) => (
     <s className={cn("line-through opacity-70", className)} {...props} />
   ),
-  ins: ({ className, ...props }: any) => (
+  ins: ({ className, ...props }: MdProps) => (
     <ins className={cn("underline underline-offset-2 decoration-primary", className)} {...props} />
   ),
-  u: ({ className, ...props }: any) => (
+  u: ({ className, ...props }: MdProps) => (
     <u className={cn("underline underline-offset-2", className)} {...props} />
   ),
-  sub: ({ className, ...props }: any) => (
+  sub: ({ className, ...props }: MdProps) => (
     <sub className={cn("text-[10px] align-sub", className)} {...props} />
   ),
-  sup: ({ className, ...props }: any) => (
+  sup: ({ className, ...props }: MdProps) => (
     <sup className={cn("text-[10px] align-super", className)} {...props} />
   ),
-  abbr: ({ className, ...props }: any) => (
+  abbr: ({ className, ...props }: MdProps) => (
     <abbr
       className={cn("underline decoration-dotted underline-offset-4 cursor-help", className)}
       {...props}
     />
   ),
-  details: ({ className, ...props }: any) => (
+  details: ({ className, ...props }: MdProps) => (
     <details
       className={cn(
         "my-2 rounded-lg border border-border bg-muted/30 p-2.5 text-xs transition-colors open:bg-muted/50",
@@ -535,7 +556,7 @@ const acpComponents = memoizeStableMarkdownComponents({
       {...props}
     />
   ),
-  summary: ({ className, ...props }: any) => (
+  summary: ({ className, ...props }: MdProps) => (
     <summary
       className={cn(
         "font-medium text-foreground cursor-pointer select-none outline-none py-0.5 hover:text-primary transition-colors flex items-center gap-1.5",
@@ -544,9 +565,9 @@ const acpComponents = memoizeStableMarkdownComponents({
       {...props}
     />
   ),
-  span: ({ className, ...props }: any) => <span className={className} {...props} />,
-  div: ({ className, ...props }: any) => <div className={className} {...props} />,
-  section: ({ className, ...props }: any) => <section className={className} {...props} />,
+  span: ({ className, ...props }: MdProps) => <span className={className} {...props} />,
+  div: ({ className, ...props }: MdProps) => <div className={className} {...props} />,
+  section: ({ className, ...props }: MdProps) => <section className={className} {...props} />,
   CodeHeader: AcpCodeHeader,
   SyntaxHighlighter: AcpSyntaxHighlighter,
 });
@@ -780,7 +801,7 @@ const PreviewableStreamdownCode: React.FC<{
 
 const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>["components"]> = {
   blockquote: AcpBlockquote,
-  a: function StreamdownAcpLink({ className, href, children, ...props }: any) {
+  a: function StreamdownAcpLink({ className, href, children, ...props }: MdAnchorProps) {
     if (!isSafeLinkHref(href)) {
       return <span className="text-muted-foreground">{children}</span>;
     }
@@ -810,7 +831,7 @@ const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>[
       </a>
     );
   },
-  img: function StreamdownAcpImg({ src, alt }: any) {
+  img: function StreamdownAcpImg({ src, alt }: MdImageProps) {
     if (!isSafeMediaSrc(src)) {
       return (
         <span className="text-muted-foreground text-xs">
@@ -857,7 +878,7 @@ const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>[
     }
     return <defaultComponents.code {...props} />;
   },
-  kbd: ({ className, ...props }: any) => (
+  kbd: ({ className, ...props }: MdProps) => (
     <kbd
       className={cn(
         "inline-flex items-center justify-center font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded border border-border bg-muted/80 text-foreground shadow-xs select-all mx-0.5 align-middle tracking-tight",
@@ -866,10 +887,10 @@ const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>[
       {...props}
     />
   ),
-  mark: ({ className, ...props }: any) => (
+  mark: ({ className, ...props }: MdProps) => (
     <mark className={cn("bg-primary/20 text-foreground px-1 py-0.5 rounded font-medium", className)} {...props} />
   ),
-  details: ({ className, ...props }: any) => (
+  details: ({ className, ...props }: MdProps) => (
     <details
       className={cn(
         "my-2 rounded-lg border border-border bg-muted/30 p-2.5 text-xs transition-colors open:bg-muted/50",
@@ -878,7 +899,7 @@ const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>[
       {...props}
     />
   ),
-  summary: ({ className, ...props }: any) => (
+  summary: ({ className, ...props }: MdProps) => (
     <summary
       className={cn(
         "font-medium text-foreground cursor-pointer select-none outline-none py-0.5 hover:text-primary transition-colors flex items-center gap-1.5",
@@ -1020,13 +1041,13 @@ export const AcpStandaloneMarkdown: React.FC<AcpStandaloneMarkdownProps> = memo(
         remarkPlugins={remarkPlugins}
         rehypePlugins={rehypePlugins}
         components={{
-          ...(acpComponents as any),
-          pre: ({ children }: any) => (
+          ...(acpComponents as unknown as NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>),
+          pre: ({ children }: React.ComponentPropsWithoutRef<"pre">) => (
             <InPreContext.Provider value={true}>
               {children}
             </InPreContext.Provider>
           ),
-          code: function StandaloneCode({ className: codeClassName, children, ...props }: any) {
+          code: function StandaloneCode({ className: codeClassName, children, ...props }: React.ComponentPropsWithoutRef<"code">) {
             const inPre = React.useContext(InPreContext);
             const match = /language-([-\w]+)/.exec(codeClassName || "");
             const codeString = String(children || "").replace(/\n$/, "");

@@ -1,4 +1,6 @@
 import { expect, test } from "@playwright/test";
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { launchWebStack, type LaunchedWebStack } from "./helpers/launch-web-stack";
 
 test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon + SQLite + Mock ACP)", () => {
@@ -15,6 +17,125 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await stack.cleanup();
     expect(errors, `Unexpected browser pageerror(s): ${errors.map((e) => e.message).join("; ")}`).toEqual([]);
     expect(serverErrors, `Unexpected 5xx responses: ${JSON.stringify(serverErrors)}`).toEqual([]);
+  });
+
+  test("keeps a generated form editable after a dropped submission and accepts a retry", async () => {
+    const { page } = stack;
+    let dropNext = false;
+    let dropped = false;
+    await page.routeWebSocket("**/api/chord*", (socket) => {
+      const server = socket.connectToServer();
+      socket.onMessage((message) => {
+        if (dropNext && !dropped) {
+          dropped = true;
+          void socket.close({ code: 1012, reason: "Dropped test submission" });
+          void server.close();
+          return;
+        }
+        server.send(message);
+      });
+      server.onMessage((message) => socket.send(message));
+    });
+    await page.reload();
+    const composer = page.locator("textarea").first();
+    await composer.fill("trigger_generative_ui");
+    await composer.press("Enter");
+    const submit = page.getByRole("button", { name: "验证连接并保存", exact: true });
+    const host = page.locator("form").filter({ hasText: "数据库主机" }).getByRole("textbox").first();
+    await expect(submit).toBeVisible();
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+    await host.fill("retry-host");
+    dropNext = true;
+    await submit.click();
+    await expect.poll(() => dropped).toBe(true);
+    await expect(page.getByText("未能确认提交，请检查连接后重试。", { exact: true })).toBeVisible();
+    await expect(page.getByText("已提交", { exact: true })).toHaveCount(0);
+    await expect(host).toHaveValue("retry-host");
+    const retry = page.getByRole("button", { name: "重试提交", exact: true });
+    await expect(retry).toBeEnabled();
+    await expect(page.getByRole("button", { name: /Chord 实时同步中/ })).toBeVisible();
+    await retry.click();
+    await expect(page.getByText("已提交", { exact: true })).toBeVisible();
+    await expect(page.locator('[data-from="user"]').filter({ hasText: "retry-host" })).toHaveCount(1);
+  });
+
+  test("confirms session removal, separates local from external deletion, and preserves history on failure", async () => {
+    const { page, workspaceA } = stack;
+    const log = join(workspaceA, ".mock-deleted-sessions");
+    const confirm = page.getByRole("dialog", { name: "确认删除会话" });
+    const sidebar = page.locator("aside").first();
+    const composer = page.locator("textarea").first();
+    const send = async (label: string) => {
+      await composer.fill(label);
+      await composer.press("Enter");
+      await expect(sidebar.getByRole("treeitem", { name: new RegExp(label) })).toBeVisible();
+      await expect(page.locator('[data-from="assistant"]').last()).toContainText("All stream segments delivered successfully.");
+      await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+    };
+
+    await send("local-removal");
+    await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
+    await send("external-removal");
+    const localRow = sidebar.getByRole("treeitem", { name: /local-removal/ });
+    await localRow.getByRole("button", { name: /Actions for/ }).click({ force: true });
+    await page.getByText("删除此会话", { exact: true }).click();
+    await expect(confirm).toBeVisible();
+    await confirm.getByRole("button", { name: "取消", exact: true }).click();
+    await expect(localRow).toBeVisible();
+    await localRow.getByRole("button", { name: /Actions for/ }).click({ force: true });
+    await page.getByText("删除此会话", { exact: true }).click();
+    await confirm.getByRole("button", { name: "仅从秋水移除", exact: true }).click();
+    await expect(localRow).toHaveCount(0);
+    expect(existsSync(log)).toBe(false);
+
+    const remoteRow = sidebar.getByRole("treeitem", { name: /external-removal/, includeHidden: true });
+    await page.getByRole("button", { name: "更多会话与智能体操作" }).click();
+    await page.getByRole("button", { name: "删除会话", exact: true }).click();
+    await expect(confirm).toBeVisible();
+    writeFileSync(join(workspaceA, ".mock-reject-delete"), "");
+    const external = confirm.getByRole("button", { name: "同时删除外部记录", exact: true });
+    await external.click();
+    await expect(confirm.getByRole("alert")).toHaveText("无法确认删除外部记录，秋水中的会话未移除。");
+    await expect(remoteRow).toHaveCount(1);
+    expect(existsSync(log)).toBe(false);
+    unlinkSync(join(workspaceA, ".mock-reject-delete"));
+    await external.click();
+    await expect(remoteRow).toHaveCount(0);
+    expect(readFileSync(log, "utf8").trim()).toBe("mock-session-2");
+    await expect(confirm).toBeHidden();
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
+    await send("replacement-session");
+  });
+
+  test("renders interactive React and HTML previews without public network access", async () => {
+    const { context, page } = stack;
+    const appOrigin = new URL(stack.appUrl()).origin;
+    const externalRequests: string[] = [];
+    await context.route(/^https?:\/\//, async (route) => {
+      const url = route.request().url();
+      if (new URL(url).origin === appOrigin) return route.continue();
+      externalRequests.push(url);
+      await route.abort("internetdisconnected");
+    });
+
+    const composer = page.locator("textarea").first();
+    await composer.fill("trigger_offline_previews");
+    await composer.press("Enter");
+    const reactFrame = page.locator('iframe[title="离线 React 预览"]');
+    const htmlFrame = page.locator('iframe[title="交互原型预览"]');
+    await expect(reactFrame).toHaveAttribute("sandbox", "allow-scripts");
+    await expect(htmlFrame).toHaveAttribute("sandbox", "allow-scripts");
+    const react = reactFrame.contentFrame().getByRole("button", { name: /^React count:/ });
+    const html = htmlFrame.contentFrame().getByRole("button", { name: /^HTML/ });
+    await expect(react).toHaveCSS("padding-top", "16px");
+    await expect(react).toHaveText("React count: 0");
+    await react.click();
+    await expect(react).toHaveText("React count: 1");
+    await expect(html).toHaveCSS("padding-top", "16px");
+    await html.click();
+    await expect(html).toHaveText("HTML clicked");
+    expect(externalRequests).toEqual([]);
   });
 
   test("switches runtimes across welcome picker, header chip, sidebar project menu, and session settings", async () => {

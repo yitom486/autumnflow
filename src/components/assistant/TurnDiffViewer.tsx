@@ -3,7 +3,7 @@
 import React, { useState, useCallback } from "react";
 import { FileCode2, ChevronDown, LoaderCircle, Sparkles, History, Check } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
-import { FileDiff, parseUnifiedDiff, type FileDiffLine } from "@/components/primitives/FileDiff";
+import { FileDiff, createLinesFromText, parseUnifiedDiff, type FileDiffLine } from "@/components/primitives/FileDiff";
 import { gitFile } from "@/lib/universal-api";
 import { SPRING_PRESS, SPRING_SWAP } from "@/lib/motion-primitives";
 import { cn } from "@/lib/utils";
@@ -56,59 +56,6 @@ function getExtColor(ext: string): string {
     default:
       return "text-muted-foreground bg-muted/40 border-border/60";
   }
-}
-
-/**
- * Fallback line differ if git unified diff is empty (e.g. untracked new file)
- */
-function createLinesFromText(before: string, after: string): FileDiffLine[] {
-  const oldLines = before ? before.replace(/\r\n/g, "\n").split("\n") : [];
-  const newLines = after ? after.replace(/\r\n/g, "\n").split("\n") : [];
-
-  if (oldLines.length === 0) {
-    // Brand new file: all added
-    return newLines.map((content, idx) => ({
-      id: `add-${idx}`,
-      type: "added",
-      newLine: idx + 1,
-      content,
-    }));
-  }
-
-  // Simple diff mapping
-  const lines: FileDiffLine[] = [];
-  const max = Math.max(oldLines.length, newLines.length);
-  for (let i = 0; i < max; i++) {
-    const o = oldLines[i];
-    const n = newLines[i];
-    if (o === n) {
-      lines.push({
-        id: `ctx-${i}`,
-        type: "context",
-        oldLine: i + 1,
-        newLine: i + 1,
-        content: n ?? o ?? "",
-      });
-    } else {
-      if (o !== undefined) {
-        lines.push({
-          id: `del-${i}`,
-          type: "removed",
-          oldLine: i + 1,
-          content: o,
-        });
-      }
-      if (n !== undefined) {
-        lines.push({
-          id: `add-${i}`,
-          type: "added",
-          newLine: i + 1,
-          content: n,
-        });
-      }
-    }
-  }
-  return lines;
 }
 
 export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({

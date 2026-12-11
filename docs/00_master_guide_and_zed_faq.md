@@ -1,5 +1,7 @@
 # Antigravity ACP 核心总览与 Zed 编辑器集成完全手册
 
+> **历史文档（Antigravity 适配器时期）**：本文描述的是 0.2.x 之前的旧架构，端口、HTTP/SSE、进程模型与数据流均已过时。当前架构见 [06_current_architecture.md](06_current_architecture.md)。
+
 > **核心结论先知**：
 > **是的，本项目经过改造后，可以直接、无缝地作为 Zed 编辑器的官方标准 Agent 接入！**  
 > 不仅 Zed 可以直接通过 **Stdio JSON-RPC 2.0** 驱动它，**Inkdown HUD**、**Web Studio** 也可以通过 **HTTP/SSE（端口 3004）** 共享同一套原生核心，且**彻底根治了旧版本吃满 C 盘 14GB 的致命隐患**。

@@ -14,6 +14,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { staticFileResponse } from "./static-files";
 import { stopMcpUiServer } from "./universal/mcp-ui-server";
+import { errorMessage } from "./universal/errors";
 
 export { setupEnv };
 
@@ -74,9 +75,9 @@ export function buildApp() {
     try {
       const universal = await handleUniversal(c.req.raw);
       if (universal) return universal;
-    } catch (err: any) {
+    } catch (err: unknown) {
       console.error("[Server] universal gateway error:", err);
-      return Response.json({ ok: false, error: err?.message || "universal gateway error" }, { status: 500, headers: corsHeaders(c.req.raw) });
+      return Response.json({ ok: false, error: errorMessage(err) || "universal gateway error" }, { status: 500, headers: corsHeaders(c.req.raw) });
     }
     return c.text("Not Found", 404);
   });

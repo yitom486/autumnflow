@@ -207,18 +207,25 @@ function PermissionPrompt({
     label: string;
   } | null>(null);
 
-  const tool = (p.toolCall && typeof p.toolCall === "object" ? p.toolCall : null) as Record<string, any> | null;
-  const toolTitle = tool?.title || tool?.toolCallId || p.permissionId;
-  const kindPrefix = tool?.kind ? `[${tool.kind}] ` : "";
+  const tool = (p.toolCall && typeof p.toolCall === "object" ? p.toolCall : null) as Record<string, unknown> | null;
+  const toolTitle =
+    typeof tool?.title === "string" && tool.title
+      ? tool.title
+      : typeof tool?.toolCallId === "string" && tool.toolCallId
+        ? tool.toolCallId
+        : p.permissionId;
+  const toolKind = typeof tool?.kind === "string" ? tool.kind : undefined;
+  const kindPrefix = toolKind ? `[${toolKind}] ` : "";
   const structuredSpecs = useMemo(() => parseStructuredQuestions(p, tool), [p, tool]);
   const hasStructuredQuestions = structuredSpecs.length > 0;
   const isQuestion = p.kind === "question" || hasStructuredQuestions;
+  const rawToolInput = tool?.rawInput && typeof tool.rawInput === "object" ? (tool.rawInput as Record<string, unknown>) : undefined;
   const toolDetail =
-    tool?.command ||
-    (tool?.rawInput?.command ? String(tool.rawInput.command) : "") ||
-    tool?.path ||
-    (tool?.rawInput?.path ? String(tool.rawInput.path) : "") ||
-    tool?.description ||
+    (typeof tool?.command === "string" && tool.command) ||
+    (rawToolInput?.command ? String(rawToolInput.command) : "") ||
+    (typeof tool?.path === "string" && tool.path) ||
+    (rawToolInput?.path ? String(rawToolInput.path) : "") ||
+    (typeof tool?.description === "string" && tool.description) ||
     "";
 
   const opsRisk = useMemo(

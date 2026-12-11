@@ -11,6 +11,7 @@ import * as path from "node:path";
 import { z } from "zod";
 import { json, jsonBody, optStr, type BodyEnv } from "./shared";
 import { gitSpawnForCwd, parseWslCwd, wslUncFromLinux } from "../wsl";
+import { errorMessage } from "../errors";
 
 const GIT_MAX_BYTES = 300_000;
 
@@ -116,8 +117,8 @@ function fileOp(gitArgs: string[], label: string) {
       const res = await runGit(resolved.repo, [...gitArgs, "--", target.rel]);
       if (!res.ok) return json({ ok: false, error: res.out || `${label} 失败` }, 500);
       return json({ ok: true });
-    } catch (err: any) {
-      return json({ ok: false, error: err.message || `${label} 失败` }, 400);
+    } catch (err: unknown) {
+      return json({ ok: false, error: errorMessage(err) || `${label} 失败` }, 400);
     }
   };
 }

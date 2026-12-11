@@ -520,13 +520,14 @@ async function startGateway() {
   child.on("error", (err) => {
     console.error("[Electron] host process error:", err);
   });
-  child.on("message", (message: any) => {
+  child.on("message", (rawMessage: unknown) => {
+    const message = rawMessage !== null && typeof rawMessage === "object" ? (rawMessage as { type?: unknown; path?: unknown; id?: unknown }) : undefined;
     if (message?.type !== "trash" || typeof message.path !== "string") return;
     void shell
       .trashItem(message.path)
       .then(() => child.send({ type: "trash-result", id: message.id, ok: true }))
-      .catch((err) => {
-        child.send({ type: "trash-result", id: message.id, ok: false, error: err?.message || String(err) });
+      .catch((err: unknown) => {
+        child.send({ type: "trash-result", id: message.id, ok: false, error: err instanceof Error ? err.message : String(err) });
       });
   });
 
@@ -544,7 +545,8 @@ async function startGateway() {
       if (error) reject(error);
       else resolve();
     };
-    child.on("message", (message: any) => {
+    child.on("message", (rawMessage: unknown) => {
+      const message = rawMessage !== null && typeof rawMessage === "object" ? (rawMessage as { type?: unknown; port?: unknown; error?: unknown }) : undefined;
       if (message?.type === "ready") {
         gatewayReady = true;
         // host 可能往后挪了端口（默认端口被临时占用），页面基址要跟着走。
@@ -582,10 +584,10 @@ async function loadURLWithRetry(targetWin: BrowserWindow, url: string, maxRetrie
     try {
       await targetWin.loadURL(url);
       return;
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (targetWin.isDestroyed()) return;
       if (i === maxRetries - 1) {
-        throw new Error(`无法加载页面 ${url}: ${err?.message || err}`);
+        throw new Error(`无法加载页面 ${url}: ${err instanceof Error ? err.message : String(err)}`);
       }
       await new Promise((resolve) => setTimeout(resolve, intervalMs));
     }
@@ -721,10 +723,11 @@ async function createWindow(cwd?: string) {
   // Electron ≥35 passes (event, details); older builds passed
   // (event, level, message, line, sourceId). Accept both so renderer warnings
   // keep reaching crash reports on either shape.
-  w.webContents.on("console-message", ((...args: any[]) => {
+  w.webContents.on("console-message", ((...args: unknown[]) => {
     const details = args[1];
-    const level = typeof details === "number" ? details : details?.level;
-    const message = typeof details === "number" ? String(args[2] ?? "") : String(details?.message ?? "");
+    const record = details !== null && typeof details === "object" ? (details as { level?: unknown; message?: unknown }) : undefined;
+    const level = typeof details === "number" ? details : record?.level;
+    const message = typeof details === "number" ? String(args[2] ?? "") : String(record?.message ?? "");
     const severe = typeof level === "number" ? level >= 3 : level === "error" || level === "warning";
     if (severe) rendererConsole.push(`[${new Date().toISOString()}] ${message}`);
   }) as never);

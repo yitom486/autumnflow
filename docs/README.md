@@ -1,51 +1,63 @@
-# Antigravity ACP 项目文档索引目录
+# AutumnFlow 文档索引
 
-欢迎查阅 **Google Antigravity ACP (Agent Client Protocol) 适配器** 文档库。本项目旨在将 Google 官方原生 CLI（`agy.exe`）封装为符合标准 ACP 协议的智能体服务，供 **Zed 编辑器**、**Inkdown HUD** 以及 **Web Studio** 直接驱动，彻底解决原版服务解压临时文件吃满 C 盘的痛点。
+> 当前版本：`0.2.x`。第一次阅读请先看 **[当前架构](06_current_architecture.md)**。
+> `docs/` 下 00–05 等文档是前身 “Antigravity ACP 适配器” 时期的历史资料，
+> 其中提到的 HTTP/SSE、3004 端口、PyInstaller `_MEI` 清理等内容**不再代表当前实现**。
 
----
+## 当前架构与规范
 
-## 📚 文档导读指引
+| 文档 | 内容 |
+| --- | --- |
+| [06_current_architecture.md](06_current_architecture.md) | **当前架构总览**：Durable Kernel、Chord、StudioCore Daemon、运行时、端口、扩展落点 |
+| [../README.md](../README.md) | 功能清单、安装、配置、发版 |
+| [../DESIGN.md](../DESIGN.md) | UI 重设计约束、主题、动效与无障碍规范 |
+| [../.agents/rules/](../.agents/rules/) | 错误处理、禁止静默降级、状态管理、UI、版本、测试约定 |
+| [04_studio_skills_and_generative_ui.md](04_studio_skills_and_generative_ui.md) | Studio Skills 与生成式 UI 的 MCP 协议细节（仍适用） |
+| [elicitation.md](elicitation.md) | Elicitation 表单协议与宿主实现 |
+| [../CHANGELOG.md](../CHANGELOG.md) | 每个版本的行为变化与根因说明 |
 
-| 文档编号 | 文档名称 | 核心内容与面向读者 | 快捷直达链接 |
-| :--- | :--- | :--- | :--- |
-| **00** | **核心总览与 Zed 完全手册** | 🌟 **推荐首读**。30秒快速在 Zed 中配置使用、为什么旧方案吃满 C 盘、全链路原理拆解、双端共生方案与实测 FAQ。 | [00_master_guide_and_zed_faq.md](file:///d:/project/js/Electron/antigravity-acp/docs/00_master_guide_and_zed_faq.md) |
-| **01** | **架构原理与方案论证** | 深入剖析 PyInstaller `--onefile` 机制、对比剖析 3 个社区开源方案（shindgew、shubzkothekar、hicder），阐述双模引擎架构设计。 | [01_architecture_and_principles.md](file:///d:/project/js/Electron/antigravity-acp/docs/01_architecture_and_principles.md) |
-| **02** | **Zed 编辑器接入专刊** | 专注于 Zed 编辑器的配置参数细节、`settings.json` 的 `agent_servers` 写法与管道防污染原则。 | [02_zed_integration_guide.md](file:///d:/project/js/Electron/antigravity-acp/docs/02_zed_integration_guide.md) |
-| **03** | **协议转译与事件映射规范** | 详尽的协议双向映射字典：ACP JSON-RPC 2.0 方法与 Google `agy` CLI `stream-json`（NDJSON）事件字段的逐一转换对照表。 | [03_protocol_and_mapping_spec.md](file:///d:/project/js/Electron/antigravity-acp/docs/03_protocol_and_mapping_spec.md) |
-| **04** | **认证机制与会话生命周期白皮书** | 系统分析 Google Antigravity 本地凭证继承原理、会话隔离、进程生命周期守护、异常退出回收机制与安全策略。 | [antigravity_acp_auth_and_lifecycle.md](file:///d:/project/js/Electron/antigravity-acp/docs/antigravity_acp_auth_and_lifecycle.md) |
-| **05** | **技能系统与生成式 UI 架构技术白皮书** | 深入剖析零环境污染的复合技能分发机制、MCP 原生按需调用、ACP 会话级目录授权与出版级矢量图表设计规范。 | [04_studio_skills_and_generative_ui.md](file:///d:/project/js/Electron/antigravity-acp/docs/04_studio_skills_and_generative_ui.md) |
-| **06** | **动态环境注入与零污染隔离设计范式** | 深度拆解传统提示词拼接与改写配置的反模式，阐述 ACP 传输层内存挂载原理、全生命周期对称注入与多端共存无缝退化机制。 | [05_acp_native_injection_and_isolation_paradigm.md](file:///d:/project/js/Electron/antigravity-acp/docs/05_acp_native_injection_and_isolation_paradigm.md) |
+## 历史资料（Antigravity 适配器时期）
 
----
+以下文档保留用于追溯 2026 年之前的设计与排障记录。它们描述的是
+`agy.exe` 双模适配器、HTTP/SSE、PyInstaller 临时目录等旧问题，
+端口、进程模型与数据流均已过时：
 
-## 🚀 极速启动备忘
+- [00_master_guide_and_zed_faq.md](00_master_guide_and_zed_faq.md)
+- [01_architecture_and_principles.md](01_architecture_and_principles.md)
+- [02_zed_integration_guide.md](02_zed_integration_guide.md)
+- [03_protocol_and_mapping_spec.md](03_protocol_and_mapping_spec.md)
+- [antigravity_acp_auth_and_lifecycle.md](antigravity_acp_auth_and_lifecycle.md)
+- [05_acp_native_injection_and_isolation_paradigm.md](05_acp_native_injection_and_isolation_paradigm.md)
+- [message-testing.md](message-testing.md)
+- [expanded_explanations/](expanded_explanations/)
+- [sdk/](sdk/)
 
-### 场景 A：在 Zed 编辑器中使用（Stdio 模式，免开端口，100% 零黑框）
-直接在 Zed 的 `settings.json` 中配置：
-```json
-{
-  "agent_servers": {
-    "agy-acp-map-local": {
-      "type": "custom",
-      "command": "d:\\project\\js\\Electron\\antigravity-acp\\run-zed-acp-silent.exe",
-      "args": [
-        "d:\\project\\js\\agy-acp-map\\src\\sdk-server.ts"
-      ],
-      "env": {
-        "HTTP_PROXY": "http://127.0.0.1:7897",
-        "HTTPS_PROXY": "http://127.0.0.1:7897",
-        "NO_PROXY": "localhost,127.0.0.1,::1"
-      }
-    }
-  }
-}
-```
+历史文档里的 `file:///d:/...` 链接是旧开发机的本地路径，无法访问；
+需要查代码请直接在当前仓库搜索符号名。
 
-### 场景 B：启动 HTTP / SSE 守护服务（供 Inkdown HUD / Web 使用）
-在项目目录下执行：
+## 快速开始
+
 ```bash
-bun run server/index.ts
-# 或启动完整全栈开发界面
-bun run dev
+bun install
+bun run dev            # 网关 http://127.0.0.1:25015 + 前端 http://localhost:25188
+bun run dev:desktop    # Electron 桌面开发模式
+bun run dev:daemon     # 开发模式 + 独立常驻 Daemon（25025）
 ```
-服务将在 `http://localhost:3004` 启动，提供标准 REST API 与 SSE 事件流。
+
+生产/打包模式下网关默认 `25005`，Daemon `25006`，MCP `25920`。
+端口统一由 `shared/runtime-config.ts` 解析，可用 `PORT`、`AUTUMNFLOW_DAEMON_PORT`、
+`MCP_PORT` 覆盖。
+
+浏览器模式首次打开请使用网关打印的带 `?token=` 链接；token 也可从
+`~/.autumnflow/.gateway-token` 读取。所有 `/api/universal/*` 请求都需要鉴权。
+
+## 测试与门禁
+
+```bash
+bun run typecheck          # 全仓库 strict 类型检查
+bunx vitest run            # 单元/集成测试（离线，不调用真实模型）
+bun run test:e2e:web       # Web 全栈 E2E（Daemon + Chord + SIGKILL 恢复）
+bun run test:e2e           # Electron E2E（需要图形环境）
+```
+
+更完整的门禁说明见 [06_current_architecture.md#9-质量门禁](06_current_architecture.md#9-质量门禁)。

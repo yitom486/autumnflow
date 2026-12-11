@@ -155,11 +155,12 @@ export async function launchWebStack(options?: {
     AUTUMNFLOW_HOME: appHome,
     ACP_GATEWAY_TOKEN: TEST_TOKEN,
     ACP_AGENTS_JSON: agentsJson,
-    ACP_PUBLIC_DIR: path.join(projectRoot, "dist"),
+    ACP_PUBLIC_DIR: process.env.ACP_PUBLIC_DIR || path.join(projectRoot, "dist"),
     AUTUMNFLOW_DAEMON_PORT: String(daemonPort),
     MCP_PORT: String(mcpPort),
     PORT: String(gatewayPort),
     ACP_DISABLE_UI_PROMPT_HINT: "1",
+    MOCK_TRACK_DELETES: "1",
     ...(options?.extraEnv ?? {}),
   };
 
@@ -235,6 +236,7 @@ export async function launchWebStack(options?: {
 
   if (options?.defaultAgentId) {
     await context.addInitScript((agentId) => {
+      if (window.top !== window) return;
       if (!localStorage.getItem("acp_active_agent_id_v1")) {
         localStorage.setItem("acp_active_agent_id_v1", agentId);
       }

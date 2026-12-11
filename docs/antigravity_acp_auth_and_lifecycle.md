@@ -1,5 +1,7 @@
 # Google Antigravity 官方 ACP 认证机制与进程生命周期深度解析
 
+> **历史文档（Antigravity 适配器时期）**：本文描述的是 0.2.x 之前的旧架构，端口、HTTP/SSE、进程模型与数据流均已过时。当前架构见 [06_current_architecture.md](06_current_architecture.md)。
+
 > **本文档基于对 Google 官方 `agy_acp_server.exe`（v1.1.1）的二进制解包分析、Win32 凭据管理器实测，以及多进程架构实测编写。**
 > **核验声明（2026-09-18）**：本文所有"源码级"结论均已通过 PyInstaller 归档解包（提取 2108 个内嵌 Python 模块）与真实凭据存储读取进行交叉验证。
 > 凡属 AI 重建（非逐字反编译）的代码片段均以 **[重建]** 标注；凡属二进制内逐字命中的证据以 **[已证实]** 标注。

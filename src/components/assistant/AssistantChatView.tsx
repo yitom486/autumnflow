@@ -6,6 +6,7 @@ import {
   MessagePrimitive,
   ThreadPrimitive,
   useAuiState,
+  type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
 import {
   ArrowDown,
@@ -325,10 +326,10 @@ const UsagePanel: React.FC<{ msg: Message }> = ({ msg }) => {
           {u.cachedWriteTokens != null && (
             <div className={row}><span>本轮缓存写入 tokens</span><span>{u.cachedWriteTokens.toLocaleString()}</span></div>
           )}
-          {(u as any).sessionTotalTokens != null ? (
+          {u.sessionTotalTokens != null ? (
             <div className={cn(row, "col-span-2 text-muted-foreground/80")}>
               <span>会话累计</span>
-              <span className="tabular-nums">{((u as any).sessionTotalTokens).toLocaleString()} tokens</span>
+              <span className="tabular-nums">{u.sessionTotalTokens.toLocaleString()} tokens</span>
             </div>
           ) : null}
         </div>
@@ -500,7 +501,7 @@ const AssistantWelcome: React.FC<{
   </div>
 );
 
-const AssistantInlineToolPart: React.FC<{ toolCallId: string }> = ({ toolCallId }) => {
+const AssistantInlineToolPart: React.FC<ToolCallMessagePartProps> = ({ toolCallId }) => {
   const messageId = useAuiState((s) => s.message.id);
   const { messagesById, onGenerativeAction } = React.useContext(ChatViewContext);
   const tc = messagesById.get(messageId)?.toolCalls?.find((t) => t.id === toolCallId);
@@ -533,7 +534,7 @@ const ASSISTANT_MESSAGE_PARTS = {
   Reasoning: () => null,
   Image: AcpImagePart,
   tools: {
-    Override: AssistantInlineToolPart as any,
+    Override: AssistantInlineToolPart,
   },
   GenerativeUI: {
     components: studioGenerativeUIComponents,

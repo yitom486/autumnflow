@@ -45,7 +45,107 @@ export interface EditorialDiagramCardProps {
   description?: string;
   theme?: "light" | "dark" | "system";
   accent?: AccentColor;
-  data: Record<string, any>;
+  data: Record<string, unknown>;
+}
+
+/** 图表数据来自 MCP / JSON，进入渲染前按各图形状收窄。 */
+function asArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+interface ArchitectureNode extends Record<string, unknown> {
+  id?: string;
+  label?: string;
+  title?: string;
+  subtext?: string;
+  type?: string;
+  badge?: string;
+  highlighted?: boolean;
+  focus?: boolean;
+}
+
+interface ArchitectureLayer extends Record<string, unknown> {
+  id?: string;
+  title?: string;
+  name?: string;
+  nodes?: ArchitectureNode[];
+}
+
+interface ArchitectureConnection extends Record<string, unknown> {
+  from?: string;
+  to?: string;
+  label?: string;
+}
+
+interface SequenceParticipant {
+  id?: string;
+  name?: string;
+  label?: string;
+}
+
+interface SequenceMessage extends Record<string, unknown> {
+  from?: string | number;
+  source?: string | number;
+  fromParticipant?: string | number;
+  to?: string | number;
+  target?: string | number;
+  toParticipant?: string | number;
+  type?: string;
+  dashed?: boolean;
+  highlighted?: boolean;
+  label?: string;
+  text?: string;
+  name?: string;
+  title?: string;
+}
+
+interface FlowStep extends Record<string, unknown> {
+  id?: string | number;
+  name?: string;
+  label?: string;
+  description?: string;
+  subtext?: string;
+  status?: string;
+  isCurrent?: boolean;
+  active?: boolean;
+  highlighted?: boolean;
+}
+
+interface FlowConnection extends Record<string, unknown> {
+  from?: string | number;
+  to?: string | number;
+  source?: string | number;
+  target?: string | number;
+  label?: string;
+}
+
+interface QuadrantItem extends Record<string, unknown> {
+  label?: string;
+  subtext?: string;
+  quadrant?: number;
+  x?: number;
+  y?: number;
+  highlighted?: boolean;
+}
+
+interface AxisConfig {
+  label?: string;
+  low?: string;
+  high?: string;
+  left?: string;
+  right?: string;
+  bottom?: string;
+  top?: string;
+}
+
+interface Milestone extends Record<string, unknown> {
+  period?: string;
+  title?: string;
+  description?: string;
+  status?: string;
+  highlighted?: boolean;
+  date?: string;
+  phase?: string;
 }
 
 // 1-Accent 聚焦配色方案字典
@@ -396,14 +496,14 @@ function ArchitectureDiagramSvg({
   isDark = true,
   folding,
 }: {
-  data: Record<string, any>;
+  data: Record<string, unknown>;
   accent: AccentColor;
   isDark?: boolean;
   folding: DiagramFolding;
 }) {
   const accentStyles = ACCENT_MAP[accent] || ACCENT_MAP.emerald;
-  const layers = Array.isArray(data.layers) ? data.layers : [];
-  const connections = Array.isArray(data.connections) ? data.connections : [];
+  const layers = asArray<ArchitectureLayer>(data.layers);
+  const connections = asArray<ArchitectureConnection>(data.connections);
 
   const layerHeight = 94;
   const gap = 34;
@@ -461,7 +561,7 @@ function ArchitectureDiagramSvg({
   };
 
   // 1. 预先构建所有分层与节点的几何坐标索引
-  layers.forEach((layer: any, layerIdx: number) => {
+  layers.forEach((layer, layerIdx) => {
     const ly = topPad + layerIdx * (layerHeight + gap);
     const lEndpoint: Endpoint = {
       type: "layer",
@@ -480,8 +580,8 @@ function ArchitectureDiagramSvg({
     if (layer.name) endpointMap.set(String(layer.name).trim().toLowerCase(), lEndpoint);
     endpointMap.set(`layer-${layerIdx}`, lEndpoint);
 
-    const nodes = Array.isArray(layer.nodes) ? layer.nodes : [];
-    nodes.forEach((node: any, nodeIdx: number) => {
+    const nodes = asArray<ArchitectureNode>(layer.nodes);
+    nodes.forEach((node, nodeIdx) => {
       const geo = getNodeGeometry(nodes.length, nodeIdx);
       const ny = ly + 28;
       const nEndpoint: Endpoint = {
@@ -505,7 +605,7 @@ function ArchitectureDiagramSvg({
   });
 
   // 端点智能模糊匹配（Token & Substring Match），兼容自然语言/局部标题连线
-  const resolveEndpoint = (rawKey: any): Endpoint | undefined => {
+  const resolveEndpoint = (rawKey: unknown): Endpoint | undefined => {
     if (rawKey === undefined || rawKey === null) return undefined;
     const key = String(rawKey).trim().toLowerCase();
     if (!key) return undefined;
@@ -541,7 +641,7 @@ function ArchitectureDiagramSvg({
 
   // 2. 解析与分类所有有效连线
   const parsedConnections = connections
-    .map((conn: any, idx: number) => {
+    .map((conn, idx) => {
       const fromEp = resolveEndpoint(conn.from);
       const toEp = resolveEndpoint(conn.to);
       return { conn, idx, fromEp, toEp };
@@ -550,7 +650,7 @@ function ArchitectureDiagramSvg({
       (
         item
       ): item is {
-        conn: any;
+        conn: ArchitectureConnection;
         idx: number;
         fromEp: Endpoint;
         toEp: Endpoint;
@@ -624,9 +724,9 @@ function ArchitectureDiagramSvg({
       </defs>
 
       {/* 渲染各层容器底框与内部节点卡片 */}
-      {layers.map((layer: any, layerIdx: number) => {
+      {layers.map((layer, layerIdx) => {
         const y = topPad + layerIdx * (layerHeight + gap);
-        const nodes = Array.isArray(layer.nodes) ? layer.nodes : [];
+        const nodes = asArray<ArchitectureNode>(layer.nodes);
 
         return (
           <g key={layer.id || layerIdx} transform={`translate(0, ${y})`}>
@@ -657,7 +757,7 @@ function ArchitectureDiagramSvg({
               <rect x="490" y="3" width="110" height="24" rx="5" fill={isDark ? "#181e28" : "#ffffff"} stroke={accentStyles.stroke} />
               <text x="545" y="19" textAnchor="middle" fontSize="11" fill={isDark ? "#f8fafc" : "#0f172a"}>{folding.collapsed.has(`layer:${layerIdx}`) ? `＋ 展开 ${nodes.length} 个节点` : "− 折叠节点"}</text>
             </g>}
-            {!folding.collapsed.has(`layer:${layerIdx}`) && nodes.map((node: any, nodeIdx: number) => {
+            {!folding.collapsed.has(`layer:${layerIdx}`) && nodes.map((node, nodeIdx) => {
               const geo = getNodeGeometry(nodes.length, nodeIdx);
               const ny = 28;
               const isHighlighted = Boolean(node.highlighted || node.focus);
@@ -874,20 +974,20 @@ function SequenceDiagramSvg({
   accent,
   isDark = true,
 }: {
-  data: Record<string, any>;
+  data: Record<string, unknown>;
   accent: AccentColor;
   isDark?: boolean;
 }) {
   const accentStyles = ACCENT_MAP[accent] || ACCENT_MAP.emerald;
-  const messages: any[] = Array.isArray(data.messages)
-    ? data.messages
-    : Array.isArray(data.steps)
-      ? data.steps
-      : [];
+  const messages = asArray<SequenceMessage>(
+    Array.isArray(data.messages)
+      ? data.messages
+      : data.steps
+  );
 
-  const participants: any[] = useMemo(() => {
+  const participants = useMemo<SequenceParticipant[]>(() => {
     if (Array.isArray(data.participants) && data.participants.length > 0) {
-      return data.participants;
+      return asArray<SequenceParticipant>(data.participants);
     }
     const set = new Set<string>();
     for (const m of messages) {
@@ -908,7 +1008,7 @@ function SequenceDiagramSvg({
   const pCount = Math.max(participants.length, 2);
   // 根据参与者名称长度自适应列宽与卡片宽度，避免固定 120px 导致较长角色文本溢出
   const maxLabelLen = Math.max(
-    ...participants.map((p: any) => String(p.label || p.name || p.id || "").length),
+    ...participants.map((p) => String(p.label || p.name || p.id || "").length),
     6
   );
   const neededBoxWidth = Math.max(maxLabelLen * 8.5 + 24, 110);
@@ -923,7 +1023,7 @@ function SequenceDiagramSvg({
     if (idx === -1) {
       const str = String(idOrIndex || "").trim().toLowerCase();
       idx = participants.findIndex(
-        (p: any) =>
+        (p) =>
           p.id === idOrIndex ||
           p.name === idOrIndex ||
           p.label === idOrIndex ||
@@ -969,7 +1069,7 @@ function SequenceDiagramSvg({
       </defs>
 
       {/* 参与者顶栏及垂直虚线生命线 */}
-      {participants.map((p: any, idx: number) => {
+      {participants.map((p, idx) => {
         const x = getColX(idx);
         const labelStr = String(p.label || p.name || `Actor ${idx + 1}`);
         const itemBoxWidth = Math.min(colWidth - 16, Math.max(labelStr.length * 8.5 + 24, 100));
@@ -1011,7 +1111,7 @@ function SequenceDiagramSvg({
       })}
 
       {/* 时序交互消息箭头 */}
-      {messages.map((m: any, mIdx: number) => {
+      {messages.map((m, mIdx) => {
         const y = headerHeight + (mIdx + 1) * rowHeight - 8;
         const fromId = m.from ?? m.source ?? m.fromParticipant ?? 0;
         const toId = m.to ?? m.target ?? m.toParticipant ?? Math.min(1, participants.length - 1);
@@ -1077,24 +1177,24 @@ function FlowchartDiagramSvg({
   isDark = true,
   folding,
 }: {
-  data: Record<string, any>;
+  data: Record<string, unknown>;
   accent: AccentColor;
   isDark?: boolean;
   folding: DiagramFolding;
 }) {
   const accentStyles = ACCENT_MAP[accent] || ACCENT_MAP.emerald;
-  const steps: any[] = Array.isArray(data.steps)
-    ? data.steps
-    : Array.isArray(data.nodes)
-      ? data.nodes
-      : [];
-  const rawConns: any[] = Array.isArray(data.connections)
-    ? data.connections
-    : Array.isArray(data.edges)
-      ? data.edges
-      : [];
+  const steps = asArray<FlowStep>(
+    Array.isArray(data.steps)
+      ? data.steps
+      : data.nodes
+  );
+  const rawConns = asArray<FlowConnection>(
+    Array.isArray(data.connections)
+      ? data.connections
+      : data.edges
+  );
 
-  const connections = useMemo(() => {
+  const connections = useMemo<FlowConnection[]>(() => {
     if (rawConns.length > 0) return rawConns;
     if (steps.length > 1) {
       return steps.slice(0, -1).map((s, i) => ({
@@ -1147,11 +1247,11 @@ function FlowchartDiagramSvg({
       </defs>
 
       {/* 渲染步骤连线 */}
-      {connections.map((conn: any, idx: number) => {
+      {connections.map((conn, idx) => {
         const fromId = conn.from ?? conn.source;
         const toId = conn.to ?? conn.target;
-        const fromIdx = steps.findIndex((s: any, i: number) => s.id === fromId || i === fromId);
-        const toIdx = steps.findIndex((s: any, i: number) => s.id === toId || i === toId);
+        const fromIdx = steps.findIndex((s, i) => s.id === fromId || i === fromId);
+        const toIdx = steps.findIndex((s, i) => s.id === toId || i === toId);
         if (!visible.has(fromIdx) || !visible.has(toIdx) || folding.collapsed.has(`step:${fromIdx}`)) return null;
         if (fromIdx >= 0 && toIdx >= 0) {
           const s1 = getStepCoord(fromIdx);
@@ -1179,7 +1279,7 @@ function FlowchartDiagramSvg({
       })}
 
       {/* 渲染各步骤卡片 */}
-      {steps.map((step: any, idx: number) => {
+      {steps.map((step, idx) => {
         if (!visible.has(idx)) return null;
         const { x, y } = getStepCoord(idx);
         const isCurrent = Boolean(step.isCurrent || step.active || step.highlighted);
@@ -1246,14 +1346,14 @@ function QuadrantDiagramSvg({
   accent,
   isDark = true,
 }: {
-  data: Record<string, any>;
+  data: Record<string, unknown>;
   accent: AccentColor;
   isDark?: boolean;
 }) {
   const accentStyles = ACCENT_MAP[accent] || ACCENT_MAP.emerald;
-  const xAxis = data.xAxis || { label: "Effort", low: "Low Effort", high: "High Effort" };
-  const yAxis = data.yAxis || { label: "Impact", low: "Low Impact", high: "High Impact" };
-  const items = Array.isArray(data.items) ? data.items : [];
+  const xAxis = (data.xAxis as AxisConfig | undefined) ?? { label: "Effort", low: "Low Effort", high: "High Effort" };
+  const yAxis = (data.yAxis as AxisConfig | undefined) ?? { label: "Impact", low: "Low Impact", high: "High Impact" };
+  const items = asArray<QuadrantItem>(data.items);
 
   const width = 640;
   const height = 360;
@@ -1354,9 +1454,9 @@ function QuadrantDiagramSvg({
       </text>
 
       {/* 象限内卡片元素 */}
-      {items.map((item: any, idx: number) => {
+      {items.map((item, idx) => {
         // quadrant 1: top-right, 2: top-left (quick wins), 3: bottom-left, 4: bottom-right
-        const q = Number(item.quadrant || (item.x > 0.5 ? (item.y > 0.5 ? 1 : 4) : item.y > 0.5 ? 2 : 3));
+        const q = Number(item.quadrant || ((item.x ?? 0) > 0.5 ? ((item.y ?? 0) > 0.5 ? 1 : 4) : (item.y ?? 0) > 0.5 ? 2 : 3));
         const baseX = q === 1 || q === 4 ? midX + 30 : 40;
         const baseY = q === 1 || q === 2 ? 40 : midY + 20;
         const isHighlighted = Boolean(item.highlighted || q === 2);
@@ -1415,12 +1515,12 @@ function TimelineDiagramSvg({
   accent,
   isDark = true,
 }: {
-  data: Record<string, any>;
+  data: Record<string, unknown>;
   accent: AccentColor;
   isDark?: boolean;
 }) {
   const accentStyles = ACCENT_MAP[accent] || ACCENT_MAP.emerald;
-  const milestones = Array.isArray(data.milestones) ? data.milestones : [];
+  const milestones = asArray<Milestone>(data.milestones);
 
   const width = 640;
   const count = Math.max(milestones.length, 2);
@@ -1443,7 +1543,7 @@ function TimelineDiagramSvg({
         strokeWidth="2"
       />
 
-      {milestones.map((m: any, idx: number) => {
+      {milestones.map((m, idx) => {
         const x = 40 + idx * stepWidth + stepWidth / 2;
         const isCompleted = m.status === "completed" || m.status === "done";
         const isCurrent = m.status === "in_progress" || m.status === "current" || m.highlighted;

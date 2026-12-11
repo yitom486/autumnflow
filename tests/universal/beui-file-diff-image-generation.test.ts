@@ -4,6 +4,8 @@ import { createRoot } from "react-dom/client";
 import { act } from "react";
 import {
   FileDiff,
+  DiffLines,
+  buildSplitRows,
   parseUnifiedDiff,
   type FileDiffLine,
 } from "@/components/primitives/FileDiff";
@@ -53,18 +55,89 @@ describe("Stage 4: beUI FileDiff & ImageGeneration", () => {
 
       const result = parseUnifiedDiff(unifiedPatch);
       expect(result.file).toBe("src/server.ts");
-      expect(result.lines.length).toBe(5);
+      expect(result.lines.length).toBe(6);
 
       const added = result.lines.filter((l) => l.type === "added");
       const removed = result.lines.filter((l) => l.type === "removed");
       const context = result.lines.filter((l) => l.type === "context");
+      const hunks = result.lines.filter((l) => l.type === "hunk");
 
       expect(added.length).toBe(2);
       expect(removed.length).toBe(1);
       expect(context.length).toBe(2);
+      expect(hunks.length).toBe(1);
 
       expect(added[0].content).toBe("const app = new Hono();");
       expect(removed[0].content).toBe("const app = express();");
+    });
+
+    it("skips git metadata and no-newline markers", () => {
+      const result = parseUnifiedDiff([
+        "diff --git a/a.ts b/a.ts",
+        "index 1111111..2222222 100644",
+        "--- a/a.ts",
+        "+++ b/a.ts",
+        "@@ -1 +1 @@",
+        "-const a = 1;",
+        "+const a = 2;",
+        "\\ No newline at end of file",
+      ].join("\n"));
+
+      expect(result.file).toBe("a.ts");
+      expect(result.lines.some((line) => line.content.startsWith("diff --git"))).toBe(false);
+      expect(result.lines.some((line) => line.content.startsWith("index "))).toBe(false);
+      expect(result.lines.some((line) => line.content.startsWith("\\"))).toBe(false);
+      expect(result.lines.filter((line) => line.type === "added")).toHaveLength(1);
+      expect(result.lines.filter((line) => line.type === "removed")).toHaveLength(1);
+    });
+
+    it("pairs removed/added lines into aligned split rows", () => {
+      const lines: FileDiffLine[] = [
+        { id: "h1", type: "hunk", content: "@@ -1,2 +1,2 @@" },
+        { id: "l1", type: "context", oldLine: 1, newLine: 1, content: "const a = 1;" },
+        { id: "l2", type: "removed", oldLine: 2, content: "return a;" },
+        { id: "l3", type: "added", newLine: 2, content: "return a + 1;" },
+        { id: "l4", type: "removed", oldLine: 3, content: "// old" },
+        { id: "l5", type: "added", newLine: 3, content: "// new" },
+      ];
+
+      const rows = buildSplitRows(lines);
+      expect(rows).toHaveLength(4);
+      expect(rows[0].old?.type).toBe("hunk");
+      expect(rows[1].old?.content).toBe("const a = 1;");
+      expect(rows[1].new?.content).toBe("const a = 1;");
+      expect(rows[2].old?.content).toBe("return a;");
+      expect(rows[2].new?.content).toBe("return a + 1;");
+      expect(rows[3].old?.content).toBe("// old");
+      expect(rows[3].new?.content).toBe("// new");
+    });
+
+    it("renders the shared DiffLines split variant", async () => {
+      const container = document.createElement("div");
+      document.body.appendChild(container);
+      const root = createRoot(container);
+
+      await act(async () => {
+        root.render(
+          h(DiffLines, {
+            variant: "split",
+            lines: [
+              { id: "l1", type: "removed", oldLine: 4, content: "const oldValue = 1;" },
+              { id: "l2", type: "added", newLine: 4, content: "const newValue = 2;" },
+            ],
+          }),
+        );
+      });
+
+      expect(container.textContent).toContain("const oldValue = 1;");
+      expect(container.textContent).toContain("const newValue = 2;");
+      expect(container.textContent).toContain("−");
+      expect(container.textContent).toContain("+");
+
+      await act(async () => {
+        root.unmount();
+      });
+      container.remove();
     });
 
     it("renders FileDiff with change counts and code lines", async () => {

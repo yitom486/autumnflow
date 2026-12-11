@@ -11,6 +11,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 import { json, jsonBody, optStr } from "./shared";
+import { errorMessage } from "../errors";
 
 export const terminalRouter = new Hono();
 
@@ -40,8 +41,8 @@ terminalRouter.post("/pty/resize", jsonBody(resizeBody), async (c) => {
     if (!s) return json({ ok: false, error: "unknown pty session（已退出或未创建）" }, 404);
     s.resize(Number(body.cols), Number(body.rows));
     return json({ ok: true });
-  } catch (err: any) {
-    return json({ ok: false, error: err.message || "pty resize 失败" }, 500);
+  } catch (err: unknown) {
+    return json({ ok: false, error: errorMessage(err) || "pty resize 失败" }, 500);
   }
 });
 
@@ -102,8 +103,8 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
         "Cache-Control": "no-cache",
       },
     });
-  } catch (err: any) {
-    console.error(`[Universal] terminal exec failed: ${err.message || err}`);
-    return json({ ok: false, error: err.message }, 500);
+  } catch (err: unknown) {
+    console.error(`[Universal] terminal exec failed: ${errorMessage(err)}`);
+    return json({ ok: false, error: errorMessage(err) }, 500);
   }
 });

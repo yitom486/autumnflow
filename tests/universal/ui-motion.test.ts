@@ -6,7 +6,7 @@ import { renderToString } from "react-dom/server";
 import { Skeleton } from "../../src/components/ui/skeleton";
 import { Markdown } from "../../src/components/universal/Markdown";
 import { CodeComparison } from "../../src/components/magicui/code-comparison";
-import { parseUnifiedDiff, guessLanguage } from "../../src/lib/universal-api";
+import { guessLanguage } from "../../src/lib/universal-api";
 import { reportError, subscribeErrors, dismissError, clearErrors } from "../../src/lib/error-bus";
 import { ErrorBoundary } from "../../src/components/ErrorBoundary";
 
@@ -79,15 +79,7 @@ describe("motion primitives (shadcn + magic ui)", () => {
     expect(html).toContain("const a = 1;");
   });
 
-  it("parseUnifiedDiff classifies hunks, adds, dels and context", () => {
-    const lines = parseUnifiedDiff("diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1,2 +1,2 @@\n-old\n+new\n ctx\n");
-    expect(lines).toEqual([
-      { kind: "hunk", text: "@@ -1,2 +1,2 @@" },
-      { kind: "del", text: "old" },
-      { kind: "add", text: "new" },
-      { kind: "ctx", text: "ctx" },
-    ]);
-    expect(parseUnifiedDiff(null)).toEqual([]);
+  it("guessLanguage maps known extensions and falls back to text", () => {
     expect(guessLanguage("app.tsx")).toBe("tsx");
     expect(guessLanguage("nope.unknownext")).toBe("text");
   });

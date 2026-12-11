@@ -16,18 +16,22 @@ export interface FsFile {
   mtimeMs: number;
 }
 export class FsApiError extends Error {
-  constructor(public status: number, message: string, public data: any = {}) {
+  constructor(public status: number, message: string, public data: unknown = {}) {
     super(message);
   }
 }
 
 async function call<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await apiFetch(url, init);
-  let data: any = {};
+  let data: unknown = {};
   try {
     data = await res.json();
   } catch {}
-  if (!res.ok || data.ok === false) throw new FsApiError(res.status, data.error || `HTTP ${res.status}`, data);
+  const record = data !== null && typeof data === "object" ? (data as { ok?: unknown; error?: unknown }) : undefined;
+  if (!res.ok || record?.ok === false) {
+    const message = typeof record?.error === "string" && record.error ? record.error : `HTTP ${res.status}`;
+    throw new FsApiError(res.status, message, data);
+  }
   return data as T;
 }
 const post = <T,>(p: string, body: unknown) =>

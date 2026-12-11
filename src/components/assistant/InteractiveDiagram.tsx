@@ -45,15 +45,20 @@ export function visibleFlowNodes(count: number, edges: Array<[number, number]>, 
 }
 
 export function MindmapDiagramSvg({ data, isDark, color, folding }: {
-  data: Record<string, any>; isDark: boolean; color: string; folding: DiagramFolding;
+  data: Record<string, unknown>; isDark: boolean; color: string; folding: DiagramFolding;
 }) {
   type Node = { key: string; label: string; description: string; children: Node[]; depth: number; x: number; y: number };
   let budget = 500;
-  const read = (raw: any, key: string, depth: number): Node | null => {
+  const read = (raw: unknown, key: string, depth: number): Node | null => {
     if (!raw || typeof raw !== "object" || depth > 32 || budget-- <= 0) return null;
-    return { key, label: String(raw.label ?? raw.title ?? raw.name ?? raw.id ?? "节点"),
-      description: String(raw.description ?? ""), depth, x: depth * 190 + 24, y: 0,
-      children: (Array.isArray(raw.children) ? raw.children : []).map((child: any, i: number) => read(child, `${key}.${i}`, depth + 1)).filter(Boolean) };
+    const node = raw as Record<string, unknown>;
+    const children = Array.isArray(node.children)
+      ? node.children
+          .map((child, i) => read(child, `${key}.${i}`, depth + 1))
+          .filter((child): child is Node => child !== null)
+      : [];
+    return { key, label: String(node.label ?? node.title ?? node.name ?? node.id ?? "节点"),
+      description: String(node.description ?? ""), depth, x: depth * 190 + 24, y: 0, children };
   };
   const root = read(data.root ?? data.tree, "mindmap:0", 0);
   const nodes: Node[] = []; const edges: Array<[Node, Node]> = [];

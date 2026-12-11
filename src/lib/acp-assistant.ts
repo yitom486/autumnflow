@@ -7,17 +7,25 @@ import {
   splitInterleavedGenerativeContent,
 } from "@/components/assistant/toolkit";
 
+function toArgsRecord(value: Record<string, unknown>): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    out[key] = typeof entry === "string" ? entry : JSON.stringify(entry) ?? String(entry);
+  }
+  return out;
+}
+
 function toToolCallPart(tc: NonNullable<Message["toolCalls"]>[number]) {
   const rawName = tc.name || tc.title || "tool";
   const cleanName = rawName.replace(/^studio[-_]ui[:_./]/i, "");
   const toolName = cleanName || rawName;
-  let args: Record<string, any> = {};
+  let args: Record<string, unknown> = {};
   if (tc.rawInput && typeof tc.rawInput === "object") {
-    args = tc.rawInput as Record<string, any>;
+    args = tc.rawInput as Record<string, unknown>;
   } else if (typeof tc.rawInput === "string") {
     try {
-      const parsed = JSON.parse(tc.rawInput);
-      if (parsed && typeof parsed === "object") args = parsed;
+      const parsed: unknown = JSON.parse(tc.rawInput);
+      if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
       else args = { rawText: tc.rawInput };
     } catch {
       args = { rawText: tc.rawInput };
@@ -25,6 +33,7 @@ function toToolCallPart(tc: NonNullable<Message["toolCalls"]>[number]) {
   } else {
     args = { kind: tc.kind ?? "", status: tc.status };
   }
+  const stringArgs = toArgsRecord(args);
   const argsText =
     typeof tc.rawInput === "string"
       ? tc.rawInput
@@ -38,7 +47,7 @@ function toToolCallPart(tc: NonNullable<Message["toolCalls"]>[number]) {
     type: "tool-call" as const,
     toolCallId: tc.id,
     toolName,
-    args,
+    args: stringArgs,
     argsText,
     result: tc.rawOutput !== undefined ? tc.rawOutput : tc.content ?? tc.status,
     isError: tc.status === "failed" || tc.status === "cancelled",
@@ -145,7 +154,7 @@ export function convertAcpMessage(msg: Message): ThreadMessageLike {
   if (!msg.isStreaming) {
     const { conclusion } = partitionTurnContent(
       msg.content,
-      (msg as any).progressContent,
+      msg.progressContent,
       allTools.length > 0
     );
     rawBodyText = conclusion || msg.content || "";
@@ -165,7 +174,7 @@ export function convertAcpMessage(msg: Message): ThreadMessageLike {
       });
       textSegmentIndex += 1;
     } else {
-      content.push(toToolCallPart(seg.tool));
+      content.push(toToolCallPart(seg.tool as NonNullable<Message["toolCalls"]>[number]));
     }
   }
   if (!hasTextPart) {

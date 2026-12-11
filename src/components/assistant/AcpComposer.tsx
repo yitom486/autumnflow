@@ -39,6 +39,21 @@ import { ACP_INSERT_SNIPPET_EVENT, ACP_COMPOSER_DROP_EVENT, formatSnippetPrompt,
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { getWorkspaceEnv, useActiveSession, useStudioStore, type QueuedPrompt } from "@/stores/useStudioStore";
 
+type JsonRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : undefined;
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/** Electron 的 File 附带真实路径；拖入目录时还带 isDirectory。 */
+type DroppedFile = File & { path?: string; isDirectory?: boolean };
+
 /**
  * 输入法组词中的按键。
  *
@@ -296,8 +311,8 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
       const f = await readWorkspaceFile(cwd, filePath);
       p.setAttachments([...p.attachments, { ...buildMentionAttachment(f), mention: { path: filePath, kind: "file" } }]);
       setComposerText(applyMentionInsert(composerText, filePath));
-    } catch (err: any) {
-      alert(`引用 ${filePath} 失败: ${err.message}`);
+    } catch (err: unknown) {
+      alert(`引用 ${filePath} 失败: ${errorMessage(err)}`);
     }
   };
 
@@ -422,8 +437,8 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
         } else {
           next.push({ id, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size, block: { type: "resource_link", name: file.name || null, uri: `file:///${file.name}`, mimeType: file.type || null } });
         }
-      } catch (err: any) {
-        alert(`附件 ${file.name} 读取失败: ${err.message}`);
+      } catch (err: unknown) {
+        alert(`附件 ${file.name} 读取失败: ${errorMessage(err)}`);
       }
     }
     p.setAttachments(next);
@@ -455,8 +470,8 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
             const res = await collectFolderFiles(r.path, (d) => fsList(cwd, d).then((x) => x.entries));
             files = res.files;
             if (res.truncated) notes.push(`文件夹 ${r.path || "."} 只引用了前 ${FOLDER_FILE_CAP} 个文件`);
-          } catch (e: any) {
-            notes.push(`遍历文件夹 ${r.path} 失败：${e.message}`);
+          } catch (e: unknown) {
+            notes.push(`遍历文件夹 ${r.path} 失败：${errorMessage(e)}`);
           }
           for (const fp of files) {
             if (have.has(fp)) continue;
@@ -479,8 +494,8 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
             }
           }
         }
-      } catch (err: any) {
-        notes.push(`引用 ${r.path} 失败：${err.message}`);
+      } catch (err: unknown) {
+        notes.push(`引用 ${r.path} 失败：${errorMessage(err)}`);
       }
     }
 
@@ -506,8 +521,9 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     const outside: File[] = [];
     let outsideDirs = 0;
     (payload.files || []).forEach((file) => {
-      const isDir = !!(file as any).isDirectory;
-      const abs = (file as any).path || window.autumnflow?.workbench?.pathForFile?.(file) || "";
+      const dropped = file as DroppedFile;
+      const isDir = Boolean(dropped.isDirectory);
+      const abs = dropped.path || window.autumnflow?.workbench?.pathForFile?.(file) || "";
       const rel = cwd && abs ? relativeToWorkspace(cwd, abs) : null;
       if (rel !== null && rel !== "") refs.push({ path: rel, kind: isDir ? "dir" : "file" });
       else if (isDir) outsideDirs++;
@@ -551,9 +567,10 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     const items = Array.from(dt.items || []);
     let outsideDirs = 0;
     Array.from(dt.files || []).forEach((file, i) => {
-      const entry = (items[i] as any)?.webkitGetAsEntry?.();
-      const isDir = !!entry?.isDirectory;
-      const abs = (file as any).path || window.autumnflow?.workbench?.pathForFile?.(file) || "";
+      const entry = (items[i] as DataTransferItem | undefined)?.webkitGetAsEntry?.();
+      const isDir = Boolean(entry?.isDirectory);
+      const dropped = file as DroppedFile;
+      const abs = dropped.path || window.autumnflow?.workbench?.pathForFile?.(file) || "";
       const rel = cwd && abs ? relativeToWorkspace(cwd, abs) : null;
       if (rel !== null && rel !== "") refs.push({ path: rel, kind: isDir ? "dir" : "file" });
       else if (isDir) outsideDirs++;
@@ -680,18 +697,24 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     );
   };
 
-  const renderOptionItem = (o: any) => {
-    if (o && Array.isArray(o.options)) {
+  const renderOptionItem = (raw: unknown) => {
+    const o = asRecord(raw);
+    if (!o) return null;
+    if (Array.isArray(o.options)) {
       return (
-        <optgroup key={o.group || o.name} label={o.name || o.group} className="bg-card font-semibold text-muted-foreground">
-          {o.options.map((sub: any) => (
-            <option key={String(sub.value)} value={String(sub.value)} className="bg-card font-normal text-foreground" title={sub.description}>{sub.name || sub.value}</option>
-          ))}
+        <optgroup key={String(o.group ?? o.name ?? "")} label={String(o.name ?? o.group ?? "")} className="bg-card font-semibold text-muted-foreground">
+          {o.options.map((rawSub, index) => {
+            const sub = asRecord(rawSub);
+            if (!sub) return null;
+            return (
+              <option key={`${String(sub.value)}-${index}`} value={String(sub.value)} className="bg-card font-normal text-foreground" title={typeof sub.description === "string" ? sub.description : undefined}>{String(sub.name ?? sub.value ?? "")}</option>
+            );
+          })}
         </optgroup>
       );
     }
     return (
-      <option key={String(o.value)} value={String(o.value)} className="bg-card font-normal text-foreground" title={o.description}>{o.name || o.value}</option>
+      <option key={String(o.value)} value={String(o.value)} className="bg-card font-normal text-foreground" title={typeof o.description === "string" ? o.description : undefined}>{String(o.name ?? o.value ?? "")}</option>
     );
   };
 
@@ -768,7 +791,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
               <span key={a.id} className="flex items-center gap-1.5 pl-1.5 pr-2 py-1 rounded-md bg-muted/70 border border-border text-[11px] font-mono text-muted-foreground">
                 {a.preview ? (
                   <img src={a.preview} alt={a.name} className="w-6 h-6 rounded object-cover" />
-                ) : String((a.block as any).type) === "image" ? (
+                ) : String(a.block.type) === "image" ? (
                   <ImagePlus className="w-3.5 h-3.5 text-primary" />
                 ) : (
                   <Paperclip className="w-3.5 h-3.5 text-primary" />

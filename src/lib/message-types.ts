@@ -84,7 +84,7 @@ export interface Message {
   /** Client-observed reasoning timing: first thought chunk -> turn end. */
   thoughtTiming?: { startedAt?: number; completedAt?: number };
   /** Grounded citations or reference sources. */
-  citations?: Array<{ id: string; title: string; domain?: string; url?: string; icon?: any }>;
+  citations?: Array<{ id: string; title: string; domain?: string; url?: string; icon?: import("react").ReactNode }>;
   /** Background subagent or runtime status hint (e.g. "子智能体协同生成中", "深度推理与计算中"). */
   statusHint?: string;
 }

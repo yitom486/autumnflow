@@ -12,6 +12,11 @@ export const ACP_ERROR_AUTH_REQUIRED = -32000;
 /** ACP "Request cancelled" (-32800). */
 export const ACP_ERROR_REQUEST_CANCELLED = -32800;
 
+/** Human-readable message for an unknown thrown value (never "[object Object]"). */
+export function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err ?? "");
+}
+
 export function acpErrorCode(err: unknown): number | null {
   const code = (err as { code?: unknown } | null)?.code;
   return typeof code === "number" ? code : null;

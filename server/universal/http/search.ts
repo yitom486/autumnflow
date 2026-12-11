@@ -18,6 +18,16 @@ export interface SearchMatch {
   text: string;
 }
 
+interface RgJsonEvent {
+  type?: unknown;
+  data?: {
+    path?: { text?: unknown };
+    lines?: { text?: unknown };
+    submatches?: Array<{ m?: unknown[] }>;
+    line_number?: unknown;
+  };
+}
+
 const SEARCH_MAX_Q = 200;
 const SEARCH_DEFAULT_LIMIT = 100;
 const SEARCH_MAX_LIMIT = 500;
@@ -108,19 +118,19 @@ export function parseRgJson(stdout: string, limit: number): { matches: SearchMat
   for (const ln of stdout.split("\n")) {
     const line = ln.trim();
     if (!line) continue;
-    let ev: any = null;
+    let ev: RgJsonEvent | null = null;
     try {
-      ev = JSON.parse(line);
+      ev = JSON.parse(line) as RgJsonEvent;
     } catch {
       continue; // 非 JSON 行（rg 的统计行之类）：跳过
     }
     if (!ev || ev.type !== "match" || !ev.data) continue;
-    const p = ev.data?.path?.text;
-    const text = ev.data?.lines?.text;
+    const p = ev.data.path?.text;
+    const text = ev.data.lines?.text;
     if (typeof p !== "string" || typeof text !== "string") continue;
-    const sub = Array.isArray(ev.data.submatches) ? ev.data.submatches[0] : null;
+    const sub = Array.isArray(ev.data.submatches) ? ev.data.submatches[0] : undefined;
     const col = sub && Array.isArray(sub.m) ? Number(sub.m[0]) + 1 : 1;
-    if (!pushMatch(matches, String(p).replace(/\\/g, "/"), Number(ev.data.line_number) || 1, col || 1, text.replace(/\r?\n$/, ""), limit)) {
+    if (!pushMatch(matches, p.replace(/\\/g, "/"), Number(ev.data.line_number) || 1, col || 1, text.replace(/\r?\n$/, ""), limit)) {
       truncated = true;
       break;
     }

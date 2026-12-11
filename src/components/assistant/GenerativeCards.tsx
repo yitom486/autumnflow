@@ -15,12 +15,20 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 
+export interface DecisionOption {
+  id: string;
+  label: string;
+  description?: string;
+  badge?: string;
+  recommended?: boolean;
+}
+
 export interface InteractiveCardData {
   title: string;
   cardType?: "decision" | "metrics" | "checklist" | "form";
   description?: string;
-  data?: Record<string, any>;
-  onSubmit?: (val: any) => void;
+  data?: Record<string, unknown>;
+  onSubmit?: (val: unknown) => void;
 }
 
 /**
@@ -29,14 +37,8 @@ export interface InteractiveCardData {
 export const DecisionCard: React.FC<{
   title: string;
   description?: string;
-  options: Array<{
-    id: string;
-    label: string;
-    description?: string;
-    badge?: string;
-    recommended?: boolean;
-  }>;
-  onSelect?: (id: string, opt: any) => void | Promise<void>;
+  options: DecisionOption[];
+  onSelect?: (id: string, opt: DecisionOption) => void | Promise<void>;
 }> = ({ title, description, options = [], onSelect }) => {
   const [selected, setSelected] = useState<string | null>(() => {
     const rec = options.find((o) => o.recommended);
@@ -45,7 +47,7 @@ export const DecisionCard: React.FC<{
   const [status, setStatus] = useState<"idle" | "submitting" | "selected">("idle");
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const handlePick = async (opt: any) => {
+  const handlePick = async (opt: DecisionOption) => {
     if (status === "submitting") return;
     setSelected(opt.id);
     setStatus("submitting");
@@ -53,9 +55,9 @@ export const DecisionCard: React.FC<{
     try {
       await onSelect?.(opt.id, opt);
       setStatus("selected");
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatus("idle");
-      setErrorMsg(err?.message || "选项回传失败，请点击重试");
+      setErrorMsg(err instanceof Error ? err.message : "选项回传失败，请点击重试");
     }
   };
 
@@ -311,10 +313,10 @@ export const PromptFormCard: React.FC<{
     type?: string;
     placeholder?: string;
     options?: string[];
-    defaultValue?: any;
+    defaultValue?: unknown;
     required?: boolean;
   }>;
-  onSubmit?: (values: Record<string, any>) => void | Promise<void>;
+  onSubmit?: (values: Record<string, unknown>) => void | Promise<void>;
 }> = ({
   title,
   description,
@@ -322,8 +324,8 @@ export const PromptFormCard: React.FC<{
   fields = [],
   onSubmit,
 }) => {
-  const [formData, setFormData] = useState<Record<string, any>>(() => {
-    const init: Record<string, any> = {};
+  const [formData, setFormData] = useState<Record<string, unknown>>(() => {
+    const init: Record<string, unknown> = {};
     for (const f of fields) {
       init[f.id] = f.defaultValue !== undefined ? f.defaultValue : "";
     }
@@ -353,18 +355,20 @@ export const PromptFormCard: React.FC<{
     try {
       await onSubmit?.(formData);
       setStatus("submitted");
-    } catch (err: any) {
+    } catch (err: unknown) {
       setStatus("error");
-      setErrorMsg(err?.message || "表单提交失败，请重试");
+      setErrorMsg(err instanceof Error ? err.message : "表单提交失败，请重试");
     }
   };
 
-  const update = (id: string, val: any) => {
+  const update = (id: string, val: unknown) => {
     setFormData((prev) => ({ ...prev, [id]: val }));
     if (status === "error") setErrorMsg(null);
   };
 
   const isLocked = status === "submitting" || status === "submitted";
+  const displayValue = (value: unknown) =>
+    typeof value === "string" || typeof value === "number" ? String(value) : "";
 
   return (
     <div className="rounded-xl border border-border bg-card/95 p-4 shadow-sm my-2.5 max-w-xl text-card-foreground">
@@ -407,7 +411,7 @@ export const PromptFormCard: React.FC<{
             {f.type === "select" ? (
               <select
                 disabled={isLocked}
-                value={formData[f.id] || ""}
+                value={displayValue(formData[f.id])}
                 onChange={(e) => update(f.id, e.target.value)}
                 className="w-full text-xs rounded-lg border border-border bg-background px-2.5 py-1.5 text-foreground outline-none focus:border-primary disabled:opacity-60 transition-colors"
               >
@@ -423,7 +427,7 @@ export const PromptFormCard: React.FC<{
                 disabled={isLocked}
                 rows={3}
                 placeholder={f.placeholder}
-                value={formData[f.id] || ""}
+                value={displayValue(formData[f.id])}
                 onChange={(e) => update(f.id, e.target.value)}
                 className="w-full text-xs rounded-lg border border-border bg-background px-2.5 py-1.5 text-foreground outline-none focus:border-primary disabled:opacity-60 transition-colors resize-y"
               />
@@ -443,7 +447,7 @@ export const PromptFormCard: React.FC<{
                 type={f.type === "number" ? "number" : "text"}
                 disabled={isLocked}
                 placeholder={f.placeholder}
-                value={formData[f.id] || ""}
+                value={displayValue(formData[f.id])}
                 onChange={(e) => update(f.id, e.target.value)}
                 className="w-full text-xs rounded-lg border border-border bg-background px-2.5 py-1.5 text-foreground outline-none focus:border-primary disabled:opacity-60 transition-colors"
               />

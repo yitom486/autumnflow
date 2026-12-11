@@ -95,7 +95,7 @@ const app = acp
       protocolVersion: 1,
       agentCapabilities: {
         promptCapabilities: { image: true, audio: false },
-        sessionCapabilities: { list: {}, close: {}, fork: {}, resume: {}, load: {}, additionalDirectories: {} },
+        sessionCapabilities: { list: {}, close: {}, delete: {}, fork: {}, resume: {}, load: {}, additionalDirectories: {} },
         mcpCapabilities: { http: process.env.MOCK_MCP_HTTP !== "0" },
         // Session-level PTC declaration; MOCK_TOOLS_MODE=0 hides it.
         _meta: process.env.MOCK_TOOLS_MODE === "0"
@@ -169,7 +169,12 @@ const app = acp
   .onRequest(acp.methods.agent.session.close, async () => {
     return {};
   })
-  .onRequest(acp.methods.agent.session.delete, async () => {
+  .onRequest(acp.methods.agent.session.delete, async ({ params }) => {
+    const cwd = sessionCwds.get(params.sessionId);
+    if (cwd && process.env.MOCK_TRACK_DELETES === "1") {
+      if (fs.existsSync(path.join(cwd, ".mock-reject-delete"))) throw new Error("Mock agent rejected deletion");
+      fs.appendFileSync(path.join(cwd, ".mock-deleted-sessions"), `${params.sessionId}\n`);
+    }
     return {};
   })
   .onRequest(acp.methods.agent.session.prompt, async (ctx: any) => {
@@ -619,6 +624,44 @@ const app = acp
         }
         await new Promise((r) => setTimeout(r, 100));
       }
+      return { stopReason: "end_turn" };
+    }
+
+    if (promptText.includes("trigger_offline_previews")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-offline-preview",
+          title: "render_react_sandbox",
+          name: "render_react_sandbox",
+          status: "completed",
+          rawInput: {
+            title: "离线 React 预览",
+            template: "react",
+            code: [
+              "function App() {",
+              "  const [count, setCount] = React.useState<number>(0);",
+              '  return <button className="p-4" onClick={() => setCount(count + 1)}>React count: {count}</button>;',
+              "}",
+            ].join("\n"),
+          },
+        },
+      });
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: [
+              "```html-preview",
+              '<button class="p-4" onclick="this.textContent = \'HTML clicked\'">HTML preview</button>',
+              "```",
+            ].join("\n"),
+          },
+        },
+      });
       return { stopReason: "end_turn" };
     }
 

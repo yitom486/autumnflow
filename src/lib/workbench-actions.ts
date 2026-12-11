@@ -65,7 +65,16 @@ export async function saveTab(cwd: string, id: string, opts: { force?: boolean }
     return "saved";
   } catch (e) {
     if (e instanceof FsApiError && e.status === 409) {
-      st().patchTab(id, { conflict: { text: e.data.text ?? "", mtimeMs: e.data.mtimeMs ?? 0 }, saving: false });
+      const conflictData = e.data && typeof e.data === "object"
+        ? (e.data as { text?: unknown; mtimeMs?: unknown })
+        : {};
+      st().patchTab(id, {
+        conflict: {
+          text: typeof conflictData.text === "string" ? conflictData.text : "",
+          mtimeMs: typeof conflictData.mtimeMs === "number" ? conflictData.mtimeMs : 0,
+        },
+        saving: false,
+      });
       return "conflict";
     }
     st().patchTab(id, { error: (e as Error).message, saving: false });

@@ -5,6 +5,10 @@ import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { isAppInstallPath } from "@/stores/useStudioStore";
 import type { AgentSummary } from "@/lib/universal-api";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface SessionSettings {
   agentId?: string;
   cwd: string;
@@ -84,8 +88,8 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
         const parsed = JSON.parse(mcpJson);
         if (!Array.isArray(parsed)) throw new Error("须为数组");
         mcp = parsed;
-      } catch (e: any) {
-        setError("MCP JSON 非法: " + e.message);
+      } catch (e: unknown) {
+        setError("MCP JSON 非法: " + errorMessage(e));
         return;
       }
     }

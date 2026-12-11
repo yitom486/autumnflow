@@ -26,11 +26,13 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 - 单一事实源：`~/.autumnflow/autumnflow.sqlite`（WAL 模式），通过 `@earendil-works/pi-durable` 与 `@earendil-works/chord` 持久化全部会话目录、每轮完整 transcript（含思考、工具调用、计划、用量、产物）、流式快照、排队收件箱（`InboxDoc`）与待处理审批/表单，多窗口与刷新零丢失（`server/durable/`）
 - 实时增量同步：前后端经 `/api/chord` WebSocket 同步四大契约（`StudioCatalog`、`ConversationList`、`ConversationView`、`AgentRuntime`），彻底告别 SSE 断线重连循环与前端轮询（`shared/contracts/`、`server/chord/`、`src/hooks/useChordStudio.ts`）
 - 原生会话控制：支持新建、导入外部历史、分页加载更早消息、普通/检查点 Fork、对话与文件回滚（含 Dry-Run 预演）、上下文压缩（含聚焦指令）、模型族 + 思考档位分组选择、模式与配置项切换
+- 删除会话需要确认。「仅从秋水移除」保留智能体外部记录；「同时删除外部记录」仅在已连接的运行时支持时可用，外部删除未确认时保留秋水记录。
 
 **对话与可视化**
 - 流式渲染正文、思考过程（可折叠）、工具调用流、计划（plan）、会话目标（goal）、提议方案（planProposed）、slash 命令联想、结构化限额/重试/压缩/回滚记录、token 用量与缓存命中率（`src/lib/durable-view-adapter.ts`、`src/components/assistant/`）
 - 超大工具输出自动溢写至 `~/.autumnflow/tool-output/` 并支持按段分页展开读取，避免大输出卡死渲染或撑爆数据库（`server/durable/output-spool.ts`、`AcpToolContents.tsx`）
 - Markdown + 代码高亮（Shiki）+ Mermaid 图（按需加载）
+- React/TSX 与 HTML 生成预览在隔离沙箱中运行；预览所需的 React、Babel 和 Tailwind 随应用分发，无需连接公网。预览代码自行引用的远程资源仍需联网。
 - 附件：文本、图片、文件拖拽 / 粘贴；`@` 引用工作区文件（只读搜索，限定在 cwd 内）
 - 生成中支持 **排队**（落盘至 SQLite `InboxDoc`，本轮完成后自动消费，可随时撤回）与 **原生插话（Steer）**（支持方言的运行时直接向本轮实时注入新指令，不支持时自动中断并发送）
 
@@ -90,6 +92,9 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 ## 架构
 
+完整的分层、进程模型、数据所有权与扩展落点见 [`docs/06_current_architecture.md`](./docs/06_current_architecture.md)。
+
+
 ```mermaid
 flowchart LR
   UI["前端 React 19 + Vite<br/>src/ (Chord Client + 瘦 zustand)"] -- "Chord WebSocket<br/>/api/chord (Delta Sync + RPC)" --> CH["StudioChordHost<br/>server/chord/"]
@@ -123,7 +128,7 @@ git clone --recurse-submodules https://github.com/yitom486/autumnflow.git
 cd autumnflow
 bun install
 
-bun run dev            # 网关 http://127.0.0.1:3004 + 前端 http://localhost:25188
+bun run dev            # 网关 http://127.0.0.1:25015 + 前端 http://localhost:25188
 bun run dev:desktop    # Electron 桌面开发模式（默认 Bun 网关，终端为单次执行）
 ACP_GATEWAY=node bun run dev:desktop   # 改用 Node 网关，启用真 PTY 终端
 ```
@@ -136,7 +141,7 @@ ACP_GATEWAY=node bun run dev:desktop   # 改用 Node 网关，启用真 PTY 终�
 
 ```bash
 bunx tsc --noEmit               # 类型检查
-bunx vitest run tests/universal # 单元/集成测试（CI 同款，离线，不调用任何真实模型）
+bunx vitest run                 # 全量单元/集成测试（CI 同款，离线，不调用任何真实模型）
 bun run build                   # 前端构建到 dist/
 bun run build:electron          # 打包 Electron 主进程到 electron-dist/
 bun run package:win             # 或 package:mac / package:linux，产物在 release/
@@ -150,7 +155,7 @@ bun run package:win             # 或 package:mac / package:linux，产物在 re
 
 | 变量 / 文件 | 作用 | 默认值 |
 | --- | --- | --- |
-| `PORT` | 网关端口 | `3004` |
+| `PORT` | 网关端口 | 生产 `25005` / 开发 `25015` |
 | `ACP_AGENTS_JSON` | 追加 / 覆盖智能体定义（JSON 数组） | 空 |
 | `ACP_AGENTS_FILE` | 自定义智能体持久化文件 | `~/.autumnflow/agents.json` |
 | `ACP_WORKSPACE_ROOTS` | 额外允许智能体写入的目录（`;` 或 `:` 分隔）；会话工作区本身始终允许 | 网关当前目录 |
@@ -196,7 +201,7 @@ autumnflow/
 │   └── components/              # 聊天、侧边栏、终端、git、审批、原生方言控件等组件
 ├── desktop/                     # Electron 主进程、preload、host、构建脚本
 ├── tests/                       # Vitest 测试（durable / runtime / chord / universal / desktop）
-└── docs/                        # 协议、Zed 集成、认证等文档
+└── docs/                        # 当前架构、协议、Zed 集成、历史资料
 ```
 
 ## 路线图
@@ -239,7 +244,7 @@ autumnflow/
 测试仅脚本化模型输出，真实执行 ACP 通信、studio-ui MCP 工具、聊天渲染和卡片操作回传，验证决策与表单在原会话中继续回答。每例使用临时工作区、独立用户数据和动态网关端口。失败截图与 trace 保存在 `test-results/`，可用 `bunx playwright show-trace <trace.zip路径>` 查看。
 
 1. Fork 并新建分支
-2. 提交前运行 `bunx tsc --noEmit` 和 `bunx vitest run tests/universal`
+2. 提交前运行 `bun run typecheck` 和 `bunx vitest run`
 3. 在 `CHANGELOG.md` 的 `Unreleased` 小节添加条目
 4. 提交 PR
 

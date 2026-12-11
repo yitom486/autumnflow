@@ -264,12 +264,13 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
 
     // 3. Verify Sandboxed Document includes Babel + React + Code
     const srcDoc = iframe.srcdoc;
-    expect(srcDoc).toContain("cdn.tailwindcss.com");
-    expect(srcDoc).toContain("@babel/standalone");
+    const scriptSources = [...iframe.contentDocument?.querySelectorAll("script[src]") ?? []];
+    expect(scriptSources).toHaveLength(4);
+    for (const script of scriptSources) {
+      expect(script.getAttribute("src")).toMatch(/^\/[^/]/);
+    }
     expect(srcDoc).not.toContain("isTSX");
     expect(srcDoc).not.toContain("allExtensions");
-    expect(srcDoc).toContain("react@18");
-    expect(srcDoc).toContain("react-dom@18");
     expect(srcDoc).toContain("function App()");
     expect(srcDoc).toContain("React.useState(0)");
 

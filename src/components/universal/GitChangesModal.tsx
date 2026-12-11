@@ -1,19 +1,20 @@
 import React, { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { X, RefreshCw, FileDiff, Columns2, AlignLeft, Plus, Undo2, Check } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { X, RefreshCw, FileDiff, Columns2, AlignLeft, Plus, Undo2 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
-import { CodeComparison } from "@/components/magicui/code-comparison";
-import { useThemeStore, THEMES } from "@/stores/useThemeStore";
+import { DiffLines, createLinesFromText, parseUnifiedDiff } from "@/components/primitives/FileDiff";
 import {
   gitStage,
   gitRestore,
-  parseUnifiedDiff,
   guessLanguage,
   type GitFileChange,
   type GitFileResult,
 } from "@/lib/universal-api";
 import { useGitStatusQuery, useGitFileQuery, invalidateGit } from "@/lib/acp-queries";
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 
 export interface GitChangesModalProps {
   isOpen: boolean;
@@ -40,7 +41,6 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
   const qc = useQueryClient();
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<"split" | "unified">("split");
-  const themeId = useThemeStore((st) => st.theme);
   const [msg, setMsg] = useState<string | null>(null);
 
   // Server state via TanStack Query (keyed by cwd/file, auto-fetches on open).
@@ -64,7 +64,7 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
       setMsg(null);
       invalidateGit(qc);
     },
-    onError: (err: any) => setMsg(err.message),
+    onError: (err: unknown) => setMsg(errorMessage(err)),
   });
   const actionLoading = gitMutation.isPending ? (gitMutation.variables?.file ?? null) : null;
 
@@ -120,7 +120,14 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
 
   const queryError =
     (statusQuery.error as Error | null)?.message ?? (fileQuery.error as Error | null)?.message ?? null;
-  const lines = parseUnifiedDiff(detail?.unified || null);
+  const parsedDiff = parseUnifiedDiff(detail?.unified || "");
+  const allLines = parsedDiff.lines.length > 0
+    ? parsedDiff.lines
+    : detail
+      ? createLinesFromText(detail.before ?? "", detail.after ?? "")
+      : [];
+  const lines = allLines.slice(0, 2000);
+  const truncated = allLines.length > lines.length;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-background/80" onClick={onClose}>
@@ -208,36 +215,20 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
               <div className="text-muted-foreground p-3">加载中…</div>
             ) : detail.binary ? (
               <div className="text-muted-foreground p-3">二进制文件，跳过内容展示。</div>
-            ) : view === "split" && detail.after !== null ? (
-              <div key={selected}>
-                <CodeComparison
-                  beforeCode={detail.before ?? ""}
-                  afterCode={detail.after}
-                  language={guessLanguage(detail.file)}
-                  filename={detail.file}
-                  theme={THEMES[themeId]?.isDark === false ? "light" : "dark"}
-                />
-              </div>
+            ) : lines.length === 0 ? (
+              <div className="text-muted-foreground p-3">暂无文本差异。</div>
             ) : (
-              <div className="font-mono text-[11px] leading-relaxed">
-                {lines.length === 0 && <div className="text-muted-foreground p-2">暂无文本差异（如纯新增/删除文件请切“前后对照”）。</div>}
-                {lines.map((l, i) => (
-                  <div
-                    key={i}
-                    className={
-                      l.kind === "hunk"
-                        ? "text-primary py-1"
-                        : l.kind === "add"
-                        ? "bg-success/10 text-foreground px-2 rounded"
-                        : l.kind === "del"
-                        ? "bg-destructive/10 text-foreground px-2 rounded"
-                        : "text-muted-foreground px-2"
-                    }
-                  >
-                    <span className="select-none opacity-50 mr-2">{l.kind === "add" ? "+" : l.kind === "del" ? "-" : l.kind === "hunk" ? "@" : " "}</span>
-                    <span className="break-all whitespace-pre-wrap">{l.text}</span>
+              <div>
+                {truncated && (
+                  <div className="mb-2 rounded-lg border border-border bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
+                    差异较大，仅显示前 2000 行（共 {allLines.length} 行）。
                   </div>
-                ))}
+                )}
+                <DiffLines
+                  lines={lines}
+                  language={guessLanguage(detail.file)}
+                  variant={view === "split" ? "split" : "unified"}
+                />
               </div>
             )}
           </div>

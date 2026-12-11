@@ -22,6 +22,14 @@ import { useEffect, useMemo, useState } from "react";
 import { FileIcon } from "lucide-react";
 
 import { cn } from "@/lib/utils";
+import type { HighlighterCore, LanguageRegistration, ThemeRegistrationAny } from "@shikijs/types";
+
+type JsonRecord = Record<string, unknown>;
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : undefined;
+}
 
 interface CodeComparisonProps {
   beforeCode: string;
@@ -122,26 +130,29 @@ function unwrapGrammar(mod: unknown): unknown {
  * （近白底 7.6:1，红/绿改动行上约 6.0/6.2:1），其余 token 不动。
  */
 export const LIGHT_COMMENT_COLOR = "#4b535d";
-export function patchLightThemeComments(theme: any): any {
-  if (!theme || !Array.isArray(theme.tokenColors)) return theme;
+export function patchLightThemeComments(theme: unknown): unknown {
+  const rec = asRecord(theme);
+  if (!rec || !Array.isArray(rec.tokenColors)) return theme;
   return {
-    ...theme,
-    tokenColors: theme.tokenColors.map((tc: any) => {
-      const scopes = Array.isArray(tc?.scope) ? tc.scope : [tc?.scope];
-      if (!scopes.includes("comment")) return tc;
-      return { ...tc, settings: { ...tc.settings, foreground: LIGHT_COMMENT_COLOR } };
+    ...rec,
+    tokenColors: rec.tokenColors.map((rawToken) => {
+      const token = asRecord(rawToken);
+      if (!token) return rawToken;
+      const scopes = Array.isArray(token.scope) ? token.scope : [token.scope];
+      if (!scopes.includes("comment")) return rawToken;
+      const settings = asRecord(token.settings) ?? {};
+      return { ...token, settings: { ...settings, foreground: LIGHT_COMMENT_COLOR } };
     }),
-  };
+  } as ThemeRegistrationAny;
 }
 
 // Singleton highlighter shared across all CodeComparison instances.
-let highlighterPromise: Promise<any> | null = null;
+let highlighterPromise: Promise<HighlighterCore> | null = null;
 
-export async function getHighlighter(): Promise<any> {
+export async function getHighlighter(): Promise<HighlighterCore> {
   if (!highlighterPromise) {
     highlighterPromise = (async () => {
-      // All dynamic — keeps shiki core + engine out of the main bundle
-      // (manualChunks "shiki" in vite.config.ts) and avoids the
+      // All dynamic — keeps shiki core + engine out of the main bundle and avoids the
       // static+dynamic double-import Vite warning.
       const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, transformers] =
         await Promise.all([
@@ -149,7 +160,7 @@ export async function getHighlighter(): Promise<any> {
           import("shiki/engine/javascript"),
           import("@shikijs/transformers"),
         ]);
-      void transformers; // loaded here so its chunk joins the shiki group
+      void transformers;
       const [darkMod, lightMod, tsMod] = await Promise.all([
         THEME_LOADERS["github-dark-default"](),
         THEME_LOADERS["github-light-high-contrast"](),
@@ -157,8 +168,8 @@ export async function getHighlighter(): Promise<any> {
       ]);
       const hl = await createHighlighterCore({
         // Preload only typescript (plaintext needs no grammar); the rest loads on demand.
-        langs: [unwrapGrammar(tsMod)] as any,
-        themes: [unwrapGrammar(darkMod), patchLightThemeComments(unwrapGrammar(lightMod))] as any,
+        langs: [unwrapGrammar(tsMod) as LanguageRegistration],
+        themes: [unwrapGrammar(darkMod) as ThemeRegistrationAny, patchLightThemeComments(unwrapGrammar(lightMod)) as ThemeRegistrationAny],
         engine: createJavaScriptRegexEngine(),
       });
       return hl;
@@ -172,7 +183,7 @@ export async function getHighlighter(): Promise<any> {
   return highlighterPromise;
 }
 
-export async function ensureLanguage(hl: any, lang: string): Promise<string> {
+export async function ensureLanguage(hl: HighlighterCore, lang: string): Promise<string> {
   const normalized = normalizeLang(lang);
   if (normalized === "plaintext") return "plaintext";
   try {
@@ -190,7 +201,7 @@ export async function ensureLanguage(hl: any, lang: string): Promise<string> {
   }
   try {
     const mod = await loader();
-    await hl.loadLanguage(unwrapGrammar(mod) as any);
+    await hl.loadLanguage(unwrapGrammar(mod) as LanguageRegistration);
     return normalized;
   } catch (err) {
     console.warn(`[CodeComparison] language "${normalized}" failed to load, falling back to plaintext:`, err);
@@ -259,7 +270,7 @@ export function CodeComparison({
           if (!loadedThemes.includes(effectiveTheme)) {
             const themeMod = unwrapGrammar(await THEME_LOADERS[effectiveTheme]());
             await hl.loadTheme(
-              (effectiveTheme === "github-light-high-contrast" ? patchLightThemeComments(themeMod) : themeMod) as any,
+              (effectiveTheme === "github-light-high-contrast" ? patchLightThemeComments(themeMod) : themeMod) as ThemeRegistrationAny,
             );
           }
         } catch (themeErr) {

@@ -11,6 +11,10 @@ import {
   Sparkles,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import tailwindUrl from "@tailwindcss/browser?url";
+import babelUrl from "@babel/standalone/babel.min.js?url";
+import reactUrl from "../../../node_modules/preview-react/umd/react.production.min.js?url";
+import reactDomUrl from "../../../node_modules/preview-react-dom/umd/react-dom.production.min.js?url";
 
 export interface ReactArtifactCardProps {
   code: string;
@@ -20,6 +24,20 @@ export interface ReactArtifactCardProps {
   defaultTab?: "preview" | "code";
   className?: string;
 }
+
+const sandboxTailwind = `
+  <style type="text/tailwindcss">
+    @custom-variant dark (&:where(.dark, .dark *));
+    @theme {
+      --color-border: #1e293b;
+      --color-background: #0b0f17;
+      --color-foreground: #f8fafc;
+      --color-primary: #38bdf8;
+      --color-secondary: #1e293b;
+      --color-muted: #334155;
+    }
+  </style>
+  <script src="${tailwindUrl}"></script>`;
 
 /**
  * Builds the sandboxed HTML payload for execution in an isolated iframe.
@@ -31,13 +49,7 @@ function buildSandboxSrcDoc(code: string, template: "react" | "html"): string {
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: { extend: {} }
-    };
-  </script>
+  ${sandboxTailwind}
   <style>
     body {
       background-color: #0b0f17;
@@ -54,33 +66,14 @@ function buildSandboxSrcDoc(code: string, template: "react" | "html"): string {
 </html>`;
   }
 
-  // React 18 template with Babel standalone & Tailwind
-  // We sanitize and extract code component or default export
-  const escapedCode = JSON.stringify(code);
+  const escapedCode = JSON.stringify(code).replace(/</g, "\\u003c");
 
   return `<!DOCTYPE html>
 <html lang="zh-CN" class="dark">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: 'class',
-      theme: {
-        extend: {
-          colors: {
-            border: '#1e293b',
-            background: '#0b0f17',
-            foreground: '#f8fafc',
-            primary: '#38bdf8',
-            secondary: '#1e293b',
-            muted: '#334155',
-          }
-        }
-      }
-    };
-  </script>
+  ${sandboxTailwind}
   <style>
     html, body {
       background-color: #0b0f17;
@@ -105,7 +98,6 @@ function buildSandboxSrcDoc(code: string, template: "react" | "html"): string {
     }
   </style>
   <script>
-    window.__cdnErrors = [];
     window.onerror = function(msg, url, line, col, err) {
       const errBox = document.getElementById("error-container");
       if (errBox) {
@@ -114,14 +106,10 @@ function buildSandboxSrcDoc(code: string, template: "react" | "html"): string {
       }
       return false;
     };
-    function handleCdnError(tag) {
-      window.__cdnErrors.push(tag.src);
-    }
   </script>
-  <!-- Load React 18 & Babel standalone -->
-  <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js" onerror="handleCdnError(this)"></script>
-  <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js" onerror="handleCdnError(this)"></script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js" onerror="handleCdnError(this)"></script>
+  <script src="${reactUrl}"></script>
+  <script src="${reactDomUrl}"></script>
+  <script src="${babelUrl}"></script>
 </head>
 <body class="p-4 flex flex-col justify-center items-center">
   <div id="error-container"></div>
@@ -129,11 +117,8 @@ function buildSandboxSrcDoc(code: string, template: "react" | "html"): string {
 
   <script>
     try {
-      if (window.__cdnErrors && window.__cdnErrors.length > 0) {
-        throw new Error("无法加载沙箱运行时（" + window.__cdnErrors.join(", ") + "）。若处于离线环境，沙箱预览需要网络连接。");
-      }
-      if (typeof Babel === "undefined" || typeof React === "undefined") {
-        throw new Error("Babel 或 React 运行时未就绪。请检查网络连接。");
+      if (typeof Babel === "undefined" || typeof React === "undefined" || typeof ReactDOM === "undefined") {
+        throw new Error("无法加载本地预览运行时，请重新加载预览。");
       }
 
       const rawCode = ${escapedCode};

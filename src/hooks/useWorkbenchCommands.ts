@@ -41,7 +41,7 @@ export function useWorkbenchCommands(opts: {
     const cmds: Command[] = [
       { id: "palette.open", title: "命令面板", group: "视图", keybinding: "Ctrl+Shift+P", run: () => wb().setPaletteOpen(true) },
       { id: "window.new", title: "新建窗口", group: "文件", keybinding: "Ctrl+Shift+N", when: () => !!desktop, run: () => desktop?.newWindow() },
-      { id: "session.new", title: "新会话", group: "文件", run: onNewSession },
+      { id: "session.new", title: "新会话", group: "文件", run: (payload) => onNewSession(typeof payload === "string" ? payload : undefined) },
       {
         id: "workspace.openFolder", title: "打开文件夹…", group: "文件", keybinding: "Ctrl+O",
         run: () => {

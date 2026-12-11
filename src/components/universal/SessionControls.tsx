@@ -4,14 +4,21 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import type { SessionInfo } from "@/stores/useStudioStore";
 
+type JsonRecord = Record<string, unknown>;
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : undefined;
+}
+
 export interface SessionControlsProps {
   sessionId: string | null;
   modes: { currentModeId?: string; availableModes?: Array<{ id: string; name?: string; description?: string }> } | null;
-  configOptions: Array<{ id: string; name: string; description?: string; type: string; currentValue?: unknown; options?: Array<{ value: string; name?: string }> }> | null;
+  configOptions: Array<{ id: string; name: string; description?: string; type: string; currentValue?: unknown; options?: unknown[] }> | null;
   availableCommands: Array<{ name: string; description?: string }>;
   usage: { used: number; size: number; cost?: { amount: number; currency: string } } | null;
   sessionInfo: SessionInfo | null;
-  capabilities: Record<string, any> | null | undefined;
+  capabilities: Record<string, unknown> | null | undefined;
   onNewSession: () => void;
   onCloseSession: () => void;
   onDeleteSession: () => void;
@@ -88,26 +95,35 @@ export const SessionControls: React.FC<SessionControlsProps> = (p) => {
                       value={String(
                         Array.isArray(c.currentValue)
                           ? JSON.stringify(c.currentValue)
-                          : (c.currentValue as any)?.value ?? (c.currentValue as any) ?? ""
+                          : asRecord(c.currentValue)?.value ?? c.currentValue ?? ""
                       )}
                       onChange={(e) => p.onSetConfig(c.id, e.target.value)}
                       className="bg-card border border-border rounded px-1 py-0.5 text-[11px] max-w-[160px]"
                     >
-                      {(c.options || []).map((o: any) =>
-                        o && Array.isArray(o.options) ? (
-                          <optgroup key={o.group || o.name} label={o.name || o.group}>
-                            {o.options.map((sub: any) => (
-                              <option key={String(sub.value)} value={String(sub.value)} className="bg-card" title={sub.description}>
-                                {sub.name || sub.value}
-                              </option>
-                            ))}
-                          </optgroup>
-                        ) : (
-                          <option key={String(o.value ?? o)} value={String(o.value ?? o)} className="bg-card" title={o.description}>
-                            {o.name || o.value}
+                      {(c.options || []).map((rawOption, optionIndex) => {
+                        const o = asRecord(rawOption);
+                        if (!o) return null;
+                        if (Array.isArray(o.options)) {
+                          return (
+                            <optgroup key={`${String(o.group ?? o.name ?? "")}-${optionIndex}`} label={String(o.name ?? o.group ?? "")}>
+                              {o.options.map((rawSub, subIndex) => {
+                                const sub = asRecord(rawSub);
+                                if (!sub) return null;
+                                return (
+                                  <option key={`${String(sub.value)}-${subIndex}`} value={String(sub.value)} className="bg-card" title={typeof sub.description === "string" ? sub.description : undefined}>
+                                    {String(sub.name ?? sub.value ?? "")}
+                                  </option>
+                                );
+                              })}
+                            </optgroup>
+                          );
+                        }
+                        return (
+                          <option key={`${String(o.value ?? "")}-${optionIndex}`} value={String(o.value ?? "")} className="bg-card" title={typeof o.description === "string" ? o.description : undefined}>
+                            {String(o.name ?? o.value ?? "")}
                           </option>
-                        )
-                      )}
+                        );
+                      })}
                     </select>
                   )}
                 </label>

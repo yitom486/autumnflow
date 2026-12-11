@@ -81,22 +81,12 @@ export default defineConfig({
     },
   },
   build: {
-    // Main entry stays lean: heavy highlight/terminal deps are lazy-loaded
-    // into their own chunks (see manualChunks + React.lazy in App.tsx).
     chunkSizeWarningLimit: 800,
     rollupOptions: {
       output: {
         manualChunks(id) {
           if (!id.includes("node_modules")) return undefined;
           const norm = id.replace(/\\/g, "/");
-          // Shiki grammars stay per-language lazy chunks (loaded on demand by
-          // code-comparison's LANG_LOADERS) — never merged into one mega-chunk.
-          if (norm.includes("@shikijs/langs/")) return undefined;
-          // Shiki core + JS engine + themes + transformers collapse into one
-          // on-demand chunk (no oniguruma WASM: we use the JS regex engine).
-          if (norm.includes("/shiki/") || norm.includes("@shikijs")) {
-            return "shiki";
-          }
           // Integrated terminal (xterm + addons) loads with TerminalDrawer.
           if (norm.includes("@xterm")) {
             return "xterm";

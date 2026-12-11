@@ -1,3 +1,4 @@
+import { lazy, Suspense } from "react";
 import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
 import {
   DecisionCard,
@@ -5,7 +6,7 @@ import {
   MetricsCard,
   PromptFormCard,
 } from "./GenerativeCards";
-import { ReactArtifactCard } from "./ReactArtifactCard";
+import type { ReactArtifactCardProps } from "./ReactArtifactCard";
 import { Loader } from "@/components/motion/loader";
 import { Skeleton } from "@/components/ui/skeleton";
 import {
@@ -28,6 +29,194 @@ export {
   isGenerativeTool,
 };
 
+type JsonRecord = Record<string, unknown>;
+
+/** 生成式工具参数来自模型输出，先收窄成对象再按键读取。 */
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : undefined;
+}
+
+function readText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value : undefined;
+}
+
+function readFirstText(...values: unknown[]): string | undefined {
+  for (const value of values) {
+    const text = readText(value);
+    if (text) return text;
+  }
+  return undefined;
+}
+
+function readBoolean(value: unknown): boolean {
+  return value === true;
+}
+
+export interface AcpGenerativeTool {
+  id?: string;
+  status?: string;
+  rawError?: unknown;
+  rawOutput?: unknown;
+  rawInput?: unknown;
+  [key: string]: unknown;
+}
+
+
+function pickArray(...values: unknown[]): unknown[] {
+  for (const value of values) {
+    if (Array.isArray(value)) return value;
+  }
+  return [];
+}
+
+export interface NormalizedOption {
+  id: string;
+  label: string;
+  description?: string;
+  badge?: string;
+  recommended?: boolean;
+}
+
+export function normalizeDecisionOptions(raw: unknown[]): NormalizedOption[] {
+  const options: NormalizedOption[] = [];
+  raw.forEach((opt, idx) => {
+    if (!opt) return;
+    if (typeof opt === "string") {
+      options.push({ id: `opt-${idx + 1}`, label: opt });
+      return;
+    }
+    const rec = asRecord(opt);
+    if (!rec) return;
+    const id = String(rec.id ?? rec.key ?? rec.value ?? `opt-${idx + 1}`);
+    options.push({
+      id,
+      label: String(rec.label ?? rec.title ?? rec.name ?? rec.text ?? id),
+      description: readFirstText(rec.description, rec.desc, rec.detail, rec.summary),
+      badge: readFirstText(rec.badge, rec.tag),
+      recommended:
+        readBoolean(rec.recommended) ||
+        readBoolean(rec.isRecommended) ||
+        readBoolean(rec.is_recommended),
+    });
+  });
+  return options;
+}
+
+export interface NormalizedChecklistItem {
+  id: string;
+  label: string;
+  checked?: boolean;
+}
+
+export function normalizeChecklistItems(raw: unknown[]): NormalizedChecklistItem[] {
+  const items: NormalizedChecklistItem[] = [];
+  raw.forEach((it, idx) => {
+    if (!it) return;
+    if (typeof it === "string") {
+      items.push({ id: `item-${idx + 1}`, label: it, checked: false });
+      return;
+    }
+    const rec = asRecord(it);
+    if (!rec) return;
+    const id = String(rec.id ?? rec.key ?? `item-${idx + 1}`);
+    items.push({
+      id,
+      label: String(rec.title ?? rec.label ?? rec.name ?? rec.text ?? id),
+      checked:
+        readBoolean(rec.checked) ||
+        readBoolean(rec.completed) ||
+        readBoolean(rec.done),
+    });
+  });
+  return items;
+}
+
+export interface NormalizedMetric {
+  label: string;
+  value: string;
+  unit?: string;
+  progress?: number;
+  change?: string;
+}
+
+export function normalizeMetrics(raw: unknown[]): NormalizedMetric[] {
+  const metrics: NormalizedMetric[] = [];
+  raw.forEach((m, idx) => {
+    const rec = asRecord(m);
+    if (!rec) return;
+    metrics.push({
+      label: String(rec.label ?? rec.name ?? rec.title ?? `指标 ${idx + 1}`),
+      value: String(rec.value ?? rec.val ?? "--"),
+      unit: rec.unit == null ? undefined : String(rec.unit),
+      progress:
+        typeof rec.progress === "number" && Number.isFinite(rec.progress)
+          ? rec.progress
+          : undefined,
+      change: readFirstText(rec.change, rec.delta),
+    });
+  });
+  return metrics;
+}
+
+export type NormalizedField = {
+  id: string;
+  label: string;
+  type?: string;
+  placeholder?: string;
+  options?: string[];
+  defaultValue?: unknown;
+  required?: boolean;
+};
+
+export function normalizeFields(raw: unknown[]): NormalizedField[] {
+  const fields: NormalizedField[] = [];
+  raw.forEach((f, idx) => {
+    if (!f) return;
+    if (typeof f === "string") {
+      fields.push({ id: `field-${idx + 1}`, label: f, type: "text" });
+      return;
+    }
+    const rec = asRecord(f);
+    if (!rec) return;
+    const id = String(rec.id ?? rec.name ?? rec.key ?? `field-${idx + 1}`);
+    fields.push({
+      id,
+      label: String(rec.label ?? rec.title ?? rec.name ?? id),
+      type: readFirstText(rec.type) ?? "text",
+      placeholder: readText(rec.placeholder),
+      options: Array.isArray(rec.options) ? rec.options.map(String) : undefined,
+      defaultValue: rec.defaultValue ?? rec.default,
+      required: readBoolean(rec.required),
+    });
+  });
+  return fields;
+}
+
+function asTheme(value: unknown): "light" | "dark" | "system" {
+  return value === "light" || value === "dark" || value === "system" ? value : "system";
+}
+
+const ACCENTS = ["emerald", "blue", "indigo", "violet", "amber", "rose", "cyan"] as const;
+function asAccent(value: unknown): AccentColor {
+  return typeof value === "string" && (ACCENTS as readonly string[]).includes(value)
+    ? (value as AccentColor)
+    : "emerald";
+}
+
+const LazyReactArtifactCard = lazy(() =>
+  import("./ReactArtifactCard").then((module) => ({ default: module.ReactArtifactCard })),
+);
+
+function ReactArtifactCard(props: ReactArtifactCardProps) {
+  return (
+    <Suspense fallback={<div role="status" className="my-3 text-xs text-muted-foreground">沙箱加载中…</div>}>
+      <LazyReactArtifactCard {...props} />
+    </Suspense>
+  );
+}
+
 /**
  * 现代 assistant-ui 生成式 UI 组件白名单注册表（符合 GenerativeUIComponentRegistry 规范）
  * 供 MessagePrimitive.GenerativeUI 或 MessagePrimitive.Parts components.GenerativeUI 使用
@@ -47,27 +236,34 @@ export const studioGenerativeUIComponents = {
  * 替代已废弃的 makeAssistantToolUI，直接挂载到 MessagePrimitive.Parts 的 tools.by_name
  * @see https://www.assistant-ui.com/docs/migrations/toolkit-tools
  */
-export const studioToolRenderers: Record<string, ToolCallMessagePartComponent> = {
-  show_interactive_card: ({ args, addResult }: any) => {
-    const { title = "交互卡片", description, data = {} } = args || {};
-    const cardType = args?.cardType || args?.kind || "decision";
+export const studioToolRenderers: Record<string, ToolCallMessagePartComponent<Record<string, unknown>, unknown>> = {
+  show_interactive_card: ({ args, addResult }) => {
+    const title = readFirstText(args.title) ?? "交互卡片";
+    const description = readText(args.description);
+    const cardType = readFirstText(args.cardType, args.kind) ?? "decision";
+    const rawData = args.data;
+    const data = asRecord(rawData);
 
     if (cardType === "decision") {
-      const options = Array.isArray(data.options) ? data.options : [];
+      const options = normalizeDecisionOptions(
+        pickArray(rawData, data?.options, data?.choices, data?.items, data?.solutions, data?.plans, data?.candidates, args.options, args.choices, args.items),
+      );
       return (
         <DecisionCard
           title={title}
           description={description}
           options={options}
           onSelect={(choiceId) => {
-            addResult?.({ status: "selected", choiceId });
+            addResult({ status: "selected", choiceId });
           }}
         />
       );
     }
 
     if (cardType === "checklist") {
-      const items = Array.isArray(data.items) ? data.items : [];
+      const items = normalizeChecklistItems(
+        pickArray(rawData, data?.items, data?.tasks, data?.steps, data?.checklist, args.items),
+      );
       return (
         <ChecklistCard
           title={title}
@@ -78,7 +274,9 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent> =
     }
 
     if (cardType === "metrics") {
-      const metrics = Array.isArray(data.metrics) ? data.metrics : [];
+      const metrics = normalizeMetrics(
+        pickArray(rawData, data?.metrics, data?.stats, data?.items, args.metrics),
+      );
       return (
         <MetricsCard
           title={title}
@@ -89,14 +287,16 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent> =
     }
 
     if (cardType === "form") {
-      const fields = Array.isArray(data.fields) ? data.fields : [];
+      const fields = normalizeFields(
+        pickArray(rawData, data?.fields, data?.inputs, data?.items, data?.questions, args.fields, args.inputs),
+      );
       return (
         <PromptFormCard
           title={title}
           description={description}
           fields={fields}
           onSubmit={(formValues) => {
-            addResult?.({ status: "submitted", values: formValues });
+            addResult({ status: "submitted", values: formValues });
           }}
         />
       );
@@ -105,20 +305,27 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent> =
     return null;
   },
 
-  render_react_sandbox: ({ args }: any) => {
-    if (!args || !args.code) return null;
+  render_react_sandbox: ({ args }) => {
+    const code = readText(args.code);
+    if (!code) return null;
     return (
       <ReactArtifactCard
-        code={args.code}
-        template={args.template || "react"}
-        title={args.title || "React 原型预览"}
-        description={args.description}
+        code={code}
+        template={args.template === "html" ? "html" : "react"}
+        title={readFirstText(args.title) ?? "React 原型预览"}
+        description={readText(args.description)}
       />
     );
   },
 
-  prompt_form: ({ args, addResult }: any) => {
-    const { title = "输入表单", description, submitLabel, fields = [] } = args || {};
+  prompt_form: ({ args, addResult }) => {
+    const title = readFirstText(args.title) ?? "输入表单";
+    const description = readText(args.description);
+    const submitLabel = readText(args.submitLabel);
+    const data = asRecord(args.data);
+    const fields = normalizeFields(
+      pickArray(args.fields, data?.fields, data?.inputs, data?.items, args.data),
+    );
     return (
       <PromptFormCard
         title={title}
@@ -126,22 +333,23 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent> =
         submitLabel={submitLabel}
         fields={fields}
         onSubmit={(formValues) => {
-          addResult?.({ status: "submitted", values: formValues });
+          addResult({ status: "submitted", values: formValues });
         }}
       />
     );
   },
 
-  render_editorial_diagram: ({ args }: any) => {
-    if (!args || !args.title) return null;
+  render_editorial_diagram: ({ args }) => {
+    const title = readText(args.title);
+    if (!title) return null;
     return (
       <EditorialDiagramCard
-        title={args.title}
+        title={title}
         diagramType={inferDiagramType(args)}
-        description={args.description}
-        theme={args.theme || "system"}
-        accent={args.accent || "emerald"}
-        data={args.data || {}}
+        description={readText(args.description)}
+        theme={asTheme(args.theme)}
+        accent={asAccent(args.accent)}
+        data={asRecord(args.data) ?? args}
       />
     );
   },
@@ -158,8 +366,8 @@ export const StudioGenerativeToolUIs: React.FC = () => null;
  * 优先级：milestones → timeline；xAxis/yAxis → quadrant；participants/messages →
  * sequence；layers → architecture；steps/nodes → flowchart。
  */
-export function inferDiagramType(args: Record<string, any> | null | undefined): DiagramType {
-  const t = String(args?.diagramType || "").toLowerCase().trim();
+export function inferDiagramType(args: Record<string, unknown> | null | undefined): DiagramType {
+  const t = String(args?.diagramType ?? "").toLowerCase().trim();
   if (
     t === "mindmap" ||
     t === "architecture" ||
@@ -168,11 +376,9 @@ export function inferDiagramType(args: Record<string, any> | null | undefined): 
     t === "quadrant" ||
     t === "timeline"
   ) {
-    return t as DiagramType;
+    return t;
   }
-  const raw = args as Record<string, any> | null | undefined;
-  const d =
-    raw && raw.data && typeof raw.data === "object" && !Array.isArray(raw.data) ? raw.data : raw || {};
+  const d = asRecord(args?.data) ?? args ?? {};
   if (d.root || d.tree) return "mindmap";
   if (Array.isArray(d.milestones)) return "timeline";
   if (d.xAxis || d.yAxis) return "quadrant";
@@ -185,9 +391,11 @@ export function inferDiagramType(args: Record<string, any> | null | undefined): 
 /**
  * 安全解析 JSON 或 JS 对象字面量（例如 { title: "OAuth2", ... }）
  */
-export function safeEvalObject(str: unknown): Record<string, any> | null {
+export function safeEvalObject(str: unknown): JsonRecord | null {
   if (!str) return null;
-  if (typeof str === "object") return str as Record<string, any>;
+  if (typeof str === "object") {
+    return Array.isArray(str) ? null : (str as JsonRecord);
+  }
   if (typeof str !== "string") return null;
 
   const trimmed = str.trim();
@@ -195,16 +403,20 @@ export function safeEvalObject(str: unknown): Record<string, any> | null {
 
   // 1. 尝试直接 JSON.parse
   try {
-    const parsed = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object") return parsed;
+    const parsed: unknown = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as JsonRecord;
+    }
   } catch {}
 
   // 2. 尝试解析 JS 对象字面量 (如无引号 key 的 { title: "..." })
   if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
     try {
-      const fn = new Function(`"use strict"; return (${trimmed});`);
+      const fn = new Function(`"use strict"; return (${trimmed});`) as () => unknown;
       const evaluated = fn();
-      if (evaluated && typeof evaluated === "object") return evaluated;
+      if (evaluated && typeof evaluated === "object" && !Array.isArray(evaluated)) {
+        return evaluated as JsonRecord;
+      }
     } catch {}
   }
 
@@ -215,36 +427,36 @@ export function safeEvalObject(str: unknown): Record<string, any> | null {
  * 健壮提取生成式工具的入参与数据：
  * 依次扫描 rawInput、input、args、parameters、rawOutput.data、content 与 title 调用表达式
  */
-export function extractToolArgs(tool: any): Record<string, any> {
-  if (!tool) return {};
+export function extractToolArgs(tool: unknown): JsonRecord {
+  const root = asRecord(tool);
+  if (!root) return {};
 
-  const result: Record<string, any> = {};
+  const result: JsonRecord = {};
 
   // 1. 扫描 OpenCode / MCP output metadata（OpenCode 执行 sandbox 返回的标准结构）
-  const metaInput = tool.rawOutput?.metadata?.toolCalls?.[0]?.input;
-  if (metaInput && typeof metaInput === "object") {
-    Object.assign(result, metaInput);
-  }
-  const metaData = tool.rawOutput?.metadata?.toolCalls?.[0]?.data;
-  if (metaData && typeof metaData === "object") {
-    Object.assign(result, metaData);
-  }
+  const rawOutput = asRecord(root.rawOutput);
+  const metadata = rawOutput ? asRecord(rawOutput.metadata) : undefined;
+  const firstCall = Array.isArray(metadata?.toolCalls) ? asRecord(metadata.toolCalls[0]) : undefined;
+  const metaInput = asRecord(firstCall?.input);
+  if (metaInput) Object.assign(result, metaInput);
+  const metaData = asRecord(firstCall?.data);
+  if (metaData) Object.assign(result, metaData);
 
   // 2. 扫描入参字段（rawInput / input / args / arguments / parameters / params）
   const candidateInputs = [
-    tool.rawInput,
-    tool.input,
-    tool.args,
-    tool.arguments,
-    tool.parameters,
-    tool.params,
+    root.rawInput,
+    root.input,
+    root.args,
+    root.arguments,
+    root.parameters,
+    root.params,
   ];
   for (const c of candidateInputs) {
     const parsed = safeEvalObject(c);
     if (parsed) {
       // agy exposes MCP calls through call_mcp_tool({ServerName, ToolName, Arguments}).
       // Arguments contains the presentation payload, not the outer routing object.
-      const args = typeof parsed.ToolName === "string" ? safeEvalObject(parsed.Arguments) ?? parsed : parsed;
+      const args = typeof parsed.ToolName === "string" ? (safeEvalObject(parsed.Arguments) ?? parsed) : parsed;
       for (const [k, v] of Object.entries(args)) {
         if (result[k] === undefined) result[k] = v;
       }
@@ -253,27 +465,26 @@ export function extractToolArgs(tool: any): Record<string, any> {
   }
 
   // 3. 扫描出参字段（MCP Server 返回的 data: { title, diagramType, data... }）
-  const candidateOutputs = [
-    tool.rawOutput,
-    tool.output,
-    tool.result,
-    tool.data,
-  ];
+  const candidateOutputs = [root.rawOutput, root.output, root.result, root.data];
   for (const o of candidateOutputs) {
-    if (o && typeof o === "object") {
-      if (o.structuredContent && typeof o.structuredContent === "object") {
-        Object.assign(result, o.structuredContent);
-      } else if (o.data && typeof o.data === "object") {
-        Object.assign(result, o.data);
-      } else if (!o.metadata) {
-        Object.assign(result, o);
+    const rec = asRecord(o);
+    if (rec) {
+      const structured = asRecord(rec.structuredContent);
+      const recData = asRecord(rec.data);
+      if (structured) {
+        Object.assign(result, structured);
+      } else if (recData) {
+        Object.assign(result, recData);
+      } else if (!rec.metadata) {
+        Object.assign(result, rec);
       }
       break;
     }
     const parsed = safeEvalObject(o);
     if (parsed) {
-      if (parsed.data && typeof parsed.data === "object") {
-        Object.assign(result, parsed.data);
+      const parsedData = asRecord(parsed.data);
+      if (parsedData) {
+        Object.assign(result, parsedData);
       } else if (!parsed.metadata) {
         Object.assign(result, parsed);
       }
@@ -282,26 +493,29 @@ export function extractToolArgs(tool: any): Record<string, any> {
   }
 
   // 4. 扫描 ACP content 数组
-  if (Array.isArray(tool.content)) {
-    for (const chunk of tool.content) {
+  if (Array.isArray(root.content)) {
+    for (const rawChunk of root.content) {
+      const chunk = asRecord(rawChunk);
       if (chunk?.type === "text" && typeof chunk.text === "string") {
         const parsed = safeEvalObject(chunk.text);
         if (parsed) Object.assign(result, parsed);
-      } else if (chunk?.data && typeof chunk.data === "object") {
-        Object.assign(result, chunk.data);
+      } else {
+        const chunkData = asRecord(chunk?.data);
+        if (chunkData) Object.assign(result, chunkData);
       }
     }
   }
 
   // 5. 从 title、name、code、script、command 中的函数调用语句提取实参
   // 例如：await tools["studio-ui"].render_editorial_diagram({ title: "OAuth2", ... })
+  const rawInput = asRecord(root.rawInput);
   const callStrings = [
-    tool.title,
-    tool.name,
-    tool.rawInput?.code,
-    tool.rawInput?.script,
-    tool.rawInput?.command,
-    typeof tool.rawInput === "string" ? tool.rawInput : undefined,
+    root.title,
+    root.name,
+    rawInput?.code,
+    rawInput?.script,
+    rawInput?.command,
+    typeof root.rawInput === "string" ? root.rawInput : undefined,
   ];
   for (const strCandidate of callStrings) {
     if (typeof strCandidate === "string" && strCandidate.includes("(")) {
@@ -325,10 +539,7 @@ export function extractToolArgs(tool: any): Record<string, any> {
   return result;
 }
 
-export function parseToolArgs(rawInput: unknown): Record<string, any> {
-  if (rawInput && typeof rawInput === "object") {
-    return extractToolArgs({ rawInput });
-  }
+export function parseToolArgs(rawInput: unknown): JsonRecord {
   return extractToolArgs({ rawInput });
 }
 
@@ -368,13 +579,19 @@ const GenerativeSkeleton: React.FC<{
 };
 
 
-function hasDiagramContent(type: DiagramType, data: Record<string, any>): boolean {
-  const keys = {
-    mindmap: [], architecture: ["layers"], sequence: ["messages", "steps"], flowchart: ["steps", "nodes"],
-    quadrant: ["items"], timeline: ["milestones"],
-  }[type];
+function hasDiagramContent(type: DiagramType, data: JsonRecord): boolean {
   if (type === "mindmap") return Boolean(data.root || data.tree);
-  return keys.some(key => Array.isArray(data[key]) && data[key].length > 0);
+  const keys: Record<Exclude<DiagramType, "mindmap">, string[]> = {
+    architecture: ["layers"],
+    sequence: ["messages", "steps"],
+    flowchart: ["steps", "nodes"],
+    quadrant: ["items"],
+    timeline: ["milestones"],
+  };
+  return keys[type].some((key) => {
+    const value = data[key];
+    return Array.isArray(value) && value.length > 0;
+  });
 }
 
 /**
@@ -382,14 +599,16 @@ function hasDiagramContent(type: DiagramType, data: Record<string, any>): boolea
  * 直接从 ACP 消息的 toolCalls 渲染富交互卡片。
  */
 export const AcpGenerativeToolCard: React.FC<{
-  tool: any;
+  tool: AcpGenerativeTool;
   onAction?: (action: GenerativeCardAction) => void | Promise<void>;
 }> = ({ tool, onAction }) => {
   const normName = resolveGenerativeToolName(tool);
   const args = extractToolArgs(tool);
-  const isPending = tool?.status === "pending" || tool?.status === "running" || tool?.status === "in_progress";
+  const status = typeof tool.status === "string" ? tool.status : "";
+  const toolId = typeof tool.id === "string" ? tool.id : undefined;
+  const isPending = status === "pending" || status === "running" || status === "in_progress";
 
-  if (normName && (tool?.status === "failed" || tool?.status === "cancelled")) {
+  if (normName && (status === "failed" || status === "cancelled")) {
     const detail = typeof tool.rawError === "string" ? tool.rawError : typeof tool.rawOutput === "string" ? tool.rawOutput : "";
     return <div role="status" className="my-3 rounded-lg border border-line p-4 text-sm text-ink-3">
       <p>工具调用未成功，未生成可展示的内容。</p>
@@ -398,55 +617,21 @@ export const AcpGenerativeToolCard: React.FC<{
   }
 
   if (normName === "show_interactive_card") {
-    const title = args.title || "方案对比与决策";
-    const cardType = args.cardType || args.kind || "decision";
-    const description = args.description;
+    const title = readFirstText(args.title) ?? "方案对比与决策";
+    const cardType = readFirstText(args.cardType, args.kind) ?? "decision";
+    const description = readText(args.description);
 
     // 健壮拆包：支持 data 为对象、数组、或嵌套 JSON 字符串
-    let rawData = args.data !== undefined ? args.data : args;
+    let rawData: unknown = args.data !== undefined ? args.data : args;
     if (typeof rawData === "string") {
       rawData = safeEvalObject(rawData) ?? rawData;
     }
-    const data: Record<string, any> =
-      rawData && typeof rawData === "object" && !Array.isArray(rawData) ? rawData : {};
+    const data = asRecord(rawData) ?? {};
 
     if (cardType === "decision") {
-      let candidateOptions: any[] = [];
-      if (Array.isArray(rawData)) candidateOptions = rawData;
-      else if (Array.isArray(data.options)) candidateOptions = data.options;
-      else if (Array.isArray(data.choices)) candidateOptions = data.choices;
-      else if (Array.isArray(data.items)) candidateOptions = data.items;
-      else if (Array.isArray(data.solutions)) candidateOptions = data.solutions;
-      else if (Array.isArray(data.plans)) candidateOptions = data.plans;
-      else if (Array.isArray(data.candidates)) candidateOptions = data.candidates;
-      else if (Array.isArray(args.options)) candidateOptions = args.options;
-      else if (Array.isArray(args.choices)) candidateOptions = args.choices;
-      else if (Array.isArray(args.items)) candidateOptions = args.items;
-
-      const options = candidateOptions
-        .map((opt, idx) => {
-          if (!opt) return null;
-          if (typeof opt === "string") {
-            return { id: `opt-${idx + 1}`, label: opt };
-          }
-          if (typeof opt === "object") {
-            const id = String(opt.id ?? opt.key ?? opt.value ?? `opt-${idx + 1}`);
-            const label = String(opt.label ?? opt.title ?? opt.name ?? opt.text ?? id);
-            const desc = opt.description ?? opt.desc ?? opt.detail ?? opt.summary;
-            const badge = opt.badge ?? opt.tag;
-            const recommended = Boolean(opt.recommended ?? opt.isRecommended ?? opt.is_recommended);
-            return { id, label, description: desc, badge, recommended };
-          }
-          return null;
-        })
-        .filter(Boolean) as Array<{
-          id: string;
-          label: string;
-          description?: string;
-          badge?: string;
-          recommended?: boolean;
-        }>;
-
+      const options = normalizeDecisionOptions(
+        pickArray(rawData, data.options, data.choices, data.items, data.solutions, data.plans, data.candidates, args.options, args.choices, args.items),
+      );
       if (options.length === 0 && isPending) {
         return <GenerativeSkeleton title={title} hint="正在生成方案决策卡片…" />;
       }
@@ -471,47 +656,22 @@ export const AcpGenerativeToolCard: React.FC<{
             onSelect={async (choiceId, opt) => {
               await onAction?.({
                 type: "decision",
-                resultId: args.id || tool?.id,
+                resultId: readText(args.id) ?? toolId,
                 title,
                 choiceId,
                 choiceLabel: opt?.label,
-                toolCallId: tool?.id,
+                toolCallId: toolId,
               });
             }}
           />
         </div>
       );
     }
+
     if (cardType === "checklist") {
-      let candidateItems: any[] = [];
-      if (Array.isArray(rawData)) candidateItems = rawData;
-      else if (Array.isArray(data.items)) candidateItems = data.items;
-      else if (Array.isArray(data.tasks)) candidateItems = data.tasks;
-      else if (Array.isArray(data.steps)) candidateItems = data.steps;
-      else if (Array.isArray(data.checklist)) candidateItems = data.checklist;
-      else if (Array.isArray(args.items)) candidateItems = args.items;
-
-      const items = candidateItems
-        .map((it, idx) => {
-          if (!it) return null;
-          if (typeof it === "string") return { id: `item-${idx + 1}`, title: it, checked: false };
-          if (typeof it === "object") {
-            const id = String(it.id ?? it.key ?? `item-${idx + 1}`);
-            const itemTitle = String(it.title ?? it.label ?? it.name ?? it.text ?? id);
-            return {
-              id,
-              label: itemTitle,
-              checked: Boolean(it.checked ?? it.completed ?? it.done),
-            };
-          }
-          return null;
-        })
-        .filter(Boolean) as Array<{
-          id: string;
-          label: string;
-          checked?: boolean;
-        }>;
-
+      const items = normalizeChecklistItems(
+        pickArray(rawData, data.items, data.tasks, data.steps, data.checklist, args.items),
+      );
       if (items.length === 0 && isPending) {
         return <GenerativeSkeleton title={title} hint="正在生成检查清单…" />;
       }
@@ -533,37 +693,11 @@ export const AcpGenerativeToolCard: React.FC<{
         </div>
       );
     }
+
     if (cardType === "metrics") {
-      let candidateMetrics: any[] = [];
-      if (Array.isArray(rawData)) candidateMetrics = rawData;
-      else if (Array.isArray(data.metrics)) candidateMetrics = data.metrics;
-      else if (Array.isArray(data.stats)) candidateMetrics = data.stats;
-      else if (Array.isArray(data.items)) candidateMetrics = data.items;
-      else if (Array.isArray(args.metrics)) candidateMetrics = args.metrics;
-
-      const metrics = candidateMetrics
-        .map((m, idx) => {
-          if (!m || typeof m !== "object") return null;
-          return {
-            label: String(m.label ?? m.name ?? m.title ?? `指标 ${idx + 1}`),
-            value: String(m.value ?? m.val ?? "--"),
-            unit: m.unit == null ? undefined : String(m.unit),
-            progress: typeof m.progress === "number" && Number.isFinite(m.progress) ? m.progress : undefined,
-            change: m.change ?? m.delta,
-            status: m.status,
-            description: m.description ?? m.desc,
-          };
-        })
-        .filter(Boolean) as Array<{
-          label: string;
-          value: string;
-          unit?: string;
-          progress?: number;
-          change?: string;
-          status?: "good" | "bad" | "neutral";
-          description?: string;
-        }>;
-
+      const metrics = normalizeMetrics(
+        pickArray(rawData, data.metrics, data.stats, data.items, args.metrics),
+      );
       if (metrics.length === 0 && isPending) {
         return <GenerativeSkeleton title={title} hint="正在生成指标看板…" />;
       }
@@ -585,47 +719,11 @@ export const AcpGenerativeToolCard: React.FC<{
         </div>
       );
     }
+
     if (cardType === "form") {
-      let candidateFields: any[] = [];
-      if (Array.isArray(rawData)) candidateFields = rawData;
-      else if (Array.isArray(data.fields)) candidateFields = data.fields;
-      else if (Array.isArray(data.inputs)) candidateFields = data.inputs;
-      else if (Array.isArray(data.items)) candidateFields = data.items;
-      else if (Array.isArray(data.questions)) candidateFields = data.questions;
-      else if (Array.isArray(args.fields)) candidateFields = args.fields;
-      else if (Array.isArray(args.inputs)) candidateFields = args.inputs;
-
-      const fields = candidateFields
-        .map((f, idx) => {
-          if (!f) return null;
-          if (typeof f === "string") {
-            return { id: `field-${idx + 1}`, label: f, type: "text" };
-          }
-          if (typeof f === "object") {
-            const id = String(f.id ?? f.name ?? f.key ?? `field-${idx + 1}`);
-            const label = String(f.label ?? f.title ?? f.name ?? id);
-            return {
-              id,
-              label,
-              type: f.type || "text",
-              placeholder: f.placeholder,
-              options: Array.isArray(f.options) ? f.options.map(String) : undefined,
-              defaultValue: f.defaultValue ?? f.default,
-              required: Boolean(f.required),
-            };
-          }
-          return null;
-        })
-        .filter(Boolean) as Array<{
-          id: string;
-          label: string;
-          type?: string;
-          placeholder?: string;
-          options?: string[];
-          defaultValue?: any;
-          required?: boolean;
-        }>;
-
+      const fields = normalizeFields(
+        pickArray(rawData, data.fields, data.inputs, data.items, data.questions, args.fields, args.inputs),
+      );
       if (fields.length === 0 && isPending) {
         return <GenerativeSkeleton title={title} hint="正在构建交互表单…" />;
       }
@@ -650,10 +748,10 @@ export const AcpGenerativeToolCard: React.FC<{
             onSubmit={async (formValues) => {
               await onAction?.({
                 type: "form",
-                resultId: args.id || tool?.id,
+                resultId: readText(args.id) ?? toolId,
                 title,
                 values: formValues,
-                toolCallId: tool?.id,
+                toolCallId: toolId,
               });
             }}
           />
@@ -663,12 +761,10 @@ export const AcpGenerativeToolCard: React.FC<{
   }
 
   if (normName === "render_editorial_diagram") {
-    const title = args.title || "系统流程架构";
+    const title = readFirstText(args.title) ?? "系统流程架构";
     const diagramType = inferDiagramType(args);
-    const data =
-      args.data && typeof args.data === "object" && Object.keys(args.data).length > 0
-        ? args.data
-        : args;
+    const nestedData = asRecord(args.data);
+    const data = nestedData && Object.keys(nestedData).length > 0 ? nestedData : args;
 
     if (!hasDiagramContent(diagramType, data) && isPending) {
       return <GenerativeSkeleton title="架构时序图表" hint="正在生成出版级矢量图表…" kind="diagram" />;
@@ -682,9 +778,9 @@ export const AcpGenerativeToolCard: React.FC<{
         <EditorialDiagramCard
           title={title}
           diagramType={diagramType}
-          description={args.description}
-          theme={args.theme || "system"}
-          accent={args.accent || "emerald"}
+          description={readText(args.description)}
+          theme={asTheme(args.theme)}
+          accent={asAccent(args.accent)}
           data={data}
         />
       </div>
@@ -692,99 +788,65 @@ export const AcpGenerativeToolCard: React.FC<{
   }
 
   if (normName === "render_react_sandbox") {
-    if (!args.code) {
-      if (isPending) return <GenerativeSkeleton title={args.title || "动态组件原型"} hint="正在加载沙箱组件…" kind="sandbox" />;
+    const code = readText(args.code);
+    if (!code) {
+      if (isPending) return <GenerativeSkeleton title={readFirstText(args.title) ?? "动态组件原型"} hint="正在加载沙箱组件…" kind="sandbox" />;
       return null;
     }
     return (
       <div className="my-3">
         <ReactArtifactCard
-          code={args.code}
-          template={args.template || "react"}
-          title={args.title || "动态组件原型"}
-          description={args.description}
+          code={code}
+          template={args.template === "html" ? "html" : "react"}
+          title={readFirstText(args.title) ?? "动态组件原型"}
+          description={readText(args.description)}
         />
       </div>
     );
   }
 
   if (normName === "prompt_form") {
-    let rawFields = args.fields ?? args.data?.fields ?? args.data;
+    let rawFields: unknown = args.fields ?? asRecord(args.data)?.fields ?? args.data;
     if (typeof rawFields === "string") {
       rawFields = safeEvalObject(rawFields) ?? rawFields;
     }
-    let candidateFields: any[] = [];
-    if (Array.isArray(rawFields)) candidateFields = rawFields;
-    else if (rawFields && typeof rawFields === "object") {
-      candidateFields = Array.isArray(rawFields.fields)
-        ? rawFields.fields
-        : Array.isArray(rawFields.inputs)
-          ? rawFields.inputs
-          : Array.isArray(rawFields.items)
-            ? rawFields.items
-            : [];
-    }
-
-    const fields = candidateFields
-      .map((f, idx) => {
-        if (!f) return null;
-        if (typeof f === "string") {
-          return { id: `field-${idx + 1}`, label: f, type: "text" };
-        }
-        if (typeof f === "object") {
-          const id = String(f.id ?? f.name ?? f.key ?? `field-${idx + 1}`);
-          const label = String(f.label ?? f.title ?? f.name ?? id);
-          return {
-            id,
-            label,
-            type: f.type || "text",
-            placeholder: f.placeholder,
-            options: Array.isArray(f.options) ? f.options.map(String) : undefined,
-            defaultValue: f.defaultValue ?? f.default,
-            required: Boolean(f.required),
-          };
-        }
-        return null;
-      })
-      .filter(Boolean) as Array<{
-        id: string;
-        label: string;
-        type?: string;
-        placeholder?: string;
-        options?: string[];
-        defaultValue?: any;
-        required?: boolean;
-      }>;
+    const fieldData = asRecord(rawFields);
+    const fields = normalizeFields(
+      pickArray(rawFields, fieldData?.fields, fieldData?.inputs, fieldData?.items),
+    );
 
     if (fields.length === 0 && isPending) {
-      return <GenerativeSkeleton title={args.title || "配置填报"} hint="正在准备人机表单…" kind="form" />;
+      return <GenerativeSkeleton title={readFirstText(args.title) ?? "配置填报"} hint="正在准备人机表单…" kind="form" />;
     }
     if (fields.length === 0) {
+      const title = readFirstText(args.title) ?? "配置填报";
+      const description = readText(args.description);
       return (
         <div className="my-2.5 rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground max-w-xl">
           <div className="flex items-center gap-2 font-medium mb-1">
             <SlidersHorizontal className="w-4 h-4 text-primary shrink-0" />
-            <span>{args.title || "配置填报"}</span>
+            <span>{title}</span>
           </div>
-          {args.description && <p className="text-muted-foreground mb-2 leading-relaxed">{args.description}</p>}
+          {description && <p className="text-muted-foreground mb-2 leading-relaxed">{description}</p>}
           <p className="text-muted-foreground/70 italic text-[11px]">（智能体暂未提供表单字段定义）</p>
         </div>
       );
     }
+    const title = readFirstText(args.title) ?? "配置填报";
     return (
       <div className="my-2.5">
         <PromptFormCard
-          title={args.title || "配置填报"}
-          description={args.description}
-          submitLabel={args.submitLabel}
+          title={title}
+          description={readText(args.description)}
+          submitLabel={readText(args.submitLabel)}
           fields={fields}
           onSubmit={async (formValues) => {
             await onAction?.({
               type: "form",
-              resultId: args.id || tool?.id,
-              title: args.title || "配置填报",
+              resultId: readText(args.id) ?? toolId,
+              title,
               values: formValues,
-              toolCallId: tool?.id,
+              toolCallId: toolId,
             });
           }}
         />
@@ -803,7 +865,7 @@ export interface InterleavedTextSegment {
 export interface InterleavedToolSegment {
   type: "generative-tool";
   toolCallId: string;
-  tool: any;
+  tool: AcpGenerativeTool;
 }
 
 export type InterleavedContentSegment = InterleavedTextSegment | InterleavedToolSegment;
@@ -846,7 +908,7 @@ export function stripGenerativeToolPlaceholders(text: string | undefined): strin
  */
 export function splitInterleavedGenerativeContent(
   text: string | undefined,
-  generativeTools: any[] | undefined
+  generativeTools: AcpGenerativeTool[] | undefined
 ): InterleavedContentSegment[] {
   const tools = Array.isArray(generativeTools) ? generativeTools.filter((tc) => isGenerativeTool(tc)) : [];
   const rawText = text ?? "";
@@ -856,7 +918,7 @@ export function splitInterleavedGenerativeContent(
     return cleaned ? [{ type: "text", text: cleaned }] : [];
   }
 
-  const toolByKey = new Map<string, any>();
+  const toolByKey = new Map<string, AcpGenerativeTool>();
   for (const tc of tools) {
     if (tc?.id) toolByKey.set(String(tc.id), tc);
     const args = extractToolArgs(tc);

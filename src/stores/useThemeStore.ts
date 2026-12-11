@@ -124,9 +124,13 @@ function setThemeAttributes(meta: ThemeMeta) {
   syncTitleBarOverlay(meta.overlayColor, meta.overlaySymbolColor);
 }
 
+type ViewTransitionDocument = Document & {
+  startViewTransition?: (callback: () => void) => { finished: Promise<unknown> };
+};
+
 /** 浏览器支持 View Transitions 且用户没开“减少动态效果”时才做交叉淡化。 */
 export function canAnimateThemeSwitch(doc: Document = document, win: Window = window): boolean {
-  if (typeof (doc as any).startViewTransition !== "function") return false;
+  if (typeof (doc as ViewTransitionDocument).startViewTransition !== "function") return false;
   try {
     return !win.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
   } catch {
@@ -155,9 +159,12 @@ function applyThemeToDOM(themeId: ThemeId, isUserSwitch = false) {
   };
   if (canAnimateThemeSwitch()) {
     try {
-      const vt = (document as any).startViewTransition(() => setThemeAttributes(meta));
-      vt.finished.finally(cleanup);
-      return;
+      const startViewTransition = (document as ViewTransitionDocument).startViewTransition;
+      if (startViewTransition) {
+        const vt = startViewTransition.call(document, () => setThemeAttributes(meta));
+        vt.finished.finally(cleanup);
+        return;
+      }
     } catch {
       // 落到瞬间切换
     }

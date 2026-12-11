@@ -7,6 +7,15 @@ import { authenticateAgent, refreshAgentLogin } from "@/lib/universal-api";
 import { AcpAuthTerminal } from "./AcpAuthTerminal";
 import { ElicitationCard, type ElicitationCardProps } from "./ElicitationCard";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+type JsonRecord = Record<string, unknown>;
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? (value as JsonRecord) : undefined;
+}
+
 export interface UniversalAuthModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -53,8 +62,8 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({
       const what = [refreshed.auth && "登录态", refreshed.config && "配置"].filter(Boolean).join("与");
       setMsg(nativeCodex ? "已重新连接本机 Codex。" : what ? `已从本机同步${what}并重连。` : "本机登录态已是最新，已重连。");
       onAuthenticated();
-    } catch (e: any) {
-      setMsg("同步本机登录态失败: " + e.message);
+    } catch (e: unknown) {
+      setMsg("同步本机登录态失败: " + errorMessage(e));
     } finally {
       setRefreshing(false);
     }
@@ -72,8 +81,8 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({
       if (result?.terminal) { setTerminal(result.terminal); return; }
       setMsg("认证成功，可以开始会话。");
       onAuthenticated();
-    } catch (e: any) {
-      setMsg("认证失败: " + e.message);
+    } catch (e: unknown) {
+      setMsg("认证失败: " + errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -148,7 +157,7 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({
         {msg && <div className="text-xs p-2.5 rounded-xl bg-background border border-border text-muted-foreground">{msg}</div>}
 
         <div className="flex justify-between pt-2 border-t border-border">
-          <Button size="sm" variant="outline" onClick={onLogout} disabled={!Boolean((agent?.status.agentCapabilities as any)?.auth?.logout) || busy || !!terminal} className="text-xs gap-1.5">
+          <Button size="sm" variant="outline" onClick={onLogout} disabled={!Boolean(asRecord(asRecord(agent?.status.agentCapabilities)?.auth)?.logout) || busy || !!terminal} className="text-xs gap-1.5">
             <LogOut className="w-3.5 h-3.5" /> logout
           </Button>
           <div className="flex gap-2">

@@ -28,7 +28,14 @@ export const AgentBar: React.FC<AgentBarProps> = ({
 }) => {
   const active = agents.find((a) => a.id === activeAgentId);
   const connected = Boolean(active?.status?.connected);
-  const caps = active?.status?.agentCapabilities as any;
+  const caps = active?.status?.agentCapabilities;
+  const capsRecord = caps !== null && typeof caps === "object" ? (caps as Record<string, unknown>) : {};
+  const sessionCapabilities = capsRecord.sessionCapabilities;
+  const hasSessionCapabilities = sessionCapabilities !== null && typeof sessionCapabilities === "object";
+  const agentInfo = active?.status?.agentInfo;
+  const agentInfoRecord = agentInfo !== null && typeof agentInfo === "object" ? (agentInfo as Record<string, unknown>) : undefined;
+  const agentInfoTitle = typeof agentInfoRecord?.title === "string" ? agentInfoRecord.title : typeof agentInfoRecord?.name === "string" ? agentInfoRecord.name : undefined;
+  const agentInfoVersion = typeof agentInfoRecord?.version === "string" ? agentInfoRecord.version : undefined;
   const proto = active?.status?.protocolVersion;
 
   return (
@@ -51,12 +58,12 @@ export const AgentBar: React.FC<AgentBarProps> = ({
       <span className={`w-2 h-2 rounded-full ${connected ? "bg-success" : "bg-muted-foreground"}`} title={connected ? "connected" : "disconnected"} />
       {active?.status?.agentInfo && (
         <span className="font-mono text-[11px] text-muted-foreground truncate max-w-[260px]">
-          {(active.status.agentInfo as any).title || (active.status.agentInfo as any).name} v{(active.status.agentInfo as any).version} · ACP v{proto ?? "?"}
+          {agentInfoTitle} v{agentInfoVersion} · ACP v{proto ?? "?"}
         </span>
       )}
-      {caps?.sessionCapabilities && (
+      {hasSessionCapabilities && (
         <Badge variant="outline" className="text-[10px] h-5 font-mono">
-          {Object.keys(caps.sessionCapabilities).join("/") || "sessions"}
+          {Object.keys(sessionCapabilities as Record<string, unknown>).join("/") || "sessions"}
         </Badge>
       )}
       <div className="flex-1" />

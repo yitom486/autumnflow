@@ -156,6 +156,7 @@ export class RuntimeManager {
   private readonly replayCollectors = new Map<string, ReplayEntryCollector>();
 
   private readonly activeTurns = new Map<number, ActiveTurnHandle>();
+  private readonly deletingConversations = new Set<number>();
   private readonly interactions: InteractionBroker;
   private readonly sessionOps: ConversationSessionOps;
 
@@ -524,26 +525,32 @@ export class RuntimeManager {
   }
 
   async deleteConversation(conversationId: number, deleteRemote = false): Promise<void> {
-    if (this.activeTurns.has(conversationId)) {
-      await this.cancelTurn(conversationId);
-    }
-    const meta = await this.kernel.snapshotMeta(conversationId);
-    if (meta && meta.externalSessionId) {
-      const key = `${meta.agentId}:${meta.externalSessionId}`;
-      this.sessionToConversation.delete(key);
+    if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
+    if (this.activeTurns.has(conversationId)) throw new Error("会话仍在运行，请先停止本轮再删除。");
+    this.deletingConversations.add(conversationId);
+    try {
+      const meta = await this.kernel.snapshotMeta(conversationId);
+      if (deleteRemote) {
+        if (!meta?.externalSessionId) throw new Error("此会话没有可删除的外部记录。");
+        const runtime = this.runtimes.get(meta.agentId);
+        if (!runtime?.connected) throw new Error("智能体未连接，无法删除外部记录。");
+        if (!runtime.capabilities.deleteSession) throw new Error("此智能体不支持删除外部记录。");
+        try {
+          await runtime.deleteSession(meta.externalSessionId);
+        } catch (err) {
+          throw new Error("无法确认删除外部记录，秋水中的会话未移除。", { cause: err });
+        }
+      }
+      await this.kernel.deleteConversation(conversationId);
+      if (meta?.externalSessionId) {
+        this.sessionToConversation.delete(`${meta.agentId}:${meta.externalSessionId}`);
+      }
       this.openedSessions.delete(conversationId);
       this.openedSessionAgents.delete(conversationId);
       this.emitAttachedSessions();
-      if (deleteRemote && this.runtimes.has(meta.agentId)) {
-        const rt = this.getRuntime(meta.agentId);
-        if (rt.connected) {
-          await rt.deleteSession(meta.externalSessionId).catch((err) => {
-            console.warn(`[RuntimeManager] Remote deleteSession failed for ${meta.externalSessionId}:`, err);
-          });
-        }
-      }
+    } finally {
+      this.deletingConversations.delete(conversationId);
     }
-    await this.kernel.deleteConversation(conversationId);
   }
 
   async listRemoteSessions(agentId: string, options: AcpListSessionsOptions = {}): Promise<AcpSessionPage> {
@@ -620,6 +627,7 @@ export class RuntimeManager {
 
   async sendMessage(conversationId: number, input: SendMessageInput): Promise<SendMessageResult> {
     const meta = await this.kernel.snapshotMeta(conversationId);
+    if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
     if (!meta) {
       throw new Error(`Conversation ${conversationId} does not exist`);
     }

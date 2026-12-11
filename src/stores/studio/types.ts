@@ -33,6 +33,9 @@ export interface UsageState {
   promptTokens?: number;
   /** 缓存命中率 0~1（agent 侧口径优先，UI 仅在缺失时自行折算） */
   cacheHitRate?: number;
+  sessionInputTokens?: number;
+  sessionOutputTokens?: number;
+  sessionTotalTokens?: number;
 }
 
 export interface RecentWorkspace {

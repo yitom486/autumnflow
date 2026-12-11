@@ -23,6 +23,7 @@ import type { WebSocket } from "ws";
 import { gatewayAuthHeaders } from "./security";
 import { parseWslCwd, ptySpawnForCwd } from "./wsl";
 import { resolveInteractiveShell } from "./platform/shell";
+import { errorMessage } from "./errors";
 
 export const PTY_PATH = "/api/universal/terminal/pty";
 export const PTY_MIN_COLS = 20;
@@ -87,8 +88,8 @@ export function resolvePtyCwd(raw: string): { ok: true; cwd: string } | { ok: fa
       return { ok: false, error: "cwd 不存在或不是有效目录" };
     }
     return { ok: true, cwd: resolved };
-  } catch (err: any) {
-    return { ok: false, error: err.message || "cwd 校验失败" };
+  } catch (err: unknown) {
+    return { ok: false, error: errorMessage(err) || "cwd 校验失败" };
   }
 }
 

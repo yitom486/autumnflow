@@ -31,6 +31,10 @@ import { cn } from "@/lib/utils";
 import { toEnvironmentNativeCwd } from "@/lib/threads";
 import { isPosixEnvironment } from "@/stores/useStudioStore";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export const WorkspacePickerModal: React.FC = () => {
   const open = useWorkbenchStore((s) => s.workspacePickerOpen);
   const targetDistro = useWorkbenchStore((s) => s.workspacePickerDistro);
@@ -85,8 +89,8 @@ export const WorkspacePickerModal: React.FC = () => {
       } else {
         setError(res.error || "读取目录失败");
       }
-    } catch (err: any) {
-      setError(err?.message || "网络或网关请求失败");
+    } catch (err: unknown) {
+      setError(errorMessage(err) || "网络或网关请求失败");
     } finally {
       setLoading(false);
     }
@@ -507,8 +511,8 @@ export const WorkspacePickerModal: React.FC = () => {
                         } else {
                           setError(res.error || "启动 WSL 网关失败");
                         }
-                      } catch (e: any) {
-                        setError(e?.message || "重连失败");
+                      } catch (e: unknown) {
+                        setError(errorMessage(e) || "重连失败");
                       } finally {
                         setReconnectingWsl(false);
                       }

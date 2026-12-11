@@ -1,5 +1,7 @@
 # Antigravity CLI ACP 适配器：架构原理与设计规范（修订版）
 
+> **历史文档（Antigravity 适配器时期）**：本文描述的是 0.2.x 之前的旧架构，端口、HTTP/SSE、进程模型与数据流均已过时。当前架构见 [06_current_architecture.md](06_current_architecture.md)。
+
 本文档系统阐述如何把依赖外部 ACP 服务的方案，重构为**基于原生 Google Antigravity CLI（`agy.exe`）的 Agent Client Protocol (ACP) 适配器**。文档同时区分已经从代码中验证的事实、社区项目的具体实现，以及仍需在目标 `agy` 版本上实测确认的设计目标，避免把经验性结论写成绝对保证。
 
 ---

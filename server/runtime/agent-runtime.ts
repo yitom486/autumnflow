@@ -720,12 +720,10 @@ export class ManagedAgentRuntime {
   }
 
   async deleteSession(sessionId: string): Promise<void> {
-    if (!this.engine?.isConnected) return;
+    if (!this.engine?.isConnected) throw new Error("智能体未连接，无法删除外部记录。");
     const result = await this.engine.deleteSession(sessionId);
+    if (!result.ok) throw this.toRuntimeError(result.error);
     this.hostGuard.forgetSession(sessionId);
-    if (!result.ok && result.error.code !== "ACP_UNSUPPORTED") {
-      throw this.toRuntimeError(result.error);
-    }
   }
 
   getAvailableCommands(sessionId: string): AcpAvailableCommand[] | undefined {

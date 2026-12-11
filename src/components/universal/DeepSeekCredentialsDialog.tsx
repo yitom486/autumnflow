@@ -8,6 +8,10 @@ import {
   type AgentCredentialState,
 } from "@/lib/universal-api";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface DeepSeekCredentialsDialogProps {
   isOpen: boolean;
   onClose: () => void;
@@ -44,8 +48,8 @@ export const DeepSeekCredentialsDialog: React.FC<DeepSeekCredentialsDialogProps>
     setError(null);
     try {
       setState(await getAgentCredentials(agentId));
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e: unknown) {
+      setError(errorMessage(e));
     } finally {
       setLoading(false);
     }
@@ -75,8 +79,8 @@ export const DeepSeekCredentialsDialog: React.FC<DeepSeekCredentialsDialogProps>
       setApiKey("");
       setMsg("已保存到 DSH 的 user-env 文件；点「重连」后生效。");
       onChanged?.();
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e: unknown) {
+      setError(errorMessage(e));
     } finally {
       setSaving(false);
     }
@@ -90,8 +94,8 @@ export const DeepSeekCredentialsDialog: React.FC<DeepSeekCredentialsDialogProps>
       await reconnectAgent(agentId);
       setMsg("已重连，新的凭据已生效。");
       onChanged?.();
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e: unknown) {
+      setError(errorMessage(e));
     } finally {
       setReconnecting(false);
     }

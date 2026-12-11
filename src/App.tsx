@@ -5,6 +5,7 @@ import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 import { StudioHeader } from "@/components/universal/StudioHeader";
 import { StatusBar } from "@/components/universal/StatusBar";
 import { ExternalHistoryDialog } from "@/components/universal/SessionHistoryTools";
+import { SessionDeleteDialog } from "@/components/universal/SessionDeleteDialog";
 import { Sidebar } from "@/components/universal/Sidebar";
 import { InteractionPanel } from "@/components/universal/InteractionPanel";
 import { StudioModals } from "@/components/universal/StudioModals";
@@ -36,6 +37,7 @@ function useSyncPanel(ref: ReturnType<typeof usePanelRef>, open: boolean) {
 export default function App() {
   const [customOpen, setCustomOpen] = useState(false);
   const [importHistoryOpen, setImportHistoryOpen] = useState(false);
+  const [deleteTargetId, setDeleteTargetId] = useState<number | null>(null);
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [sessionLoading, setSessionLoading] = useState(false);
   const [draftCodeMode, setDraftCodeMode] = useState(false);
@@ -46,6 +48,13 @@ export default function App() {
 
   // Live Chord subscriptions & pure Durable projections
   const view = useStudioSessionView(s);
+  const deleteTarget = deleteTargetId == null ? undefined : view.convList.catalog?.byId[String(deleteTargetId)];
+  const deleteAgent = view.agents.find((agent) => agent.id === deleteTarget?.agentId);
+  const externalDeleteDisabledReason = !deleteAgent?.status.connected
+    ? "连接此会话的智能体后，才能删除它的外部记录。"
+    : !deleteAgent.capabilities?.deleteSession
+      ? "此智能体不支持删除外部记录。"
+      : undefined;
 
   // Sync theme, valid agent, default workspace & global hotkeys
   useAppBootAndShortcuts({
@@ -145,7 +154,7 @@ export default function App() {
             onNewSession={actions.handleNewSession}
             onOpenSession={(item) => void actions.handleOpenSession(item)}
             onForkSession={(item) => void actions.handleForkSessionItem(item)}
-            onDeleteSession={(item) => void actions.handleDeleteSession(item)}
+            onDeleteSession={(item) => setDeleteTargetId(item.conversationId ?? null)}
             supportsFork={view.supportsFork}
             supportsList={view.supportsList}
             onOpenProviders={handleOpenProviders}
@@ -235,7 +244,7 @@ export default function App() {
               onOpenProviders={() => s.setProvidersOpen(true)}
               onOpenChanges={() => s.setGitChangesOpen(true)}
               onCloseSession={() => actions.handleNewSession()}
-              onDeleteSession={actions.handleDeleteActiveSession}
+              onDeleteSession={() => setDeleteTargetId(activeConversationId)}
               onClearMessages={() => !view.isStreaming && actions.handleNewSession()}
               compact={hasTabs}
             />
@@ -289,12 +298,7 @@ export default function App() {
                   sessionId: row?.externalSessionId ?? null,
                 });
               }}
-              onDeleteConversation={async (convId) => {
-                await view.convList.deleteConversation(convId, true);
-                if (useStudioStore.getState().activeConversationId === convId) {
-                  useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
-                }
-              }}
+              onDeleteConversation={setDeleteTargetId}
               onEditPrompt={async (text) => {
                 if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto" });
               }}
@@ -389,6 +393,17 @@ export default function App() {
       </ResizablePanelGroup>
 
       <StatusBar />
+
+      {deleteTarget && (
+        <SessionDeleteDialog
+          key={deleteTarget.conversationId}
+          title={deleteTarget.title ?? `会话 #${deleteTarget.conversationId}`}
+          hasExternalRecord={Boolean(deleteTarget.externalSessionId)}
+          externalDeleteDisabledReason={externalDeleteDisabledReason}
+          onClose={() => setDeleteTargetId(null)}
+          onDelete={(deleteRemote) => actions.handleDeleteSession(deleteTarget.conversationId, deleteRemote)}
+        />
+      )}
 
       <StudioModals
         agents={view.agents}

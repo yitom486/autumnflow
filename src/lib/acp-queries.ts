@@ -9,19 +9,19 @@ export const acpKeys = {
   gitFile: (cwd: string, file: string) => ["universal", "git", "file", cwd, file] as const,
 };
 
-export function normalizeSessions(res: any): SessionItem[] {
-  const items = res?.sessions || [];
-  return (Array.isArray(items) ? items : []).map((s: any) => ({
-    sessionId: s.sessionId || s.id,
-    externalSessionId: s.sessionId || s.id,
-    title: s.title,
-    cwd: s.cwd,
-    updatedAt: s.updatedAt,
-    origin: s.origin,
-    kind: s.kind,
-    parentSessionId: s.parentSessionId,
-    _meta: s._meta,
-  }));
+export function normalizeSessions(res: unknown): SessionItem[] {
+  const record = res !== null && typeof res === "object" ? (res as { sessions?: unknown }) : undefined;
+  const items = record?.sessions;
+  if (!Array.isArray(items)) return [];
+  const out: SessionItem[] = [];
+  for (const raw of items) {
+    if (!raw || typeof raw !== "object") continue;
+    const row = raw as Partial<SessionItem> & { id?: string };
+    const sessionId = row.sessionId || row.id || "";
+    if (!sessionId) continue;
+    out.push({ ...row, sessionId, externalSessionId: row.sessionId || row.id || sessionId });
+  }
+  return out;
 }
 
 /** Gateway default workspace (shared by App + TerminalDrawer). */

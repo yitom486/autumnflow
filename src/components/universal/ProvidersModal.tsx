@@ -6,6 +6,10 @@ import { Badge } from "@/components/ui/badge";
 import { providersRpc } from "@/lib/universal-api";
 import { useProvidersQuery, invalidateProviders } from "@/lib/acp-queries";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface ProvidersModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -26,7 +30,8 @@ export const ProvidersModal: React.FC<ProvidersModalProps> = ({ isOpen, onClose,
 
   // Server state via TanStack Query (cached per agent, auto-fetches on open).
   const providersQuery = useProvidersQuery(agentId, isOpen);
-  const providers: ProviderRow[] = (providersQuery.data as any)?.providers || [];
+  const providersData = providersQuery.data as { providers?: ProviderRow[] } | undefined;
+  const providers: ProviderRow[] = providersData?.providers ?? [];
   const loading = providersQuery.isFetching;
 
   // Editing draft follows the server rows (form state stays local).
@@ -35,9 +40,9 @@ export const ProvidersModal: React.FC<ProvidersModalProps> = ({ isOpen, onClose,
     const init: typeof editing = {};
     for (const pr of providers) {
       init[pr.providerId] = {
-        apiType: String((pr.current as any)?.apiType || pr.supported?.[0] || "openai"),
-        baseUrl: String((pr.current as any)?.baseUrl || ""),
-        headers: JSON.stringify((pr.current as any)?.headers || {}, null, 1),
+        apiType: String(pr.current?.apiType || pr.supported?.[0] || "openai"),
+        baseUrl: String(pr.current?.baseUrl || ""),
+        headers: JSON.stringify(pr.current?.headers || {}, null, 1),
       };
     }
     setEditing(init);
@@ -56,7 +61,7 @@ export const ProvidersModal: React.FC<ProvidersModalProps> = ({ isOpen, onClose,
       setMsg(`已更新 provider ${v.providerId}`);
       invalidateProviders(qc, agentId);
     },
-    onError: (e: any) => setMsg("providers/set 失败: " + e.message),
+    onError: (e: unknown) => setMsg("providers/set 失败: " + errorMessage(e)),
   });
 
   const disableMutation = useMutation({
@@ -65,7 +70,7 @@ export const ProvidersModal: React.FC<ProvidersModalProps> = ({ isOpen, onClose,
       setMsg(`已禁用 provider ${providerId}`);
       invalidateProviders(qc, agentId);
     },
-    onError: (e: any) => setMsg("providers/disable 失败: " + e.message),
+    onError: (e: unknown) => setMsg("providers/disable 失败: " + errorMessage(e)),
   });
 
   if (!isOpen) return null;
@@ -78,8 +83,8 @@ export const ProvidersModal: React.FC<ProvidersModalProps> = ({ isOpen, onClose,
       let headers: Record<string, string> = {};
       if (ed.headers.trim()) headers = JSON.parse(ed.headers);
       setMutation.mutate({ providerId, apiType: ed.apiType, baseUrl: ed.baseUrl, headers });
-    } catch (e: any) {
-      setMsg("headers JSON 解析失败: " + e.message);
+    } catch (e: unknown) {
+      setMsg("headers JSON 解析失败: " + errorMessage(e));
     }
   };
 

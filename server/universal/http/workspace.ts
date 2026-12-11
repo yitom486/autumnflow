@@ -10,6 +10,7 @@ import * as path from "node:path";
 import { z } from "zod";
 import { dangerousRootReason, ensureGatewayToken, isAppInstallDir } from "../security";
 import { json, jsonBody, optStr } from "./shared";
+import { errorMessage } from "../errors";
 
 export const workspaceRouter = new Hono();
 
@@ -89,9 +90,9 @@ export async function getWslDistrosAsync(force = false): Promise<string[]> {
       }
     });
 
-    child.on("error", (err: any) => {
+    child.on("error", (err: unknown) => {
       clearTimeout(timer);
-      const msg = String(err?.message || err);
+      const msg = errorMessage(err);
       if (/ENOENT/i.test(msg)) {
         reject(new Error("本机未安装 WSL：请在管理员 PowerShell 跑 wsl --install，装好发行版后重启网关"));
       } else {
@@ -186,9 +187,9 @@ workspaceRouter.post("/validate", jsonBody(validateBody), (c) => {
     if (bad) return json({ ok: false, error: bad }, 403);
     const isGit = fs.existsSync(path.join(resolved, ".git"));
     return json({ ok: true, path: resolved, name: path.basename(resolved), isGit, platform: process.platform });
-  } catch (err: any) {
-    console.error(`[Universal] workspace validate failed: ${err.message || err}`);
-    return json({ ok: false, error: err.message || "校验工作区失败" }, 400);
+  } catch (err: unknown) {
+    console.error(`[Universal] workspace validate failed: ${errorMessage(err)}`);
+    return json({ ok: false, error: errorMessage(err) || "校验工作区失败" }, 400);
   }
 });
 
@@ -330,8 +331,8 @@ workspaceRouter.get("/directories", async (c) => {
   let stat: fs.Stats;
   try {
     stat = await fs.promises.stat(targetDir);
-  } catch (err: any) {
-    return json({ ok: false, error: `无法访问该目录: ${err?.message || err}` }, 403);
+  } catch (err: unknown) {
+    return json({ ok: false, error: `无法访问该目录: ${errorMessage(err)}` }, 403);
   }
 
   if (!stat.isDirectory()) {
@@ -394,8 +395,8 @@ workspaceRouter.get("/directories", async (c) => {
       }),
     );
     for (const e of probed) if (e) entries.push(e);
-  } catch (err: any) {
-    return json({ ok: false, error: `读取目录内容失败: ${err?.message || err}` }, 500);
+  } catch (err: unknown) {
+    return json({ ok: false, error: `读取目录内容失败: ${errorMessage(err)}` }, 500);
   }
 
   entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
@@ -492,8 +493,8 @@ function workspaceCwd(c: Context): string | Response {
     if (!rawCwd || !fs.existsSync(cwd) || !fs.statSync(cwd).isDirectory()) {
       return json({ ok: false, error: "cwd 不存在或不是有效目录" }, 400);
     }
-  } catch (err: any) {
-    return json({ ok: false, error: err.message || "cwd 校验失败" }, 400);
+  } catch (err: unknown) {
+    return json({ ok: false, error: errorMessage(err) || "cwd 校验失败" }, 400);
   }
   return cwd;
 }
@@ -536,8 +537,8 @@ workspaceRouter.get("/read", (c) => {
       text: truncated ? text.slice(0, WS_READ_MAX) : text,
       truncated,
     });
-  } catch (err: any) {
-    return json({ ok: false, error: err.message || "读取文件失败" }, 400);
+  } catch (err: unknown) {
+    return json({ ok: false, error: errorMessage(err) || "读取文件失败" }, 400);
   }
 });
 

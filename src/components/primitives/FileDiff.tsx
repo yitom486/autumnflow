@@ -22,7 +22,7 @@ import { SPRING_PRESS, SPRING_SWAP } from "@/lib/motion-primitives";
 import { cn } from "@/lib/utils";
 
 export type FileDiffStatus = "streaming" | "complete";
-export type FileDiffLineType = "added" | "removed" | "context";
+export type FileDiffLineType = "added" | "removed" | "context" | "hunk";
 
 export interface FileDiffLine {
   id: string;
@@ -60,8 +60,8 @@ function ChangeCount({
       className={cn(
         "font-mono text-xs tabular-nums font-semibold",
         type === "added"
-          ? "text-emerald-600 dark:text-emerald-400"
-          : "text-rose-600 dark:text-rose-400",
+          ? "text-success"
+          : "text-destructive",
       )}
     >
       {type === "added" ? "+" : "−"}
@@ -135,6 +135,212 @@ function highlightCodeLine(code: string, language = "typescript"): ReactNode {
   }
 
   return parts;
+}
+
+export interface SplitDiffRow {
+  old?: FileDiffLine;
+  new?: FileDiffLine;
+}
+
+/** Pair removed/added runs into two-column rows; context and hunk rows span both sides. */
+export function buildSplitRows(lines: FileDiffLine[]): SplitDiffRow[] {
+  const rows: SplitDiffRow[] = [];
+  let pendingRemoved: number[] = [];
+
+  for (const line of lines) {
+    const type = line.type ?? "context";
+    if (type === "hunk") {
+      rows.push({ old: line, new: line });
+      pendingRemoved = [];
+      continue;
+    }
+    if (type === "removed") {
+      rows.push({ old: line });
+      pendingRemoved.push(rows.length - 1);
+      continue;
+    }
+    if (type === "added") {
+      const index = pendingRemoved.shift();
+      if (index === undefined) rows.push({ new: line });
+      else rows[index].new = line;
+      continue;
+    }
+    rows.push({ old: line, new: line });
+    pendingRemoved = [];
+  }
+
+  return rows;
+}
+
+function SplitCell({
+  line,
+  side,
+  language,
+}: {
+  line?: FileDiffLine;
+  side: "old" | "new";
+  language: string;
+}) {
+  const type = line?.type ?? "context";
+  const lineNumber = side === "old" ? line?.oldLine : line?.newLine;
+  const changed =
+    (side === "old" && type === "removed") ||
+    (side === "new" && type === "added");
+
+  return (
+    <div
+      className={cn(
+        "flex min-w-0",
+        side === "old" ? "border-r border-border/50" : "",
+        changed && (type === "removed" ? "bg-destructive/10" : "bg-success/10"),
+      )}
+    >
+      <span className="w-9 shrink-0 select-none pr-2 text-right tabular-nums text-muted-foreground/40 text-[11px]">
+        {lineNumber ?? ""}
+      </span>
+      <span
+        className={cn(
+          "w-4 shrink-0 select-none text-center font-bold text-muted-foreground/45",
+          changed && (type === "removed" ? "text-destructive" : "text-success"),
+        )}
+      >
+        {side === "old" && type === "removed" ? "−" : side === "new" && type === "added" ? "+" : ""}
+      </span>
+      <div className="min-w-0 flex-1 whitespace-pre-wrap break-all px-1 text-foreground/90 font-mono">
+        {line ? highlightCodeLine(line.content, language) : " "}
+      </div>
+    </div>
+  );
+}
+
+export interface DiffLinesProps {
+  lines: FileDiffLine[];
+  language?: string;
+  variant?: "unified" | "split";
+  className?: string;
+}
+
+/** Shared diff renderer: unified row list or line-aligned two-column view. */
+export function DiffLines({
+  lines,
+  language = "typescript",
+  variant = "unified",
+  className,
+}: DiffLinesProps) {
+  if (variant === "split") {
+    return (
+      <div className={cn("font-mono text-xs leading-5", className)}>
+        <span className="sr-only">File changes</span>
+        <div className="sticky top-0 z-1 grid grid-cols-2 border-b border-border bg-muted/90 text-[11px] font-medium text-muted-foreground backdrop-blur">
+          <span className="border-r border-border px-2 py-1">改动前</span>
+          <span className="px-2 py-1">改动后</span>
+        </div>
+        {buildSplitRows(lines).map((row, index) => {
+          const type = row.old?.type ?? row.new?.type ?? "context";
+          if (type === "hunk") {
+            return (
+              <div key={row.old?.id ?? `hunk-${index}`} className="bg-muted/30 px-2 py-1 text-primary">
+                {row.old?.content ?? row.new?.content}
+              </div>
+            );
+          }
+          return (
+            <div
+              key={row.old?.id ?? row.new?.id ?? `row-${index}`}
+              className="grid grid-cols-2 transition-colors hover:bg-accent/30"
+            >
+              <SplitCell line={row.old} side="old" language={language} />
+              <SplitCell line={row.new} side="new" language={language} />
+            </div>
+          );
+        })}
+      </div>
+    );
+  }
+
+  return (
+    <div className={cn("font-mono text-xs leading-5", className)}>
+      <span className="sr-only">File changes</span>
+      {lines.map((line) => {
+        const type = line.type ?? "context";
+        if (type === "hunk") {
+          return (
+            <div key={line.id} className="bg-muted/30 px-2 py-1 text-primary">
+              {line.content}
+            </div>
+          );
+        }
+        return (
+          <div
+            key={line.id}
+            className={cn(
+              "grid grid-cols-[2.25rem_2.25rem_1rem_minmax(0,1fr)] hover:bg-accent/30 transition-colors",
+              type === "added" && "bg-success/10",
+              type === "removed" && "bg-destructive/10",
+            )}
+          >
+            <span className="select-none pr-2 text-right tabular-nums text-muted-foreground/40 text-[11px]">
+              {line.oldLine ?? ""}
+            </span>
+            <span className="select-none pr-2 text-right tabular-nums text-muted-foreground/40 text-[11px]">
+              {line.newLine ?? ""}
+            </span>
+            <span
+              className={cn(
+                "select-none text-center font-bold text-muted-foreground/45",
+                type === "added" && "text-success",
+                type === "removed" && "text-destructive",
+              )}
+            >
+              {type === "added" ? "+" : type === "removed" ? "−" : ""}
+            </span>
+            <div className="min-w-0 whitespace-pre px-1.5 overflow-x-auto text-foreground/90 font-mono">
+              {highlightCodeLine(line.content, language)}
+            </div>
+          </div>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Fallback line differ for patches without unified hunks (untracked/new/deleted files). */
+export function createLinesFromText(before: string, after: string): FileDiffLine[] {
+  const oldLines = before ? before.replace(/\r\n/g, "\n").split("\n") : [];
+  const newLines = after ? after.replace(/\r\n/g, "\n").split("\n") : [];
+
+  if (oldLines.length === 0) {
+    return newLines.map((content, idx) => ({
+      id: `add-${idx}`,
+      type: "added",
+      newLine: idx + 1,
+      content,
+    }));
+  }
+
+  const lines: FileDiffLine[] = [];
+  const max = Math.max(oldLines.length, newLines.length);
+  for (let i = 0; i < max; i++) {
+    const o = oldLines[i];
+    const n = newLines[i];
+    if (o === n) {
+      lines.push({
+        id: `ctx-${i}`,
+        type: "context",
+        oldLine: i + 1,
+        newLine: i + 1,
+        content: n ?? o ?? "",
+      });
+    } else {
+      if (o !== undefined) {
+        lines.push({ id: `del-${i}`, type: "removed", oldLine: i + 1, content: o });
+      }
+      if (n !== undefined) {
+        lines.push({ id: `add-${i}`, type: "added", newLine: i + 1, content: n });
+      }
+    }
+  }
+  return lines;
 }
 
 export function FileDiff({
@@ -261,7 +467,7 @@ export function FileDiff({
               className={cn("size-3.5 text-primary", !reduce && "animate-spin")}
             />
           ) : (
-            <Check aria-label="Changes applied" className="size-3.5 text-emerald-500" />
+            <Check aria-label="Changes applied" className="size-3.5 text-success" />
           )}
         </span>
         <motion.span
@@ -289,45 +495,7 @@ export function FileDiff({
               className="overflow-auto scrollbar-thin"
               style={{ maxHeight }}
             >
-              <div className="font-mono text-xs leading-5">
-                <span className="sr-only">File changes</span>
-                {lines.map((line) => {
-                  const type = line.type ?? "context";
-                  return (
-                    <div
-                      key={line.id}
-                      className={cn(
-                        "grid grid-cols-[2.25rem_2.25rem_1rem_minmax(0,1fr)] hover:bg-accent/30 transition-colors",
-                        type === "added" && "bg-emerald-500/10 dark:bg-emerald-500/[0.08]",
-                        type === "removed" && "bg-rose-500/10 dark:bg-rose-500/[0.08]",
-                      )}
-                    >
-                      <span className="select-none pr-2 text-right tabular-nums text-muted-foreground/40 text-[11px]">
-                        {line.oldLine ?? ""}
-                      </span>
-                      <span className="select-none pr-2 text-right tabular-nums text-muted-foreground/40 text-[11px]">
-                        {line.newLine ?? ""}
-                      </span>
-                      <span
-                        className={cn(
-                          "select-none text-center font-bold text-muted-foreground/45",
-                          type === "added" && "text-emerald-600 dark:text-emerald-400",
-                          type === "removed" && "text-rose-600 dark:text-rose-400",
-                        )}
-                      >
-                        {type === "added"
-                          ? "+"
-                          : type === "removed"
-                          ? "−"
-                          : ""}
-                      </span>
-                      <div className="min-w-0 whitespace-pre px-1.5 overflow-x-auto text-foreground/90 font-mono">
-                        {highlightCodeLine(line.content, language)}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
+              <DiffLines lines={lines} language={language} variant="unified" />
             </div>
 
             <div className="flex items-center justify-between border-t border-border/40 px-3 py-1 bg-muted/20 text-[11px] text-muted-foreground">
@@ -343,8 +511,8 @@ export function FileDiff({
               >
                 {copied ? (
                   <>
-                    <Check className="size-3 text-emerald-500" />
-                    <span className="text-[10px] text-emerald-500">已复制</span>
+                    <Check className="size-3 text-success" />
+                    <span className="text-[10px] text-success">已复制</span>
                   </>
                 ) : (
                   <>
@@ -381,7 +549,22 @@ export function parseUnifiedDiff(diffText: string): {
       if (match) file = match[1];
       continue;
     }
+    if (
+      raw.startsWith("diff --git ") ||
+      raw.startsWith("index ") ||
+      raw.startsWith("new file mode ") ||
+      raw.startsWith("deleted file mode ") ||
+      raw.startsWith("similarity index ") ||
+      raw.startsWith("rename from ") ||
+      raw.startsWith("rename to ") ||
+      raw.startsWith("old mode ") ||
+      raw.startsWith("new mode ") ||
+      raw.startsWith("\\")
+    ) {
+      continue;
+    }
     if (raw.startsWith("@@")) {
+      lines.push({ id: `hunk-${i}`, type: "hunk", content: raw });
       const hunk = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
       if (hunk) {
         oldLineCounter = parseInt(hunk[1], 10);

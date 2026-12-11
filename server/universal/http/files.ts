@@ -17,6 +17,7 @@ import { z } from "zod";
 import { dangerousRootReason } from "../security";
 import { resolveAppHome } from "../app-paths";
 import { json, jsonBody } from "./shared";
+import { errorMessage } from "../errors";
 
 export const filesRouter = new Hono();
 
@@ -179,13 +180,14 @@ function handle(fn: (c: Context) => Promise<Response> | Response) {
   return async (c: Context) => {
     try {
       return await fn(c);
-    } catch (err: any) {
+    } catch (err: unknown) {
       if (err instanceof FsError) return json({ ok: false, error: err.message }, err.status);
-      if (err?.code === "ENOENT") return json({ ok: false, error: "文件不存在" }, 404);
-      if (err?.code === "EEXIST") return json({ ok: false, error: "目标已存在" }, 409);
-      if (err?.code === "EACCES" || err?.code === "EPERM") return json({ ok: false, error: "没有权限" }, 403);
+      const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+      if (code === "ENOENT") return json({ ok: false, error: "文件不存在" }, 404);
+      if (code === "EEXIST") return json({ ok: false, error: "目标已存在" }, 409);
+      if (code === "EACCES" || code === "EPERM") return json({ ok: false, error: "没有权限" }, 403);
       console.error("[Universal] fs route failed:", err);
-      return json({ ok: false, error: err?.message || "文件操作失败" }, 500);
+      return json({ ok: false, error: errorMessage(err) || "文件操作失败" }, 500);
     }
   };
 }

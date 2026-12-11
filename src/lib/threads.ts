@@ -67,7 +67,9 @@ function trunc(text: unknown): string {
     : text;
 }
 
-function freezeToolCall(tc: any) {
+type ThreadToolCall = NonNullable<Message["toolCalls"]>[number];
+
+function freezeToolCall(tc: ThreadToolCall): ThreadToolCall {
   if (!tc) return tc;
   return {
     id: tc.id,
@@ -202,19 +204,21 @@ function sameTurnValue(a: unknown, b: unknown): boolean {
   return aEmpty && bEmpty;
 }
 
-function isSameTurn(a: any, b: any): boolean {
+function isSameTurn(a: Partial<Message>, b: Partial<Message>): boolean {
   for (const key of MERGED_TURN_KEYS) {
     if (!sameTurnValue(a[key], b[key])) return false;
   }
   return true;
 }
 
-function sameToolCall(a: any, b: any): boolean {
+function sameToolCall(a: ThreadToolCall, b: ThreadToolCall): boolean {
   const aKeys = Object.keys(a);
   const bKeys = Object.keys(b);
   if (aKeys.length !== bKeys.length) return false;
+  const aRecord = a as Record<string, unknown>;
+  const bRecord = b as Record<string, unknown>;
   for (const key of aKeys) {
-    if (!Object.is(a[key], b[key])) return false;
+    if (!Object.is(aRecord[key], bRecord[key])) return false;
   }
   return true;
 }
@@ -265,8 +269,8 @@ export function mergeAssistantTurns<T extends Partial<Message> & { role: string;
       }
 
       // 2.5 Merge progressContent
-      let mergedProgress = (prev as any).progressContent || "";
-      const incomingProgress = (msg as any).progressContent || "";
+      let mergedProgress = prev.progressContent || "";
+      const incomingProgress = msg.progressContent || "";
       if (incomingProgress) {
         if (!mergedProgress) mergedProgress = incomingProgress;
         else if (!mergedProgress.endsWith("\n") && !incomingProgress.startsWith("\n")) {
@@ -528,12 +532,13 @@ export function loadThreads(): Record<string, ChatThread> {
     if (typeof localStorage === "undefined") return {};
     const raw = localStorage.getItem(THREADS_KEY);
     if (!raw) return {};
-    const parsed = JSON.parse(raw);
+    const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
     const out: Record<string, ChatThread> = {};
-    for (const [id, t] of Object.entries(parsed as Record<string, any>)) {
-      if (!t || typeof t !== "object" || typeof (t as any).agentId !== "string") continue;
-      const th = t as ChatThread;
+    for (const [id, value] of Object.entries(parsed as Record<string, unknown>)) {
+      const t = value as { agentId?: unknown } | null;
+      if (!t || typeof t !== "object" || typeof t.agentId !== "string") continue;
+      const th = value as ChatThread;
       if (!Array.isArray(th.messages)) continue;
       out[id] = {
         ...th,

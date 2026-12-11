@@ -152,12 +152,14 @@ export const AgentStatusChip: React.FC<{
       (active?.runtimeId && refreshedQuota.runtimeId === active.runtimeId));
   const quota = active?.status?.quota ?? (isMatchingRefreshedQuota ? refreshedQuota : null);
   const connected = Boolean(active?.status?.connected);
-  const caps = active?.status?.agentCapabilities as any;
+  const caps = active?.status?.agentCapabilities;
+  const capsRecord = caps !== null && typeof caps === "object" ? (caps as Record<string, unknown>) : {};
   const proto = active?.status?.protocolVersion;
-  const agentInfo = active?.status?.agentInfo as any;
+  const agentInfoRaw = active?.status?.agentInfo;
+  const agentInfo = agentInfoRaw !== null && typeof agentInfoRaw === "object" ? (agentInfoRaw as Record<string, unknown>) : undefined;
   const pid = active?.status?.pid;
   const isAuthed = authOk === true || (authOk !== false && quota?.status === "ok");
-  const codeModeSupported = supportsCodeMode((caps ?? {}) as Record<string, unknown>);
+  const codeModeSupported = supportsCodeMode(capsRecord);
   const dot = connected ? "bg-success" : connecting ? "bg-warning animate-pulse" : "bg-muted-foreground/40";
 
   const handleRefreshQuota = useCallback(async () => {
@@ -280,7 +282,7 @@ export const AgentStatusChip: React.FC<{
               <PlugZap className={cn("w-3 h-3", connected ? "text-success" : "text-muted-foreground")} />
               <span>{connected ? "已连接" : connecting ? "连接中…" : "未连接"}</span>
               {connected && pid ? <span className="font-mono">· pid {pid}</span> : null}
-              {agentInfo?.version && <span className="font-mono">· v{agentInfo.version}</span>}
+              {typeof agentInfo?.version === "string" && <span className="font-mono">· v{agentInfo.version}</span>}
             </div>
             {connected && (
               <div className="flex items-center gap-1.5">

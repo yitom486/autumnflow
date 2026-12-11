@@ -16,6 +16,18 @@ import { toStrictJson } from "../../shared/durable-types";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { AcpAgentQuota } from "@yitom/acp-client";
 
+type JsonRecord = Record<string, unknown>;
+
+function asRecord(value: unknown): JsonRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as JsonRecord)
+    : undefined;
+}
+
+function readNumber(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) ? value : undefined;
+}
+
 /** Context snapshots and prompt totals remain separate; absent context uses size=0. */
 export interface UsageUpdate {
   used: number;
@@ -43,25 +55,25 @@ export interface UsageUpdate {
  * - Claude: cache_read_input_tokens, cacheReadInputTokens
  * - OpenCode / Standard: cachedTokens
  */
-export function pickUsageExtras(u: any): Partial<UsageUpdate> {
-  if (!u || typeof u !== "object") return {};
+export function pickUsageExtras(u: unknown): Partial<UsageUpdate> {
+  const rec = asRecord(u);
+  if (!rec) return {};
   const out: Partial<UsageUpdate> = {};
-  const meta = u._meta && typeof u._meta === "object" ? u._meta : {};
-  const tokenCount =
-    meta.quota?.token_count && typeof meta.quota.token_count === "object"
-      ? meta.quota.token_count
-      : {};
+  const meta = asRecord(rec._meta) ?? {};
+  const quota = asRecord(meta.quota);
+  const tokenCount = asRecord(quota?.token_count) ?? {};
+  const promptDetails = asRecord(rec.prompt_tokens_details);
 
   // 1. cachedTokens: 提取缓存命中 token 数
   const cachedCandidates = [
-    u.cachedTokens,
-    u.cachedReadTokens,
-    u.cachedInputTokens,
-    u.cache_read_input_tokens,
-    u.cacheReadInputTokens,
-    u.cached_tokens,
-    u.prompt_cache_hit_tokens,
-    u.prompt_tokens_details?.cached_tokens,
+    rec.cachedTokens,
+    rec.cachedReadTokens,
+    rec.cachedInputTokens,
+    rec.cache_read_input_tokens,
+    rec.cacheReadInputTokens,
+    rec.cached_tokens,
+    rec.prompt_cache_hit_tokens,
+    promptDetails?.cached_tokens,
     meta.cachedTokens,
     meta.cachedReadTokens,
     meta.cachedInputTokens,
@@ -79,9 +91,9 @@ export function pickUsageExtras(u: any): Partial<UsageUpdate> {
 
   // 2. inputTokens: 提取输入 token 数
   const inputCandidates = [
-    u.inputTokens,
-    u.input_tokens,
-    u.prompt_tokens,
+    rec.inputTokens,
+    rec.input_tokens,
+    rec.prompt_tokens,
     meta.inputTokens,
     tokenCount.inputTokens,
   ];
@@ -94,9 +106,9 @@ export function pickUsageExtras(u: any): Partial<UsageUpdate> {
 
   // 3. outputTokens: 提取输出 token 数
   const outputCandidates = [
-    u.outputTokens,
-    u.output_tokens,
-    u.completion_tokens,
+    rec.outputTokens,
+    rec.output_tokens,
+    rec.completion_tokens,
     meta.outputTokens,
     tokenCount.outputTokens,
   ];
@@ -109,8 +121,8 @@ export function pickUsageExtras(u: any): Partial<UsageUpdate> {
 
   // 4. totalTokens: 提取总 token 数
   const totalCandidates = [
-    u.totalTokens,
-    u.total_tokens,
+    rec.totalTokens,
+    rec.total_tokens,
     meta.totalTokens,
     tokenCount.totalTokens,
   ];
@@ -122,31 +134,31 @@ export function pickUsageExtras(u: any): Partial<UsageUpdate> {
   }
 
   // 5. session cumulative tokens: 提取全会话累计消耗
-  const sessionTotal = meta.sessionTotalTokens ?? u.sessionTotalTokens ?? meta.session_total_tokens;
+  const sessionTotal = meta.sessionTotalTokens ?? rec.sessionTotalTokens ?? meta.session_total_tokens;
   if (typeof sessionTotal === "number" && Number.isFinite(sessionTotal)) {
     out.sessionTotalTokens = sessionTotal;
   }
-  const sessionIn = meta.sessionInputTokens ?? u.sessionInputTokens ?? meta.session_input_tokens;
+  const sessionIn = meta.sessionInputTokens ?? rec.sessionInputTokens ?? meta.session_input_tokens;
   if (typeof sessionIn === "number" && Number.isFinite(sessionIn)) {
     out.sessionInputTokens = sessionIn;
   }
-  const sessionOut = meta.sessionOutputTokens ?? u.sessionOutputTokens ?? meta.session_output_tokens;
+  const sessionOut = meta.sessionOutputTokens ?? rec.sessionOutputTokens ?? meta.session_output_tokens;
   if (typeof sessionOut === "number" && Number.isFinite(sessionOut)) {
     out.sessionOutputTokens = sessionOut;
   }
 
   // 6. cacheHitRate / promptTokens: agent 已经算好的口径优先（恒 0~1）
-  const rate = meta.cacheHitRate ?? u.cacheHitRate;
+  const rate = meta.cacheHitRate ?? rec.cacheHitRate;
   if (typeof rate === "number" && Number.isFinite(rate)) {
     out.cacheHitRate = Math.max(0, Math.min(1, rate));
   }
-  const prompt = meta.promptTokens ?? u.promptTokens;
+  const prompt = meta.promptTokens ?? rec.promptTokens;
   if (typeof prompt === "number" && Number.isFinite(prompt) && prompt > 0) {
     out.promptTokens = prompt;
   }
 
   for (const key of ["thoughtTokens", "cachedWriteTokens"] as const) {
-    const value = u[key] ?? meta[key];
+    const value = rec[key] ?? meta[key];
     if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
   }
 
@@ -154,19 +166,25 @@ export function pickUsageExtras(u: any): Partial<UsageUpdate> {
 }
 
 /** End-turn usage is cumulative token consumption, never a context-window estimate. */
-export function mergePromptUsage(previous: UsageUpdate | null | undefined, response: any): UsageUpdate | null {
-  if (!response || typeof response !== "object") return previous ?? null;
-  const raw = response.usage ?? {};
-  const extras = pickUsageExtras({ ...raw, _meta: response._meta });
-  const used = typeof raw.used === "number" && Number.isFinite(raw.used) ? raw.used : undefined;
-  const size = typeof raw.size === "number" && Number.isFinite(raw.size) ? raw.size : undefined;
-  if (!previous && !Object.keys(extras).length && used == null && size == null && !raw.cost) return null;
+export function mergePromptUsage(previous: UsageUpdate | null | undefined, response: unknown): UsageUpdate | null {
+  const rec = asRecord(response);
+  if (!rec) return previous ?? null;
+  const raw = asRecord(rec.usage) ?? {};
+  const extras = pickUsageExtras({ ...raw, _meta: rec._meta });
+  const used = readNumber(raw.used);
+  const size = readNumber(raw.size);
+  const rawCost = asRecord(raw.cost);
+  const cost =
+    rawCost && typeof rawCost.amount === "number" && typeof rawCost.currency === "string"
+      ? { amount: rawCost.amount, currency: rawCost.currency }
+      : undefined;
+  if (!previous && !Object.keys(extras).length && used == null && size == null && !cost) return null;
   return {
     ...previous,
     used: used ?? previous?.used ?? 0,
     size: size ?? previous?.size ?? 0,
-    cost: raw.cost ?? previous?.cost,
-    costScope: raw.cost ? undefined : previous?.costScope,
+    cost: cost ?? previous?.cost,
+    costScope: cost ? undefined : previous?.costScope,
     ...extras,
   };
 }
@@ -195,8 +213,8 @@ export interface AgentSummary {
     authMethods?: Array<{ id: string; name?: string; description?: string; type?: string }> | null;
     /** initialize._meta.authStatus passthrough (e.g. codex), null when unknown */
     authStatus?: unknown;
-    meta?: Record<string, any> | null;
-    quota?: any;
+    meta?: JsonRecord | null;
+    quota?: AcpAgentQuota | null;
     lastError?: string | null;
     startedAt?: string | null;
   };
@@ -238,7 +256,7 @@ export interface PendingPermission {
   nonAutoApprovable?: boolean;
   securityWarning?: { title: string | null; message: string | null } | null;
   opsRisk?: import("../../shared/ops-risk").PermissionOpsRisk | null;
-  toolCall: any;
+  toolCall: JsonRecord;
   options: Array<{ optionId: string; name: string; kind?: string }>;
   /** Structured provider/dialect questions (AskUserQuestion / cursor/ask_question / Codex). */
   questions?: unknown[];
@@ -262,31 +280,34 @@ export interface ConfigOptionLike {
   category?: string | null;
   type: string;
   currentValue?: unknown;
-  options?: Array<any>;
+  options?: unknown[];
 }
 
 /** Flatten flat or grouped ACP options (SessionConfigSelectGroup) into a single list. */
-export function flattenConfigOptions(options: any[] | null | undefined): FlattenedOption[] {
+export function flattenConfigOptions(options: unknown[] | null | undefined): FlattenedOption[] {
   if (!options) return [];
   const result: FlattenedOption[] = [];
-  for (const o of options) {
+  for (const rawOption of options) {
+    const o = asRecord(rawOption);
     if (!o) continue;
-    if (Array.isArray(o.options)) {
-      const grp = o.name || o.group || "";
-      for (const sub of o.options) {
+    const subOptions = o.options;
+    if (Array.isArray(subOptions)) {
+      const grp = typeof o.name === "string" ? o.name : typeof o.group === "string" ? o.group : "";
+      for (const rawSub of subOptions) {
+        const sub = asRecord(rawSub);
         if (!sub) continue;
         result.push({
           value: String(sub.value ?? ""),
-          name: sub.name || String(sub.value ?? ""),
-          description: sub.description,
+          name: typeof sub.name === "string" ? sub.name : String(sub.value ?? ""),
+          description: typeof sub.description === "string" ? sub.description : undefined,
           group: grp,
         });
       }
     } else {
       result.push({
         value: String(o.value ?? ""),
-        name: o.name || String(o.value ?? ""),
-        description: o.description,
+        name: typeof o.name === "string" ? o.name : String(o.value ?? ""),
+        description: typeof o.description === "string" ? o.description : undefined,
       });
     }
   }
@@ -295,10 +316,11 @@ export function flattenConfigOptions(options: any[] | null | undefined): Flatten
 
 /** Current value of a config option as plain string (handles {value} objects, arrays, and JSON strings). */
 export function configCurrentValue(opt: ConfigOptionLike): string {
-  const v = opt.currentValue as any;
+  const v: unknown = opt.currentValue;
   if (v == null) return "";
   if (Array.isArray(v)) return JSON.stringify(v);
-  if (typeof v === "object") return String(v.value ?? JSON.stringify(v));
+  const rec = asRecord(v);
+  if (rec) return String(rec.value ?? JSON.stringify(v));
   return String(v);
 }
 
@@ -412,15 +434,17 @@ export class GatewayError extends Error {
   }
 }
 
-function throwGatewayError(data: any, fallback: string, status = 500): never {
+function throwGatewayError(data: unknown, fallback: string, status = 500): never {
+  const rec = asRecord(data);
+  const message = rec?.error;
   const errMsg =
-    typeof data?.error === "string" && data.error.trim() && data.error !== "null" && data.error !== "undefined"
-      ? data.error
+    typeof message === "string" && message.trim() && message !== "null" && message !== "undefined"
+      ? message
       : fallback;
   throw new GatewayError(errMsg, {
-    authRequired: !!data?.authRequired,
+    authRequired: rec?.authRequired === true,
     status,
-    code: typeof data?.code === "number" ? data.code : undefined,
+    code: typeof rec?.code === "number" ? rec.code : undefined,
   });
 }
 
@@ -697,29 +721,6 @@ export async function readWorkspaceFile(cwd: string, file: string): Promise<Work
   return data;
 }
 
-export type UnifiedDiffLine =
-  | { kind: "hunk"; text: string }
-  | { kind: "add"; text: string }
-  | { kind: "del"; text: string }
-  | { kind: "ctx"; text: string };
-
-/** Parse unified diff into classified lines (skips file headers). */
-export function parseUnifiedDiff(unified: string | null): UnifiedDiffLine[] {
-  if (!unified) return [];
-  const out: UnifiedDiffLine[] = [];
-  for (const raw of unified.split("\n")) {
-    if (raw.startsWith("--- ") || raw.startsWith("+++ ") || raw.startsWith("diff --git") || raw.startsWith("index ")) continue;
-    if (raw.startsWith("@@")) out.push({ kind: "hunk", text: raw });
-    else if (raw.startsWith("+")) out.push({ kind: "add", text: raw.slice(1) });
-    else if (raw.startsWith("-")) out.push({ kind: "del", text: raw.slice(1) });
-    else if (raw.startsWith(" ")) out.push({ kind: "ctx", text: raw.slice(1) });
-    else if (raw === "") continue;
-    else if (raw.startsWith("\\")) continue;
-    else out.push({ kind: "ctx", text: raw });
-  }
-  return out.slice(0, 2000);
-}
-
 export function guessLanguage(filename: string): string {
   const ext = filename.split(".").pop()?.toLowerCase() || "";
   const map: Record<string, string> = {
@@ -735,7 +736,7 @@ export function guessLanguage(filename: string): string {
 
 export interface ActivityEvent {
   kind: string;
-  detail?: any;
+  detail?: unknown;
 }
 
 /** Agent-sent image (renderable src + mime). Live-view only (never persisted). */
@@ -745,14 +746,15 @@ export interface ChatImage {
 }
 
 /** Normalize an ACP image content block to a renderable image (null when unusable). */
-export function toChatImage(content: any): ChatImage | null {
-  if (!content || typeof content !== "object") return null;
-  const mimeType = typeof content.mimeType === "string" && content.mimeType ? content.mimeType : "image/png";
-  if (typeof content.data === "string" && content.data) {
-    return { src: `data:${mimeType};base64,${content.data}`, mimeType };
+export function toChatImage(content: unknown): ChatImage | null {
+  const rec = asRecord(content);
+  if (!rec) return null;
+  const mimeType = typeof rec.mimeType === "string" && rec.mimeType ? rec.mimeType : "image/png";
+  if (typeof rec.data === "string" && rec.data) {
+    return { src: `data:${mimeType};base64,${rec.data}`, mimeType };
   }
   for (const k of ["url", "uri", "src"] as const) {
-    const v = (content as Record<string, unknown>)[k];
+    const v = rec[k];
     if (typeof v === "string" && /^(https?:|data:|blob:)/.test(v)) return { src: v, mimeType };
   }
   return null;
@@ -761,20 +763,22 @@ export function toChatImage(content: any): ChatImage | null {
 /**
  * Extract all renderable images from an ACP content block or array of blocks.
  */
-export function findChatImages(content: any): ChatImage[] {
+export function findChatImages(content: unknown): ChatImage[] {
   if (!content) return [];
   if (Array.isArray(content)) {
     const list: ChatImage[] = [];
     for (const item of content) {
-      if (item?.type === "image") {
-        const img = toChatImage(item);
+      const rec = asRecord(item);
+      if (rec?.type === "image") {
+        const img = toChatImage(rec);
         if (img) list.push(img);
       }
     }
     return list;
   }
-  if (content.type === "image") {
-    const img = toChatImage(content);
+  const rec = asRecord(content);
+  if (rec?.type === "image") {
+    const img = toChatImage(rec);
     return img ? [img] : [];
   }
   return [];
@@ -784,18 +788,19 @@ export function findChatImages(content: any): ChatImage[] {
  * Polymorphic text extractor compatible with all ACP and vendor implementations:
  * supports { text }, { type: "text", text }, raw strings, arrays, or nested { content }.
  */
-export function extractText(val: any): string {
+export function extractText(val: unknown): string {
   if (val === null || val === undefined) return "";
   if (typeof val === "string") return val;
   if (typeof val === "number" || typeof val === "boolean") return String(val);
   if (Array.isArray(val)) {
     return val.map(extractText).join("");
   }
-  if (typeof val === "object") {
-    if (typeof val.text === "string") return val.text;
-    if (val.content !== undefined) return extractText(val.content);
-    if (typeof val.value === "string") return val.value;
-    if (typeof val.delta === "string") return val.delta;
+  const rec = asRecord(val);
+  if (rec) {
+    if (typeof rec.text === "string") return rec.text;
+    if (rec.content !== undefined) return extractText(rec.content);
+    if (typeof rec.value === "string") return rec.value;
+    if (typeof rec.delta === "string") return rec.delta;
   }
   return "";
 }

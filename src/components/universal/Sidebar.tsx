@@ -573,8 +573,16 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                 const moreItem = sidebarResources
                   .flatMap((g) => g.children || [])
                   .find((c) => c.id === id);
-                if (moreItem?.metadata?.project) {
-                  setModalProject(moreItem.metadata.project as any);
+                const project = moreItem?.metadata?.project;
+                if (project && typeof project === "object") {
+                  const candidate = project as { name?: unknown; items?: unknown; isCloud?: unknown };
+                  if (typeof candidate.name === "string" && Array.isArray(candidate.items)) {
+                    setModalProject({
+                      name: candidate.name,
+                      items: candidate.items as SessionItem[],
+                      isCloud: typeof candidate.isCloud === "boolean" ? candidate.isCloud : undefined,
+                    });
+                  }
                 }
                 return;
               }
@@ -582,11 +590,13 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                 const emptyItem = sidebarResources
                   .flatMap((g) => g.children || [])
                   .find((c) => c.id === id);
-                const prj = emptyItem?.metadata?.project as any;
-                if (prj?.path && p.onSelectWorkspace) {
-                  p.onSelectWorkspace(prj.path, prj.name);
+                const project = emptyItem?.metadata?.project;
+                const prj = project && typeof project === "object" ? (project as { path?: unknown; name?: unknown }) : undefined;
+                const projectPath = typeof prj?.path === "string" ? prj.path : undefined;
+                if (projectPath && p.onSelectWorkspace) {
+                  p.onSelectWorkspace(projectPath, typeof prj?.name === "string" ? prj.name : undefined);
                 }
-                p.onNewSession(prj?.path);
+                p.onNewSession(projectPath);
                 return;
               }
 
@@ -803,11 +813,6 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                   </button>
                 </div>
               );
-            }}
-            onDelete={(item) => {
-              if (item.kind === "session" && item.metadata?.session) {
-                p.onDeleteSession(item.metadata.session as SessionItem);
-              }
             }}
             className="space-y-0.5"
           />

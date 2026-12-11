@@ -4,7 +4,9 @@ import { Skeleton } from "@/components/ui/skeleton";
 import type { SessionSettings } from "@/components/universal/SessionSettingsModal";
 import type { AgentSummary, ConfigOptionLike, PendingElicitation } from "@/lib/universal-api";
 
-function lazyModal(name: string, loader: () => Promise<React.ComponentType<any>>) {
+type LazyModalComponent = React.ComponentType<Record<string, unknown>>;
+
+function lazyModal(name: string, loader: () => Promise<LazyModalComponent>) {
   return lazy(() =>
     loader()
       .then((comp) => ({ default: comp }))
@@ -17,31 +19,31 @@ function lazyModal(name: string, loader: () => Promise<React.ComponentType<any>>
 
 const SessionSettingsModal = lazyModal(
   "SessionSettingsModal",
-  () => import("@/components/universal/SessionSettingsModal").then((m) => m.SessionSettingsModal as any),
+  () => import("@/components/universal/SessionSettingsModal").then((m) => m.SessionSettingsModal as unknown as LazyModalComponent),
 );
 const ProvidersModal = lazyModal(
   "ProvidersModal",
-  () => import("@/components/universal/ProvidersModal").then((m) => m.ProvidersModal as any),
+  () => import("@/components/universal/ProvidersModal").then((m) => m.ProvidersModal as unknown as LazyModalComponent),
 );
 const UniversalAuthModal = lazyModal(
   "UniversalAuthModal",
-  () => import("@/components/universal/AuthModal").then((m) => m.UniversalAuthModal as any),
+  () => import("@/components/universal/AuthModal").then((m) => m.UniversalAuthModal as unknown as LazyModalComponent),
 );
 const CustomAgentModal = lazyModal(
   "CustomAgentModal",
-  () => import("@/components/universal/CustomAgentModal").then((m) => m.CustomAgentModal as any),
+  () => import("@/components/universal/CustomAgentModal").then((m) => m.CustomAgentModal as unknown as LazyModalComponent),
 );
 const GitChangesModal = lazyModal(
   "GitChangesModal",
-  () => import("@/components/universal/GitChangesModal").then((m) => m.GitChangesModal as any),
+  () => import("@/components/universal/GitChangesModal").then((m) => m.GitChangesModal as unknown as LazyModalComponent),
 );
 const TerminalWorkspace = lazyModal(
   "TerminalWorkspace",
-  () => import("@/components/universal/TerminalWorkspace").then((m) => m.TerminalWorkspace as any),
+  () => import("@/components/universal/TerminalWorkspace").then((m) => m.TerminalWorkspace as unknown as LazyModalComponent),
 );
 const ModelBrowserModal = lazyModal(
   "ModelBrowserModal",
-  () => import("@/components/universal/ModelBrowserModal").then((m) => m.ModelBrowserModal as any),
+  () => import("@/components/universal/ModelBrowserModal").then((m) => m.ModelBrowserModal as unknown as LazyModalComponent),
 );
 
 function LazyModalFallback() {

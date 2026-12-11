@@ -9,6 +9,10 @@ import { parseWslDistro } from "@/lib/wsl-distro";
 import { runCommand } from "@/lib/commands";
 import { cn } from "@/lib/utils";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 const menuCls =
   "absolute bottom-6 left-1 z-50 min-w-72 max-w-88 rounded-xl border border-border bg-popover p-1.5 text-xs text-popover-foreground shadow-2xl backdrop-blur-md";
 
@@ -90,8 +94,8 @@ export const RemoteButton: React.FC = () => {
       } else {
         setConnectError(res.error || "启动 WSL 原生网关失败");
       }
-    } catch (err: any) {
-      setConnectError(err?.message || "请求启动 WSL 网关失败");
+    } catch (err: unknown) {
+      setConnectError(errorMessage(err) || "请求启动 WSL 网关失败");
     } finally {
       setConnectingDistro(null);
     }

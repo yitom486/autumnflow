@@ -13,6 +13,10 @@ import { useStudioStore } from "@/stores/useStudioStore";
 import { ptyStatus, ptyResize, ptyWsCandidateBases, buildPtyWsUrl } from "@/lib/universal-api";
 import { apiFetch, getGatewayBase, withTokenQuery } from "@/lib/gateway-auth";
 import { parseWslDistro } from "@/lib/wsl-distro";
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
 export { parseWslDistro };
 
 /** 抽屉传输模式：pty=真交互 shell；oneshot=单次执行（PTY 不可用时回落）。 */
@@ -659,12 +663,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           }
         }
       }
-    } catch (err: any) {
-      if (ctrl.signal.aborted || err?.name === "AbortError") {
+    } catch (err: unknown) {
+      const errorName = err !== null && typeof err === "object" && "name" in err
+        ? (err as { name?: unknown }).name
+        : undefined;
+      if (ctrl.signal.aborted || errorName === "AbortError") {
         term.writeln("\x1b[33m[已取消]\x1b[0m");
       } else {
         console.error("[TerminalDrawer] command exec failed:", err);
-        term.writeln(`\x1b[31m[错误: ${err.message}]\x1b[0m`);
+        term.writeln(`\x1b[31m[错误: ${errorMessage(err)}]\x1b[0m`);
       }
     } finally {
       readerRef.current = null;

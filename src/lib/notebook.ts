@@ -1,5 +1,5 @@
 /** .ipynb 解析（纯函数，可单测）：nbformat v4 → 视图模型。 */
-import type { INotebookContent, ICell, IOutput, MultilineString } from "@jupyterlab/nbformat";
+import type { INotebookContent, ICell, ICodeCell, IOutput, IStream, IError, IExecuteResult, IDisplayData, MultilineString } from "@jupyterlab/nbformat";
 
 export const joinText = (s: MultilineString | undefined | null): string => (Array.isArray(s) ? s.join("") : s ?? "");
 // eslint-disable-next-line no-control-regex
@@ -47,13 +47,19 @@ export function pickOutput(data: Record<string, unknown>): OutputView {
 
 export function outputView(o: IOutput): OutputView {
   switch (o.output_type) {
-    case "stream":
-      return { kind: "text", text: stripAnsi(joinText((o as any).text)), stream: (o as any).name === "stderr" ? "stderr" : "stdout" };
-    case "error":
-      return { kind: "error", ename: String((o as any).ename ?? ""), evalue: String((o as any).evalue ?? ""), traceback: stripAnsi(((o as any).traceback ?? []).join("\n")) };
+    case "stream": {
+      const stream = o as IStream;
+      return { kind: "text", text: stripAnsi(joinText(stream.text)), stream: stream.name === "stderr" ? "stderr" : "stdout" };
+    }
+    case "error": {
+      const error = o as IError;
+      return { kind: "error", ename: String(error.ename ?? ""), evalue: String(error.evalue ?? ""), traceback: stripAnsi((error.traceback ?? []).join("\n")) };
+    }
     case "execute_result":
-    case "display_data":
-      return pickOutput(((o as any).data ?? {}) as Record<string, unknown>);
+    case "display_data": {
+      const result = o as IExecuteResult | IDisplayData;
+      return pickOutput((result.data ?? {}) as Record<string, unknown>);
+    }
     default:
       return { kind: "unsupported", mimes: [String(o.output_type)] };
   }
@@ -68,14 +74,19 @@ export function parseNotebook(text: string): NotebookView {
   }
   if (!nb || !Array.isArray(nb.cells)) throw new Error("不是有效的 .ipynb：缺少 cells");
   if (typeof nb.nbformat === "number" && nb.nbformat < 4) throw new Error(`暂不支持 nbformat ${nb.nbformat}（只支持 v4）`);
-  const meta = (nb.metadata ?? {}) as any;
-  const language = String(meta.language_info?.name || meta.kernelspec?.language || "python").toLowerCase();
-  const cells: CellView[] = (nb.cells as ICell[]).map((c, index) => ({
-    index,
-    type: c.cell_type === "code" ? "code" : c.cell_type === "markdown" ? "markdown" : "raw",
-    source: joinText(c.source as MultilineString),
-    executionCount: c.cell_type === "code" ? ((c as any).execution_count ?? null) : null,
-    outputs: c.cell_type === "code" ? (((c as any).outputs ?? []) as IOutput[]).map(outputView) : [],
-  }));
+  const meta = (nb.metadata ?? {}) as Record<string, unknown>;
+  const languageInfo = meta.language_info as Record<string, unknown> | undefined;
+  const kernelspec = meta.kernelspec as Record<string, unknown> | undefined;
+  const language = String(languageInfo?.name || kernelspec?.language || "python").toLowerCase();
+  const cells: CellView[] = (nb.cells as ICell[]).map((c, index) => {
+    const codeCell = c as ICodeCell;
+    return {
+      index,
+      type: c.cell_type === "code" ? "code" : c.cell_type === "markdown" ? "markdown" : "raw",
+      source: joinText(c.source as MultilineString),
+      executionCount: c.cell_type === "code" ? (codeCell.execution_count ?? null) : null,
+      outputs: c.cell_type === "code" ? ((codeCell.outputs ?? []) as IOutput[]).map(outputView) : [],
+    };
+  });
   return { language, nbformat: Number(nb.nbformat ?? 4), cells };
 }

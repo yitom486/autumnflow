@@ -100,7 +100,7 @@ export const MagneticButton = forwardRef<HTMLButtonElement, MagneticButtonProps>
           "disabled:pointer-events-none disabled:opacity-50",
           className,
         )}
-        {...(props as any)}
+        {...(props as unknown as React.ComponentProps<typeof motion.button>)}
       >
         {children}
       </motion.button>

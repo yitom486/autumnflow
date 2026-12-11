@@ -75,6 +75,7 @@ export function useStudioActions({
     supportsSteeringInject,
   } = view;
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
+  const formRequestIds = useRef(new WeakMap<object, string>());
 
   const handleSelectWorkspace = useCallback(
     (path: string, name?: string) => {
@@ -276,30 +277,14 @@ export function useStudioActions({
   );
 
   const handleDeleteSession = useCallback(
-    async (item: SessionItem) => {
-      if (item.conversationId == null) return;
-      try {
-        await convList.deleteConversation(item.conversationId, true);
-        if (useStudioStore.getState().activeConversationId === item.conversationId) {
-          useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
-        }
-      } catch (err) {
-        reportError("DeleteSession", err);
+    async (conversationId: number, deleteRemote: boolean) => {
+      await convList.deleteConversation(conversationId, deleteRemote);
+      if (useStudioStore.getState().activeConversationId === conversationId) {
+        useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
       }
     },
     [convList],
   );
-
-  const handleDeleteActiveSession = useCallback(async () => {
-    if (activeConversationId == null) return;
-    if (!window.confirm(`删除会话 #${activeConversationId}？`)) return;
-    try {
-      await convList.deleteConversation(activeConversationId, true);
-      useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
-    } catch (err) {
-      reportError("DeleteSession", err);
-    }
-  }, [activeConversationId, convList]);
 
   const handleForkSession = useCallback(
     async (atEntryId?: number) => {
@@ -720,11 +705,25 @@ export function useStudioActions({
       if (isStreaming) {
         throw new Error("智能体正在生成回答中，请稍候再提交。");
       }
-      if (!runLocal(prompt)) {
-        await handleSend(prompt, { delivery: "auto" });
+      if (activeConversationId == null) {
+        throw new Error("原会话不可用，无法提交。");
+      }
+      const requestId =
+        (action.type === "form" ? formRequestIds.current.get(action.values) : undefined) ??
+        makeRequestId();
+      if (action.type === "form") formRequestIds.current.set(action.values, requestId);
+      try {
+        await withChordRef(
+          ConversationView,
+          { conversationId: activeConversationId },
+          (ref) => ref.send({ requestId, text: prompt, delivery: "auto" }, BACKGROUND_CONTEXT),
+        );
+      } catch (err) {
+        reportError("GenerativeCardSubmit", err);
+        throw new Error("未能确认提交，请检查连接后重试。");
       }
     },
-    [isStreaming, runLocal, handleSend],
+    [activeConversationId, isStreaming],
   );
 
   const handleToggleCodeMode = useCallback(
@@ -772,7 +771,6 @@ export function useStudioActions({
     handleEnsureSession,
     handleOpenSession,
     handleDeleteSession,
-    handleDeleteActiveSession,
     handleForkSession,
     handleForkSessionItem,
     handleCompactSession,

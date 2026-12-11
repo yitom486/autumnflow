@@ -129,7 +129,8 @@ async function main(): Promise<void> {
   send({ type: "ready", port: gatewayPort });
 }
 
-process.on("message", (message: any) => {
+process.on("message", (rawMessage: unknown) => {
+  const message = rawMessage !== null && typeof rawMessage === "object" ? (rawMessage as { type?: unknown; id?: unknown; ok?: unknown; error?: unknown }) : undefined;
   if (message?.type === "shutdown") void shutdown("parent request");
   if (message?.type === "trash-result") {
     const pending = pendingTrash.get(String(message.id || ""));

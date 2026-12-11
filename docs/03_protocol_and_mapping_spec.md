@@ -1,5 +1,7 @@
 # ACP ↔ agy CLI 双向协议转译规范书
 
+> **历史文档（Antigravity 适配器时期）**：本文描述的是 0.2.x 之前的旧架构，端口、HTTP/SSE、进程模型与数据流均已过时。当前架构见 [06_current_architecture.md](06_current_architecture.md)。
+
 本文档详细定义 **Agent Client Protocol (ACP) JSON-RPC 2.0** 报文与底层 **Google Antigravity CLI (`agy.exe`) NDJSON 事件流** 之间的完整双向字段映射与状态机转换规则。
 
 ---

@@ -15,6 +15,10 @@ import { useGitStatusQuery, invalidateGit } from "@/lib/acp-queries";
 import { useStudioStore } from "@/stores/useStudioStore";
 import { FileDiff, parseUnifiedDiff, type FileDiffLine } from "@/components/primitives/FileDiff";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface TurnChangesProps {
   open: boolean;
   onClose: () => void;
@@ -102,7 +106,7 @@ const TurnChangesBody: React.FC<TurnChangesProps> = ({ open, onClose, cwd, files
       setMsg(`已还原 ${file}`);
       invalidateGit(qc);
     },
-    onError: (err: any) => setMsg(`还原失败: ${err.message}`),
+    onError: (err: unknown) => setMsg(`还原失败: ${errorMessage(err)}`),
   });
 
   const canRestore = !!cwd && !statusQuery.isError;

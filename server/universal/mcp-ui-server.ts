@@ -26,6 +26,7 @@ import {
   PRESENT_SCHEMA_VERSION,
   type PresentResultKind,
 } from "../../src/lib/present-result";
+import { errorMessage } from "./errors";
 
 export interface CapabilityQueryHooks {
   isToolEnabled: (name: string) => boolean;
@@ -199,7 +200,7 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
       },
     },
     async ({ title, cardType, description, data }) => {
-      let normalizedData: any = data;
+      let normalizedData: unknown = data;
       if (typeof normalizedData === "string") {
         try {
           normalizedData = JSON.parse(normalizedData);
@@ -455,7 +456,7 @@ async function listenWithCascade(
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
     try {
       await new Promise<void>((resolve, reject) => {
-        const onError = (err: any) => {
+        const onError = (err: unknown) => {
           server.removeListener("listening", onListening);
           reject(err);
         };
@@ -468,11 +469,12 @@ async function listenWithCascade(
         server.listen(port, "127.0.0.1");
       });
       return (server.address() as import("node:net").AddressInfo).port;
-    } catch (err: any) {
+    } catch (err: unknown) {
       // EADDRINUSE: 有人在监听。EACCES: 端口被别的程序当成"临时端口"占着
       // （Windows 动态端口范围 1024–15000）——两种都换一个号再试。
-      if (err.code === "EADDRINUSE" || err.code === "EACCES") {
-        console.warn(`[MCP Server] 端口 ${port} 不可用（${err.code}），自动顺延到 ${port + 1}...`);
+      const code = err && typeof err === "object" && "code" in err ? (err as { code?: unknown }).code : undefined;
+      if (code === "EADDRINUSE" || code === "EACCES") {
+        console.warn(`[MCP Server] 端口 ${port} 不可用（${String(code)}），自动顺延到 ${port + 1}...`);
         port++;
       } else {
         throw err;

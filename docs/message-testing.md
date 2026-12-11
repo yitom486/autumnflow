@@ -1,5 +1,7 @@
 # AutumnFlow 消息流与测试规范文档 (Message Testing & Protocol Guide)
 
+> **历史文档（Antigravity 适配器时期）**：本文描述的是 0.2.x 之前的旧架构，端口、HTTP/SSE、进程模型与数据流均已过时。当前架构见 [06_current_architecture.md](06_current_architecture.md)。
+
 本文档定义了 **AutumnFlow** 内部的消息流转机制、核心数据模型、SSE 事件载荷规范，以及用于调试与自动化测试的标准用例。
 
 ---

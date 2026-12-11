@@ -103,7 +103,7 @@ export interface PresentDiagram extends PresentResultBase {
   diagramType: DiagramType;
   theme?: "light" | "dark" | "system";
   accent?: AccentColor;
-  data: Record<string, any>;
+  data: Record<string, unknown>;
 }
 
 export interface PresentReactArtifact extends PresentResultBase {
@@ -363,13 +363,16 @@ export function normalizeToPresentResult(raw: unknown): PresentResult | null {
   if (cardType === "decision" || Array.isArray(innerData.options)) {
     const optionsRaw = Array.isArray(innerData.options) ? innerData.options : [];
     const options: DecisionOption[] = optionsRaw
-      .map((o: any, idx: number) => ({
-        id: String(o?.id || `opt-${idx}`),
-        label: String(o?.label || o?.title || `Option ${idx + 1}`),
-        description: o?.description ? String(o.description) : undefined,
-        badge: o?.badge ? String(o.badge) : undefined,
-        recommended: Boolean(o?.recommended),
-      }))
+      .map((raw, idx: number) => {
+        const o = isRecord(raw) ? raw : {};
+        return {
+          id: String(o.id || `opt-${idx}`),
+          label: String(o.label || o.title || `Option ${idx + 1}`),
+          description: o.description ? String(o.description) : undefined,
+          badge: o.badge ? String(o.badge) : undefined,
+          recommended: Boolean(o.recommended),
+        };
+      })
       .filter((o: DecisionOption) => Boolean(o.id && o.label));
 
     if (options.length > 0) {
@@ -388,12 +391,15 @@ export function normalizeToPresentResult(raw: unknown): PresentResult | null {
   if (cardType === "checklist" || Array.isArray(innerData.items)) {
     const itemsRaw = Array.isArray(innerData.items) ? innerData.items : [];
     const items: ChecklistItem[] = itemsRaw
-      .map((it: any, idx: number) => ({
-        id: String(it?.id || `item-${idx}`),
-        label: String(it?.label || it?.title || `Item ${idx + 1}`),
-        checked: Boolean(it?.checked),
-        description: it?.description ? String(it.description) : undefined,
-      }))
+      .map((raw, idx: number) => {
+        const it = isRecord(raw) ? raw : {};
+        return {
+          id: String(it.id || `item-${idx}`),
+          label: String(it.label || it.title || `Item ${idx + 1}`),
+          checked: Boolean(it.checked),
+          description: it.description ? String(it.description) : undefined,
+        };
+      })
       .filter((it: ChecklistItem) => Boolean(it.id && it.label));
 
     if (items.length > 0) {
@@ -412,14 +418,19 @@ export function normalizeToPresentResult(raw: unknown): PresentResult | null {
   if (cardType === "metrics" || Array.isArray(innerData.metrics)) {
     const metricsRaw = Array.isArray(innerData.metrics) ? innerData.metrics : [];
     const metrics: MetricItem[] = metricsRaw
-      .map((m: any) => ({
-        label: String(m?.label || "Metric"),
-        value: m?.value !== undefined ? String(m.value) : "0",
-        delta: m?.delta ? String(m.delta) : undefined,
-        unit: m?.unit ? String(m.unit) : undefined,
-        trend: m?.trend,
-        progress: typeof m?.progress === "number" ? m.progress : undefined,
-      }))
+      .map((raw) => {
+        const m = isRecord(raw) ? raw : {};
+        const trend: MetricItem["trend"] =
+          m.trend === "up" || m.trend === "down" || m.trend === "neutral" ? m.trend : undefined;
+        return {
+          label: String(m.label || "Metric"),
+          value: m.value !== undefined ? String(m.value) : "0",
+          delta: m.delta ? String(m.delta) : undefined,
+          unit: m.unit ? String(m.unit) : undefined,
+          trend,
+          progress: typeof m.progress === "number" ? m.progress : undefined,
+        };
+      })
       .filter((m: MetricItem) => Boolean(m.label));
 
     if (metrics.length > 0) {
@@ -438,15 +449,18 @@ export function normalizeToPresentResult(raw: unknown): PresentResult | null {
   if (cardType === "form" || Array.isArray(innerData.fields)) {
     const fieldsRaw = Array.isArray(innerData.fields) ? innerData.fields : [];
     const fields: FormField[] = fieldsRaw
-      .map((f: any, idx: number) => ({
-        id: String(f?.id || `field-${idx}`),
-        label: String(f?.label || `Field ${idx + 1}`),
-        type: (f?.type === "number" || f?.type === "select" || f?.type === "checkbox" || f?.type === "textarea" ? f.type : "text") as FormField["type"],
-        placeholder: f?.placeholder ? String(f.placeholder) : undefined,
-        options: Array.isArray(f?.options) ? f.options.map(String) : undefined,
-        defaultValue: f?.defaultValue,
-        required: Boolean(f?.required),
-      }))
+      .map((raw, idx: number) => {
+        const f = isRecord(raw) ? raw : {};
+        return {
+          id: String(f.id || `field-${idx}`),
+          label: String(f.label || `Field ${idx + 1}`),
+          type: (f.type === "number" || f.type === "select" || f.type === "checkbox" || f.type === "textarea" ? f.type : "text") as FormField["type"],
+          placeholder: f.placeholder ? String(f.placeholder) : undefined,
+          options: Array.isArray(f.options) ? f.options.map(String) : undefined,
+          defaultValue: f.defaultValue,
+          required: Boolean(f.required),
+        };
+      })
       .filter((f: FormField) => Boolean(f.id && f.label));
 
     if (fields.length > 0) {
@@ -471,7 +485,7 @@ export function normalizeToPresentResult(raw: unknown): PresentResult | null {
         ? rawType
         : "architecture";
 
-    const data = isRecord(obj.data) ? (obj.data as Record<string, any>) : {};
+    const data = isRecord(obj.data) ? obj.data : {};
     const canonical = JSON.stringify({ title, diagramType, data });
     return {
       schemaVersion: PRESENT_SCHEMA_VERSION,
@@ -525,7 +539,7 @@ export type GenerativeCardAction =
       type: "form";
       resultId?: string;
       title: string;
-      values: Record<string, any>;
+      values: Record<string, unknown>;
       toolCallId?: string;
       messageId?: string;
     }

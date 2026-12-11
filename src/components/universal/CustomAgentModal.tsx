@@ -3,6 +3,10 @@ import { X, Plus, Trash2, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { upsertAgentProfile, deleteAgentProfile, type AgentSummary, type CustomAgentInput } from "@/lib/universal-api";
 
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
 export interface CustomAgentModalProps {
   isOpen: boolean;
   onClose: () => void;
@@ -60,8 +64,8 @@ export const CustomAgentModal: React.FC<CustomAgentModalProps> = ({ isOpen, onCl
       setMsg(`已保存 ${form.id.trim()}（持久化到 ~/.autumnflow/agents.json）。`);
       resetForm();
       onChanged();
-    } catch (e: any) {
-      setMsg("保存失败: " + e.message);
+    } catch (e: unknown) {
+      setMsg("保存失败: " + errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -72,8 +76,8 @@ export const CustomAgentModal: React.FC<CustomAgentModalProps> = ({ isOpen, onCl
     try {
       await deleteAgentProfile(id);
       onChanged();
-    } catch (e: any) {
-      setMsg("删除失败: " + e.message);
+    } catch (e: unknown) {
+      setMsg("删除失败: " + errorMessage(e));
     }
   };
 

@@ -129,5 +129,5 @@ export function useActiveSession<T>(select: (b: SessionState) => T): T {
 }
 
 if (typeof window !== "undefined") {
-  (window as any).__studioStore = useStudioStore;
+  (window as Window & { __studioStore?: typeof useStudioStore }).__studioStore = useStudioStore;
 }
