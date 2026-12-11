@@ -11,11 +11,19 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.2.5] - 2026-12-12
+
+### Added
 - **本地优先可观测性与 AI 原生运维看板**：接入 `@earendil-works/pi-telemetry` + Chord SQLite recorder，默认把 turn / session / prompt / settle / MCP / recovery 的 span、metric 与 event 写入 `~/.autumnflow/observability.sqlite`（保留 7 天）；新增顶栏“运维”看板、吞吐与 P50/P95、Agent 对比、最近错误、Trace 瀑布、服务健康与一键 AI 诊断。只采集 ID、耗时、状态、工具名称/类型与错误类型，不采集提示词、工具输出正文、路径或错误 message 正文。
 - **MCP v2 全链路无状态化**：`studio-ui` 迁移到 `@modelcontextprotocol/server` / `client` / `node`，使用 `createMcpHandler` 为每个 HTTP 请求独立构造 MCP server，现代客户端协商 `2026-07-28`，旧 ACP 客户端保持 `legacy: "stateless"` 兼容；移除 session map、GET/DELETE 会话生命周期和旧 `data` 结果字段，能力开关在下一请求立即生效。
-
 ### Fixed
 - **修复可观测性数据完整性与隐私边界**：同进程 `close()` 后可重新初始化；错误正文不再落库；总览窗口改用 cursor 分页扫描并在超过 5,000 轮时标记截断；最近错误从完整窗口筛选；排队提示词数改为真实 `InboxDoc` 汇总；本地模式不再误报为 Daemon；MCP 活跃客户端与活跃请求计数拆分。
+- **根治长时间运行会话的渲染进程 OOM 黑屏问题**：
+  - 后端 `TurnEventProjector` 对非生成式工具的结构化对象 `rawOutput`、`rawInput`（如 Codex 镜像的整份 `commandExecution`）、`rawError` 与 `content` 统一接入体积裁剪与 `ToolOutputSpool` 磁盘溢写，并将默认增量提交节流调至 `32ms`；
+  - 前端 `durable-view-adapter` 与 `acp-assistant` 全面建立 `WeakMap` 缓存并恢复结构共享，避免单条流式增量触发全量历史消息与工具卡片重建；`ToolActivityPanel` 默认窗口化挂载最新 30 项且折叠态跳过重型序列化，`ReasoningPanel` 对超长实时思考链做尾部窗口预览，修复 `MessageScroller` `MutationObserver` 防抖恒为 `0ms` 的 Bug；
+  - Electron 壳层 `render-process-gone` 新增 60 秒退避自动重载与连续崩溃原生恢复对话框，不再停留在无按钮黑屏窗口。
+- **统一流式增量渲染与光标同步，消除切回运行中会话的整段重播**：移除旧版 `StableTextPart` `resumeAt` 双帧重挂、`fps-adaptive` 死代码与 `Streamdown` 内置 `opacity: 0` 词级延迟动画，由 `useSmoothStreamText` 作为单一揭示引擎（存量/大跨度快照瞬时到位、仅真实增量平滑推进，光标与最后一个可见字符严格同帧贴合），并新增真实 Electron E2E 集成回归门禁。
 
 ## [0.2.4] - 2026-12-11
 
@@ -501,7 +509,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.4...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.5...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -527,3 +535,4 @@
 [0.2.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.2
 [0.2.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.3
 [0.2.4]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.4
+[0.2.5]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.5
