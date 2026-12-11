@@ -5,18 +5,42 @@ on:
     branches: [master, main]
   pull_request:
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: "1.4.4"
+
 jobs:
   verify:
-    runs-on: windows-latest
+    name: Verify (${{ matrix.os }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
+
+      - name: UI semantic token audit
+        run: bun run audit:ui
 
       - name: Typecheck (app + server + shared + desktop)
         run: bun run typecheck
@@ -33,35 +57,121 @@ jobs:
       - name: Desktop runtime staging check
         run: bun run stage:desktop
 
-  e2e:
-    # The Electron shell has no other coverage: the universal suite exercises
-    # the gateway in-process. This job is the only place the packaged shell,
-    # the tray/background policy and the real HTTP surface are exercised.
-    runs-on: windows-latest
+      - name: Upload Windows E2E build artifacts
+        if: matrix.os == 'windows-latest'
+        uses: actions/upload-artifact@v7
+        with:
+          name: electron-build-windows
+          path: |
+            dist
+            electron-dist
+          retention-days: 1
+          if-no-files-found: error
+
+  web-e2e:
+    # Full-stack Chromium E2E against standalone Chord StudioCore daemon,
+    # SQLite WAL durable recovery (including hard SIGKILL auto-resume),
+    # multi-runtime switching, and card alignment checks.
+    name: Web E2E (Daemon + Chord + SIGKILL Recovery)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Electron E2E
-        run: bun run test:e2e
+      - name: Web build
+        run: bun run build
+
+      - name: Ensure Chromium available
+        run: |
+          if ! command -v google-chrome >/dev/null 2>&1 && ! command -v chromium >/dev/null 2>&1; then
+            bunx playwright install chromium
+          fi
+
+      - name: Full-stack Web E2E
+        run: bun run test:e2e:web
+        env:
+          CI: "true"
+
+      - name: Upload Web E2E report
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-e2e-report
+          path: |
+            playwright-report
+            test-results
+          retention-days: 14
+          if-no-files-found: ignore
+
+  e2e:
+    # The Electron shell has no other coverage: the universal suite exercises
+    # the gateway in-process. This job exercises the packaged shell, tray/background
+    # policy, and real HTTP/Chord surface across two parallel Playwright shards,
+    # reusing the prebuilt dist/ + electron-dist/ artifacts from verify (windows-latest).
+    name: Electron E2E (Shard ${{ matrix.shard }}/2)
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun & Electron binaries
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.bun/install/cache
+            ~/AppData/Local/electron/Cache
+          key: ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-
+
+      - name: Install (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Download prebuilt Windows artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: electron-build-windows
+          path: .
+
+      - name: Electron E2E (Shard ${{ matrix.shard }}/2)
+        run: bunx playwright test --shard=${{ matrix.shard }}/2
         env:
           # The dev-window spec needs an interactive Windows desktop to assert
           # on visible native windows; it is skipped on CI by the spec itself.
           CI: "true"
+          ACP_E2E_SKIP_BUILD: "1"
 
       # Without the report and the traces a failed e2e run is undiagnosable:
       # the console output only says which locator timed out.
-      - name: Upload E2E report
+      - name: Upload E2E report (Shard ${{ matrix.shard }}/2)
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: e2e-report
+          name: e2e-report-shard-${{ matrix.shard }}
           path: |
             playwright-report
             test-results

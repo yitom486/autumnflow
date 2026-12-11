@@ -10,12 +10,76 @@ on:
     tags:
       - "v*"
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
+env:
+  BUN_VERSION: "1.4.4"
+
 jobs:
+  preflight:
+    # 在昂贵的三端打包启动前，先快速校验 tag 版本号、CHANGELOG、UI 规范、类型与测试，
+    # 并提前创建一次 GitHub Release，彻底消除三端并行创建 Release 的竞态条件。
+    name: Preflight & Create Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Verify tag matches package.json version
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          PKG_VERSION="$(bun -e 'console.log(require("./package.json").version)')"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag ($GITHUB_REF_NAME) does not match package.json version ($PKG_VERSION)"
+            exit 1
+          fi
+          echo "Verified tag $GITHUB_REF_NAME matches package.json version $PKG_VERSION"
+
+      # 发布说明 = CHANGELOG 里与 tag 同版本的小节；找不到就立即快速失败
+      - name: Extract and validate CHANGELOG release notes
+        run: bun scripts/release-notes.ts "${{ github.ref_name }}" --out release-notes.md
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+
+      - name: Install (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: UI semantic token audit
+        run: bun run audit:ui
+
+      - name: Typecheck (app + server + shared + desktop)
+        run: bun run typecheck
+
+      - name: Unit & integration tests
+        run: bunx vitest run
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v3
+        with:
+          body_path: release-notes.md
+
   build:
     name: Build ${{ matrix.name }}
+    needs: preflight
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -52,7 +116,15 @@ jobs:
 
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: latest
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
@@ -74,17 +146,12 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      # 发布说明 = CHANGELOG 里与 tag 同版本的小节；找不到就让发版失败
-      - name: Release notes from CHANGELOG
-        run: bun scripts/release-notes.ts "${{ github.ref_name }}" --out release-notes.md
-
-      # 渐进式发布：各平台打包完成立即挂到 GitHub Release，杜绝被慢/排队的 runner 阻塞
-      - name: Publish ${{ matrix.name }} to GitHub Release
+      # 渐进式发布：preflight 已创建好 Release，各平台打包完成只需并发附加产物
+      - name: Attach ${{ matrix.name }} assets to GitHub Release
         uses: softprops/action-gh-release@v3
         with:
           files: ${{ matrix.artifacts }}
           fail_on_unmatched_files: true
-          body_path: release-notes.md
 
       - name: Upload ${{ matrix.platform }} artifacts
         uses: actions/upload-artifact@v7
@@ -92,4 +159,3 @@ jobs:
           name: release-${{ matrix.platform }}
           path: release/*
           if-no-files-found: error
-
