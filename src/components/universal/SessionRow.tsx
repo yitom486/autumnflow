@@ -75,7 +75,7 @@ export function resolveSessionLiveness(session: SessionItem): SessionLivenessDes
   if (session.running) {
     return {
       kind: "running",
-      label: "运行中",
+      label: "正在运行",
       description:
         session.queuedCount && session.queuedCount > 0
           ? `正在运行（排队 ${session.queuedCount} 条）`
