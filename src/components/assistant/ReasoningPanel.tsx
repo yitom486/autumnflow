@@ -1,4 +1,4 @@
-import React, { memo, useCallback, useEffect, useRef, useState } from "react";
+import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Brain, ChevronDown } from "lucide-react";
 import { useScrollLock } from "@assistant-ui/react";
 import {
@@ -12,6 +12,22 @@ import { useSmoothStreamText } from "@/hooks/useSmoothStreamText";
 import { cn } from "@/lib/utils";
 
 const ANIMATION_DURATION = 200;
+/**
+ * During live thinking inside the fixed `max-h-60` preview viewport, parsing a
+ * 200KB+ reasoning trace on every delta causes massive GC churn. Keep live
+ * preview bounded to a clean trailing slice; full text is available on demand.
+ */
+const LIVE_THOUGHT_PREVIEW_MAX_CHARS = 16 * 1024;
+const SETTLED_THOUGHT_DEFAULT_MAX_CHARS = 48 * 1024;
+
+function sliceThoughtTail(thought: string, maxChars: number): { text: string; truncatedChars: number } {
+  if (thought.length <= maxChars) return { text: thought, truncatedChars: 0 };
+  const rawStart = thought.length - maxChars;
+  // Advance to the next newline boundary so Markdown blocks stay clean.
+  const newlineAt = thought.indexOf("\n", rawStart);
+  const start = newlineAt !== -1 && newlineAt - rawStart < 512 ? newlineAt + 1 : rawStart;
+  return { text: thought.slice(start), truncatedChars: start };
+}
 
 export interface ReasoningPanelProps {
   messageId: string;
@@ -62,11 +78,21 @@ export const ReasoningPanel: React.FC<ReasoningPanelProps> = memo(
     const lockScroll = useScrollLock(collapsibleRef, ANIMATION_DURATION);
 
     const [localUserOpen, setLocalUserOpen] = useState<boolean | undefined>(undefined);
+    const [showFullThought, setShowFullThought] = useState(false);
     const effectiveUserOpen = userOpen !== undefined ? userOpen : localUserOpen;
     const isOpen = effectiveUserOpen ?? isThinkingLive;
     const isPreview = isThinkingLive && isOpen;
 
-    const smoothThought = useSmoothStreamText(thought, isThinkingLive);
+    const { text: boundedThought, truncatedChars } = useMemo(() => {
+      if (!isOpen) return { text: "", truncatedChars: 0 };
+      if (showFullThought) return { text: thought, truncatedChars: 0 };
+      const limit = isThinkingLive
+        ? LIVE_THOUGHT_PREVIEW_MAX_CHARS
+        : SETTLED_THOUGHT_DEFAULT_MAX_CHARS;
+      return sliceThoughtTail(thought, limit);
+    }, [isOpen, showFullThought, isThinkingLive, thought]);
+
+    const smoothThought = useSmoothStreamText(boundedThought, isThinkingLive && isOpen);
 
     // Live elapsed timer while thinking is actively streaming
     const [liveElapsedMs, setLiveElapsedMs] = useState<number>(() =>
@@ -213,25 +239,41 @@ export const ReasoningPanel: React.FC<ReasoningPanelProps> = memo(
             "data-closed:pointer-events-none",
           )}
         >
-          <div className="relative border-t border-border/60">
-            {isPreview && <ReasoningFade side="top" />}
-            <div
-              ref={scrollRef}
-              data-reasoning-trace={messageId}
-              className="relative z-0 max-h-60 overflow-y-auto overscroll-contain px-3.5 py-2.5 select-text"
-            >
+          {isOpen && (
+            <div className="relative border-t border-border/60">
+              {isPreview && <ReasoningFade side="top" />}
               <div
-                ref={contentRef}
-                className="border-l-2 border-signal/35 pl-3 text-[12.5px] leading-relaxed text-muted-foreground break-words"
+                ref={scrollRef}
+                data-reasoning-trace={messageId}
+                className="relative z-0 max-h-60 overflow-y-auto overscroll-contain px-3.5 py-2.5 select-text"
               >
-                <AcpStandaloneMarkdown
-                  content={smoothThought}
-                  className="text-[12.5px] text-muted-foreground"
-                />
+                {truncatedChars > 0 && (
+                  <div className="mb-2 flex items-center justify-between gap-2 rounded-md border border-border/60 bg-muted/40 px-2.5 py-1 text-[11px] text-muted-foreground">
+                    <span>
+                      已省略前 {truncatedChars.toLocaleString()} 字，当前仅渲染尾部思考内容以保持流畅
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowFullThought(true)}
+                      className="shrink-0 font-medium text-foreground hover:text-primary transition-colors cursor-pointer"
+                    >
+                      展开全部
+                    </button>
+                  </div>
+                )}
+                <div
+                  ref={contentRef}
+                  className="border-l-2 border-signal/35 pl-3 text-[12.5px] leading-relaxed text-muted-foreground break-words"
+                >
+                  <AcpStandaloneMarkdown
+                    content={smoothThought}
+                    className="text-[12.5px] text-muted-foreground"
+                  />
+                </div>
               </div>
+              {isPreview && <ReasoningFade side="bottom" />}
             </div>
-            {isPreview && <ReasoningFade side="bottom" />}
-          </div>
+          )}
         </CollapsibleContent>
       </CollapsibleRoot>
     );

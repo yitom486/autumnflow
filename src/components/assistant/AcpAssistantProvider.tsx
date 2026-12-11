@@ -82,9 +82,10 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
 
   const visibleCount = useActiveSession((session) => session.ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE);
   const hasLocalHidden = messages.length > visibleCount;
-  const visibleMessages = hasLocalHidden
-    ? messages.slice(messages.length - visibleCount)
-    : messages;
+  const visibleMessages = useMemo(
+    () => (hasLocalHidden ? messages.slice(messages.length - visibleCount) : messages),
+    [hasLocalHidden, messages, visibleCount],
+  );
 
   const converted = useMemo(() => convertAcpMessages(visibleMessages), [visibleMessages]);
 

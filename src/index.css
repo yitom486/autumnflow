@@ -597,7 +597,7 @@ code, pre, kbd, samp {
   word-break: break-word;
 }
 
-/* 新到达的非 Streamdown 块淡入（Streamdown 自身用 [data-sd-animate] 做词级平滑淡入） */
+/* 新到达的非 Streamdown 块淡入（主正文由 useSmoothStreamText 单一引擎增量推进） */
 .acp-stream-ring[data-streaming="true"] .acp-md:not(.af-streamdown) > *,
 .acp-stream-ring[data-streaming="true"] .acp-md:not(.af-streamdown) li {
   animation: acp-block-in 120ms linear both;
@@ -642,10 +642,6 @@ code, pre, kbd, samp {
   }
   .acp-stream-ring[data-streaming="true"]::before {
     opacity: 0.75;
-  }
-  .af-streamdown [data-sd-animate],
-  .af-streamdown [data-sd-animate-marker]::marker {
-    animation: none;
   }
   .af-shimmer-bar::after {
     animation: none;

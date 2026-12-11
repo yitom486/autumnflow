@@ -226,18 +226,20 @@ export const MessageScroller = forwardRef<MessageScrollerHandle, MessageScroller
       let dueAt = 0;
       const scheduleScan = (delay: number) => {
         const now = Date.now();
+        const targetDue = now + delay;
         if (timer !== null) {
-          if (now >= dueAt) return;
+          // Keep the existing timer if it will already fire sooner than the new request;
+          // only shorten it when a higher-priority structural mutation arrives.
+          if (dueAt > 0 && dueAt <= targetDue) return;
           window.clearTimeout(timer);
           timer = null;
         }
-        const wait = Math.max(0, Math.min(delay, dueAt - now));
-        dueAt = now + wait;
+        dueAt = targetDue;
         timer = window.setTimeout(() => {
           timer = null;
           dueAt = 0;
           scan();
-        }, wait);
+        }, Math.max(0, dueAt - now));
       };
 
       const observer = new MutationObserver((records) => {

@@ -93,8 +93,18 @@ export function durableUsageToUsageState(usage: DurableUsage | null | undefined)
   };
 }
 
-function mapDurableToolCalls(tools: readonly DurableToolCall[]): NonNullable<Message["toolCalls"]> {
-  return tools.map((tc) => ({
+type ProjectedToolCall = NonNullable<Message["toolCalls"]>[number];
+
+const toolCallCache = new WeakMap<DurableToolCall, ProjectedToolCall>();
+const toolCallListCache = new WeakMap<readonly DurableToolCall[], ProjectedToolCall[]>();
+const entryMessageCache = new WeakMap<TranscriptEntryView, Message>();
+const transcriptMessagesCache = new WeakMap<TranscriptWindowDto, Message[]>();
+const liveMessageCache = new WeakMap<LiveTurnState, Message | null>();
+
+function mapDurableToolCallCached(tc: DurableToolCall): ProjectedToolCall {
+  const cached = toolCallCache.get(tc);
+  if (cached) return cached;
+  const mapped: ProjectedToolCall = {
     id: tc.id,
     title: tc.title,
     kind: tc.kind ?? undefined,
@@ -115,7 +125,25 @@ function mapDurableToolCalls(tools: readonly DurableToolCall[]): NonNullable<Mes
     exitCode: tc.exitCode,
     subagentId: tc.subagentId,
     subagentLabel: tc.subagentLabel,
-  }));
+  };
+  toolCallCache.set(tc, mapped);
+  return mapped;
+}
+
+function mapDurableToolCalls(tools: readonly DurableToolCall[]): ProjectedToolCall[] {
+  const cached = toolCallListCache.get(tools);
+  if (cached) return cached;
+  const mapped = tools.map(mapDurableToolCallCached);
+  toolCallListCache.set(tools, mapped);
+  return mapped;
+}
+
+function entryToMessageCached(entry: TranscriptEntryView): Message {
+  const cached = entryMessageCache.get(entry);
+  if (cached) return cached;
+  const msg = entryToMessage(entry);
+  entryMessageCache.set(entry, msg);
+  return msg;
 }
 
 function entryToMessage(entry: TranscriptEntryView): Message {
@@ -235,66 +263,89 @@ function entryToMessage(entry: TranscriptEntryView): Message {
 }
 
 /**
+ * Project committed Durable transcript window into cached `Message[]`.
+ * Structural sharing in Chord preserves object identity for untouched entries,
+ * so each entry is converted once and reused across streaming deltas.
+ */
+export function projectTranscriptMessages(transcript: TranscriptWindowDto | undefined): Message[] {
+  if (!transcript?.entries || transcript.entries.length === 0) return [];
+  const cached = transcriptMessagesCache.get(transcript);
+  if (cached) return cached;
+  const messages = transcript.entries.map(entryToMessageCached);
+  transcriptMessagesCache.set(transcript, messages);
+  return messages;
+}
+
+/** Project the active streaming `LiveTurnDoc` into a cached `Message | null`. */
+export function projectLiveMessage(live: LiveTurnState | undefined): Message | null {
+  if (!live) return null;
+  if (liveMessageCache.has(live)) return liveMessageCache.get(live) ?? null;
+  if (!live.active || !live.turnId) {
+    liveMessageCache.set(live, null);
+    return null;
+  }
+  const subagentHint = Object.values(live.subagents || {}).find(
+    (s) => s.state === "running" || s.state === "in_progress",
+  );
+  const statusHint =
+    live.statusHint ??
+    (subagentHint ? `子任务运行中：${subagentHint.label || subagentHint.id}` : undefined);
+
+  const msg: Message = {
+    id: `live-${live.turnId}`,
+    turnId: live.turnId,
+    role: "assistant",
+    content: live.text,
+    progressContent: live.progressText || undefined,
+    thought: live.thought || undefined,
+    thoughtTiming: live.thoughtTiming
+      ? {
+          startedAt: live.thoughtTiming.startedAt,
+          completedAt: live.thoughtTiming.completedAt ?? undefined,
+        }
+      : undefined,
+    toolCalls: mapDurableToolCalls(live.toolCalls),
+    plan: live.plan.map((p) => ({
+      content: p.content,
+      priority: p.priority ?? undefined,
+      status: p.status ?? undefined,
+    })),
+    contentBlocks:
+      live.contentBlocks.length > 0
+        ? (live.contentBlocks as unknown as ContentBlock[])
+        : undefined,
+    artifacts:
+      live.artifacts.length > 0 ? (live.artifacts as unknown as SessionArtifact[]) : undefined,
+    images:
+      live.images.length > 0 ? live.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
+    usage: durableUsageToUsageState(live.usage) ?? undefined,
+    model: live.model ?? undefined,
+    mode: live.mode ?? undefined,
+    timestamp: formatTime(live.startedAt ?? Date.now()),
+    startedAt: live.startedAt ?? undefined,
+    isStreaming: true,
+    statusHint,
+  };
+  liveMessageCache.set(live, msg);
+  return msg;
+}
+
+/**
  * Project committed Durable transcript window + active streaming `LiveTurnDoc`
  * into the single immutable `Message[]` rendered by `AssistantChatView`.
+ *
+ * Committed entries keep identical `Message` object references across `live`
+ * ticks so downstream `WeakMap` caches (`convertAcpMessages`, assistant-ui's
+ * external store converter, and `React.memo` on tool cards) stay O(1).
  */
 export function projectTranscriptAndLiveToMessages(
   transcript: TranscriptWindowDto | undefined,
   live: LiveTurnState | undefined,
 ): Message[] {
-  const messages: Message[] = [];
-  if (transcript?.entries) {
-    for (const entry of transcript.entries) {
-      messages.push(entryToMessage(entry));
-    }
-  }
-
-  if (live?.active && live.turnId) {
-    const subagentHint = Object.values(live.subagents || {}).find(
-      (s) => s.state === "running" || s.state === "in_progress",
-    );
-    const statusHint =
-      live.statusHint ??
-      (subagentHint ? `子任务运行中：${subagentHint.label || subagentHint.id}` : undefined);
-
-    messages.push({
-      id: `live-${live.turnId}`,
-      turnId: live.turnId,
-      role: "assistant",
-      content: live.text,
-      progressContent: live.progressText || undefined,
-      thought: live.thought || undefined,
-      thoughtTiming: live.thoughtTiming
-        ? {
-            startedAt: live.thoughtTiming.startedAt,
-            completedAt: live.thoughtTiming.completedAt ?? undefined,
-          }
-        : undefined,
-      toolCalls: mapDurableToolCalls(live.toolCalls),
-      plan: live.plan.map((p) => ({
-        content: p.content,
-        priority: p.priority ?? undefined,
-        status: p.status ?? undefined,
-      })),
-      contentBlocks:
-        live.contentBlocks.length > 0
-          ? (live.contentBlocks as unknown as ContentBlock[])
-          : undefined,
-      artifacts:
-        live.artifacts.length > 0 ? (live.artifacts as unknown as SessionArtifact[]) : undefined,
-      images:
-        live.images.length > 0 ? live.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
-      usage: durableUsageToUsageState(live.usage) ?? undefined,
-      model: live.model ?? undefined,
-      mode: live.mode ?? undefined,
-      timestamp: formatTime(live.startedAt ?? Date.now()),
-      startedAt: live.startedAt ?? undefined,
-      isStreaming: true,
-      statusHint,
-    });
-  }
-
-  return messages;
+  const committed = projectTranscriptMessages(transcript);
+  const liveMsg = projectLiveMessage(live);
+  if (!liveMsg) return committed;
+  return committed.length === 0 ? [liveMsg] : [...committed, liveMsg];
 }
 
 export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | undefined): QueuedPrompt[] {

@@ -45,6 +45,11 @@ import { cn } from "@/lib/utils";
 
 const GROUP_ANIMATION_DURATION = 200;
 const CARD_ANIMATION_DURATION = 180;
+/**
+ * Default render window for long agent turns (e.g. 300+ tool calls):
+ * mount only the latest N cards unless the user explicitly expands all.
+ */
+export const DEFAULT_VISIBLE_TOOL_CARDS = 30;
 
 type SemanticToolCategory =
   | "execute"
@@ -246,13 +251,41 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
   const targetFile = isTerminal ? null : extractFileFromTool(displayTitle) || toolPath(tool);
   const isFileTool = !isTerminal && (widgetKey === "file-edit" || widgetKey === "file-read" || Boolean(targetFile));
 
-  const output =
-    toolText(tool.rawOutput) ||
-    toolText(readUnknownField(tool, "output") ?? readUnknownField(tool, "result"));
-  const err = toolText(tool.rawError) || toolText(readUnknownField(tool, "error"));
+  const rawOutputField =
+    tool.rawOutput !== undefined && tool.rawOutput !== null
+      ? tool.rawOutput
+      : (readUnknownField(tool, "output") ?? readUnknownField(tool, "result"));
+  const rawErrorField =
+    tool.rawError !== undefined && tool.rawError !== null
+      ? tool.rawError
+      : readUnknownField(tool, "error");
+  const hasOutputField =
+    typeof rawOutputField === "string"
+      ? rawOutputField.trim().length > 0
+      : rawOutputField !== undefined && rawOutputField !== null;
+  const hasErrorField =
+    typeof rawErrorField === "string"
+      ? rawErrorField.trim().length > 0
+      : rawErrorField !== undefined && rawErrorField !== null;
+
+  // Heavy stringification & diff scanning only run when needed:
+  // - closed non-edit cards never stringify megabytes of rawOutput/rawError;
+  // - edit/diff cards compute compact +/- badges without stringifying unrelated payloads.
+  const output = useMemo(() => {
+    if (!open && category !== "edit") return "";
+    return toolText(rawOutputField);
+  }, [open, category, rawOutputField]);
+  const err = useMemo(() => {
+    if (!open) return "";
+    return toolText(rawErrorField);
+  }, [open, rawErrorField]);
   const exitCode = extractExitCode(tool);
-  const diffStats = useMemo(() => computeDiffStats(tool, output), [tool, output]);
-  const isUnifiedDiff = useMemo(() => looksLikeUnifiedDiff(output), [output]);
+  const diffStats = useMemo(() => {
+    const hasDiffBlock = Array.isArray(tool.content) && tool.content.some((b) => b && typeof b === "object" && b.type === "diff");
+    if (!hasDiffBlock && category !== "edit" && !open) return null;
+    return computeDiffStats(tool, output);
+  }, [tool, output, category, open]);
+  const isUnifiedDiff = useMemo(() => (open ? looksLikeUnifiedDiff(output) : false), [open, output]);
 
   const cleanTitle =
     isFileTool && targetFile
@@ -283,8 +316,8 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
         : CategoryIcon;
 
   const hasBody = Boolean(
-    (output && output.trim()) ||
-      (err && err.trim()) ||
+    hasOutputField ||
+      hasErrorField ||
       tool.outputOverflow ||
       (tool.content && tool.content.length > 0) ||
       (isTerminal && cmd) ||
@@ -449,30 +482,32 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
       </div>
 
       <CollapsibleContent className="relative overflow-hidden text-xs outline-none data-closed:animate-collapsible-up data-open:animate-collapsible-down motion-reduce:animate-none">
-        <div className="flex flex-col gap-1.5 pl-9 pr-3 pt-1 pb-2.5">
-          {shortId && (
-            <div className="text-[10px] font-mono text-muted-foreground select-all">
-              call_id: {tool.id}
-            </div>
-          )}
-          <AcpToolContents content={tool.content} outputOverflow={tool.outputOverflow} />
-          {isUnifiedDiff ? (
-            <CompactDiffBlock diff={output} />
-          ) : isTerminal ? (
-            <CompactTerminalBlock
-              command={cmd}
-              output={output}
-              err={err}
-              isError={isFailed && !isCancelled}
-            />
-          ) : output || err ? (
-            <CompactTerminalBlock
-              output={output}
-              err={err}
-              isError={isFailed && !isCancelled}
-            />
-          ) : null}
-        </div>
+        {open && (
+          <div className="flex flex-col gap-1.5 pl-9 pr-3 pt-1 pb-2.5">
+            {shortId && (
+              <div className="text-[10px] font-mono text-muted-foreground select-all">
+                call_id: {tool.id}
+              </div>
+            )}
+            <AcpToolContents content={tool.content} outputOverflow={tool.outputOverflow} />
+            {isUnifiedDiff ? (
+              <CompactDiffBlock diff={output} />
+            ) : isTerminal ? (
+              <CompactTerminalBlock
+                command={cmd}
+                output={output}
+                err={err}
+                isError={isFailed && !isCancelled}
+              />
+            ) : output || err ? (
+              <CompactTerminalBlock
+                output={output}
+                err={err}
+                isError={isFailed && !isCancelled}
+              />
+            ) : null}
+          </div>
+        )}
       </CollapsibleContent>
     </CollapsibleRoot>
   );
@@ -517,9 +552,15 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
     const lockScroll = useScrollLock(groupRef, GROUP_ANIMATION_DURATION);
     const [localUserOpen, setLocalUserOpen] = useState<boolean | undefined>(undefined);
     const [progressExpanded, setProgressExpanded] = useState(false);
+    const [showAllTools, setShowAllTools] = useState(false);
 
     const effectiveUserOpen = userOpen !== undefined ? userOpen : localUserOpen;
     const isOpen = effectiveUserOpen ?? running;
+    const hiddenToolCount =
+      !showAllTools && tools.length > DEFAULT_VISIBLE_TOOL_CARDS
+        ? tools.length - DEFAULT_VISIBLE_TOOL_CARDS
+        : 0;
+    const visibleTools = hiddenToolCount > 0 ? tools.slice(hiddenToolCount) : tools;
 
     const handleOpenChange = useCallback(
       (nextOpen: boolean) => {
@@ -624,63 +665,81 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
             "data-closed:pointer-events-none",
           )}
         >
-          <div
-            className={cn(
-              "max-h-80 overflow-y-auto overscroll-contain border-t border-border/60 py-1.5 flex flex-col gap-0.5",
-              "[&>*]:animate-in [&>*]:fade-in-0 [&>*]:slide-in-from-top-1 [&>*]:duration-200 [&>*]:ease-[cubic-bezier(0.32,0.72,0,1)]",
-              "[&>*]:motion-reduce:animate-none",
-              "[&>*:nth-child(2)]:[animation-delay:40ms]",
-              "[&>*:nth-child(3)]:[animation-delay:80ms]",
-              "[&>*:nth-child(4)]:[animation-delay:120ms]",
-              "[&>*:nth-child(n+5)]:[animation-delay:160ms]",
-            )}
-          >
-            {hasProgress && (
-              <div
-                key={`${messageId}-progress`}
-                className="mx-3 my-0.5 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5"
-              >
-                {hasTools ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => setProgressExpanded((v) => !v)}
-                      className="flex w-full items-center gap-2 text-left text-xs text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      <ScrollText className="size-3.5 shrink-0" />
-                      <span className="font-medium text-foreground/90">阶段推进记录</span>
-                      <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-                        ({progress!.trim().length} 字 · {running ? "正在推进…" : "(已收拢)"})
-                      </span>
-                      <ChevronDown
-                        className={cn(
-                          "ml-auto size-3.5 shrink-0 -rotate-90 transition-transform duration-200",
-                          progressExpanded && "rotate-0",
-                        )}
-                      />
-                    </button>
-                    {progressExpanded && (
-                      <div className="mt-1.5 max-h-52 overflow-y-auto overscroll-contain border-t border-border/50 pt-1.5 text-xs text-muted-foreground">
-                        <AcpStandaloneMarkdown content={progress!} />
-                      </div>
-                    )}
-                  </>
-                ) : (
-                  <div className="max-h-56 overflow-y-auto overscroll-contain text-xs text-muted-foreground">
-                    <AcpStandaloneMarkdown content={progress!} />
-                  </div>
-                )}
-              </div>
-            )}
+          {isOpen && (
+            <div
+              className={cn(
+                "max-h-80 overflow-y-auto overscroll-contain border-t border-border/60 py-1.5 flex flex-col gap-0.5",
+                "[&>*]:animate-in [&>*]:fade-in-0 [&>*]:slide-in-from-top-1 [&>*]:duration-200 [&>*]:ease-[cubic-bezier(0.32,0.72,0,1)]",
+                "[&>*]:motion-reduce:animate-none",
+                "[&>*:nth-child(2)]:[animation-delay:40ms]",
+                "[&>*:nth-child(3)]:[animation-delay:80ms]",
+                "[&>*:nth-child(4)]:[animation-delay:120ms]",
+                "[&>*:nth-child(n+5)]:[animation-delay:160ms]",
+              )}
+            >
+              {hasProgress && (
+                <div
+                  key={`${messageId}-progress`}
+                  className="mx-3 my-0.5 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5"
+                >
+                  {hasTools ? (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setProgressExpanded((v) => !v)}
+                        className="flex w-full items-center gap-2 text-left text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        <ScrollText className="size-3.5 shrink-0" />
+                        <span className="font-medium text-foreground/90">阶段推进记录</span>
+                        <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                          ({progress!.trim().length} 字 · {running ? "正在推进…" : "(已收拢)"})
+                        </span>
+                        <ChevronDown
+                          className={cn(
+                            "ml-auto size-3.5 shrink-0 -rotate-90 transition-transform duration-200",
+                            progressExpanded && "rotate-0",
+                          )}
+                        />
+                      </button>
+                      {progressExpanded && (
+                        <div className="mt-1.5 max-h-52 overflow-y-auto overscroll-contain border-t border-border/50 pt-1.5 text-xs text-muted-foreground">
+                          <AcpStandaloneMarkdown content={progress!} />
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="max-h-56 overflow-y-auto overscroll-contain text-xs text-muted-foreground">
+                      <AcpStandaloneMarkdown content={progress!} />
+                    </div>
+                  )}
+                </div>
+              )}
 
-            {tools.map((tc, index) => (
-              <ToolActivityCard
-                key={tc.id || `tc-${index}`}
-                tool={tc}
-                state={toolStates[index] ?? "unknown"}
-              />
-            ))}
-          </div>
+              {hiddenToolCount > 0 && (
+                <div className="px-3 py-1">
+                  <button
+                    type="button"
+                    data-slot="tool-group-show-earlier"
+                    onClick={() => setShowAllTools(true)}
+                    className="w-full rounded-md border border-dashed border-border/70 bg-muted/25 px-2.5 py-1 text-[11px] font-mono text-muted-foreground hover:bg-muted/50 hover:text-foreground transition-colors cursor-pointer"
+                  >
+                    展开更早的 {hiddenToolCount} 项工具调用（共 {tools.length} 项）
+                  </button>
+                </div>
+              )}
+
+              {visibleTools.map((tc, index) => {
+                const realIndex = hiddenToolCount + index;
+                return (
+                  <ToolActivityCard
+                    key={tc.id || `tc-${realIndex}`}
+                    tool={tc}
+                    state={toolStates[realIndex] ?? "unknown"}
+                  />
+                );
+              })}
+            </div>
+          )}
         </CollapsibleContent>
       </CollapsibleRoot>
     );

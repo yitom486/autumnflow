@@ -34,7 +34,15 @@ import {
   type LiveTurnState,
 } from "../../shared/durable-types";
 import type { AutumnFlowDurableKernel } from "./kernel";
+import { DEFAULT_TOOL_OUTPUT_MAX_BYTES } from "./output-spool";
 import type { TurnTelemetryEvent } from "../observability";
+
+const MAX_TOOL_INPUT_BYTES = 16 * 1024;
+const MAX_TOOL_INPUT_FIELD_CHARS = 4 * 1024;
+const MAX_TOOL_ERROR_BYTES = 16 * 1024;
+const MAX_TOOL_CONTENT_TEXT_CHARS = 16 * 1024;
+const MAX_TOOL_DIFF_TEXT_CHARS = 32 * 1024;
+const DEFAULT_PROJECTOR_COMMIT_INTERVAL_MS = 32;
 
 const GENERATIVE_TOOL_NAMES = new Set([
   "show_interactive_card",
@@ -138,6 +146,98 @@ function parsePlanEntries(raw: unknown): DurablePlanEntry[] {
   return out;
 }
 
+function truncateHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const keepHead = Math.floor(maxChars * 0.6);
+  const keepTail = Math.max(0, maxChars - keepHead);
+  const omitted = text.length - keepHead - keepTail;
+  return `${text.slice(0, keepHead)}\n…[已省略 ${omitted.toLocaleString()} 字符]…\n${text.slice(text.length - keepTail)}`;
+}
+
+function boundJsonField(value: JsonValue, maxFieldChars: number, depth = 0): JsonValue {
+  if (typeof value === "string") {
+    return truncateHeadTail(value, maxFieldChars);
+  }
+  if (depth >= 4 || value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) {
+    const capped = value.length > 60 ? value.slice(0, 60) : value;
+    return capped.map((item) => boundJsonField(item, maxFieldChars, depth + 1));
+  }
+  const out: Record<string, JsonValue> = {};
+  for (const [k, v] of Object.entries(value)) {
+    // Codex mirrors full command stdout/aggregatedOutput inside rawInput; strip giant
+    // duplicated output echoes from input while keeping command/cwd/path intact.
+    if (
+      (k === "aggregatedOutput" || k === "stdout" || k === "stderr" || k === "output") &&
+      typeof v === "string" &&
+      v.length > 512
+    ) {
+      out[k] = `${v.slice(0, 256)}…[已省略 ${v.length - 256} 字符]`;
+      continue;
+    }
+    out[k] = boundJsonField(v, maxFieldChars, depth + 1);
+  }
+  return out;
+}
+
+function boundToolInput(raw: unknown): JsonValue {
+  const strict = toStrictJson(raw);
+  const serialized = JSON.stringify(strict);
+  if (serialized.length <= MAX_TOOL_INPUT_BYTES) return strict;
+  const bounded = boundJsonField(strict, MAX_TOOL_INPUT_FIELD_CHARS);
+  const boundedSerialized = JSON.stringify(bounded);
+  if (boundedSerialized.length <= MAX_TOOL_INPUT_BYTES) return bounded;
+  return truncateHeadTail(boundedSerialized, MAX_TOOL_INPUT_BYTES);
+}
+
+function boundToolError(raw: unknown): JsonValue {
+  const strict = toStrictJson(raw);
+  const serialized = JSON.stringify(strict);
+  if (serialized.length <= MAX_TOOL_ERROR_BYTES) return strict;
+  if (typeof strict === "string") return truncateHeadTail(strict, MAX_TOOL_ERROR_BYTES);
+  return truncateHeadTail(serialized, MAX_TOOL_ERROR_BYTES);
+}
+
+function boundToolContentBlocks(raw: unknown[]): JsonValue[] {
+  return raw.map((item) => {
+    const strict = toStrictJson(item);
+    const rec = asRecord(strict);
+    if (!rec) return strict;
+    if (rec.type === "content") {
+      const inner = asRecord(rec.content);
+      if (inner && inner.type === "text" && typeof inner.text === "string" && inner.text.length > MAX_TOOL_CONTENT_TEXT_CHARS) {
+        return {
+          ...rec,
+          content: {
+            ...inner,
+            text: truncateHeadTail(inner.text, MAX_TOOL_CONTENT_TEXT_CHARS),
+          },
+        };
+      }
+    }
+    if (rec.type === "diff") {
+      let changed = false;
+      const next: Record<string, JsonValue> = { ...(rec as Record<string, JsonValue>) };
+      if (typeof rec.oldText === "string" && rec.oldText.length > MAX_TOOL_DIFF_TEXT_CHARS) {
+        next.oldText = truncateHeadTail(rec.oldText, MAX_TOOL_DIFF_TEXT_CHARS);
+        changed = true;
+      }
+      if (typeof rec.newText === "string" && rec.newText.length > MAX_TOOL_DIFF_TEXT_CHARS) {
+        next.newText = truncateHeadTail(rec.newText, MAX_TOOL_DIFF_TEXT_CHARS);
+        changed = true;
+      }
+      if (changed) return next;
+    }
+    const serialized = JSON.stringify(strict);
+    if (serialized.length > MAX_TOOL_CONTENT_TEXT_CHARS * 2) {
+      return boundJsonField(strict, MAX_TOOL_CONTENT_TEXT_CHARS);
+    }
+    return strict;
+  });
+}
+
+const OUTPUT_TEXT_KEYS = ["aggregatedOutput", "output", "stdout", "text", "result", "content"] as const;
+
 export interface TurnProjectorOptions {
   kernel: AutumnFlowDurableKernel;
   conversationId: number;
@@ -191,10 +291,10 @@ export class TurnEventProjector {
       (err) => {
         options.onError?.(err);
       },
-      // 8ms (120Hz) frame-paced delta commits: LiveTurnDoc uses pi-durable's deferred
-      // group-commit (250ms SQLite WAL flush), so emitting Chord deltas at 120Hz
-      // matches high-refresh displays without adding extra disk fsyncs.
-      options.minCommitIntervalMs ?? 8,
+      // 32ms (~30Hz) paced delta commits: frontend `useSmoothStreamText` interpolates
+      // smoothly at the display's native refresh rate, while 32ms server batching keeps
+      // Chord delta traffic and SQLite/React work bounded on long turns.
+      options.minCommitIntervalMs ?? DEFAULT_PROJECTOR_COMMIT_INTERVAL_MS,
     );
   }
 
@@ -466,9 +566,24 @@ export class TurnEventProjector {
       const hasStatus = u.status !== undefined && u.status !== null;
       const mappedStatus = hasStatus ? mapRawToolStatus(u.status) : null;
       const locations = parseLocations(u.locations);
-      const rawInput = u.rawInput !== undefined ? toStrictJson(u.rawInput) : undefined;
-      const rawError = u.rawError !== undefined ? toStrictJson(u.rawError) : undefined;
-      const rawContent = Array.isArray(u.content) ? u.content.map((c) => toStrictJson(c)) : undefined;
+      const isGenerative = isGenerativeToolName(rawName, rawTitle);
+      const rawInput =
+        u.rawInput !== undefined
+          ? isGenerative
+            ? toStrictJson(u.rawInput)
+            : boundToolInput(u.rawInput)
+          : undefined;
+      const rawError =
+        u.rawError !== undefined
+          ? isGenerative
+            ? toStrictJson(u.rawError)
+            : boundToolError(u.rawError)
+          : undefined;
+      const rawContent = Array.isArray(u.content)
+        ? isGenerative
+          ? u.content.map((c) => toStrictJson(c))
+          : boundToolContentBlocks(u.content)
+        : undefined;
       const exitCode = typeof u.exitCode === "number" && Number.isFinite(u.exitCode) ? u.exitCode : null;
       const telemetryStatus = mappedStatus ?? "running";
       const previousStatus = this.lastToolStatus.get(callId) ?? null;
@@ -489,14 +604,56 @@ export class TurnEventProjector {
       }
       this.lastToolStatus.set(callId, telemetryStatus);
 
-      // Bound string rawOutput through ToolOutputSpool so massive results never blow up SQLite.
+      // Bound BOTH string and oversized object rawOutput through ToolOutputSpool so
+      // massive structured results (e.g. Codex commandExecution snapshots) never bloat LiveTurnDoc.
       let boundedOutput: { value: JsonValue; overflow: DurableToolCall["outputOverflow"] } | undefined;
       if (u.rawOutput !== undefined) {
         if (typeof u.rawOutput === "string") {
-          const snap = this.kernel.spool.channelFor(this.turnId, callId).setFull(u.rawOutput);
-          boundedOutput = { value: snap.text, overflow: snap.overflow };
+          if (isGenerative) {
+            boundedOutput = { value: u.rawOutput, overflow: null };
+          } else {
+            const snap = this.kernel.spool.channelFor(this.turnId, callId).setFull(u.rawOutput);
+            boundedOutput = { value: snap.text, overflow: snap.overflow };
+          }
         } else {
-          boundedOutput = { value: toStrictJson(u.rawOutput), overflow: null };
+          const strict = toStrictJson(u.rawOutput);
+          if (isGenerative) {
+            boundedOutput = { value: strict, overflow: null };
+          } else {
+            const serialized = JSON.stringify(strict);
+            if (serialized.length <= DEFAULT_TOOL_OUTPUT_MAX_BYTES) {
+              boundedOutput = { value: strict, overflow: null };
+            } else {
+              const rec = asRecord(strict);
+              const primaryKey = rec
+                ? OUTPUT_TEXT_KEYS.find((k) => typeof rec[k] === "string" && (rec[k] as string).length > 1024)
+                : undefined;
+              if (rec && primaryKey) {
+                const fullText = rec[primaryKey] as string;
+                const snap = this.kernel.spool.channelFor(this.turnId, callId).setFull(fullText);
+                const nextRec: Record<string, JsonValue> = {};
+                for (const [k, v] of Object.entries(rec as Record<string, JsonValue>)) {
+                  nextRec[k] =
+                    k === primaryKey ? snap.text : boundJsonField(v, MAX_TOOL_INPUT_FIELD_CHARS);
+                }
+                const nextSerialized = JSON.stringify(nextRec);
+                if (nextSerialized.length <= DEFAULT_TOOL_OUTPUT_MAX_BYTES * 2) {
+                  boundedOutput = { value: nextRec, overflow: snap.overflow };
+                } else {
+                  const compact: Record<string, JsonValue> = { [primaryKey]: snap.text };
+                  if (typeof rec.exitCode === "number") compact.exitCode = rec.exitCode;
+                  if (typeof rec.command === "string") compact.command = rec.command.slice(0, 512);
+                  boundedOutput = { value: compact, overflow: snap.overflow };
+                }
+              } else {
+                const snap = this.kernel.spool.channelFor(this.turnId, callId).setFull(serialized);
+                const compact: Record<string, JsonValue> = { output: snap.text };
+                if (rec && typeof rec.exitCode === "number") compact.exitCode = rec.exitCode;
+                if (rec && typeof rec.command === "string") compact.command = rec.command.slice(0, 512);
+                boundedOutput = { value: compact, overflow: snap.overflow };
+              }
+            }
+          }
         }
         this.pendingToolOutput.delete(callId);
       }

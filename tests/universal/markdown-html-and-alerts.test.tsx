@@ -6,7 +6,6 @@ import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import { AcpBlockquote, AcpStandaloneMarkdown, inferCodeLanguage } from "@/components/assistant/AcpMarkdown";
 import { preprocessMarkdown } from "@/lib/markdown-preprocess";
-import { normalizeFPS, getAdaptiveSmoothOptions } from "@/lib/fps-adaptive";
 
 describe("Markdown HTML and GitHub Alert Callouts", () => {
   it("renders GitHub [!NOTE] alert callout with proper badge and icon", () => {
@@ -150,25 +149,6 @@ describe("Markdown HTML and GitHub Alert Callouts", () => {
     const normalized = preprocessMarkdown(raw);
     expect(normalized).toContain("**bold text**");
     expect(normalized).toContain("const x = **not bold **;");
-  });
-
-  it("adapts smooth typewriter streaming parameters to screen refresh rate (60Hz vs 180Hz vs 240Hz)", () => {
-    expect(normalizeFPS(59.9)).toBe(60);
-    expect(normalizeFPS(179.2)).toBe(180);
-    expect(normalizeFPS(240.1)).toBe(240);
-
-    const smooth60 = getAdaptiveSmoothOptions(60);
-    const smooth180 = getAdaptiveSmoothOptions(180);
-    const smooth240 = getAdaptiveSmoothOptions(240);
-
-    // 逐字节奏恒定（14ms/字），但 AST commit 与排空窗口随高刷屏动态收敛
-    expect(smooth60.maxCharIntervalMs).toBe(14);
-    expect(smooth180.maxCharIntervalMs).toBe(14);
-    expect(smooth240.maxCharIntervalMs).toBe(14);
-    expect(smooth60.minCommitMs!).toBeGreaterThan(smooth180.minCommitMs!);
-    expect(smooth180.minCommitMs!).toBeGreaterThanOrEqual(smooth240.minCommitMs!);
-    expect(smooth60.drainMs!).toBeGreaterThan(smooth180.drainMs!);
-    expect(smooth180.drainMs!).toBeGreaterThan(smooth240.drainMs!);
   });
 
   it("renders block math even when $$ is followed by inline prose or not on its own line", async () => {

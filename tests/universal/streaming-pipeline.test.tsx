@@ -8,10 +8,15 @@ import {
   paceComplexMarkdown,
 } from "@/lib/streaming-markdown";
 import {
+  SNAPSHOT_SNAP_THRESHOLD_CHARS,
   computeNextStreamPosition,
   snapToSafeCodepointEnd,
   useSmoothStreamText,
 } from "@/hooks/useSmoothStreamText";
+import { projectTranscriptAndLiveToMessages } from "@/lib/durable-view-adapter";
+import { ToolActivityPanel, DEFAULT_VISIBLE_TOOL_CARDS } from "@/components/assistant/ToolActivityPanel";
+import type { LiveTurnState } from "../../shared/durable-types";
+import type { TranscriptWindowDto } from "../../shared/contracts";
 import {
   createIncrementalMarkdownPreprocessor,
   preprocessMarkdown,
@@ -342,5 +347,206 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
       host.remove();
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe("snapshot-vs-delta streaming, projection ref stability, and tool card windowing", () => {
+  it("snaps immediately on large snapshot jumps instead of replaying existing text", async () => {
+    let rafQueue: Array<(ts: number) => void> = [];
+    vi.spyOn(performance, "now").mockImplementation(() => 1000);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let rendered = "";
+    function Harness({ text, running }: { text: string; running: boolean }) {
+      rendered = useSmoothStreamText(text, running, { forceEnable: true });
+      return <div>{rendered}</div>;
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(<Harness text="" running={true} />);
+    });
+    expect(rendered).toBe("");
+
+    // Sudden large snapshot hydration (>= SNAPSHOT_SNAP_THRESHOLD_CHARS) must display immediately
+    const snapshot = "S".repeat(SNAPSHOT_SNAP_THRESHOLD_CHARS + 200);
+    await act(async () => {
+      root.render(<Harness text={snapshot} running={true} />);
+    });
+    expect(rendered).toBe(snapshot);
+    expect(rafQueue).toHaveLength(0);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it("renders mounted streaming text without opacity-0 Streamdown word replay spans", async () => {
+    useStudioStore.getState().setActiveConversationId(1, { sessionId: "no-replay" });
+    const components = { Text: AcpMarkdownText, Reasoning: () => null, tools: { Fallback: () => null } };
+    const MessageView = () => <MessagePrimitive.Parts components={components} />;
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const existing = "这是切换会话前已经生成的长段存量文本，切回时应当立刻可见，而不是从头淡入。";
+    const msg: Message = {
+      id: "live-turn-1",
+      role: "assistant",
+      content: existing,
+      isStreaming: true,
+      timestamp: "00:30",
+    };
+
+    await act(async () => {
+      root.render(
+        <AcpAssistantProvider messages={[msg]} isRunning={true} onSend={() => {}} onStop={() => {}}>
+          <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView, UserMessage: () => null }} />
+        </AcpAssistantProvider>,
+      );
+    });
+
+    expect(host.textContent).toContain(existing);
+    expect(host.querySelector("[data-sd-animate]")).toBeNull();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+
+  it("preserves identical Message and untouched toolCall references across live streaming deltas", () => {
+    const transcript: TranscriptWindowDto = {
+      entries: [
+        {
+          id: 1,
+          conversationId: 1,
+          kind: "af.user",
+          data: {
+            requestId: null,
+            externalMessageId: null,
+            text: "hello",
+            displayText: "hello",
+            blocks: [],
+            images: [],
+            createdAt: 1000,
+          },
+        },
+      ],
+      hasEarlier: false,
+      oldestEntryId: 1,
+    };
+
+    const tool0 = {
+      id: "tc-0",
+      title: "read a.ts",
+      kind: "read",
+      name: "read_file",
+      status: "completed" as const,
+      startedAt: 1000,
+      completedAt: 1100,
+      rawInput: { path: "a.ts" },
+      locations: [],
+      rawOutput: "content-a",
+      rawError: null,
+      content: [],
+      outputOverflow: null,
+      exitCode: null,
+      subagentId: null,
+      subagentLabel: null,
+    };
+
+    const live1: LiveTurnState = {
+      active: true,
+      turnId: "t1",
+      externalTurnId: null,
+      submissionId: 1,
+      userEntryId: 1,
+      status: "running",
+      startedAt: 1000,
+      text: "hi",
+      progressText: "",
+      thought: "",
+      thoughtTiming: null,
+      statusHint: null,
+      toolCalls: [tool0],
+      plan: [],
+      contentBlocks: [],
+      artifacts: [],
+      images: [],
+      usage: null,
+      model: null,
+      mode: null,
+      subagents: {},
+    };
+
+    const live2: LiveTurnState = {
+      ...live1,
+      text: "hi there",
+      // Structural sharing: toolCalls array is unchanged during pure text delta
+    };
+
+    const live3: LiveTurnState = {
+      ...live2,
+      toolCalls: [tool0, { ...tool0, id: "tc-1", title: "read b.ts" }],
+    };
+
+    const m1 = projectTranscriptAndLiveToMessages(transcript, live1);
+    const m2 = projectTranscriptAndLiveToMessages(transcript, live2);
+    const m3 = projectTranscriptAndLiveToMessages(transcript, live3);
+
+    // Historical message keeps exact same object identity across every live tick
+    expect(m2[0]).toBe(m1[0]);
+    expect(m3[0]).toBe(m1[0]);
+    // Unchanged toolCalls list keeps exact array reference during pure text streaming
+    expect(m2[1].toolCalls).toBe(m1[1].toolCalls);
+    // Untouched tool item keeps exact object identity when a new tool is appended
+    expect(m3[1].toolCalls![0]).toBe(m1[1].toolCalls![0]);
+  });
+
+  it("windows ToolActivityPanel to the latest cards by default and expands earlier ones on demand", async () => {
+    const total = DEFAULT_VISIBLE_TOOL_CARDS + 12;
+    const tools = Array.from({ length: total }, (_, i) => ({
+      id: `tc-${i}`,
+      title: `Tool ${i}`,
+      kind: "read",
+      status: "completed" as const,
+    }));
+    const states = tools.map(() => "completed" as const);
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    await act(async () => {
+      root.render(
+        <ToolActivityPanel
+          messageId="m-win"
+          tools={tools}
+          toolStates={states}
+          toolSummary={`已完成 ${total}`}
+          running={true}
+          liveLabel="正在执行工具…"
+        />,
+      );
+    });
+
+    expect(host.querySelectorAll('[data-slot="af-tool-card"]')).toHaveLength(DEFAULT_VISIBLE_TOOL_CARDS);
+    const showEarlierBtn = host.querySelector('[data-slot="tool-group-show-earlier"]') as HTMLButtonElement;
+    expect(showEarlierBtn).toBeTruthy();
+    expect(showEarlierBtn.textContent).toContain("12");
+
+    await act(async () => {
+      showEarlierBtn.click();
+    });
+    expect(host.querySelectorAll('[data-slot="af-tool-card"]')).toHaveLength(total);
+
+    await act(async () => root.unmount());
+    host.remove();
   });
 });

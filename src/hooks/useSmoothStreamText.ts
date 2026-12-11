@@ -2,6 +2,23 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { getComplexMarkdownRanges, paceComplexMarkdown } from "@/lib/streaming-markdown";
 
 export const SMOOTHING_TIME_CONSTANT_MS = 60;
+/**
+ * Single-jump threshold (chars): a sudden arrival of >= 800 characters in one
+ * update is a hydrated snapshot / reconnect catch-up (存量), NOT an incremental
+ * LLM token delta (增量). Snap immediately instead of replaying old text.
+ */
+export const SNAPSHOT_SNAP_THRESHOLD_CHARS = 800;
+/** Cap Markdown AST commit cadence at ~60fps even on 180Hz/240Hz displays. */
+export const MIN_COMMIT_INTERVAL_MS = 16;
+
+function mightHaveComplexMarkdown(text: string): boolean {
+  return (
+    text.includes("```") ||
+    text.includes("~~~") ||
+    text.includes("|") ||
+    text.includes("$$")
+  );
+}
 
 /**
  * Exponential catch-up stream position (`1 - exp(-dt / 60ms)`):
@@ -56,7 +73,7 @@ export function useSmoothStreamText(
   const displayedLenRef = useRef(displayedLen);
   const positionRef = useRef(displayedLen);
   const complexRanges = useMemo(
-    () => (isStreaming ? getComplexMarkdownRanges(text) : []),
+    () => (isStreaming && mightHaveComplexMarkdown(text) ? getComplexMarkdownRanges(text) : []),
     [text, isStreaming],
   );
   const targetRef = useRef({ text, complexRanges });
@@ -67,7 +84,10 @@ export function useSmoothStreamText(
   const bypassInTest = !options?.forceEnable && process.env.NODE_ENV === "test";
 
   useEffect(() => {
-    const isAppend = text.startsWith(targetRef.current.text);
+    const prevText = targetRef.current.text;
+    const isAppend = text.startsWith(prevText);
+    const jumpSize = text.length - displayedLenRef.current;
+    const isSnapshotJump = jumpSize >= SNAPSHOT_SNAP_THRESHOLD_CHARS;
     targetRef.current = { text, complexRanges };
 
     const reducedMotion =
@@ -79,6 +99,7 @@ export function useSmoothStreamText(
       bypassInTest ||
       !isStreaming ||
       !isAppend ||
+      isSnapshotJump ||
       typeof window === "undefined" ||
       typeof window.requestAnimationFrame !== "function" ||
       reducedMotion
@@ -113,21 +134,23 @@ export function useSmoothStreamText(
       const dt = Math.max(0, now - lastFrameTimeRef.current);
       lastFrameTimeRef.current = now;
       const nextPosition = computeNextStreamPosition(positionRef.current, target.length, dt);
+      const elapsedSincePaint = now - lastPaintTimeRef.current;
       const pacedPosition = paceComplexMarkdown(
         ranges,
         cur,
         nextPosition,
-        now - lastPaintTimeRef.current,
+        elapsedSincePaint,
       );
       const safeNext = snapToSafeCodepointEnd(target, Math.floor(pacedPosition));
       positionRef.current = Math.max(pacedPosition, safeNext);
-      if (safeNext > cur) {
+      const reachedEnd = safeNext >= target.length;
+      if (safeNext > cur && (reachedEnd || elapsedSincePaint >= MIN_COMMIT_INTERVAL_MS)) {
         displayedLenRef.current = safeNext;
         lastPaintTimeRef.current = now;
         setDisplayedLen(safeNext);
       }
 
-      if (safeNext < target.length) {
+      if (displayedLenRef.current < target.length) {
         rafRef.current = window.requestAnimationFrame(tick);
       } else {
         rafRef.current = null;

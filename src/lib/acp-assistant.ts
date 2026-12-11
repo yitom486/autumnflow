@@ -15,35 +15,64 @@ function toArgsRecord(value: Record<string, unknown>): Record<string, string> {
   return out;
 }
 
-function toToolCallPart(tc: NonNullable<Message["toolCalls"]>[number]) {
+type AcpToolCallItem = NonNullable<Message["toolCalls"]>[number];
+type ConvertedToolCallPart = {
+  type: "tool-call";
+  toolCallId: string;
+  toolName: string;
+  args: Record<string, string>;
+  argsText: string;
+  result: unknown;
+  isError: boolean;
+  timing?: { startedAt: number; completedAt?: number };
+};
+
+const toolCallPartCache = new WeakMap<AcpToolCallItem, ConvertedToolCallPart>();
+
+function toToolCallPart(tc: AcpToolCallItem): ConvertedToolCallPart {
+  const cached = toolCallPartCache.get(tc);
+  if (cached) return cached;
+
   const rawName = tc.name || tc.title || "tool";
   const cleanName = rawName.replace(/^studio[-_]ui[:_./]/i, "");
   const toolName = cleanName || rawName;
-  let args: Record<string, unknown> = {};
-  if (tc.rawInput && typeof tc.rawInput === "object") {
-    args = tc.rawInput as Record<string, unknown>;
-  } else if (typeof tc.rawInput === "string") {
-    try {
-      const parsed: unknown = JSON.parse(tc.rawInput);
-      if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
-      else args = { rawText: tc.rawInput };
-    } catch {
-      args = { rawText: tc.rawInput };
-    }
-  } else {
-    args = { kind: tc.kind ?? "", status: tc.status };
-  }
-  const stringArgs = toArgsRecord(args);
-  const argsText =
-    typeof tc.rawInput === "string"
-      ? tc.rawInput
-      : tc.rawInput
-        ? JSON.stringify(tc.rawInput)
-        : tc.kind
-          ? `[${tc.kind}] ${tc.title}`
-          : tc.title;
+  const generative = isGenerativeTool(tc);
 
-  return {
+  let stringArgs: Record<string, string>;
+  let argsText: string;
+  if (!generative) {
+    // Regular tools are rendered by ToolActivityPanel directly from `acp.toolCalls`,
+    // never from assistant-ui's tool-call part args. Avoid double JSON.stringify of
+    // hundreds of large command/file payloads on every streaming delta.
+    stringArgs = { kind: tc.kind ?? "", status: tc.status };
+    argsText = tc.kind ? `[${tc.kind}] ${tc.title}` : tc.title;
+  } else {
+    let args: Record<string, unknown> = {};
+    if (tc.rawInput && typeof tc.rawInput === "object") {
+      args = tc.rawInput as Record<string, unknown>;
+    } else if (typeof tc.rawInput === "string") {
+      try {
+        const parsed: unknown = JSON.parse(tc.rawInput);
+        if (parsed && typeof parsed === "object") args = parsed as Record<string, unknown>;
+        else args = { rawText: tc.rawInput };
+      } catch {
+        args = { rawText: tc.rawInput };
+      }
+    } else {
+      args = { kind: tc.kind ?? "", status: tc.status };
+    }
+    stringArgs = toArgsRecord(args);
+    argsText =
+      typeof tc.rawInput === "string"
+        ? tc.rawInput
+        : tc.rawInput
+          ? JSON.stringify(tc.rawInput)
+          : tc.kind
+            ? `[${tc.kind}] ${tc.title}`
+            : tc.title;
+  }
+
+  const part: ConvertedToolCallPart = {
     type: "tool-call" as const,
     toolCallId: tc.id,
     toolName,
@@ -53,6 +82,8 @@ function toToolCallPart(tc: NonNullable<Message["toolCalls"]>[number]) {
     isError: tc.status === "failed" || tc.status === "cancelled",
     ...(tc.startedAt ? { timing: { startedAt: tc.startedAt, ...(tc.completedAt ? { completedAt: tc.completedAt } : {}) } } : {}),
   };
+  toolCallPartCache.set(tc, part);
+  return part;
 }
 
 /**
@@ -132,7 +163,7 @@ export function convertAcpMessage(msg: Message): ThreadMessageLike {
       type: "reasoning",
       // 稳定 part id：assistant-ui 用 `${type}:${id}` 作为 part 的渲染/存储键。
       // 没有 id 时退化为 `${type}@${index}`，一旦前面的 part 增减（工具调用插入），
-      // 正文 part 的键就会漂移，useSmooth 判定 part 已更换并清空重打。
+      // 正文 part 的键就会漂移，导致流式平滑状态丢失重挂。
       id: "thought",
       text: msg.thought,
       ...(msg.thoughtTiming?.startedAt ? { timing: { ...msg.thoughtTiming, startedAt: msg.thoughtTiming.startedAt } } : {}),
@@ -149,7 +180,7 @@ export function convertAcpMessage(msg: Message): ThreadMessageLike {
 
   // Interleave text segments and generative UI tool calls at their inline placeholder positions.
   // 保持流式期间文本单调递增：流式生成过程中（msg.isStreaming 为 true）绝不后验切分正文与进度，
-  // 否则 part.text 突然缩水会导致 useSmooth 触发 !text.startsWith(displayedText) 进而清空界面重头打字。
+  // 否则 part.text 突然缩水会导致平滑流判定非追加并重置进度。
   let rawBodyText = msg.content || "";
   if (!msg.isStreaming) {
     const { conclusion } = partitionTurnContent(

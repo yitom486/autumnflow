@@ -714,15 +714,6 @@ const STREAMDOWN_SHIKI_THEME: NonNullable<React.ComponentProps<typeof Streamdown
   "github-dark",
 ];
 
-const STREAMING_ANIMATION = {
-  animation: "fadeIn",
-  duration: 140,
-  easing: "ease-out",
-  sep: "word",
-  stagger: 12,
-  maxBacklogMs: 260,
-} as const;
-
 function extractNodeText(children: React.ReactNode): string {
   if (typeof children === "string" || typeof children === "number") return String(children);
   if (Array.isArray(children)) return children.map(extractNodeText).join("");
@@ -914,10 +905,12 @@ const AcpMarkdownContent = memo(() => {
   const part = useMessagePartText();
   const isRunning = part.status.type === "running";
   /**
-   * 120fps Streamdown 流式渲染管线（对齐 tele_bot）：
-   * - `useSmoothStreamText` 采用 τ=60ms 刷新率无关指数平滑 + UTF-16 代理对安全截断；
-   * - `Streamdown` 提供块级冻结缓存（前序闭合块零重解析）+ 词级 GPU 淡入动画（140ms / 12ms stagger）
-   *   + 原生 `parseIncompleteMarkdown` + `@streamdown/cjk` 中文标点零抖动；
+   * 单一权威流式渲染管线：
+   * - `useSmoothStreamText` 是唯一揭示引擎：挂载时直接以全量存量起步（零重播），
+   *   仅对后续新增增量做 τ=60ms 刷新率无关平滑推进 + 复杂块 32ms 批处理；
+   * - `Streamdown` 负责块级冻结缓存（前序闭合块零重解析）+ 原生 `parseIncompleteMarkdown`
+   *   + `@streamdown/cjk` 中文标点零抖动；关闭其内置词级 `animated`（`opacity: 0` 延迟队列），
+   *   杜绝重切会话时的整段隐形重播，并保证尾部光标与最后一个可见字符严格同帧贴合；
    * - 代码高亮（`@streamdown/code`）与公式（`@streamdown/math`）按需懒加载，不阻塞首屏。
    */
   const smoothText = useSmoothStreamText(part.text, isRunning);
@@ -968,7 +961,7 @@ const AcpMarkdownContent = memo(() => {
         <Streamdown
           mode={isRunning || everStreamedRef.current ? "streaming" : "static"}
           isAnimating={isRunning}
-          animated={isRunning ? STREAMING_ANIMATION : false}
+          animated={false}
           components={streamdownComponents}
           caret={undefined}
           parseIncompleteMarkdown={isRunning}
@@ -1020,6 +1013,36 @@ const StandaloneCodeBlock: React.FC<{ language?: string; codeString: string }> =
   );
 });
 
+const standaloneMarkdownComponents: NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]> = {
+  ...(acpComponents as unknown as NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>),
+  pre: function StandalonePre({ children }: React.ComponentPropsWithoutRef<"pre">) {
+    return (
+      <InPreContext.Provider value={true}>
+        {children}
+      </InPreContext.Provider>
+    );
+  },
+  code: function StandaloneCode({ className: codeClassName, children, ...props }: React.ComponentPropsWithoutRef<"code">) {
+    const inPre = React.useContext(InPreContext);
+    const match = /language-([-\w]+)/.exec(codeClassName || "");
+    const codeString = String(children || "").replace(/\n$/, "");
+    if (inPre || match) {
+      const lang = match ? match[1] : "";
+      if (lang.toLowerCase() === "mermaid") {
+        return <MermaidBlock code={codeString} />;
+      }
+      return (
+        <StandaloneCodeBlock language={lang} codeString={codeString} />
+      );
+    }
+    return (
+      <code className={cn("rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground", codeClassName)} {...props}>
+        {children}
+      </code>
+    );
+  },
+};
+
 /**
  * 独立 Markdown 渲染器（用于工作台 Markdown 文件高亮预览、阶段推进记录折叠区、独立弹窗等无需 assistant-ui PartContext 的场景）。
  * 完整支持 GFM 表格、Shiki 高亮代码块、Mermaid 流程图、GitHub Alert 呼出框及安全 HTML 标签。
@@ -1040,33 +1063,7 @@ export const AcpStandaloneMarkdown: React.FC<AcpStandaloneMarkdownProps> = memo(
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
         rehypePlugins={rehypePlugins}
-        components={{
-          ...(acpComponents as unknown as NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>),
-          pre: ({ children }: React.ComponentPropsWithoutRef<"pre">) => (
-            <InPreContext.Provider value={true}>
-              {children}
-            </InPreContext.Provider>
-          ),
-          code: function StandaloneCode({ className: codeClassName, children, ...props }: React.ComponentPropsWithoutRef<"code">) {
-            const inPre = React.useContext(InPreContext);
-            const match = /language-([-\w]+)/.exec(codeClassName || "");
-            const codeString = String(children || "").replace(/\n$/, "");
-            if (inPre || match) {
-              const lang = match ? match[1] : "";
-              if (lang.toLowerCase() === "mermaid") {
-                return <MermaidBlock code={codeString} />;
-              }
-              return (
-                <StandaloneCodeBlock language={lang} codeString={codeString} />
-              );
-            }
-            return (
-              <code className={cn("rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground", codeClassName)} {...props}>
-                {children}
-              </code>
-            );
-          },
-        }}
+        components={standaloneMarkdownComponents}
       >
         {processed}
       </ReactMarkdown>

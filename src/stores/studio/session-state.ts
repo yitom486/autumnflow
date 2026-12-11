@@ -9,7 +9,7 @@ export function emptySession(): SessionState {
   return {
     draft: "",
     attachments: [],
-    ui: { open: {}, revealed: {}, scroll: null },
+    ui: { open: {}, scroll: null },
   };
 }
 

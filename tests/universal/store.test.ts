@@ -18,19 +18,17 @@ describe("useStudioStore (slim client-local UI store)", () => {
     expect(cur.authOk).toEqual({ claude: true });
   });
 
-  it("tracks per-conversation draft, attachments, disclosure, scroll, and reveal offsets", () => {
+  it("tracks per-conversation draft, attachments, disclosure, scroll, and page size", () => {
     const s = useStudioStore.getState();
     s.setActiveConversationId(42, { agentId: "codex", sessionId: "ext-42" });
     s.setDraft("检查一下 Durable 落盘");
     s.setUiOpen("42", "m1:reasoning", true);
-    s.setRevealed("42", "m1:text", 128);
     s.setScroll("42", { top: 320, pinned: false });
     s.setVisibleMessageCount("42", 80);
 
     expect(activeKey(useStudioStore.getState())).toBe("42");
     expect(view().draft).toBe("检查一下 Durable 落盘");
     expect(view().ui.open["m1:reasoning"]).toBe(true);
-    expect(view().ui.revealed["m1:text"]).toBe(128);
     expect(view().ui.scroll).toEqual({ top: 320, pinned: false });
     expect(view().ui.visibleMessageCount).toBe(80);
 

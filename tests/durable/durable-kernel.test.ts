@@ -409,4 +409,84 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
 
     await kernel.close();
   });
+
+  it("bounds oversized structured object rawOutput/rawInput via ToolOutputSpool while preserving generative tools", async () => {
+    const dir = await makeTempDir();
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(dir, "test.sqlite"),
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+      persistWithinMs: 10,
+    });
+
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/repo",
+    });
+    const begun = await kernel.beginTurn(conversationId, {
+      text: "run big command",
+      blocks: [{ type: "text", text: "run big command" }],
+    });
+    const projector = new TurnEventProjector({
+      kernel,
+      conversationId,
+      turnId: begun.turnId,
+      minCommitIntervalMs: 5,
+    });
+
+    const bigLog = Array.from({ length: 1200 }, (_, i) => `output-line-${i}: ${"x".repeat(40)}`).join("\n");
+    const codexSnapshot = {
+      type: "commandExecution",
+      id: "call-big-obj",
+      command: "bun test",
+      exitCode: 0,
+      aggregatedOutput: bigLog,
+    };
+
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-big-obj",
+        title: "bun test",
+        kind: "execute",
+        status: "completed",
+        rawInput: codexSnapshot,
+        rawOutput: codexSnapshot,
+      },
+    });
+
+    // Generative tool payloads must remain intact (not truncated at 16KB).
+    const diagramPayload = { svg: "<svg>" + "a".repeat(20_000) + "</svg>" };
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call_update",
+        toolCallId: "call-gen-1",
+        name: "render_editorial_diagram",
+        title: "render_editorial_diagram",
+        status: "completed",
+        rawOutput: diagramPayload,
+      },
+    });
+
+    await projector.flush();
+    await projector.dispose();
+    await kernel.spool.finishTurn(begun.turnId);
+
+    const live = await kernel.snapshotLive(conversationId);
+    const bigTc = live?.toolCalls.find((t) => t.id === "call-big-obj");
+    expect(bigTc).toBeTruthy();
+    expect(JSON.stringify(bigTc!.rawInput).length).toBeLessThanOrEqual(16 * 1024);
+    expect(JSON.stringify(bigTc!.rawOutput).length).toBeLessThanOrEqual(32 * 1024);
+    expect(bigTc!.outputOverflow).not.toBeNull();
+    expect(bigTc!.outputOverflow!.totalBytes).toBeGreaterThan(50_000);
+    expect((bigTc!.rawOutput as Record<string, unknown>).exitCode).toBe(0);
+
+    // Full spilled log remains readable via ToolOutputSpool
+    const slice = await kernel.spool.readSlice(bigTc!.outputOverflow!.path, 0, 128);
+    expect(slice.text).toContain("output-line-0:");
+
+    const genTc = live?.toolCalls.find((t) => t.id === "call-gen-1");
+    expect((genTc?.rawOutput as Record<string, unknown>)?.svg).toBe(diagramPayload.svg);
+
+    await kernel.close();
+  });
 });

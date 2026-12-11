@@ -56,12 +56,10 @@ export interface AgentPrefs {
   updatedAt: number;
 }
 
-/** 会话里纯客户端本地视图状态：展开了哪张卡、打字机打到哪、滚到哪、翻了几页。 */
+/** 会话里纯客户端本地视图状态：展开了哪张卡、滚到哪、翻了几页。 */
 export interface SessionUi {
   /** 卡片 / 折叠区的展开状态，按 `${messageId}:${区块}` 记。 */
   open: Record<string, boolean>;
-  /** 打字机已经揭示到的长度，按文本片段记：组件卸载时写入，重挂时从这里接着打。 */
-  revealed: Record<string, number>;
   /** 切走时的滚动位置；null = 还没离开过，贴底。 */
   scroll: { top: number; pinned: boolean } | null;
   /** 保留手动加载的历史页，切回会话时才能恢复到同一段消息。 */
@@ -79,7 +77,7 @@ export interface SessionState {
   draft: string;
   /** 本地待发送附件与 @ 引用。 */
   attachments: Attachment[];
-  /** 折叠状态、揭示进度、滚动锚点、本地分页窗口。 */
+  /** 折叠状态、滚动锚点、本地分页窗口。 */
   ui: SessionUi;
 }
 

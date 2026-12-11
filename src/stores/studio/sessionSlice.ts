@@ -11,7 +11,7 @@ import type { SessionKey, SessionState, SessionUi, StudioState } from "./types";
 
 /**
  * Pure client-local view pointer (`activeConversationId`) and per-conversation
- * UI buckets (`draft`, `attachments`, `ui.open`, `ui.revealed`, `ui.scroll`,
+ * UI buckets (`draft`, `attachments`, `ui.open`, `ui.scroll`,
  * `ui.visibleMessageCount`).
  */
 export interface SessionSlice {
@@ -27,8 +27,6 @@ export interface SessionSlice {
   setAttachments: (a: Attachment[], key?: SessionKey | null) => void;
   /** 记下一张卡片/折叠区的展开状态。 */
   setUiOpen: (key: SessionKey, id: string, open: boolean) => void;
-  /** 记下一段文本已经揭示到的长度（打字机重挂时从这里接着打）。 */
-  setRevealed: (key: SessionKey, id: string, length: number) => void;
   /** 记下切走时的滚动位置。 */
   setScroll: (key: SessionKey, scroll: SessionUi["scroll"]) => void;
   setVisibleMessageCount: (key: SessionKey, count: number) => void;
@@ -55,12 +53,6 @@ export const createSessionSlice: StateCreator<StudioState, [], [], SessionSlice>
   setAttachments: (a, key) => set((s) => patchSessionIn(s, key, { attachments: a })),
   setUiOpen: (key, id, open) =>
     set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, open: { ...b.ui.open, [id]: open } } }))),
-  setRevealed: (key, id, length) =>
-    set((s) =>
-      sessionOf(s, key).ui.revealed[id] === length
-        ? s
-        : patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, revealed: { ...b.ui.revealed, [id]: length } } })),
-    ),
   setScroll: (key, scroll) => set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, scroll } }))),
   setVisibleMessageCount: (key, count) =>
     set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, visibleMessageCount: count } }))),

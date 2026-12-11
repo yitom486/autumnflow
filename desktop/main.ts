@@ -731,12 +731,60 @@ async function createWindow(cwd?: string) {
     const severe = typeof level === "number" ? level >= 3 : level === "error" || level === "warning";
     if (severe) rendererConsole.push(`[${new Date().toISOString()}] ${message}`);
   }) as never);
+  let rendererCrashTimes: number[] = [];
   w.webContents.on("render-process-gone", (_event, details) => {
-    recordCrash(
-      "renderer",
-      "running",
-      new Error(`Renderer process gone: ${details.reason} (exitCode=${details.exitCode})`)
-    );
+    const error = new Error(`Renderer process gone: ${details.reason} (exitCode=${details.exitCode})`);
+    recordCrash("renderer", "running", error);
+    if (details.reason === "clean-exit" || quitting || w.isDestroyed()) return;
+
+    const now = Date.now();
+    rendererCrashTimes = rendererCrashTimes.filter((ts) => now - ts < 60_000);
+    rendererCrashTimes.push(now);
+
+    const recoveryUrl = (() => {
+      const current = w.webContents.getURL();
+      return current && /^https?:\/\//.test(current) ? current : windowUrl(cwd);
+    })();
+
+    if (rendererCrashTimes.length <= 2) {
+      console.warn(
+        `[Electron] 渲染进程异常退出 (${details.reason}, exitCode=${details.exitCode})，正在自动恢复页面 (第 ${rendererCrashTimes.length} 次)`,
+      );
+      setTimeout(() => {
+        if (w.isDestroyed() || quitting) return;
+        void loadURLWithRetry(w, recoveryUrl).catch((err) => {
+          console.error("[Electron] 渲染进程自动恢复失败:", err);
+        });
+      }, 400);
+      return;
+    }
+
+    const reasonLabel = details.reason === "oom" ? "内存耗尽 (OOM)" : details.reason;
+    void dialog
+      .showMessageBox(w, {
+        type: "error",
+        title: "AutumnFlow 界面进程意外退出",
+        message: `渲染进程连续异常退出（${reasonLabel}）`,
+        detail: `退出码: ${details.exitCode}\n诊断日志已写入: ${crashReportDir()}\n\n后台服务和正在运行的任务不受影响，可点击「重新加载」恢复界面。`,
+        buttons: ["重新加载", "关闭窗口"],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      })
+      .then(({ response }) => {
+        if (w.isDestroyed() || quitting) return;
+        if (response === 0) {
+          rendererCrashTimes = [];
+          void loadURLWithRetry(w, recoveryUrl).catch((err) => {
+            console.error("[Electron] 渲染进程手动恢复失败:", err);
+          });
+        } else {
+          w.destroy();
+        }
+      })
+      .catch((err) => {
+        console.error("[Electron] 无法显示渲染进程崩溃对话框:", err);
+      });
   });
   console.log(`[Electron] 桌面窗口已创建 (${isDev ? "开发版" : "正式版"})`);
   w.once("ready-to-show", () => {
