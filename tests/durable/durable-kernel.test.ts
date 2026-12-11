@@ -142,6 +142,74 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     await kernel2.close();
   });
 
+  it("returns the original turn for a retried request after settlement and during another turn", async () => {
+    const dir = await makeTempDir();
+    const options = { dbPath: path.join(dir, "retry.sqlite"), toolOutputsDir: path.join(dir, "spools") };
+    let kernel = await AutumnFlowDurableKernel.open(options);
+    try {
+      const { conversationId } = await kernel.createConversation({ agentId: "codex", cwd: dir });
+      const prompt = { requestId: "original", text: "Original message", blocks: [] };
+      const original = await kernel.beginTurn(conversationId, prompt);
+      await kernel.settleTurn(conversationId, { turnId: original.turnId, status: "done" });
+      await kernel.close();
+      kernel = await AutumnFlowDurableKernel.open(options);
+
+      const expected = { ...original, duplicate: true };
+      expect(await kernel.beginTurn(conversationId, prompt)).toEqual(expected);
+      const next = await kernel.beginTurn(conversationId, { ...prompt, requestId: "next" });
+      expect(await kernel.beginTurn(conversationId, prompt)).toEqual(expected);
+      expect((await kernel.snapshotLive(conversationId))?.turnId).toBe(next.turnId);
+
+      await kernel.settleTurn(conversationId, { turnId: next.turnId, status: "interrupted" });
+      expect(await kernel.beginTurn(conversationId, { ...prompt, requestId: "next" })).toEqual({
+        ...next,
+        duplicate: true,
+      });
+      expect((await kernel.readEntriesWindow(conversationId)).entries.map((entry) => entry.kind))
+        .toEqual(["af.user", "af.turn", "af.user", "af.turn"]);
+    } finally {
+      await kernel.close();
+    }
+  });
+
+  it("reserves the inbox head at settlement and resumes a paused inbox only once", async () => {
+    const dir = await makeTempDir();
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(dir, "handoff.sqlite"),
+      toolOutputsDir: path.join(dir, "spools"),
+    });
+    try {
+      const { conversationId } = await kernel.createConversation({ agentId: "codex", cwd: dir });
+      const first = await kernel.beginTurn(conversationId, { text: "First", blocks: [] });
+      const removed = await kernel.enqueueSubmission(conversationId, { text: "Withdrawn", blocks: [] });
+      const next = await kernel.enqueueSubmission(conversationId, { text: "Next", blocks: [] });
+      await kernel.withdrawSubmission(conversationId, removed.item.submissionId);
+
+      const [settled, later] = await Promise.all([
+        kernel.settleTurn(conversationId, { turnId: first.turnId, status: "done", shouldStartNext: () => true }),
+        kernel.admitPrompt(conversationId, { text: "Later", blocks: [] }, () => false),
+      ]);
+      expect(later.outcome).toBe("queued");
+      expect(settled.nextTurn?.prompt.submissionId).toBe(next.item.submissionId);
+      const turnId = settled.nextTurn?.turn.turnId;
+      if (!turnId) throw new Error("The queued turn was not reserved");
+      expect((await kernel.snapshotLive(conversationId))?.turnId).toBe(turnId);
+
+      const paused = await kernel.settleTurn(conversationId, { turnId, status: "done", shouldStartNext: () => false });
+      expect(paused.nextTurn).toBeNull();
+      expect((await kernel.snapshotInbox(conversationId))?.items.map((item) => item.text)).toEqual(["Later"]);
+      const resumed = await Promise.all([
+        kernel.beginNextQueuedTurn(conversationId, () => true),
+        kernel.beginNextQueuedTurn(conversationId, () => true),
+      ]);
+      expect(resumed[0]?.prompt.text).toBe("Later");
+      expect(resumed[1]).toBeNull();
+      expect((await kernel.snapshotInbox(conversationId))?.items).toHaveLength(0);
+    } finally {
+      await kernel.close();
+    }
+  });
+
   it("supports fork-aware transcript history, asOf metadata, and bounded tool output overflow spilling", async () => {
     const dir = await makeTempDir();
     const kernel = await AutumnFlowDurableKernel.open({

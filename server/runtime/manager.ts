@@ -3,7 +3,7 @@
  * alongside `AutumnFlowDurableKernel` and `TurnEventProjector`.
  *
  * Guarantees:
- * - Every turn commits durably (`beginTurn`) before calling `promptSession`.
+ * - Every turn commits durably before calling `promptSession`.
  * - Streaming updates (`onSessionEvent` + `onSessionUpdate`) route through the
  *   conversation's single authoritative `TurnEventProjector` into SQLite WAL.
  * - Permissions and elicitations persist in `PendingInteractionsDoc` and resolve
@@ -35,10 +35,8 @@ import {
   toStrictJson,
   type CapabilitiesState,
   type CustomAgentRecord,
-  type DurableImage,
   type DurablePromptBlock,
   type HostApprovalMode,
-  type InboxItemState,
   type JsonValue,
   type TrustedMcpRule,
   type TurnEntryData,
@@ -46,6 +44,7 @@ import {
 import {
   AutumnFlowDurableKernel,
   TurnEventProjector,
+  type BeginTurnInput,
 } from "../durable";
 import {
   BUILTIN_AGENT_PROFILES,
@@ -629,138 +628,98 @@ export class RuntimeManager {
     const images = input.images ?? [];
     const active = this.activeTurns.get(conversationId);
 
-    // During graceful daemon drain: allow mid-turn steering on an already active turn,
-    // but persist any new/queued submissions directly into Durable InboxDoc so the fresh
-    // daemon picks them up immediately on boot with zero interruption or data loss.
-    if (this.draining && !(active && input.delivery === "steer")) {
-      const queued = await this.kernel.enqueueSubmission(conversationId, {
-        requestId: input.requestId,
-        text: input.text,
-        displayText: input.displayText,
-        blocks,
-        images,
-      });
-      return {
-        outcome: "queued",
-        submissionId: queued.item.submissionId,
-        duplicate: queued.duplicate,
-      };
+    if (active && input.delivery === "steer") {
+      const runtime = this.getRuntime(meta.agentId);
+      if (runtime.capabilities.steering !== "inject") {
+        throw new Error(`Runtime "${meta.agentId}" does not support mid-turn steering`);
+      }
+      const extSessionId = this.openedSessions.get(conversationId) ?? meta.externalSessionId;
+      if (!extSessionId) {
+        throw new Error("Cannot steer before the remote session is established");
+      }
+      const acpBlocks = toAcpPromptBlocks(blocks);
+      const steerRes =
+        acpBlocks.length > 0
+          ? await runtime.steerSession(extSessionId, "", { blocks: acpBlocks })
+          : await runtime.steerSession(extSessionId, input.text);
+      if (!steerRes.ok) {
+        throw new Error(steerRes.error.message);
+      }
+      await this.kernel.appendImportedEntries(conversationId, [
+        {
+          kind: "af.user",
+          data: {
+            requestId: input.requestId ?? `steer-${randomUUID()}`,
+            text: input.text,
+            displayText: input.displayText ?? input.text,
+            blocks,
+            images,
+            externalMessageId: null,
+            createdAt: this.kernel.now(),
+          },
+        },
+      ]);
+      await this.kernel.patchLiveTurn(
+        conversationId,
+        (live) => {
+          if (live.active && live.turnId === active.turnId) {
+            live.status = "steering";
+            live.statusHint = "已注入中途指令…";
+          }
+        },
+        "immediate",
+      );
+      return { outcome: "steered", turnId: active.turnId };
     }
 
-    if (active) {
-      if (input.delivery === "steer") {
-        const runtime = this.getRuntime(meta.agentId);
-        if (runtime.capabilities.steering !== "inject") {
-          throw new Error(`Runtime "${meta.agentId}" does not support mid-turn steering`);
-        }
-        const extSessionId = this.openedSessions.get(conversationId) ?? meta.externalSessionId;
-        if (!extSessionId) {
-          throw new Error("Cannot steer before the remote session is established");
-        }
-        const acpBlocks = toAcpPromptBlocks(blocks);
-        const steerRes =
-          acpBlocks.length > 0
-            ? await runtime.steerSession(extSessionId, "", { blocks: acpBlocks })
-            : await runtime.steerSession(extSessionId, input.text);
-        if (!steerRes.ok) {
-          throw new Error(steerRes.error.message);
-        }
-        await this.kernel.appendImportedEntries(conversationId, [
-          {
-            kind: "af.user",
-            data: {
-              requestId: input.requestId ?? `steer-${randomUUID()}`,
-              text: input.text,
-              displayText: input.displayText ?? input.text,
-              blocks,
-              images,
-              externalMessageId: null,
-              createdAt: this.kernel.now(),
-            },
-          },
-        ]);
-        await this.kernel.patchLiveTurn(
-          conversationId,
-          (live) => {
-            if (live.active && live.turnId === active.turnId) {
-              live.status = "steering";
-              live.statusHint = "已注入中途指令…";
-            }
-          },
-          "immediate",
-        );
-        return { outcome: "steered", turnId: active.turnId };
-      }
-
-      // Default while running ("auto" | "queue"): durably enqueue into SQLite InboxDoc.
-      const queued = await this.kernel.enqueueSubmission(conversationId, {
-        requestId: input.requestId,
-        text: input.text,
-        displayText: input.displayText,
-        blocks,
-        images,
-      });
-      // Typing a new message while the active turn is blocked on an approval/form
-      // cancels that pending interaction so the blocked turn can settle and drain the queue.
-      // Yield briefly so Chord delivers the queued InboxDoc frame before the blocked turn drains.
-      if (this.interactions.hasPendingForConversation(conversationId)) {
-        const timer = setTimeout(() => {
-          this.cancelPendingForConversation(conversationId);
-        }, 200);
-        timer.unref?.();
-      }
-      return {
-        outcome: "queued",
-        submissionId: queued.item.submissionId,
-        duplicate: queued.duplicate,
-      };
-    }
-
-    return this.startTurnInternal(conversationId, {
+    const admitted = await this.kernel.admitPrompt(conversationId, {
       requestId: input.requestId,
       text: input.text,
       displayText: input.displayText,
       blocks,
       images,
-    });
-  }
-
-  private async startTurnInternal(
-    conversationId: number,
-    input: {
-      requestId?: string;
-      text: string;
-      displayText?: string;
-      blocks: DurablePromptBlock[];
-      images: DurableImage[];
-      fromSubmissionId?: number;
-    },
-  ): Promise<{ outcome: "started"; turnId: string; userEntryId: number; duplicate: boolean }> {
-    const meta = await this.kernel.snapshotMeta(conversationId);
-    if (!meta) throw new Error(`Conversation ${conversationId} does not exist`);
-
-    const begun = await this.kernel.beginTurn(conversationId, {
-      requestId: input.requestId,
-      text: input.text,
-      displayText: input.displayText,
-      blocks: input.blocks,
-      images: input.images,
-      fromSubmissionId: input.fromSubmissionId,
-    });
-
-    if (begun.duplicate) {
-      return {
-        outcome: "started",
-        turnId: begun.turnId,
-        userEntryId: begun.userEntryId,
-        duplicate: true,
-      };
+    }, () => this.draining);
+    if (admitted.outcome === "queued") {
+      // Typing a new message while the active turn is blocked on an approval/form
+      // cancels that pending interaction so the blocked turn can settle and drain the queue.
+      // Yield briefly so Chord delivers the queued InboxDoc frame before the blocked turn drains.
+      if (
+        !admitted.duplicate &&
+        !this.draining &&
+        active &&
+        this.interactions.hasPendingForConversation(conversationId)
+      ) {
+        const timer = setTimeout(() => {
+          if (this.activeTurns.get(conversationId) === active) {
+            this.cancelPendingForConversation(conversationId);
+          }
+        }, 200);
+        timer.unref?.();
+      }
+      return admitted;
     }
 
+    if (!admitted.duplicate) {
+      this.launchTurn(conversationId, meta.agentId, admitted.turnId, { text: input.text, blocks });
+    }
+    return {
+      outcome: "started",
+      turnId: admitted.turnId,
+      userEntryId: admitted.userEntryId,
+      duplicate: admitted.duplicate,
+    };
+  }
+
+  private launchTurn(
+    conversationId: number,
+    agentId: string,
+    turnId: string,
+    input: { text: string; blocks: DurablePromptBlock[] },
+  ): void {
     const projector = new TurnEventProjector({
       kernel: this.kernel,
       conversationId,
-      turnId: begun.turnId,
+      turnId,
       onError: (err) => {
         console.error(`[RuntimeManager] Projector error on conv ${conversationId}:`, err);
       },
@@ -768,8 +727,8 @@ export class RuntimeManager {
 
     const handle: ActiveTurnHandle = {
       conversationId,
-      agentId: meta.agentId,
-      turnId: begun.turnId,
+      agentId,
+      turnId,
       projector,
       cancelled: false,
       promise: Promise.resolve(),
@@ -777,13 +736,6 @@ export class RuntimeManager {
     this.activeTurns.set(conversationId, handle);
 
     handle.promise = this.runTurnLifecycle(handle, input.text, input.blocks);
-
-    return {
-      outcome: "started",
-      turnId: begun.turnId,
-      userEntryId: begun.userEntryId,
-      duplicate: false,
-    };
   }
 
   private async runTurnLifecycle(
@@ -898,17 +850,19 @@ export class RuntimeManager {
         handle.subagents.clear();
       }
 
-      let nextQueued: InboxItemState | null = null;
       try {
-        const settled = await this.kernel.settleTurn(conversationId, {
+        const { nextTurn } = await this.kernel.settleTurn(conversationId, {
           turnId,
           status,
           stopReason,
           errorMessage,
           errorKind,
           errorNextAction,
+          shouldStartNext: () => !this.draining,
         });
-        nextQueued = settled.nextQueued;
+        if (nextTurn) {
+          this.launchTurn(conversationId, agentId, nextTurn.turn.turnId, nextTurn.prompt);
+        }
       } catch (err) {
         console.error(`[RuntimeManager] settleTurn failed for conv ${conversationId}:`, err);
       }
@@ -918,20 +872,6 @@ export class RuntimeManager {
       }
       if (this.activeTurns.size === 0) {
         this.notifyDrainWaiters();
-      }
-
-      // Auto-drain Durable InboxDoc only after a clean completion when not draining for restart.
-      if (status === "done" && nextQueued && !this.draining) {
-        void this.startTurnInternal(conversationId, {
-          requestId: nextQueued.requestId,
-          text: nextQueued.text,
-          displayText: nextQueued.displayText,
-          blocks: nextQueued.blocks,
-          images: nextQueued.images,
-          fromSubmissionId: nextQueued.submissionId,
-        }).catch((err) => {
-          console.error(`[RuntimeManager] Inbox drain failed for conv ${conversationId}:`, err);
-        });
       }
     }
   }
@@ -1398,14 +1338,17 @@ export class RuntimeManager {
             ? buildAutoResumePrompt(recentEntries, latestTurn)
             : "上一轮因后台进程异常中断，系统已在进程重启后自动恢复执行。请基于当前会话上下文继续完成剩余任务。";
           try {
-            await this.startTurnInternal(convId, {
+            const prompt: BeginTurnInput = {
               requestId: `auto-resume-${convId}-${latestTurn?.turnId ?? "latest"}`,
               text: resumePrompt,
               displayText: "继续执行（崩溃重启后自动恢复）",
               blocks: [{ type: "text", text: resumePrompt }],
-              images: [],
-            });
-            report.resumedConversations.push(convId);
+            };
+            const turn = await this.kernel.beginTurn(convId, prompt);
+            if (!turn.duplicate) {
+              this.launchTurn(convId, row.agentId, turn.turnId, prompt);
+              report.resumedConversations.push(convId);
+            }
           } catch (err) {
             console.warn(`[RuntimeManager] Auto-resume failed for conv ${convId}:`, err);
           }
@@ -1417,15 +1360,11 @@ export class RuntimeManager {
 
       if (autoDrainInbox && nextQueued) {
         try {
-          await this.startTurnInternal(convId, {
-            requestId: nextQueued.requestId,
-            text: nextQueued.text,
-            displayText: nextQueued.displayText,
-            blocks: nextQueued.blocks,
-            images: nextQueued.images,
-            fromSubmissionId: nextQueued.submissionId,
-          });
-          report.drainedConversations.push(convId);
+          const nextTurn = await this.kernel.beginNextQueuedTurn(convId, () => !this.draining);
+          if (nextTurn) {
+            this.launchTurn(convId, row.agentId, nextTurn.turn.turnId, nextTurn.prompt);
+            report.drainedConversations.push(convId);
+          }
         } catch (err) {
           console.warn(`[RuntimeManager] Boot inbox drain failed for conv ${convId}:`, err);
         }

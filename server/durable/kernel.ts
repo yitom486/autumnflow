@@ -19,12 +19,14 @@ import {
   type CommitObservation,
   type CommitObserver,
   type ConversationId,
+  type Cursor,
   type EntryId,
   type Observation,
   type Observer,
   type Session,
   type SubmissionId,
   type SubmissionRecord,
+  type Tx,
 } from "@earendil-works/pi-durable";
 import { StoreStorage } from "@earendil-works/pi-durable/storage/store";
 import { resolveAppHome } from "../universal/app-paths";
@@ -113,18 +115,27 @@ export interface EnqueueSubmissionInput {
   images?: DurableImage[];
 }
 
-export interface BeginTurnInput {
+export interface BeginTurnInput extends EnqueueSubmissionInput {
   turnId?: string;
-  requestId?: string;
-  text: string;
-  displayText?: string;
-  blocks: DurablePromptBlock[];
-  images?: DurableImage[];
-  /** Existing queued submission to promote into this turn (if popping from inbox). */
-  fromSubmissionId?: number;
   statusHint?: string | null;
   /** Skip appending a user prompt entry (used for delegated subagent turns). */
   omitUserEntry?: boolean;
+}
+
+interface StartedTurn {
+  turnId: string;
+  userEntryId: number;
+  submissionId: number;
+  duplicate: boolean;
+}
+
+type PromptAdmission =
+  | ({ outcome: "started" } & StartedTurn)
+  | { outcome: "queued"; submissionId: number; duplicate: boolean };
+
+interface StartedQueuedTurn {
+  turn: StartedTurn;
+  prompt: InboxItemState;
 }
 
 export interface SettleTurnInput {
@@ -136,6 +147,7 @@ export interface SettleTurnInput {
   errorNextAction?: string | null;
   externalTurnId?: string | null;
   finalUsage?: Partial<NonNullable<TurnEntryData["usage"]>> | null;
+  shouldStartNext?: () => boolean;
 }
 
 export interface RestartRecoveryReport {
@@ -616,31 +628,41 @@ export class AutumnFlowDurableKernel {
         };
       }
 
-      const submission = await tx.createSubmission({
-        type: "input",
-        status: "queued",
-        conversationId: convId,
-        requestId,
-      });
-      const item: InboxItemState = {
-        submissionId: Number(submission.id),
-        requestId,
-        text: input.text,
-        displayText: input.displayText ?? input.text,
-        blocks: input.blocks,
-        images: input.images ?? [],
-        createdAt: this.now(),
-      };
-      inboxDraft.items.push(item);
-
-      const catDraft = await tx.doc(ConversationCatalogDoc);
-      const catRow = catDraft.byId[String(conversationId)];
-      if (catRow) {
-        catRow.queuedCount = inboxDraft.items.length;
-        catRow.updatedAt = this.now();
-      }
-      return { duplicate: false, submission, item };
+      const queued = await this.queuePrompt(tx, convId, { ...input, requestId });
+      return { duplicate: false, ...queued };
     }, ctx);
+  }
+
+  private async queuePrompt(
+    tx: Tx,
+    conversationId: ConversationId,
+    input: EnqueueSubmissionInput & { requestId: string },
+  ) {
+    const submission = await tx.createSubmission({
+      type: "input",
+      status: "queued",
+      conversationId,
+      requestId: input.requestId,
+    });
+    const createdAt = this.now();
+    const item: InboxItemState = {
+      submissionId: Number(submission.id),
+      requestId: input.requestId,
+      text: input.text,
+      displayText: input.displayText ?? input.text,
+      blocks: input.blocks,
+      images: input.images ?? [],
+      createdAt,
+    };
+    const inbox = await tx.doc(InboxDoc, conversationId);
+    inbox.items.push(item);
+    const catalog = await tx.doc(ConversationCatalogDoc);
+    const row = catalog.byId[String(conversationId)];
+    if (row) {
+      row.queuedCount = inbox.items.length;
+      row.updatedAt = createdAt;
+    }
+    return { submission, item };
   }
 
   async withdrawSubmission(
@@ -701,104 +723,193 @@ export class AutumnFlowDurableKernel {
 
   // ── Turn Lifecycle (Commit-before-Emit) ──
 
+  /** Admit new prompts and resolve retries on the same transaction line as turn settlement. */
+  async admitPrompt(
+    conversationId: number,
+    input: EnqueueSubmissionInput,
+    shouldQueue: () => boolean,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<PromptAdmission> {
+    const convId = asConversationId(conversationId);
+    const turnId = `turn-${randomUUID()}`;
+    const requestId = input.requestId?.trim() || `req-${turnId}`;
+    return this.session.commit(async (tx) => {
+      const catalog = await tx.doc(ConversationCatalogDoc);
+      if (!catalog.byId[String(conversationId)]) {
+        throw new Error(`Conversation ${conversationId} does not exist`);
+      }
+      const live = await tx.doc(LiveTurnDoc, convId);
+      const existing = await tx.submissionByRequest(convId, requestId);
+      if (existing) {
+        if (existing.entry !== undefined) {
+          const original = await this.resolveStartedTurn(tx, existing, live);
+          return { outcome: "started", ...original };
+        }
+        return { outcome: "queued", submissionId: Number(existing.id), duplicate: true };
+      }
+      if (live.active || shouldQueue()) {
+        const { submission } = await this.queuePrompt(tx, convId, { ...input, requestId });
+        return { outcome: "queued", submissionId: Number(submission.id), duplicate: false };
+      }
+      const turn = await this.writeTurn(tx, convId, live, { ...input, turnId, requestId });
+      return { outcome: "started", ...turn };
+    }, ctx);
+  }
+
   async beginTurn(
     conversationId: number,
     input: BeginTurnInput,
     ctx: Context = BACKGROUND_CONTEXT,
-  ): Promise<{
-    turnId: string;
-    userEntryId: number;
-    submissionId: number;
-    duplicate: boolean;
-  }> {
+  ): Promise<StartedTurn> {
     const convId = asConversationId(conversationId);
     const turnId = input.turnId?.trim() || `turn-${randomUUID()}`;
     const requestId = input.requestId?.trim() || `req-${turnId}`;
 
     return this.session.commit(async (tx) => {
-      const ts = this.now();
-      const liveDraft = await tx.doc(LiveTurnDoc, convId);
-      const metaDraft = await tx.doc(ConversationMetaDoc, convId);
-      const inboxDraft = await tx.doc(InboxDoc, convId);
-      const catDraft = await tx.doc(ConversationCatalogDoc);
-
-      // Idempotency guard: if this exact requestId already placed a turn, do not double-append.
-      if (!input.fromSubmissionId) {
-        const dup = await tx.submissionByRequest(convId, requestId);
-        if (dup && (dup.status === "placed" || dup.status === "done")) {
-          return {
-            turnId: liveDraft.turnId ?? turnId,
-            userEntryId: dup.entry ? Number(dup.entry) : 0,
-            submissionId: Number(dup.id),
-            duplicate: true,
-          };
+      const live = await tx.doc(LiveTurnDoc, convId);
+      const existing = await tx.submissionByRequest(convId, requestId);
+      if (existing) {
+        if (existing.entry === undefined) {
+          throw new Error(`Request ${requestId} already has a submission without a turn`);
         }
+        return this.resolveStartedTurn(tx, existing, live);
       }
-
-      let submissionId: SubmissionId;
-      if (input.fromSubmissionId) {
-        submissionId = asSubmissionId(input.fromSubmissionId);
-        const idx = inboxDraft.items.findIndex((i) => i.submissionId === input.fromSubmissionId);
-        if (idx >= 0) inboxDraft.items.splice(idx, 1);
-      } else {
-        const sub = await tx.createSubmission({
-          type: "input",
-          status: "queued",
-          conversationId: convId,
-          requestId,
-        });
-        submissionId = sub.id;
-      }
-
-      let userEntryId = 0;
-      if (!input.omitUserEntry) {
-        const userData: UserEntryData = {
-          requestId,
-          text: input.text,
-          displayText: input.displayText ?? input.text,
-          blocks: input.blocks,
-          images: input.images ?? [],
-          externalMessageId: null,
-          createdAt: ts,
-        };
-        const userEntry = await tx.appendEntry(AfUserEntry, convId, { data: userData });
-        tx.placeSubmission(submissionId, userEntry.id);
-        userEntryId = Number(userEntry.id);
-      }
-
-      if (!metaDraft.title) {
-        const derived = deriveTitleFromText(input.text);
-        if (derived) metaDraft.title = derived;
-      }
-      metaDraft.updatedAt = ts;
-
-      const freshLive = emptyLiveTurnState();
-      freshLive.active = true;
-      freshLive.turnId = turnId;
-      freshLive.submissionId = Number(submissionId);
-      freshLive.userEntryId = userEntryId || null;
-      freshLive.status = "starting";
-      freshLive.startedAt = ts;
-      freshLive.statusHint = input.statusHint ?? "等待响应…";
-      freshLive.mode = metaDraft.modeId;
-      Object.assign(liveDraft, freshLive);
-
-      const catRow = catDraft.byId[String(conversationId)];
-      if (catRow) {
-        catRow.title = metaDraft.title;
-        catRow.running = true;
-        catRow.lastTurnStatus = null;
-        catRow.queuedCount = inboxDraft.items.length;
-        catRow.updatedAt = ts;
-      }
-
-      return {
-        turnId,
-        userEntryId,
-        submissionId: Number(submissionId),
-        duplicate: false,
-      };
+      return this.writeTurn(tx, convId, live, { ...input, turnId, requestId });
     }, ctx);
+  }
+
+  private async resolveStartedTurn(
+    tx: Tx,
+    submission: SubmissionRecord,
+    live: LiveTurnState,
+  ): Promise<StartedTurn> {
+    const userEntry = submission.entry;
+    if (userEntry === undefined) throw new Error(`Submission ${submission.id} has no user entry`);
+
+    const submissionId = Number(submission.id);
+    const userEntryId = Number(userEntry);
+    let turnId = live.submissionId === submissionId ? live.turnId : null;
+    if (!turnId && submission.answer !== undefined) {
+      turnId = (await tx.entry(AfTurnEntry, submission.answer))?.data.turnId ?? null;
+    }
+    if (!turnId) {
+      // Unanswered submissions have no answer pointer. Their terminal turn still links to the user entry.
+      let cursor: Cursor | undefined;
+      do {
+        const page = await tx.scanEntries({
+          conversationId: submission.conversationId,
+          minEntryId: userEntry,
+          order: "ascending",
+        }, 64, cursor);
+        for (const entry of page.items) {
+          if (AfTurnEntry.is(entry) && entry.data.userEntryId === userEntryId) {
+            return { turnId: entry.data.turnId, userEntryId, submissionId, duplicate: true };
+          }
+        }
+        cursor = page.next;
+      } while (cursor);
+      throw new Error(`Original turn for submission ${submissionId} is unavailable`);
+    }
+    return { turnId, userEntryId, submissionId, duplicate: true };
+  }
+
+  async beginNextQueuedTurn(
+    conversationId: number,
+    canStart: () => boolean,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<StartedQueuedTurn | null> {
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const live = await tx.doc(LiveTurnDoc, convId);
+      if (live.active || !canStart()) return null;
+      return this.startInboxHead(tx, convId, live);
+    }, ctx);
+  }
+
+  private async startInboxHead(
+    tx: Tx,
+    conversationId: ConversationId,
+    live: LiveTurnState,
+  ): Promise<StartedQueuedTurn | null> {
+    const inbox = await tx.doc(InboxDoc, conversationId);
+    const head = inbox.items[0];
+    if (!head) return null;
+    const prompt = copyJson(head) as InboxItemState;
+    inbox.items.shift();
+    const turn = await this.writeTurn(tx, conversationId, live, {
+      ...prompt,
+      turnId: `turn-${randomUUID()}`,
+    }, asSubmissionId(prompt.submissionId));
+    return { turn, prompt };
+  }
+
+  private async writeTurn(
+    tx: Tx,
+    conversationId: ConversationId,
+    live: LiveTurnState,
+    input: BeginTurnInput & { turnId: string; requestId: string },
+    queuedSubmissionId?: SubmissionId,
+  ): Promise<StartedTurn> {
+    if (live.active) throw new Error(`Conversation ${conversationId} already has an active turn`);
+
+    const catalog = await tx.doc(ConversationCatalogDoc);
+    const row = catalog.byId[String(conversationId)];
+    if (!row) throw new Error(`Conversation ${conversationId} does not exist`);
+    const meta = await tx.doc(ConversationMetaDoc, conversationId);
+    const inbox = await tx.doc(InboxDoc, conversationId);
+    const submissionId = queuedSubmissionId ?? (await tx.createSubmission({
+      type: "input",
+      status: "queued",
+      conversationId,
+      requestId: input.requestId,
+    })).id;
+    const ts = this.now();
+
+    let userEntryId = 0;
+    if (!input.omitUserEntry) {
+      const userData: UserEntryData = {
+        requestId: input.requestId,
+        text: input.text,
+        displayText: input.displayText ?? input.text,
+        blocks: input.blocks,
+        images: input.images ?? [],
+        externalMessageId: null,
+        createdAt: ts,
+      };
+      const userEntry = await tx.appendEntry(AfUserEntry, conversationId, { data: userData });
+      tx.placeSubmission(submissionId, userEntry.id);
+      userEntryId = Number(userEntry.id);
+    }
+
+    if (!meta.title) {
+      const derived = deriveTitleFromText(input.text);
+      if (derived) meta.title = derived;
+    }
+    meta.updatedAt = ts;
+
+    Object.assign(live, emptyLiveTurnState(), {
+      active: true,
+      turnId: input.turnId,
+      submissionId: Number(submissionId),
+      userEntryId: userEntryId || null,
+      status: "starting",
+      startedAt: ts,
+      statusHint: input.statusHint ?? "等待响应…",
+      mode: meta.modeId,
+    } satisfies Partial<LiveTurnState>);
+
+    row.title = meta.title;
+    row.running = true;
+    row.lastTurnStatus = null;
+    row.queuedCount = inbox.items.length;
+    row.updatedAt = ts;
+
+    return {
+      turnId: input.turnId,
+      userEntryId,
+      submissionId: Number(submissionId),
+      duplicate: false,
+    };
   }
 
   /**
@@ -829,7 +940,7 @@ export class AutumnFlowDurableKernel {
     conversationId: number,
     input: SettleTurnInput,
     ctx: Context = BACKGROUND_CONTEXT,
-  ): Promise<{ turnEntryId: number | null; nextQueued: InboxItemState | null }> {
+  ): Promise<{ turnEntryId: number | null; nextTurn: StartedQueuedTurn | null }> {
     const convId = asConversationId(conversationId);
     await this.spool.finishTurn(input.turnId);
 
@@ -842,7 +953,7 @@ export class AutumnFlowDurableKernel {
       const catDraft = await tx.doc(ConversationCatalogDoc);
 
       if (!liveDraft.active || (liveDraft.turnId && liveDraft.turnId !== input.turnId)) {
-        return { turnEntryId: null, nextQueued: inboxDraft.items[0] ?? null };
+        return { turnEntryId: null, nextTurn: null };
       }
 
       const finalUsage = mergeDurableUsage(liveDraft.usage, input.finalUsage);
@@ -920,10 +1031,11 @@ export class AutumnFlowDurableKernel {
         catRow.updatedAt = ts;
       }
 
-      return {
-        turnEntryId: Number(entry.id),
-        nextQueued: inboxDraft.items[0] ? (copyJson(inboxDraft.items[0]) as InboxItemState) : null,
-      };
+      // Reserve the next turn in the same commit so a new send cannot jump the inbox.
+      const nextTurn = input.status === "done" && input.shouldStartNext?.()
+        ? await this.startInboxHead(tx, convId, liveDraft)
+        : null;
+      return { turnEntryId: Number(entry.id), nextTurn };
     }, ctx);
   }
 
