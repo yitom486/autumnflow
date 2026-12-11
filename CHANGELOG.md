@@ -9,15 +9,17 @@
 
 ## [Unreleased]
 
+### Added
+<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.2.4] - 2026-12-11
+
 ### Changed
 - **TypeScript 开启全量 `strict`**：在原有 `strictNullChecks` 基础上补齐 `noImplicitAny`、`strictFunctionTypes`、`strictBindCallApply`、`strictPropertyInitialization`、`noImplicitThis`、`useUnknownInCatchVariables`、`alwaysStrict`；`src/`、`server/`、`shared/`、`desktop/` 不再使用显式 `any`，外部输入统一先收窄为 `unknown`。`bun run typecheck` 与 `bunx vitest run` 全绿。
 - **文档补齐当前架构**：新增 `docs/06_current_architecture.md`，重写 `docs/README.md` 索引，修正 README 中过时的 `3004` 端口、测试命令和文档入口；将 00–05 等 Antigravity 适配器时期的文档标记为历史资料，避免与 0.2.x 的 Durable + Chord + Daemon 架构混淆。
 - **测试代码清零显式 `any` 并接入全量 strict**：`tests/`、`e2e/` 的 142 处测试夹具 / mock `any` 全部收窄为 SDK 类型、`ComponentProps`、`Partial<State>` 或局部的 `unknown` + 守卫；新增 `tsconfig.test.json`，`bun run typecheck` 现在同时检查 app、desktop 与 tests/e2e；并修复 76 处测试 strict 类型漂移（SDK mock 签名、旧 fixture 缺字段、React 19 `children`、`Storage` mock 等）。新增 `scripts/check-no-any.ts`（基于 TypeScript AST，不受注释里的英文 “any” 干扰）和 `bun run check:any`，CI 在 typecheck 后执行，防止回归。
 - **代码变更弹窗改用统一行级 diff**：`GitChangesModal` 的前后对照不再把整份文件交给 `CodeComparison`（该组件的 `transformerNotationDiff` 只识别 `[!code ++]` 标记，普通 git diff 不会产生任何行级高亮），改为复用 `FileDiff` 的 `DiffLines` 核心：前后对照与统一视图共享同一份 `parseUnifiedDiff` 结果，支持行号、hunk 头、增删行对齐、拖选与长行换行；`FileDiff` 的 diff 配色同步收敛到 `success` / `destructive` 语义 token，UI 审计保持 0 违规。
-
 ### Added
-<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
-
 ### Fixed
 - **修复终端 / 搜索 / 改文件命令提及生成式工具名时被误劫持为空交互卡片**：抽离严格的 [generative-tool-matcher.ts](src/components/assistant/generative-tool-matcher.ts)，按工具 `kind` / `name` 与 `rawInput.command` 直接排除 shell、读/改文件与检索类内置工具，仅认领真实的 `studio-ui` MCP、Antigravity `call_mcp_tool` 及带显式调用上下文的 OpenCode PTC 沙箱调用。
 
@@ -494,7 +496,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.3...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.4...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -519,3 +521,4 @@
 [0.2.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.1
 [0.2.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.2
 [0.2.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.3
+[0.2.4]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.4
