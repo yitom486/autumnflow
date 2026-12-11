@@ -19,6 +19,7 @@ import {
 import { useStudioStore } from "@/stores/useStudioStore";
 import { AgentRuntime, ConversationView } from "../../shared/contracts";
 import {
+  normalizeDurablePromptBlock,
   toStrictJson,
   type DurableImage,
   type DurablePromptBlock,
@@ -126,32 +127,20 @@ export function useStudioActions({
   );
 
   const handleSelectAgent = useCallback(
-    (agentId: string, opts?: { keepDraft?: boolean }) => {
+    (agentId: string, _opts?: { keepDraft?: boolean }) => {
       const st = useStudioStore.getState();
-      const wasDraft = st.activeConversationId === null;
       const changed = agentId !== st.activeAgentId;
       autoSelectedRef.current = true;
       setSessionError(null);
 
+      // Conversations are permanently bound to the runtime they were created with.
+      // Choosing a different runtime ALWAYS operates on a fresh new-session draft,
+      // never mutating an existing conversation or jumping to an unrelated session.
       if (changed) {
-        if (opts?.keepDraft || wasDraft) {
-          st.setActiveAgentId(agentId);
+        if (st.activeConversationId !== null) {
+          st.setActiveConversationId(null, { agentId, sessionId: null });
         } else {
-          const allForAgent = Object.values(convList.catalog?.byId ?? {})
-            .filter((r) => r.origin !== "subagent" && r.agentId === agentId)
-            .sort((a, b) => b.updatedAt - a.updatedAt);
-          const curCwd = st.currentWorkspace;
-          const preferred =
-            (curCwd ? allForAgent.find((r) => isSameCwd(r.cwd, curCwd)) : undefined) ??
-            allForAgent[0];
-          if (preferred) {
-            st.setActiveConversationId(preferred.conversationId, {
-              agentId,
-              sessionId: preferred.externalSessionId,
-            });
-          } else {
-            st.setActiveAgentId(agentId);
-          }
+          st.setActiveAgentId(agentId);
         }
       }
 
@@ -160,7 +149,7 @@ export function useStudioActions({
         void handleConnect(agentId);
       }
     },
-    [agents, convList.catalog, handleConnect, autoSelectedRef, setSessionError],
+    [agents, handleConnect, autoSelectedRef, setSessionError],
   );
 
   const handleNewSession = useCallback(
@@ -181,12 +170,13 @@ export function useStudioActions({
       st.setBusy(true);
       setSessionError(null);
       try {
+        const targetAgentId = settings.agentId?.trim() || st.activeAgentId;
         const cwd = settings.cwd?.trim() || effectiveCwd || null;
         if (cwd) handleSelectWorkspace(cwd);
-        const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
-        const preferredApprovalMode = st.agentPrefs?.[st.activeAgentId]?.approvalMode;
+        const preferredModeId = st.agentPrefs?.[targetAgentId]?.modeId ?? null;
+        const preferredApprovalMode = st.agentPrefs?.[targetAgentId]?.approvalMode;
         const created = await convList.createConversation({
-          agentId: st.activeAgentId,
+          agentId: targetAgentId,
           cwd,
           additionalDirectories: settings.additionalDirectories,
           codeMode: draftCodeMode,
@@ -196,13 +186,14 @@ export function useStudioActions({
         });
         autoSelectedRef.current = true;
         st.setActiveConversationId(created.conversationId, {
-          agentId: st.activeAgentId,
+          agentId: targetAgentId,
           sessionId: created.externalSessionId,
         });
         st.setSettingsOpen(false);
       } catch (err) {
+        const targetAgentId = settings.agentId?.trim() || st.activeAgentId;
         if (isAuthRequiredError(err)) {
-          st.setAuthOk(st.activeAgentId, false);
+          st.setAuthOk(targetAgentId, false);
           st.setAuthOpen(true);
         } else {
           reportError("CreateSession", err);
@@ -400,21 +391,21 @@ export function useStudioActions({
       const stagedAttachments = [...attachments];
       if (!text && stagedAttachments.length === 0) return;
 
-      const blocks: DurablePromptBlock[] = stagedAttachments.map(
-        (att) => toStrictJson(att.block) as DurablePromptBlock,
-      );
-      const images: DurableImage[] = stagedAttachments
-        .filter((att) => String((att.block as Record<string, unknown>).type) === "image")
-        .map((att) => {
-          const b = att.block as Record<string, unknown>;
-          const mimeType = typeof b.mimeType === "string" ? b.mimeType : att.mimeType || "image/png";
-          const data = typeof b.data === "string" ? b.data : "";
-          return {
-            src: data ? `data:${mimeType};base64,${data}` : att.preview || "",
-            mimeType,
-            name: att.name || null,
-          };
-        })
+      const blocks: DurablePromptBlock[] = [];
+      for (const att of stagedAttachments) {
+        const normalized = normalizeDurablePromptBlock(att.block, {
+          name: att.name,
+          mimeType: att.mimeType,
+        });
+        if (normalized) blocks.push(normalized);
+      }
+      const images: DurableImage[] = blocks
+        .filter((b): b is Extract<DurablePromptBlock, { type: "image" }> => b.type === "image")
+        .map((b) => ({
+          src: b.data.startsWith("data:") ? b.data : `data:${b.mimeType};base64,${b.data}`,
+          mimeType: b.mimeType,
+          name: b.name,
+        }))
         .filter((img) => Boolean(img.src));
 
       st.setAttachments([]);

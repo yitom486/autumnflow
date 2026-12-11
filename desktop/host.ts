@@ -142,7 +142,25 @@ process.on("message", (message: any) => {
 });
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+function isRecoverableSubprocessError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const err = error as { code?: unknown; syscall?: unknown };
+  const code = typeof err.code === "string" ? err.code : "";
+  const syscall = typeof err.syscall === "string" ? err.syscall : "";
+  if (syscall.startsWith("spawn") && (code === "ENOENT" || code === "EACCES" || code === "ENOEXEC" || code === "ENOTDIR")) {
+    return true;
+  }
+  if ((syscall === "write" || syscall === "read") && (code === "EPIPE" || code === "ECONNRESET")) {
+    return true;
+  }
+  return false;
+}
+
 process.on("uncaughtException", (error) => {
+  if (isRecoverableSubprocessError(error)) {
+    console.error("[Host] isolated subprocess error (host kept alive):", error);
+    return;
+  }
   console.error("[Host] uncaught exception:", error);
   send({ type: "fatal", error: error instanceof Error ? (error.stack || error.message) : String(error) });
   void shutdown("uncaught exception");

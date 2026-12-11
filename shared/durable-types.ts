@@ -90,6 +90,68 @@ export type DurablePromptBlock =
   | { type: "resource"; uri: string; text: string | null; blob: string | null; mimeType: string | null }
   | { type: "resource_link"; uri: string; name: string | null; mimeType: string | null };
 
+function asNonEmptyString(value: unknown): string | null {
+  return typeof value === "string" && value.trim().length > 0 ? value : null;
+}
+
+/**
+ * Normalize an arbitrary composer/ACP prompt block into the strict JSON
+ * `DurablePromptBlock` union enforced by `PromptBlockSchema` in Chord contracts.
+ *
+ * Accepts both flat Durable shapes and official ACP SDK nested shapes
+ * (e.g. `{ type: "resource", resource: { uri, text, mimeType } }`), strips
+ * unsupported extra keys (like `size`), and converts absent nullable fields to `null`.
+ */
+export function normalizeDurablePromptBlock(
+  raw: unknown,
+  fallback?: { name?: string | null; mimeType?: string | null },
+): DurablePromptBlock | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rec = raw as Record<string, unknown>;
+  const type = typeof rec.type === "string" ? rec.type : "";
+  const fallbackName = asNonEmptyString(fallback?.name);
+  const fallbackMime = asNonEmptyString(fallback?.mimeType);
+
+  switch (type) {
+    case "text": {
+      if (typeof rec.text !== "string") return null;
+      return { type: "text", text: rec.text };
+    }
+    case "image": {
+      if (typeof rec.data !== "string" || !rec.data) return null;
+      const mimeType = asNonEmptyString(rec.mimeType) ?? fallbackMime ?? "image/png";
+      const name = asNonEmptyString(rec.name) ?? fallbackName ?? null;
+      return { type: "image", data: rec.data, mimeType, name };
+    }
+    case "audio": {
+      if (typeof rec.data !== "string" || !rec.data) return null;
+      const mimeType = asNonEmptyString(rec.mimeType) ?? fallbackMime ?? "audio/wav";
+      return { type: "audio", data: rec.data, mimeType };
+    }
+    case "resource": {
+      const nested =
+        rec.resource && typeof rec.resource === "object" && !Array.isArray(rec.resource)
+          ? (rec.resource as Record<string, unknown>)
+          : rec;
+      const uri = asNonEmptyString(nested.uri) ?? asNonEmptyString(rec.uri);
+      if (!uri) return null;
+      const text = typeof nested.text === "string" ? nested.text : typeof rec.text === "string" ? rec.text : null;
+      const blob = typeof nested.blob === "string" ? nested.blob : typeof rec.blob === "string" ? rec.blob : null;
+      const mimeType = asNonEmptyString(nested.mimeType) ?? asNonEmptyString(rec.mimeType) ?? fallbackMime ?? null;
+      return { type: "resource", uri, text, blob, mimeType };
+    }
+    case "resource_link": {
+      const uri = asNonEmptyString(rec.uri);
+      if (!uri) return null;
+      const name = asNonEmptyString(rec.name) ?? fallbackName ?? null;
+      const mimeType = asNonEmptyString(rec.mimeType) ?? fallbackMime ?? null;
+      return { type: "resource_link", uri, name, mimeType };
+    }
+    default:
+      return null;
+  }
+}
+
 export type TrustedMcpRule = {
   serverName: string;
   toolName: string | null;

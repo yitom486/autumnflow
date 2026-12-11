@@ -104,9 +104,26 @@ export const AgentStatusChip: React.FC<{
   onLogout: () => void;
   authOk?: boolean | null;
   sessionId?: string | null;
+  /** Agent selection is only allowed on new-session drafts; existing sessions stay locked to their bound runtime. */
+  canSwitchAgent?: boolean;
+  onNewSession?: () => void;
   codeModeOn?: boolean;
   onToggleCodeMode?: (enabled: boolean) => void;
-}> = ({ agents, activeAgentId, onSelectAgent, onConnect, connecting, onOpenAuth, onLogout, authOk, codeModeOn = false, onToggleCodeMode }) => {
+}> = ({
+  agents,
+  activeAgentId,
+  onSelectAgent,
+  onConnect,
+  connecting,
+  onOpenAuth,
+  onLogout,
+  authOk,
+  sessionId,
+  canSwitchAgent,
+  onNewSession,
+  codeModeOn = false,
+  onToggleCodeMode,
+}) => {
   const [open, setOpen] = useState(false);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
   const [deepseekCredOpen, setDeepseekCredOpen] = useState(false);
@@ -166,6 +183,7 @@ export const AgentStatusChip: React.FC<{
 
   const rawTitle = active?.title || activeAgentId;
   const displayTitle = rawTitle.includes("OpenCode (") ? "OpenCode" : rawTitle;
+  const allowSwitch = canSwitchAgent ?? !sessionId;
 
   return (
     <div ref={ref} className="relative flex items-center gap-1.5 min-w-0">
@@ -210,28 +228,49 @@ export const AgentStatusChip: React.FC<{
       )}
       {open && (
         <div role="dialog" aria-label="智能体状态" className="absolute left-0 top-full mt-1.5 w-80 rounded-lg border border-border bg-popover shadow-lg text-xs z-50 whitespace-normal">
-          <div className="p-1 max-h-56 overflow-y-auto border-b border-border/60">
-            {agents.map((a) => (
-              <button
-                key={a.id}
-                type="button"
-                onClick={() => {
-                  onSelectAgent(a.id);
-                  setOpen(false);
-                }}
-                className={cn("w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left hover:bg-accent", a.id === activeAgentId ? "text-foreground font-medium bg-accent/60" : "text-muted-foreground")}
-              >
-                <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", a.status?.connected ? "bg-success" : "bg-muted-foreground/30")} />
-                <span className="truncate flex-1">{a.title.replace(/\s*\([^)]*\)/g, "").trim()}</span>
-                {a.status?.quota?.primaryWindow && (
-                  <span className="text-[10px] font-mono text-muted-foreground">
-                    {a.status.quota.primaryWindow.percentLeft}%
-                  </span>
-                )}
-                {a.status?.connected && <span className="text-[10px] text-success">已连接</span>}
-              </button>
-            ))}
-          </div>
+          {allowSwitch ? (
+            <div className="p-1 max-h-56 overflow-y-auto border-b border-border/60">
+              {agents.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  onClick={() => {
+                    onSelectAgent(a.id);
+                    setOpen(false);
+                  }}
+                  className={cn("w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left hover:bg-accent", a.id === activeAgentId ? "text-foreground font-medium bg-accent/60" : "text-muted-foreground")}
+                >
+                  <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", a.status?.connected ? "bg-success" : "bg-muted-foreground/30")} />
+                  <span className="truncate flex-1">{a.title.replace(/\s*\([^)]*\)/g, "").trim()}</span>
+                  {a.status?.quota?.primaryWindow && (
+                    <span className="text-[10px] font-mono text-muted-foreground">
+                      {a.status.quota.primaryWindow.percentLeft}%
+                    </span>
+                  )}
+                  {a.status?.connected && <span className="text-[10px] text-success">已连接</span>}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div
+              data-testid="agent-locked-notice"
+              className="flex items-center justify-between gap-2 px-3 py-2 border-b border-border/60 bg-muted/30"
+            >
+              <span className="text-[11px] text-muted-foreground">当前会话已锁定此智能体</span>
+              {onNewSession && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpen(false);
+                    onNewSession();
+                  }}
+                  className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium text-foreground hover:bg-accent transition-colors cursor-pointer shrink-0"
+                >
+                  <Plus className="w-3 h-3" /> 新建会话切换
+                </button>
+              )}
+            </div>
+          )}
           <div className="p-3 space-y-1.5 text-[11px] text-muted-foreground">
             <div className="flex items-center justify-between gap-2">
               <span className="font-semibold text-foreground truncate">{displayTitle}</span>
@@ -421,6 +460,8 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           onLogout={onLogout}
           authOk={authOk}
           sessionId={sessionId}
+          canSwitchAgent={conversationId == null && !sessionId}
+          onNewSession={() => onNewSession()}
           codeModeOn={codeModeOn}
           onToggleCodeMode={onToggleCodeMode}
         />

@@ -196,4 +196,90 @@ describe("StudioHeader modern UI", () => {
     // Visible text must not be the opaque id (it may still exist in title="...").
     expect(html).not.toMatch(/>01a0c546/);
   });
+
+  it("locks runtime switching inside an existing conversation and allows switching on a new-session draft", async () => {
+    const onSelectAgent = vi.fn();
+    const onNewSession = vi.fn();
+    const baseProps = {
+      agents: [
+        { id: "codex", name: "Codex", title: "Codex", status: { connected: true } },
+        { id: "opencode", name: "OpenCode", title: "OpenCode", status: { connected: false } },
+      ],
+      activeAgentId: "codex",
+      onSelectAgent,
+      onConnect: () => {},
+      connecting: false,
+      onOpenAuth: () => {},
+      onLogout: () => {},
+      authOk: true,
+      currentWorkspace: null,
+      recentWorkspaces: [],
+      onSelectWorkspace: () => {},
+      terminalOpen: false,
+      onToggleTerminal: () => {},
+      hasChangesCwd: false,
+      supportsFork: false,
+      supportsProviders: false,
+      busy: false,
+      isStreaming: false,
+      onNewSession,
+      onForkSession: () => {},
+      onOpenProviders: () => {},
+      onOpenChanges: () => {},
+      onCloseSession: () => {},
+      onDeleteSession: () => {},
+      onClearMessages: () => {},
+    } as any;
+
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+
+    // 1. Inside an existing conversation -> agent switcher MUST NOT appear; locked notice + "新建会话切换" shown.
+    await act(async () => {
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: new QueryClient() },
+          h(StudioHeader, { ...baseProps, conversationId: null, sessionId: "sess-locked" }),
+        ),
+      );
+    });
+    const chip = el.querySelector('[data-testid="agent-chip"]') as HTMLButtonElement;
+    await act(async () => chip.click());
+    expect(el.querySelector('[data-testid="agent-locked-notice"]')).toBeTruthy();
+    const switchToOpenCodeInLocked = [...el.querySelectorAll("button")].find(
+      (b) => b.textContent?.trim() === "OpenCode",
+    );
+    expect(switchToOpenCodeInLocked).toBeUndefined();
+    const newSessionBtn = [...el.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("新建会话切换"),
+    ) as HTMLButtonElement | undefined;
+    expect(newSessionBtn).toBeTruthy();
+    await act(async () => newSessionBtn!.click());
+    expect(onNewSession).toHaveBeenCalledTimes(1);
+
+    // 2. On a new-session draft (conversationId=null, sessionId=null) -> switching agent is allowed.
+    await act(async () => {
+      root.render(
+        h(
+          QueryClientProvider,
+          { client: new QueryClient() },
+          h(StudioHeader, { ...baseProps, conversationId: null, sessionId: null }),
+        ),
+      );
+    });
+    const draftChip = el.querySelector('[data-testid="agent-chip"]') as HTMLButtonElement;
+    await act(async () => draftChip.click());
+    expect(el.querySelector('[data-testid="agent-locked-notice"]')).toBeNull();
+    const openCodeBtn = [...el.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes("OpenCode"),
+    ) as HTMLButtonElement | undefined;
+    expect(openCodeBtn).toBeTruthy();
+    await act(async () => openCodeBtn!.click());
+    expect(onSelectAgent).toHaveBeenCalledWith("opencode");
+
+    await act(async () => root.unmount());
+    el.remove();
+  });
 });

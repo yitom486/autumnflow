@@ -6,6 +6,7 @@ import { isAppInstallPath } from "@/stores/useStudioStore";
 import type { AgentSummary } from "@/lib/universal-api";
 
 export interface SessionSettings {
+  agentId?: string;
   cwd: string;
   additionalDirectories: string[];
   mcpServers: unknown[];
@@ -37,6 +38,7 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
     ? ""
     : cleanHint;
 
+  const [selectedAgentId, setSelectedAgentId] = useState(p.activeAgentId || p.agents?.[0]?.id || "");
   const [cwd, setCwd] = useState(effectiveHint);
   const [extraDirs, setExtraDirs] = useState("");
   const [mcpJson, setMcpJson] = useState("[]");
@@ -49,14 +51,15 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
   const isMntPath = /^\/mnt\/[a-zA-Z](\/|$)/i.test(cwd.trim());
 
   useEffect(() => {
-    // 弹窗重新开启，或者外部传入的目标工作区改变时，强制同步重置 cwd，彻底消除状态锁死
+    // 弹窗重新开启，或者外部传入的目标工作区改变时，强制同步重置 cwd 与目标运行时，彻底消除状态锁死
     if (p.isOpen && (!prevOpenRef.current || prevHintRef.current !== effectiveHint)) {
       setCwd(effectiveHint);
+      setSelectedAgentId(p.activeAgentId || p.agents?.[0]?.id || "");
       setError(null);
     }
     prevOpenRef.current = p.isOpen;
     prevHintRef.current = effectiveHint;
-  }, [p.isOpen, effectiveHint]);
+  }, [p.isOpen, effectiveHint, p.activeAgentId, p.agents]);
 
   if (!p.isOpen) return null;
 
@@ -90,7 +93,12 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
       .split("\n")
       .map((s) => s.trim())
       .filter(Boolean);
-    p.onCreate({ cwd: cwd.trim(), additionalDirectories, mcpServers: mcp });
+    p.onCreate({
+      agentId: selectedAgentId || p.activeAgentId,
+      cwd: cwd.trim(),
+      additionalDirectories,
+      mcpServers: mcp,
+    });
   };
 
   return (
@@ -110,8 +118,12 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
             </span>
             <select
               aria-label="智能体运行时"
-              value={p.activeAgentId || p.agents[0]?.id || ""}
-              onChange={(e) => p.onSelectAgent?.(e.target.value)}
+              value={selectedAgentId || p.activeAgentId || p.agents[0]?.id || ""}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedAgentId(nextId);
+                p.onSelectAgent?.(nextId);
+              }}
               className="w-full rounded-lg bg-background border border-border px-3 py-1.5 text-xs text-foreground outline-none focus:border-primary"
             >
               {p.agents.map((ag) => (

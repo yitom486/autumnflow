@@ -415,12 +415,12 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
           } catch (err) {
             console.debug("[AcpComposer] 图片压缩失败，已回退原图 (已忽略):", err);
           }
-          next.push({ id, name: file.name, mimeType: file.type, size, preview, block: { type: "image", data: payload, mimeType: file.type } });
+          next.push({ id, name: file.name, mimeType: file.type, size, preview, block: { type: "image", data: payload, mimeType: file.type || "image/png", name: file.name || null } });
         } else if (kind === "text") {
           const { text } = await readFile(file, false);
-          next.push({ id, name: file.name, mimeType: file.type || "text/plain", size: file.size, block: { type: "resource", resource: { uri: `file:///${file.name}`, mimeType: file.type || "text/plain", text: text ?? "" } } });
+          next.push({ id, name: file.name, mimeType: file.type || "text/plain", size: file.size, block: { type: "resource", uri: `file:///${file.name}`, mimeType: file.type || "text/plain", text: text ?? "", blob: null } });
         } else {
-          next.push({ id, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size, block: { type: "resource_link", name: file.name, uri: `file:///${file.name}`, mimeType: file.type || undefined, size: file.size } });
+          next.push({ id, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size, block: { type: "resource_link", name: file.name || null, uri: `file:///${file.name}`, mimeType: file.type || null } });
         }
       } catch (err: any) {
         alert(`附件 ${file.name} 读取失败: ${err.message}`);

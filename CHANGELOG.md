@@ -11,6 +11,13 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **POSIX 用户工具链 `PATH` 自动补全（`server/universal/platform/shell-env.ts`）**：桌面壳（Electron）、网关与独立常驻 Daemon 启动时自动发现并合并 `bun`、`fnm`、`nvm`、`volta`、`mise`、`asdf`、`nodenv`、`cargo`、`go`、`opencode`、`~/.local/bin` 与 Homebrew 路径（缺失 `node` 时带 1.5s 超时回退探测登录壳 `PATH`），确保从桌面图标启动后拉起的 Codex / Claude / Antigravity 等智能体与本机终端拥有一致的 `node` 与工具链环境。
+- **终端工具卡片精准区分只读查询 `exit 1`（无匹配）与真实失败**：在保留真实 `exit 1` 徽标的前提下，识别末尾为 `rg` / `grep` / `git grep` / `command -v` / `which` / `test` / `diff` 且无真实错误输出的 POSIX 未命中退出码，以中性「无匹配」状态展示并避免误计入「失败」统计；测试断言失败、编译错误及 `exit >= 2` 仍保持醒目红色「失败」。
+### Fixed
+- **修复同一会话并发提交与重试去重一致性**：将轮次启动、排队入队与队首接续收拢到同一数据库事务，确保并发发送只启动一个活跃轮次且其余请求按序入队；重放同一 `requestId` 时稳定返回原轮次 ID，不再覆盖或错返当前运行轮次。
+- **修复发送图片 / 文件附件与 `@` 引用报 `SendPrompt: args/blocks/0/name: missing`**：新增 `normalizeDurablePromptBlock` 统一规整粘贴图片、嵌套 `resource` 与 `resource_link` 附件块，补齐 `name`/`blob`/`mimeType` 严格 JSON 字段并与 Chord `PromptBlockSchema` 完全对齐。
+- **修复连接未安装或不在 `PATH` 中的智能体 CLI（如 `opencode`）导致整个网关进程崩溃并报 `AgentConnect: the link closed`**：在 `ManagedAgentRuntime` 启动子进程前校验可执行文件并挂接 `child.on("error")` / `stdin.on("error")` 防护，同时在 `desktop/host.ts` 隔离可恢复的子进程 `ENOENT`/`EPIPE` 错误，不再拖垮网关或其他正在运行的会话。
+- **收敛智能体选择至新建会话场景**：已有会话在顶栏状态芯片内锁定当前绑定运行时并提供一键「新建会话切换」，防止会话中途误切智能体或污染当前会话状态；「新会话设置」弹窗内选择运行时仅在确认创建新会话时生效。
 
 ## [0.2.2] - 2026-12-11
 

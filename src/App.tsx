@@ -423,7 +423,14 @@ export default function App() {
         onAuthenticated={actions.handleAuthenticated}
         onLogout={actions.handleLogout}
         onCreateSession={actions.handleCreateSession}
-        onSelectAgentKeepDraft={(id) => actions.handleSelectAgent(id, { keepDraft: true })}
+        onSelectAgentKeepDraft={(id) => {
+          // Only sync the draft screen when currently on a new-session draft;
+          // inside an existing conversation, picking a runtime inside "新会话设置"
+          // stays local until the user clicks "创建会话".
+          if (useStudioStore.getState().activeConversationId === null) {
+            actions.handleSelectAgent(id, { keepDraft: true });
+          }
+        }}
         onEnsureSession={actions.handleEnsureSession}
         onApplyModel={actions.handleApplyModel}
       />

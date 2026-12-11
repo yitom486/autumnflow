@@ -431,5 +431,35 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
       "All stream segments delivered successfully.",
       { timeout: 15_000 },
     );
+
+    // 5. Image attachment sends cleanly via Chord PromptBlockSchema (regression for `args/blocks/0/name: missing`).
+    const tinyPngBase64 =
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const fileInput = page.locator('input[type="file"]').first();
+    await fileInput.setInputFiles({
+      name: "image.png",
+      mimeType: "image/png",
+      buffer: Buffer.from(tinyPngBase64, "base64"),
+    });
+    await expect(page.getByText("image.png")).toBeVisible({ timeout: 5_000 });
+    await input.fill("附带一张截图请查收");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="user"]').last()).toContainText("附带一张截图请查收", {
+      timeout: 10_000,
+    });
+    await expect(page.getByText("args/blocks/0/name: missing")).toHaveCount(0);
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      "All stream segments delivered successfully.",
+      { timeout: 15_000 },
+    );
+
+    // 6. Existing conversation locks its runtime inside agent-chip popover; switching requires starting a new session.
+    await page.getByTestId("agent-chip").click();
+    const lockedDialog = page.getByRole("dialog", { name: "智能体状态" });
+    await expect(lockedDialog).toBeVisible();
+    await expect(lockedDialog.getByTestId("agent-locked-notice")).toBeVisible();
+    await expect(lockedDialog.getByText("当前会话已锁定此智能体")).toBeVisible();
+    await lockedDialog.getByRole("button", { name: /新建会话切换/ }).click();
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible({ timeout: 10_000 });
   });
 });

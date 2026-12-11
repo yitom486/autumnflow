@@ -364,12 +364,44 @@ export class ManagedAgentRuntime {
       advertiseTerminalAuth,
     });
 
-    const ports = createDefaultAcpPorts({
+    const basePorts = createDefaultAcpPorts({
       runtimeRegistry: DEFAULT_RUNTIME_REGISTRY,
       overrides: {
         transport: studioTransport,
       },
     });
+    const baseLauncher = basePorts.processLauncher;
+    const ports: typeof basePorts = {
+      ...basePorts,
+      processLauncher: {
+        ...baseLauncher,
+        launch: (request) => {
+          const mergedPath = request.env?.PATH ?? effectiveEnv.PATH;
+          const cmd = request.runtime?.command?.trim();
+          if (cmd && !whichCommand(cmd, mergedPath)) {
+            const hint = this.profile.installHint ? `（${this.profile.installHint}）` : "";
+            throw new Error(`未找到可执行命令 "${cmd}"${hint}`);
+          }
+          const proc = baseLauncher.launch(request);
+          const rawChild = proc.rawHandle as
+            | {
+                on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+                stdin?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown };
+              }
+            | undefined;
+          rawChild?.on?.("error", (spawnErr: unknown) => {
+            const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
+            console.error(`[Runtime:${this.profile.id}] subprocess error: ${msg}`);
+            request.onStderrLine?.(msg);
+            request.onExit?.(1, null);
+          });
+          rawChild?.stdin?.on?.("error", () => {
+            // Swallow async EPIPE if subprocess terminates while JSON-RPC flushes.
+          });
+          return proc;
+        },
+      },
+    };
 
     return new AcpClientEngine(
       {
@@ -459,6 +491,7 @@ export class ManagedAgentRuntime {
         if (!result.ok) {
           this.lastError = result.error.message;
           this.connectionStatus = "error";
+          this.engine = null;
           this.emitStatus();
           throw new Error(result.error.message);
         }
@@ -470,6 +503,13 @@ export class ManagedAgentRuntime {
           void this.refreshQuota().catch(() => {});
         }
         return this.status();
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        this.lastError = msg;
+        this.connectionStatus = "error";
+        this.engine = null;
+        this.emitStatus();
+        throw err;
       } finally {
         this.connectInFlight = null;
       }

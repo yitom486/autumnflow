@@ -71,12 +71,13 @@ export function isRuntimeBinary(command: string): boolean {
  * Returns the absolute path or null — used to fail fast with the preset's
  * installHint instead of a cryptic ENOENT/EINVAL from spawn.
  */
-export function whichCommand(command: string): string | null {
+export function whichCommand(command: string, envPath?: string): string | null {
   if (!command) return null;
   const isAbs = path.isAbsolute(command);
+  const effectivePath = envPath ?? process.env.PATH ?? "";
   const dirs = isAbs
     ? [path.dirname(command)]
-    : (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+    : effectivePath.split(path.delimiter).filter(Boolean);
   const base = isAbs ? path.basename(command) : command;
   const exts =
     process.platform === "win32" && !path.extname(base)
