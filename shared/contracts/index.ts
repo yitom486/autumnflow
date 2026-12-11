@@ -327,6 +327,7 @@ const SubagentLiveStateSchema = obj({
 });
 
 const ConversationOriginSchema = oneOf("created", "imported", "forked", "subagent");
+const HostApprovalModeSchema = oneOf("auto_all", "auto_readonly", "ask");
 
 const ConversationCatalogRowSchema = obj({
   conversationId: int(),
@@ -358,6 +359,7 @@ const ConversationMetaSchema = obj({
   parentConversationId: nullableInt,
   parentExternalSessionId: nullableStr,
   codeMode: bool(),
+  approvalMode: opt(HostApprovalModeSchema),
   modeId: nullableStr,
   modes: jsonSchema,
   configOptions: arr(jsonSchema),
@@ -430,6 +432,7 @@ const PendingPermissionSchema = obj({
   opsRisk: opt(union([PermissionOpsRiskSchema, nul()])),
   toolCall: jsonSchema,
   options: arr(jsonSchema),
+  questions: opt(arr(jsonSchema)),
   createdAt: num(),
 });
 
@@ -599,6 +602,7 @@ export const ConversationList = remote("autumnflow.conversation-list", {
         additionalDirectories: opt(arr(str())),
         title: opt(nullableStr),
         codeMode: opt(bool()),
+        approvalMode: opt(HostApprovalModeSchema),
         modeId: opt(nullableStr),
         openImmediately: opt(bool()),
       }),
@@ -734,6 +738,14 @@ export const ConversationView = remote("autumnflow.conversation-view", {
     ),
     setMode: method(
       obj({ modeId: str() }),
+      obj({ ok: bool() }),
+    ),
+    setApprovalMode: method(
+      obj({ approvalMode: HostApprovalModeSchema }),
+      obj({ ok: bool() }),
+    ),
+    dismissPlanProposed: method(
+      undefined,
       obj({ ok: bool() }),
     ),
     setConfigOption: method(

@@ -306,6 +306,8 @@ export default function App() {
                 capabilities={view.runtimeCaps}
                 goal={view.goalText}
                 planProposed={view.convView.meta?.planProposed}
+                onApprovePlanProposed={() => void actions.handleApprovePlanProposed()}
+                onDismissPlanProposed={() => void actions.handleDismissPlanProposed()}
                 onSelectSuggestion={(p) => {
                   if (!actions.runLocal(p)) void actions.handleSend(p, { delivery: "auto" });
                 }}
@@ -358,6 +360,13 @@ export default function App() {
                 onSetConfig={(configId, value) => void actions.handleSetConfig(configId, value)}
                 modes={view.modes}
                 onSetMode={(modeId) => void actions.handleSetMode(modeId)}
+                approvalMode={
+                  view.convView.meta?.approvalMode ??
+                  s.agentPrefs?.[s.activeAgentId]?.approvalMode ??
+                  "ask"
+                }
+                onSetApprovalMode={(mode) => void actions.handleSetApprovalMode(mode)}
+                approvalEnforcement={view.runtimeCaps?.approvalEnforcement}
                 modelVariants={view.convView.modelVariants ?? null}
                 onSelectModelVariant={(family, effort) => void actions.handleSelectModelVariant(family, effort)}
                 onBrowseModels={() => s.setModelsOpen(true)}

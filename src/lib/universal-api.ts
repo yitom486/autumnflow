@@ -240,6 +240,8 @@ export interface PendingPermission {
   opsRisk?: import("../../shared/ops-risk").PermissionOpsRisk | null;
   toolCall: any;
   options: Array<{ optionId: string; name: string; kind?: string }>;
+  /** Structured provider/dialect questions (AskUserQuestion / cursor/ask_question / Codex). */
+  questions?: unknown[];
   createdAt?: number;
 }
 

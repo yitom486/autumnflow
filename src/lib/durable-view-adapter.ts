@@ -321,6 +321,7 @@ export function interactionsToPending(
     opsRisk: p.opsRisk ?? null,
     toolCall: p.toolCall as unknown as RequestPermissionRequest["toolCall"],
     options: p.options as unknown as PermissionOption[],
+    ...(Array.isArray(p.questions) && p.questions.length > 0 ? { questions: p.questions } : {}),
     createdAt: p.createdAt,
   }));
   const elicitations: PendingElicitation[] = interactions.elicitations.map((e) => {

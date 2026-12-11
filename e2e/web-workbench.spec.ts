@@ -354,4 +354,82 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await themeToggle.click();
     await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
   });
+
+  test("enforces host approval policy, renders execution/proposed plans, and forwards multi-question answers end-to-end", async () => {
+    const { page } = stack;
+    const input = page.locator("textarea").first();
+    await expect(input).toBeVisible({ timeout: 15_000 });
+
+    // Start a fresh session and switch Host Approval Strategy to `全自动` (`auto_all`) from the composer popover.
+    await page.locator("aside").first().getByRole("button", { name: "新会话", exact: true }).first().click();
+    await page.getByTestId("composer-more").click();
+    const moreDialog = page.getByRole("dialog", { name: "更多输入选项" });
+    await expect(moreDialog).toBeVisible();
+    await moreDialog.locator('[data-approval-mode="auto_all"]').click();
+    await page.keyboard.press("Escape");
+
+    await expect(page.getByTestId("composer-approval-pill")).toContainText("全自动");
+
+    // 1. Under `auto_all`, a normal execute permission auto-approves with ZERO modal interruption!
+    await input.fill("trigger_host_approval_exec");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      'HostApprovalExec outcome={"outcome":{"outcome":"selected","optionId":"allow"}}',
+      { timeout: 15_000 },
+    );
+    await expect(page.getByRole("dialog", { name: "等待你的选择" })).toHaveCount(0);
+
+    // 2. Persists `auto_all` in Durable SQLite across browser reload.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.getByTestId("composer-approval-pill")).toContainText("全自动", {
+      timeout: 15_000,
+    });
+
+    // 3. Trigger structured execution plan + plan_proposed + 2-question (radio + multi-select) card.
+    // Even under `auto_all`, structured questions MUST force the interactive modal (safety redline).
+    await input.fill("trigger_plan_and_question");
+    await input.press("Enter");
+
+    const questionDialog = page.getByRole("dialog", { name: "等待你的选择" });
+    await expect(questionDialog).toBeVisible({ timeout: 15_000 });
+
+    // Structured execution plan and proposed plan card both stream live while waiting for the user's answer!
+    const execPlan = page.locator('[data-slot="execution-plan"]').last();
+    await expect(execPlan).toBeVisible({ timeout: 10_000 });
+    await expect(execPlan).toContainText("1 / 3");
+    await expect(execPlan).toContainText("补齐宿主审批策略与多题选项卡");
+
+    const proposedCard = page.getByTestId("plan-proposed-card");
+    await expect(proposedCard).toBeVisible({ timeout: 10_000 });
+    await expect(proposedCard).toContainText("重构实施计划");
+
+    // Answer Question 1 (single-choice radio) -> auto-advances to Question 2.
+    await expect(questionDialog).toContainText("核心分层倾向采用哪种架构");
+    await questionDialog.getByRole("button", { name: /六边形架构/ }).click();
+
+    // Answer Question 2 (multi-select checkboxes: pick 2 options) -> submit!
+    await expect(questionDialog.getByRole("button", { name: /单元测试/ })).toBeVisible({
+      timeout: 5_000,
+    });
+    await questionDialog.getByRole("button", { name: /单元测试/ }).click();
+    await questionDialog.getByRole("button", { name: /E2E 实测/ }).click();
+    await questionDialog.getByRole("button", { name: /提交回答/ }).click();
+
+    await expect(questionDialog).toHaveCount(0, { timeout: 10_000 });
+    const reply = page.locator('[data-from="assistant"]').last();
+    await expect(reply).toContainText('"arch":["hex"]', { timeout: 15_000 });
+    await expect(reply).toContainText('"checks":["unit","e2e"]');
+
+    // 4. Approve the proposed plan card -> dismisses the card and sends execution confirmation!
+    await proposedCard.getByRole("button", { name: "批准并执行" }).click();
+    await expect(proposedCard).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.locator('[data-from="user"]').last()).toContainText(
+      "已批准以上执行方案，请按计划开始执行。",
+      { timeout: 10_000 },
+    );
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      "All stream segments delivered successfully.",
+      { timeout: 15_000 },
+    );
+  });
 });

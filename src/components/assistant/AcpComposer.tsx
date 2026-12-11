@@ -68,6 +68,11 @@ export interface AcpComposerProps {
     availableModes?: Array<{ id: string; name?: string; description?: string }>;
   } | null;
   onSetMode?: (modeId: string) => void;
+  /** 宿主侧审批策略（全自动 / 只读自动 / 人工审批），透传并协同 provider mode。 */
+  approvalMode?: "auto_all" | "auto_readonly" | "ask";
+  onSetApprovalMode?: (mode: "auto_all" | "auto_readonly" | "ask") => void;
+  /** 运行时审批裁决归属（`host` 表示即便切了 auto 档，运行时仍可能向宿主请求审批）。 */
+  approvalEnforcement?: "provider" | "host";
   onBrowseModels?: () => void;
   hasModelCatalog?: boolean;
   connected?: boolean;
@@ -996,11 +1001,11 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                 )}
 
                 {/* "…" popover: attach, /, permission (Auto review), mode, other options, model catalog */}
-                <div className="relative shrink-0" ref={moreRef}>
+                <div className="relative shrink-0 flex items-center gap-1" ref={moreRef}>
                   <button
                     type="button"
                     onClick={() => setMoreOpen((v) => !v)}
-                    title="更多：附件、命令、权限、模式与其他选项"
+                    title="更多：附件、命令、权限、宿主审批策略与其他选项"
                     aria-label="更多输入选项"
                     aria-expanded={moreOpen}
                     data-testid="composer-more"
@@ -1008,8 +1013,23 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                   >
                     <SlidersHorizontal className="w-3.5 h-3.5" />
                   </button>
+                  {p.approvalMode && p.approvalMode !== "ask" && (
+                    <button
+                      type="button"
+                      data-testid="composer-approval-pill"
+                      onClick={() => setMoreOpen((v) => !v)}
+                      title={
+                        p.approvalMode === "auto_all"
+                          ? "宿主审批：全自动（提问、安全警告与高危运维仍需确认）"
+                          : "宿主审批：只读自动放行（写入与命令需确认）"
+                      }
+                      className="h-6 px-1.5 rounded-md border border-success/30 bg-success/10 text-[10px] font-medium text-success hover:bg-success/15 transition-colors cursor-pointer whitespace-nowrap"
+                    >
+                      {p.approvalMode === "auto_all" ? "全自动" : "只读自动"}
+                    </button>
+                  )}
                   {moreOpen && (
-                    <div role="dialog" aria-label="更多输入选项" className="absolute bottom-full mb-2 left-0 w-64 rounded-lg border border-border bg-popover shadow-lg z-30 p-1.5 text-xs space-y-1">
+                    <div role="dialog" aria-label="更多输入选项" className="absolute bottom-full mb-2 left-0 w-72 rounded-lg border border-border bg-popover shadow-lg z-30 p-2 text-xs space-y-1.5">
                       <div className="flex items-center gap-1 pb-1 border-b border-border/60">
                         <button type="button" onClick={() => { setMoreOpen(false); fileRef.current?.click(); }} title={p.supportImage ? "附加文件或图片（可拖拽 / 粘贴）" : "附加文本文件"} className="flex-1 h-7 rounded-md flex items-center justify-center gap-1.5 text-muted-foreground hover:text-foreground hover:bg-accent">
                           <Paperclip className="w-3.5 h-3.5" /> 附件
@@ -1023,7 +1043,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                           </button>
                         )}
                       </div>
-                      {p.connected && (
+                      {(p.connected || Boolean(permOpt) || Boolean(p.modes?.availableModes?.length)) && (
                         <div className="space-y-1 pt-0.5">
                           {permOpt ? (
                             <div className="flex items-center justify-between gap-2 px-1.5 py-0.5 rounded-md hover:bg-muted/50">
@@ -1072,6 +1092,48 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                             );
                           })}
                           {!thinkOpt && !modelThinking && <div className="px-1.5 py-0.5 text-muted-foreground/70">思考：该 Agent 未提供独立思考等级</div>}
+                        </div>
+                      )}
+                      {p.onSetApprovalMode && (
+                        <div className="pt-1.5 border-t border-border/60 space-y-1.5" data-testid="host-approval-section">
+                          <div className="flex items-center justify-between px-1">
+                            <span className="text-[11px] font-medium text-muted-foreground">宿主审批策略</span>
+                            {p.approvalEnforcement === "host" && (
+                              <span className="text-[10px] font-mono text-warning" title="该运行时由宿主裁决权限请求">
+                                宿主裁决
+                              </span>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-3 gap-1">
+                            {(
+                              [
+                                { id: "auto_all", label: "全自动" },
+                                { id: "auto_readonly", label: "只读自动" },
+                                { id: "ask", label: "人工审批" },
+                              ] as const
+                            ).map((item) => {
+                              const selected = (p.approvalMode ?? "ask") === item.id;
+                              return (
+                                <button
+                                  key={item.id}
+                                  type="button"
+                                  data-approval-mode={item.id}
+                                  aria-pressed={selected}
+                                  onClick={() => p.onSetApprovalMode?.(item.id)}
+                                  className={`h-6.5 rounded-md border text-[11px] font-medium transition-colors cursor-pointer ${
+                                    selected
+                                      ? "border-primary bg-primary text-primary-foreground"
+                                      : "border-border bg-muted/40 text-muted-foreground hover:text-foreground hover:bg-muted"
+                                  }`}
+                                >
+                                  {item.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                          <div className="px-1 text-[10px] text-muted-foreground/75 leading-snug">
+                            提问、安全警告与高危运维操作在任何模式下均强制人工确认。
+                          </div>
                         </div>
                       )}
                     </div>

@@ -12,6 +12,10 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 - **侧栏会话 5 档生命周期与存活状态指示**：打通 Durable `lastTurnStatus` 与常驻 Daemon 热连接集合 `attachedConversationIds`，在侧栏按优先级展示「等待审批（琥珀呼吸点）」「运行中（绿呼吸点 + `+N` 排队数）」「中断待继续（琥珀点 + `中断` 徽标）」「热连接存活（柔和静绿点）」与「已休眠（低对比度灰，发消息自动唤醒）」。
+- **双层权限透传、多题选项卡与计划交互闭环**：
+  - 对齐 `tele-bot` 双层权限体系：保留智能体原汁原味模式并修复 `modeId` / `modes.currentModeId` / `configOptions[mode]` 三处联动同步，同时在 Durable 层与输入区新增会话级**宿主审批策略**（`全自动 / 只读自动 / 人工审批`），严守提问、安全警告与高危运维强制人工确认红线；
+  - 打通结构化多题选项卡（`questions` 与 `outcome.answers: Record<string, string[]>`），支持多题步骤切换、单选/多选复选框及自定义自由文本回传（兼容 Claude `AskUserQuestion`、Codex、Cursor、Antigravity 等方言）；
+  - 完善执行计划（`plan`）进度展示与提议方案（`plan_proposed`）「批准并执行 / 忽略」交互，并修复正文首字前下发执行计划时被等待胶囊遮挡的问题；新增覆盖全部链路的全栈 Chromium Web E2E 实测。
 
 ### Fixed
 - 修复聊天区「跳到最新」按钮因混用 `variant="outline"` 与 `bg-primary text-primary-foreground` 导致深色/纯黑主题下被 `dark:bg-input/30` 覆盖成深底暗字的问题，统一改为 `variant="default"` 确保四套主题下均为高对比度反相显示。

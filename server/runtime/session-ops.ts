@@ -1,7 +1,10 @@
 import { parseAcpConfigOptions } from "@yitom/acp-client";
 import type { AcpTerminalOutputSnapshot } from "@yitom/acp-client/internal";
 import {
+  extractModeFromConfigOptions,
+  syncMetaModeId,
   toStrictJson,
+  type HostApprovalMode,
   type JsonValue,
   type TrustedMcpRule,
 } from "../../shared/durable-types";
@@ -179,10 +182,26 @@ export class ConversationSessionOps {
     if (!res.ok) throw new Error(res.error.message);
 
     await this.host.kernel.updateMeta(conversationId, (draft) => {
-      draft.modeId = modeId;
-      if (draft.modes && typeof draft.modes === "object" && !Array.isArray(draft.modes)) {
-        (draft.modes as Record<string, JsonValue>).currentModeId = modeId;
-      }
+      syncMetaModeId(draft, modeId);
+    });
+  }
+
+  async setConversationApprovalMode(
+    conversationId: number,
+    approvalMode: HostApprovalMode,
+  ): Promise<void> {
+    const meta = await this.host.kernel.snapshotMeta(conversationId);
+    if (!meta) throw new Error(`Conversation ${conversationId} does not exist`);
+    await this.host.kernel.updateMeta(conversationId, (draft) => {
+      draft.approvalMode = approvalMode;
+    });
+  }
+
+  async dismissConversationPlanProposed(conversationId: number): Promise<void> {
+    const meta = await this.host.kernel.snapshotMeta(conversationId);
+    if (!meta) throw new Error(`Conversation ${conversationId} does not exist`);
+    await this.host.kernel.updateMeta(conversationId, (draft) => {
+      draft.planProposed = null;
     });
   }
 
@@ -206,6 +225,12 @@ export class ConversationSessionOps {
     await this.host.kernel.updateMeta(conversationId, (draft) => {
       if (updatedOptions.length > 0) {
         draft.configOptions = updatedOptions.map((c) => toStrictJson(c));
+        const derivedMode =
+          extractModeFromConfigOptions(draft.configOptions) ??
+          (configId === "mode" && typeof value === "string" ? value : null);
+        if (derivedMode) {
+          syncMetaModeId(draft, derivedMode);
+        }
         return;
       }
       draft.configOptions = draft.configOptions.map((item) => {
@@ -220,6 +245,9 @@ export class ConversationSessionOps {
         }
         return item;
       });
+      if (configId === "mode" && typeof value === "string" && value.trim()) {
+        syncMetaModeId(draft, value.trim());
+      }
     });
   }
 

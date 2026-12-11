@@ -22,6 +22,7 @@ import {
   toStrictJson,
   type DurableImage,
   type DurablePromptBlock,
+  type HostApprovalMode,
   type JsonValue,
   type TrustedMcpRule,
 } from "../../shared/durable-types";
@@ -183,11 +184,13 @@ export function useStudioActions({
         const cwd = settings.cwd?.trim() || effectiveCwd || null;
         if (cwd) handleSelectWorkspace(cwd);
         const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
+        const preferredApprovalMode = st.agentPrefs?.[st.activeAgentId]?.approvalMode;
         const created = await convList.createConversation({
           agentId: st.activeAgentId,
           cwd,
           additionalDirectories: settings.additionalDirectories,
           codeMode: draftCodeMode,
+          approvalMode: preferredApprovalMode,
           modeId: preferredModeId,
           openImmediately: true,
         });
@@ -221,10 +224,12 @@ export function useStudioActions({
         await convView.ensureOpen();
       } else {
         const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
+        const preferredApprovalMode = st.agentPrefs?.[st.activeAgentId]?.approvalMode;
         const created = await convList.createConversation({
           agentId: st.activeAgentId,
           cwd: effectiveCwd,
           codeMode: draftCodeMode,
+          approvalMode: preferredApprovalMode,
           modeId: preferredModeId,
           openImmediately: true,
         });
@@ -421,10 +426,12 @@ export function useStudioActions({
           let targetConvId = cur.activeConversationId;
           if (targetConvId == null) {
             const preferredModeId = cur.agentPrefs?.[cur.activeAgentId]?.modeId ?? null;
+            const preferredApprovalMode = cur.agentPrefs?.[cur.activeAgentId]?.approvalMode;
             const created = await convList.createConversation({
               agentId: cur.activeAgentId,
               cwd: effectiveCwd,
               codeMode: draftCodeMode,
+              approvalMode: preferredApprovalMode,
               modeId: preferredModeId,
               openImmediately: true,
             });
@@ -525,13 +532,21 @@ export function useStudioActions({
   );
 
   const handlePermRespond = useCallback(
-    async (perm: PendingPermission, optionId: string | null, cancelled?: boolean) => {
+    async (
+      perm: PendingPermission,
+      optionId: string | null,
+      extra?: boolean | { cancelled?: boolean; answers?: Record<string, string[]> },
+    ) => {
+      const cancelled = typeof extra === "boolean" ? extra : Boolean(extra?.cancelled);
+      const answers = typeof extra === "object" && extra ? extra.answers : undefined;
       useStudioStore.getState().setRespondingId(perm.permissionId);
       try {
         const outcome: JsonValue =
           cancelled || !optionId
             ? { outcome: "cancelled" }
-            : { outcome: "selected", optionId };
+            : answers && Object.keys(answers).length > 0
+              ? { outcome: "selected", optionId, answers }
+              : { outcome: "selected", optionId };
         await convView.respondPermission(perm.permissionId, outcome);
       } catch (err) {
         reportError("RespondPermission", err);
@@ -592,6 +607,10 @@ export function useStudioActions({
 
   const handleSetConfig = useCallback(
     async (configId: string, value: unknown) => {
+      if (configId === "mode" && typeof value === "string" && value.trim()) {
+        const agentId = useStudioStore.getState().activeAgentId;
+        useStudioStore.getState().saveAgentPref(agentId, { modeId: value.trim() });
+      }
       if (activeConversationId == null) return;
       try {
         await convView.setConfigOption(
@@ -640,6 +659,49 @@ export function useStudioActions({
     },
     [activeConversationId, convView],
   );
+
+  const handleSetApprovalMode = useCallback(
+    async (approvalMode: HostApprovalMode) => {
+      const agentId = useStudioStore.getState().activeAgentId;
+      useStudioStore.getState().saveAgentPref(agentId, { approvalMode });
+      if (activeConversationId == null) return;
+      try {
+        await convView.setApprovalMode(approvalMode);
+      } catch (err) {
+        reportError("SetApprovalMode", err);
+      }
+    },
+    [activeConversationId, convView],
+  );
+
+  const handleDismissPlanProposed = useCallback(async () => {
+    if (activeConversationId == null) return;
+    try {
+      await convView.dismissPlanProposed();
+    } catch (err) {
+      reportError("DismissPlanProposed", err);
+    }
+  }, [activeConversationId, convView]);
+
+  const handleApprovePlanProposed = useCallback(async () => {
+    if (activeConversationId != null) {
+      try {
+        await convView.dismissPlanProposed();
+        if (modes?.currentModeId === "plan" && Array.isArray(modes.availableModes)) {
+          const execMode =
+            modes.availableModes.find(
+              (m) => m.id === "auto" || m.id === "accept-edits" || m.id === "default",
+            ) ?? modes.availableModes.find((m) => m.id !== "plan");
+          if (execMode) {
+            await convView.setMode(execMode.id).catch(() => {});
+          }
+        }
+      } catch (err) {
+        reportError("ApprovePlanProposed", err);
+      }
+    }
+    await handleSend("已批准以上执行方案，请按计划开始执行。", { delivery: "auto" });
+  }, [activeConversationId, convView, modes, handleSend]);
 
   const { runLocal } = useSlashCommands({
     availableCommands,
@@ -736,6 +798,9 @@ export function useStudioActions({
     handleSelectModelVariant,
     handleApplyModel,
     handleSetMode,
+    handleSetApprovalMode,
+    handleApprovePlanProposed,
+    handleDismissPlanProposed,
     handleSubmitPrompt,
     handleGenerativeAction,
     handleToggleCodeMode,

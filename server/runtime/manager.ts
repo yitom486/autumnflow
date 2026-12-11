@@ -30,11 +30,14 @@ import { setMcpCapabilityHooks, setStudioToolEnabled } from "../universal/mcp-ui
 import { dangerousRootReason } from "../universal/security";
 import type { Observation } from "@earendil-works/pi-durable";
 import {
+  extractModeFromConfigOptions,
+  syncMetaModeId,
   toStrictJson,
   type CapabilitiesState,
   type CustomAgentRecord,
   type DurableImage,
   type DurablePromptBlock,
+  type HostApprovalMode,
   type InboxItemState,
   type JsonValue,
   type TrustedMcpRule,
@@ -385,6 +388,7 @@ export class RuntimeManager {
     additionalDirectories?: string[];
     title?: string | null;
     codeMode?: boolean;
+    approvalMode?: HostApprovalMode;
     modeId?: string | null;
     openImmediately?: boolean;
   }): Promise<{ conversationId: number; externalSessionId: string | null }> {
@@ -402,6 +406,7 @@ export class RuntimeManager {
       title: input.title ?? null,
       origin: "created",
       codeMode: Boolean(input.codeMode),
+      approvalMode: input.approvalMode ?? "ask",
     });
 
     if (input.modeId?.trim()) {
@@ -999,6 +1004,17 @@ export class RuntimeManager {
     return this.sessionOps.setConversationMode(conversationId, modeId);
   }
 
+  setConversationApprovalMode(
+    conversationId: number,
+    approvalMode: HostApprovalMode,
+  ): Promise<void> {
+    return this.sessionOps.setConversationApprovalMode(conversationId, approvalMode);
+  }
+
+  dismissConversationPlanProposed(conversationId: number): Promise<void> {
+    return this.sessionOps.dismissConversationPlanProposed(conversationId);
+  }
+
   setConversationConfigOption(
     conversationId: number,
     configId: string,
@@ -1133,10 +1149,22 @@ export class RuntimeManager {
     const kind = String(update.sessionUpdate ?? update.type ?? "");
     if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
       const modeId = update.currentModeId;
-      void this.kernel.updateMeta(convId, (draft) => { draft.modeId = modeId; }).catch(() => {});
+      void this.kernel
+        .updateMeta(convId, (draft) => {
+          syncMetaModeId(draft, modeId);
+        })
+        .catch(() => {});
     } else if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
       const options = update.configOptions.map((o) => toStrictJson(o));
-      void this.kernel.updateMeta(convId, (draft) => { draft.configOptions = options; }).catch(() => {});
+      const derivedMode = extractModeFromConfigOptions(options);
+      void this.kernel
+        .updateMeta(convId, (draft) => {
+          draft.configOptions = options;
+          if (derivedMode) {
+            syncMetaModeId(draft, derivedMode);
+          }
+        })
+        .catch(() => {});
     } else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
       const cmds = update.availableCommands.map((c) => toStrictJson(c));
       void this.kernel.updateMeta(convId, (draft) => { draft.availableCommands = cmds; }).catch(() => {});

@@ -93,6 +93,8 @@ export interface AssistantChatViewProps {
   goal?: string | null;
   /** Optional proposed plan markdown (`plan_proposed`). */
   planProposed?: string | null;
+  onApprovePlanProposed?: () => void | Promise<void>;
+  onDismissPlanProposed?: () => void | Promise<void>;
   agentName?: string;
   /** Available ACP runtimes for switching directly from the new-session welcome screen. */
   agents?: AgentSummary[];
@@ -830,7 +832,15 @@ const AssistantMessageView: React.FC<{
   // 首 token 到达前：无正文、无思考、无工具调用。
   // 不渲染整张卡（空卡会被骨架屏撑成又高又窄），只给一行紧凑状态胶囊。
   const awaitingFirstToken =
-    running && Boolean(acp) && !acp?.content && !acp?.thought && !acp?.artifacts?.length && !acp?.contentBlocks?.length && !(acp?.toolCalls && acp.toolCalls.length > 0) && !(acp?.images && acp.images.length > 0);
+    running &&
+    Boolean(acp) &&
+    !acp?.content &&
+    !acp?.thought &&
+    !acp?.artifacts?.length &&
+    !acp?.contentBlocks?.length &&
+    !(acp?.plan && acp.plan.length > 0) &&
+    !(acp?.toolCalls && acp.toolCalls.length > 0) &&
+    !(acp?.images && acp.images.length > 0);
 
   if (awaitingFirstToken) {
     return (
@@ -857,7 +867,7 @@ const AssistantMessageView: React.FC<{
     return null;
   }
 
-  // 如果某轮助手消息非运行中且完全未产生任何正文、思考、工具调用或图片（例如刚开始就被取消），不渲染幽灵空卡
+  // 如果某轮助手消息非运行中且完全未产生任何正文、思考、工具调用、计划或图片（例如刚开始就被取消），不渲染幽灵空卡
   const hasTerminalNotice = !running && Boolean(acp.turnStatus && acp.turnStatus !== "done");
   const isEmptyTurn =
     !running &&
@@ -866,6 +876,7 @@ const AssistantMessageView: React.FC<{
     !acp.thought &&
     !acp.artifacts?.length &&
     !acp.contentBlocks?.length &&
+    !(acp.plan && acp.plan.length > 0) &&
     !(acp.toolCalls && acp.toolCalls.length > 0) &&
     !(acp.images && acp.images.length > 0);
 
@@ -972,29 +983,53 @@ const AssistantMessageView: React.FC<{
           </div>
         </div>
 
-        {acp?.plan && acp.plan.length > 0 && (
-          <div className="rounded-lg bg-background/70 border border-border px-3 py-2 text-xs space-y-1.5">
-            <div className="font-semibold text-muted-foreground">执行计划</div>
-            {acp.plan.map((pl, idx) => (
-              <div key={idx} className="flex items-center gap-2 text-muted-foreground">
-                <span
-                  className={cn(
-                    "w-1.5 h-1.5 rounded-full",
-                    pl.status === "completed"
-                      ? "bg-success"
-                      : pl.status === "in_progress"
-                        ? "bg-warning animate-pulse"
-                        : "bg-muted-foreground",
-                  )}
-                />
-                <span className="flex-1 truncate">{pl.content}</span>
-                {pl.priority && (
-                  <span className="font-mono text-[10px] text-muted-foreground">{pl.priority}</span>
-                )}
+        {acp?.plan && acp.plan.length > 0 && (() => {
+          const completedCount = acp.plan.filter((pl) => pl.status === "completed").length;
+          return (
+            <div
+              data-slot="execution-plan"
+              className="rounded-lg bg-background/70 border border-border px-3 py-2 text-xs space-y-1.5"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-muted-foreground">执行计划</span>
+                <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                  {completedCount} / {acp.plan.length}
+                </span>
               </div>
-            ))}
-          </div>
-        )}
+              {acp.plan.map((pl, idx) => (
+                <div key={idx} className="flex items-center gap-2 text-muted-foreground">
+                  <span
+                    className={cn(
+                      "w-1.5 h-1.5 rounded-full shrink-0",
+                      pl.status === "completed"
+                        ? "bg-success"
+                        : pl.status === "in_progress"
+                          ? "bg-warning animate-pulse"
+                          : "bg-muted-foreground/60",
+                    )}
+                  />
+                  <span
+                    className={cn(
+                      "flex-1 truncate",
+                      pl.status === "completed"
+                        ? "line-through text-muted-foreground/70"
+                        : pl.status === "in_progress"
+                          ? "text-foreground font-medium"
+                          : "text-muted-foreground",
+                    )}
+                  >
+                    {pl.content}
+                  </span>
+                  {pl.priority && (
+                    <span className="font-mono text-[10px] text-muted-foreground shrink-0">
+                      {pl.priority}
+                    </span>
+                  )}
+                </div>
+              ))}
+            </div>
+          );
+        })()}
 
         {acp?.usage && <UsagePanel msg={acp} />}
 
@@ -1354,6 +1389,8 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   capabilities = null,
   goal,
   planProposed,
+  onApprovePlanProposed,
+  onDismissPlanProposed,
   agentName = "Agent",
   agents,
   activeAgentId,
@@ -1508,10 +1545,39 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
               </div>
             )}
             {planProposed && (
-              <div className="rounded-xl border border-border bg-card/90 px-3.5 py-3 space-y-2 text-xs">
-                <div className="flex items-center gap-2 font-medium text-foreground">
-                  <FileCode2 className="w-3.5 h-3.5 text-primary shrink-0" />
-                  <span>提议的执行方案</span>
+              <div
+                data-testid="plan-proposed-card"
+                className="rounded-xl border border-border bg-card/90 px-3.5 py-3 space-y-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-medium text-foreground">
+                    <FileCode2 className="w-3.5 h-3.5 text-primary shrink-0" />
+                    <span>提议的执行方案</span>
+                  </div>
+                  {(onApprovePlanProposed || onDismissPlanProposed) && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {onDismissPlanProposed && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="ghost"
+                          onClick={() => void onDismissPlanProposed()}
+                        >
+                          忽略
+                        </Button>
+                      )}
+                      {onApprovePlanProposed && (
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="default"
+                          onClick={() => void onApprovePlanProposed()}
+                        >
+                          批准并执行
+                        </Button>
+                      )}
+                    </div>
+                  )}
                 </div>
                 <div className="max-h-60 overflow-y-auto overscroll-contain text-muted-foreground">
                   <AcpStandaloneMarkdown content={planProposed} />

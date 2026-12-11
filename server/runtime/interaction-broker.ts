@@ -1,17 +1,83 @@
 import { randomUUID } from "node:crypto";
-import type {
-  AcpElicitationCompleteNotification,
-  AcpElicitationResponse,
-  AcpPermissionOutcome,
+import {
+  pickAllowOptionId,
+  type AcpElicitationCompleteNotification,
+  type AcpElicitationResponse,
+  type AcpPermissionOutcome,
 } from "@yitom/acp-client";
 import { analyzePermissionOpsRisk } from "../../shared/ops-risk";
 import {
   toStrictJson,
+  type HostApprovalMode,
+  type JsonValue,
   type PendingElicitationState,
   type PendingPermissionState,
 } from "../../shared/durable-types";
 import type { AutumnFlowDurableKernel } from "../durable";
 import type { RuntimeElicitationHandler, RuntimePermissionHandler } from "./agent-runtime";
+
+const READ_ONLY_TOOL_KINDS = new Set(["read", "search", "think", "fetch"]);
+
+/** Pick an allow option ID from an ACP `session/request_permission` payload. */
+export function pickAutoApproveOptionId(params: Record<string, unknown>): string | null {
+  const fromSdk = pickAllowOptionId(params as never);
+  if (fromSdk) return fromSdk;
+
+  const rawOptions = Array.isArray(params.options) ? params.options : [];
+  for (const item of rawOptions) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id =
+      typeof rec.optionId === "string"
+        ? rec.optionId
+        : typeof rec.id === "string"
+          ? rec.id
+          : null;
+    if (!id) continue;
+    const name = typeof rec.name === "string" ? rec.name.toLowerCase() : "";
+    const kind = typeof rec.kind === "string" ? rec.kind.toLowerCase() : "";
+    if (
+      kind.includes("allow") ||
+      name.includes("allow") ||
+      name.includes("approve") ||
+      name.includes("允许")
+    ) {
+      return id;
+    }
+  }
+  return null;
+}
+
+export function isReadOnlyToolCall(toolRec: Record<string, unknown> | null): boolean {
+  const kind = typeof toolRec?.kind === "string" ? toolRec.kind.toLowerCase().trim() : "";
+  if (kind && READ_ONLY_TOOL_KINDS.has(kind)) return true;
+  if (kind && ["edit", "delete", "move", "execute", "write"].includes(kind)) return false;
+
+  const title = typeof toolRec?.title === "string" ? toolRec.title.toLowerCase() : "";
+  if (/\b(read|view|grep|find|search|list|ls|glob|cat)\b/.test(title)) {
+    return !/\b(write|edit|rm|delete|exec|bash|shell|run)\b/.test(title);
+  }
+  return false;
+}
+
+function extractStructuredQuestions(
+  params: Record<string, unknown>,
+  toolRec: Record<string, unknown> | null,
+): JsonValue[] {
+  const fromParams = Array.isArray(params.questions) ? params.questions : null;
+  if (fromParams && fromParams.length > 0) {
+    return fromParams.map((q) => toStrictJson(q));
+  }
+  const rawInput =
+    toolRec?.rawInput && typeof toolRec.rawInput === "object" && !Array.isArray(toolRec.rawInput)
+      ? (toolRec.rawInput as Record<string, unknown>)
+      : null;
+  const fromRawInput = Array.isArray(rawInput?.questions) ? rawInput.questions : null;
+  if (fromRawInput && fromRawInput.length > 0) {
+    return fromRawInput.map((q) => toStrictJson(q));
+  }
+  return [];
+}
 
 interface PendingPermissionResolver {
   permissionId: string;
@@ -84,7 +150,13 @@ export class InteractionBroker {
       rawToolCall && typeof rawToolCall === "object" && !Array.isArray(rawToolCall)
         ? (rawToolCall as Record<string, unknown>)
         : null;
-    const requestKind = payload.kind === "question" ? "question" : "permission";
+    const rawParams =
+      payload.params && typeof payload.params === "object"
+        ? (payload.params as Record<string, unknown>)
+        : {};
+    const structuredQuestions = extractStructuredQuestions(rawParams, toolRec);
+    const requestKind: "permission" | "question" =
+      payload.kind === "question" || structuredQuestions.length > 0 ? "question" : "permission";
     const securityWarning = payload.securityWarning
       ? {
           title: payload.securityWarning.title ?? null,
@@ -105,18 +177,42 @@ export class InteractionBroker {
       securityWarning,
     });
 
+    const hasSecurityWarning = Boolean(securityWarning?.title || securityWarning?.message);
+    const hardBlocked =
+      requestKind === "question" ||
+      Boolean(payload.nonAutoApprovable) ||
+      hasSecurityWarning ||
+      opsRisk?.level === "high";
+
+    // Enforce per-conversation Host Approval Strategy (`auto_all` / `auto_readonly` / `ask`),
+    // mirroring tele-bot: never auto-approve questions, security warnings, or high-risk ops.
+    if (!hardBlocked) {
+      const meta = await this.kernel.snapshotMeta(convId);
+      const approvalMode: HostApprovalMode = meta?.approvalMode ?? "ask";
+      const allowOptionId = pickAutoApproveOptionId(rawParams);
+      if (allowOptionId) {
+        if (approvalMode === "auto_all") {
+          return { outcome: "selected", optionId: allowOptionId };
+        }
+        if (approvalMode === "auto_readonly" && isReadOnlyToolCall(toolRec)) {
+          return { outcome: "selected", optionId: allowOptionId };
+        }
+      }
+    }
+
     const state: PendingPermissionState = {
       permissionId,
       agentId,
       sessionId,
       kind: requestKind,
-      nonAutoApprovable: Boolean(payload.nonAutoApprovable) || opsRisk?.level === "high",
+      nonAutoApprovable: hardBlocked,
       securityWarning,
       opsRisk,
       toolCall: toStrictJson(rawToolCall),
       options: Array.isArray(payload.params.options)
         ? payload.params.options.map((opt) => toStrictJson(opt))
         : [],
+      ...(structuredQuestions.length > 0 ? { questions: structuredQuestions } : {}),
       createdAt: this.kernel.now(),
     };
 

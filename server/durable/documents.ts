@@ -84,6 +84,7 @@ export const ConversationMetaDoc = defineDoc<ConversationMetaState>({
     parentConversationId: null,
     parentExternalSessionId: null,
     codeMode: false,
+    approvalMode: "ask",
     modeId: null,
     modes: null,
     configOptions: [],

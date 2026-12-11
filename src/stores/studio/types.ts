@@ -48,6 +48,8 @@ export interface AgentPrefs {
   fallbackModelId?: string;
   /** modes.currentModeId */
   modeId?: string;
+  /** 宿主侧审批策略（全自动 / 只读自动 / 人工审批） */
+  approvalMode?: "auto_all" | "auto_readonly" | "ask";
   updatedAt: number;
 }
 

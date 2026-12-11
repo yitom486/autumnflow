@@ -18,6 +18,7 @@ import type {
   CustomAgentRecord,
   DurableImage,
   DurablePromptBlock,
+  HostApprovalMode,
   JsonValue,
   TrustedMcpRule,
 } from "../../shared/durable-types";
@@ -128,6 +129,7 @@ export function useConversationList() {
       additionalDirectories?: string[];
       title?: string | null;
       codeMode?: boolean;
+      approvalMode?: HostApprovalMode;
       modeId?: string | null;
       openImmediately?: boolean;
     }) => {
@@ -320,6 +322,19 @@ function useActiveConversationHold(conversationId: number | null) {
     [ref],
   );
 
+  const setApprovalMode = useCallback(
+    async (approvalMode: HostApprovalMode) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.setApprovalMode({ approvalMode }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const dismissPlanProposed = useCallback(async () => {
+    if (!ref) return { ok: true };
+    return ref.dismissPlanProposed(BACKGROUND_CONTEXT);
+  }, [ref]);
+
   const setConfigOption = useCallback(
     async (configId: string, value: string | boolean) => {
       if (!ref) throw new Error("No active conversation");
@@ -396,6 +411,8 @@ function useActiveConversationHold(conversationId: number | null) {
       rewind,
       compact,
       setMode,
+      setApprovalMode,
+      dismissPlanProposed,
       setConfigOption,
       setModelVariant,
       setTrustedMcpTools,
@@ -423,6 +440,8 @@ function useActiveConversationHold(conversationId: number | null) {
       rewind,
       compact,
       setMode,
+      setApprovalMode,
+      dismissPlanProposed,
       setConfigOption,
       setModelVariant,
       setTrustedMcpTools,

@@ -13,11 +13,92 @@ import { analyzePermissionOpsRisk } from "../../../shared/ops-risk";
 export interface InteractionPanelProps {
   permissions: PendingPermission[];
   elicitations: PendingElicitation[];
-  onRespondPermission: (p: PendingPermission, optionId: string | null) => void;
+  onRespondPermission: (
+    p: PendingPermission,
+    optionId: string | null,
+    extra?: boolean | { cancelled?: boolean; answers?: Record<string, string[]> },
+  ) => void;
   onRespondElicitation: (e: PendingElicitation, result: CreateElicitationResponse) => void;
   /** Optional one-click trusted MCP tool allowlist callback (`setSessionTrustedMcpTools`). */
   onTrustMcpTool?: (p: PendingPermission, serverName: string, toolName: string) => void;
   respondingId: string | null;
+}
+
+interface StructuredQuestionSpec {
+  readonly answerKey: string;
+  readonly card: ApprovalQuestion;
+}
+
+/**
+ * Parse structured ACP dialect / provider multi-question payloads
+ * (`params.questions` for Cursor/normalized dialects or `toolCall.rawInput.questions`
+ * for Claude `AskUserQuestion` / Codex `request_user_input`).
+ */
+export function parseStructuredQuestions(
+  p: PendingPermission,
+  tool: Record<string, unknown> | null,
+): StructuredQuestionSpec[] {
+  const rawInput =
+    tool?.rawInput && typeof tool.rawInput === "object" && !Array.isArray(tool.rawInput)
+      ? (tool.rawInput as Record<string, unknown>)
+      : null;
+  const rawList = Array.isArray(p.questions) && p.questions.length > 0
+    ? p.questions
+    : Array.isArray(rawInput?.questions) && rawInput.questions.length > 0
+      ? rawInput.questions
+      : null;
+  if (!rawList) return [];
+
+  const specs: StructuredQuestionSpec[] = [];
+  for (let i = 0; i < rawList.length; i += 1) {
+    const entry = rawList[i];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const rec = entry as Record<string, unknown>;
+    const prompt =
+      (typeof rec.question === "string" && rec.question.trim()) ||
+      (typeof rec.prompt === "string" && rec.prompt.trim()) ||
+      (typeof rec.title === "string" && rec.title.trim()) ||
+      "";
+    if (!prompt) continue;
+    const header = typeof rec.header === "string" && rec.header.trim() ? rec.header.trim() : null;
+    const id = typeof rec.id === "string" && rec.id.trim() ? rec.id.trim() : null;
+    const multi = rec.multiSelect === true || rec.allowMultiple === true;
+    const rawOpts = Array.isArray(rec.options) ? rec.options : [];
+    const options: ApprovalOptionItem[] = rawOpts
+      .map((opt): ApprovalOptionItem | null => {
+        if (typeof opt === "string" && opt.trim()) return { label: opt.trim(), value: opt.trim() };
+        if (!opt || typeof opt !== "object" || Array.isArray(opt)) return null;
+        const oRec = opt as Record<string, unknown>;
+        const label =
+          (typeof oRec.label === "string" && oRec.label.trim()) ||
+          (typeof oRec.name === "string" && oRec.name.trim()) ||
+          (typeof oRec.id === "string" && oRec.id.trim()) ||
+          "";
+        if (!label) return null;
+        const value =
+          (typeof oRec.id === "string" && oRec.id.trim()) ||
+          (typeof oRec.value === "string" && oRec.value.trim()) ||
+          label;
+        const description =
+          typeof oRec.description === "string" && oRec.description.trim()
+            ? oRec.description.trim()
+            : undefined;
+        return { label, value, description };
+      })
+      .filter((x): x is ApprovalOptionItem => x !== null);
+    if (options.length === 0) continue;
+
+    specs.push({
+      answerKey: id || prompt,
+      card: {
+        q: header ? `【${header}】${prompt}` : prompt,
+        description: multi ? "可多选（勾选后点击下方按钮继续）" : undefined,
+        type: multi ? "check" : "radio",
+        options,
+      },
+    });
+  }
+  return specs;
 }
 
 /**
@@ -129,7 +210,9 @@ function PermissionPrompt({
   const tool = (p.toolCall && typeof p.toolCall === "object" ? p.toolCall : null) as Record<string, any> | null;
   const toolTitle = tool?.title || tool?.toolCallId || p.permissionId;
   const kindPrefix = tool?.kind ? `[${tool.kind}] ` : "";
-  const isQuestion = p.kind === "question";
+  const structuredSpecs = useMemo(() => parseStructuredQuestions(p, tool), [p, tool]);
+  const hasStructuredQuestions = structuredSpecs.length > 0;
+  const isQuestion = p.kind === "question" || hasStructuredQuestions;
   const toolDetail =
     tool?.command ||
     (tool?.rawInput?.command ? String(tool.rawInput.command) : "") ||
@@ -168,12 +251,15 @@ function PermissionPrompt({
           { label: "拒绝执行", description: "取消此操作", value: "reject_once" },
         ];
 
-  const question: ApprovalQuestion = {
+  const fallbackQuestion: ApprovalQuestion = {
     q: isQuestion ? `【智能体提问】${toolTitle}` : `【安全授权】执行 ${kindPrefix}${toolTitle}`,
     description: toolDetail ? String(toolDetail).slice(0, 160) : undefined,
     type: "radio",
     options,
   };
+  const cardQuestions = hasStructuredQuestions
+    ? structuredSpecs.map((s) => s.card)
+    : [fallbackQuestion];
 
   return (
     <fieldset disabled={busy} aria-busy={busy} className="min-w-0 space-y-2">
@@ -231,15 +317,44 @@ function PermissionPrompt({
 
       <ApprovalCard
         externallyManaged
-        questions={[question]}
+        questions={cardQuestions}
         labels={{
           skip: "拒绝",
-          continue: isQuestion ? "确认回答" : "授权执行",
+          continue: isQuestion ? "下一题" : "授权执行",
           send: busy ? "提交中…" : isQuestion ? "提交回答" : "批准执行",
-          customPlaceholder: "说明或参数补充（可选）…",
+          customPlaceholder: isQuestion ? "补充自定义回答（可选）…" : "说明或参数补充（可选）…",
           sentMessage: "请求已处理",
         }}
-        onSubmitted={(answers) => {
+        onSubmitted={(answers, customAnswers) => {
+          if (hasStructuredQuestions) {
+            const answersMap: Record<string, string[]> = {};
+            let firstSelectedValue: string | null = null;
+            for (let qi = 0; qi < structuredSpecs.length; qi += 1) {
+              const spec = structuredSpecs[qi];
+              const pickedIndices = answers[qi] ?? [];
+              const values: string[] = [];
+              for (const idx of pickedIndices) {
+                const item = spec.card.options[idx];
+                const val =
+                  typeof item === "string" ? item : item?.value || item?.label || "";
+                if (val) values.push(val);
+              }
+              const freeText = customAnswers[qi]?.trim();
+              if (freeText) values.push(freeText);
+              if (values.length > 0) {
+                answersMap[spec.answerKey] = values;
+                if (!firstSelectedValue) firstSelectedValue = values[0];
+              }
+            }
+            const optionId =
+              p.options?.[0]?.optionId || firstSelectedValue || "allow_once";
+            setPendingHighRiskChoice(null);
+            onRespond(p, optionId, {
+              answers: Object.keys(answersMap).length > 0 ? answersMap : undefined,
+            });
+            return;
+          }
+
           const selectedIdx = answers[0]?.[0] ?? 0;
           const opt = options[selectedIdx];
           const rawOpt = p.options?.[selectedIdx];
@@ -251,12 +366,23 @@ function PermissionPrompt({
             typeof opt === "string"
               ? opt
               : opt?.label || rawOpt?.name || optionId || "批准执行";
+          const freeText = customAnswers[0]?.trim();
 
           if (opsRisk?.requiresConfirmTap && optionId && !isRejectChoice(optionId, rawOpt?.kind)) {
             setPendingHighRiskChoice({ optionId, label });
             return;
           }
           setPendingHighRiskChoice(null);
+          if (isQuestion && (freeText || optionId)) {
+            const values = [
+              ...(optionId ? [optionId] : []),
+              ...(freeText ? [freeText] : []),
+            ];
+            onRespond(p, optionId || freeText || null, {
+              answers: { [String(toolTitle)]: values },
+            });
+            return;
+          }
           onRespond(p, optionId);
         }}
         onDismiss={() => {

@@ -696,4 +696,89 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
       await fsp.rm(crashDir, { recursive: true, force: true }).catch(() => {});
     }
   }, 20000);
+
+  it("enforces host approvalMode (auto_readonly / auto_all), preserves question redlines & answers, and syncs mode 3-way", async () => {
+    const { conversationId } = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspaceA,
+      approvalMode: "auto_readonly",
+      openImmediately: true,
+    });
+
+    // 1. In `auto_readonly`, read-only permission auto-approves immediately without pending interaction!
+    await manager.sendMessage(conversationId, { text: "trigger_host_approval_read" });
+    await manager.waitForTurn(conversationId);
+    let win = await kernel.readEntriesWindow(conversationId, { limit: 10 });
+    let lastTurn = [...win.entries].reverse().find((e) => e.kind === "af.turn");
+    expect(lastTurn?.kind).toBe("af.turn");
+    if (lastTurn?.kind === "af.turn") {
+      expect(lastTurn.data.text).toContain('"optionId":"allow"');
+    }
+
+    // 2. In `auto_readonly`, execute permission STILL blocks for manual approval.
+    await manager.sendMessage(conversationId, { text: "trigger_host_approval_exec" });
+    await waitUntil(async () => {
+      const inter = await kernel.snapshotInteractions(conversationId);
+      return (inter?.permissions.length ?? 0) === 1;
+    });
+    const pendingExec = (await kernel.snapshotInteractions(conversationId))!.permissions[0];
+    await manager.respondPermission(conversationId, pendingExec.permissionId, {
+      outcome: "selected",
+      optionId: "allow",
+    });
+    await manager.waitForTurn(conversationId);
+
+    // 3. Switch to `auto_all`: normal execute auto-approves immediately without pending interaction!
+    await manager.setConversationApprovalMode(conversationId, "auto_all");
+    await manager.sendMessage(conversationId, { text: "trigger_host_approval_exec" });
+    await manager.waitForTurn(conversationId);
+    win = await kernel.readEntriesWindow(conversationId, { limit: 10 });
+    lastTurn = [...win.entries].reverse().find((e) => e.kind === "af.turn");
+    expect(lastTurn?.kind).toBe("af.turn");
+    if (lastTurn?.kind === "af.turn") {
+      expect(lastTurn.data.text).toContain('"optionId":"allow"');
+    }
+
+    // 4. Even under `auto_all`, structured multi-question (`kind: "question"`) MUST block and forward `answers`!
+    await manager.sendMessage(conversationId, { text: "trigger_plan_and_question" });
+    await waitUntil(async () => {
+      const inter = await kernel.snapshotInteractions(conversationId);
+      return (inter?.permissions.length ?? 0) === 1;
+    });
+    const qPerm = (await kernel.snapshotInteractions(conversationId))!.permissions[0];
+    expect(qPerm.kind).toBe("question");
+    expect(qPerm.nonAutoApprovable).toBe(true);
+    expect(Array.isArray(qPerm.questions) && qPerm.questions.length).toBe(2);
+
+    await manager.respondPermission(conversationId, qPerm.permissionId, {
+      outcome: "selected",
+      optionId: "submit_answers",
+      answers: {
+        arch: ["hex"],
+        checks: ["unit", "e2e"],
+      },
+    });
+    await manager.waitForTurn(conversationId);
+
+    win = await kernel.readEntriesWindow(conversationId, { limit: 10 });
+    lastTurn = [...win.entries].reverse().find((e) => e.kind === "af.turn");
+    expect(lastTurn?.kind).toBe("af.turn");
+    if (lastTurn?.kind === "af.turn") {
+      expect(lastTurn.data.plan).toHaveLength(3);
+      expect(lastTurn.data.text).toContain('"arch":["hex"]');
+      expect(lastTurn.data.text).toContain('"checks":["unit","e2e"]');
+    }
+    const metaAfterPlan = await kernel.snapshotMeta(conversationId);
+    expect(metaAfterPlan?.planProposed).toContain("重构实施计划");
+    await manager.dismissConversationPlanProposed(conversationId);
+    expect((await kernel.snapshotMeta(conversationId))?.planProposed).toBeNull();
+
+    // 5. Mode 3-way sync: setConversationMode updates modeId & modes.currentModeId together.
+    await manager.setConversationMode(conversationId, "full-access");
+    const syncedMeta = await kernel.snapshotMeta(conversationId);
+    expect(syncedMeta?.modeId).toBe("full-access");
+    expect((syncedMeta?.modes as { currentModeId?: string } | null)?.currentModeId).toBe(
+      "full-access",
+    );
+  }, 20000);
 });

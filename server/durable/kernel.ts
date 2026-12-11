@@ -42,6 +42,7 @@ import {
   type CustomAgentsState,
   type DurableImage,
   type DurablePromptBlock,
+  type HostApprovalMode,
   type InboxItemState,
   type InboxState,
   type LiveTurnState,
@@ -100,6 +101,7 @@ export interface CreateConversationInput {
   parentConversationId?: number | null;
   parentExternalSessionId?: string | null;
   codeMode?: boolean;
+  approvalMode?: HostApprovalMode;
   mcpServers?: unknown[];
 }
 
@@ -422,6 +424,7 @@ export class AutumnFlowDurableKernel {
       metaDraft.parentConversationId = input.parentConversationId ?? null;
       metaDraft.parentExternalSessionId = input.parentExternalSessionId ?? null;
       metaDraft.codeMode = Boolean(input.codeMode);
+      metaDraft.approvalMode = input.approvalMode ?? "ask";
       metaDraft.mcpServers = (input.mcpServers ?? []).map((s) => toStrictJson(s));
       metaDraft.createdAt = ts;
       metaDraft.updatedAt = ts;

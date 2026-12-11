@@ -397,6 +397,136 @@ const app = acp
     }
 
     // Scenario: Interactive Permission Request
+    // Scenario: Host approval strategy test (read-only permission request)
+    if (promptText.includes("trigger_host_approval_read")) {
+      const outcome = await (ctx.client as any).request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId,
+          toolCall: {
+            toolCallId: "read-auto-1",
+            title: "Read README.md",
+            kind: "read",
+          },
+          options: [
+            { optionId: "allow", name: "Allow read", kind: "allow_once" },
+            { optionId: "deny", name: "Deny read", kind: "reject_once" },
+          ],
+        },
+      );
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `HostApprovalRead outcome=${JSON.stringify(outcome)}` },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    // Scenario: Host approval strategy test (normal execute permission request)
+    if (promptText.includes("trigger_host_approval_exec")) {
+      const outcome = await (ctx.client as any).request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId,
+          toolCall: {
+            toolCallId: "exec-auto-1",
+            title: "git status -s",
+            kind: "execute",
+          },
+          options: [
+            { optionId: "allow", name: "Allow command", kind: "allow_once" },
+            { optionId: "deny", name: "Deny command", kind: "reject_once" },
+          ],
+        },
+      );
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `HostApprovalExec outcome=${JSON.stringify(outcome)}` },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    // Scenario: Execution plan + plan_proposed + structured multi-question card (radio + multi-select)
+    if (promptText.includes("trigger_plan_and_question")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "plan",
+          entries: [
+            { content: "梳理现有 Durable 与 Chord 透传链路", status: "completed", priority: "high" },
+            { content: "补齐宿主审批策略与多题选项卡", status: "in_progress", priority: "high" },
+            { content: "运行全栈 Chromium E2E 回归验证", status: "pending", priority: "medium" },
+          ],
+        },
+      });
+
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "session_info_update",
+          _meta: {
+            planProposed:
+              "### 重构实施计划\n\n1. 在宿主侧落地三档审批策略（全自动 / 只读自动 / 人工审批）\n2. 透传结构化多题选项卡与 `answers` 映射",
+          },
+        },
+      });
+
+      const structuredQuestions = [
+        {
+          id: "arch",
+          header: "架构模式",
+          question: "核心分层倾向采用哪种架构？",
+          multiSelect: false,
+          options: [
+            { id: "hex", label: "六边形架构", description: "端口与适配器解耦，易于单测" },
+            { id: "layered", label: "经典分层架构", description: "目录直观，上手成本低" },
+          ],
+        },
+        {
+          id: "checks",
+          header: "验证范围",
+          question: "本次上线需要强制覆盖哪些测试？（可多选）",
+          multiSelect: true,
+          options: [
+            { id: "unit", label: "单元测试", description: "快速校验核心纯逻辑" },
+            { id: "integration", label: "集成测试", description: "校验 SQLite + Chord 协作" },
+            { id: "e2e", label: "E2E 实测", description: "真实浏览器端到端验收" },
+          ],
+        },
+      ];
+
+      const outcome = await (ctx.client as any).request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId,
+          questions: structuredQuestions,
+          toolCall: {
+            toolCallId: "question-multi-1",
+            title: "请确认架构与验收范围",
+            kind: "other",
+            rawInput: { questions: structuredQuestions },
+          },
+          options: [
+            { optionId: "submit_answers", name: "提交回答", kind: "allow_once" },
+          ],
+        },
+      );
+
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: `PlanQuestionResult=${JSON.stringify(outcome)}` },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
     if (promptText.includes("trigger_permission")) {
       try {
         await ctx.client.notify(acp.methods.client.session.update, {
@@ -787,6 +917,8 @@ const app = acp
     };
     if (configId === "thought_level") {
       sessionThoughtLevels.set(sessionId, String(value));
+    } else if (configId === "mode") {
+      sessionModes.set(sessionId, String(value));
     }
     const configOptions = buildMockConfigOptions(sessionId);
     await ctx.client.notify(acp.methods.client.session.update, {

@@ -19,9 +19,11 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import { Progress } from "@earendil-works/chord/output";
 import { applyArtifactUpdate, type SessionArtifact } from "../../shared/acp-session-state";
 import {
+  extractModeFromConfigOptions,
   isTerminalToolStatus,
   mapRawToolStatus,
   mergeDurableUsage,
+  syncMetaModeId,
   toStrictJson,
   type DurableImage,
   type DurablePlanEntry,
@@ -344,11 +346,15 @@ export class TurnEventProjector {
 
       case "config_options": {
         const serialized = event.options.map((opt) => toStrictJson(opt));
+        const derivedMode = extractModeFromConfigOptions(serialized);
         this.enqueueStructural(async () => {
           await this.kernel.updateMeta(
             this.conversationId,
             (meta) => {
               meta.configOptions = serialized;
+              if (derivedMode) {
+                syncMetaModeId(meta, derivedMode);
+              }
             },
             this.ctx,
           );
@@ -535,7 +541,7 @@ export class TurnEventProjector {
       return;
     }
 
-    // 5. Execution plan
+    // 5. Execution plan & proposed plan (Plan mode / cursor/create_plan)
     if (kind === "plan") {
       const entries = parsePlanEntries(u.entries);
       this.enqueueStructural(async () => {
@@ -549,6 +555,23 @@ export class TurnEventProjector {
           this.ctx,
         );
       });
+      return;
+    }
+
+    if (kind === "plan_proposed") {
+      const proposed =
+        asString(u.text) ?? asString(u.plan) ?? asString(u.overview) ?? "";
+      if (proposed.trim()) {
+        this.enqueueStructural(async () => {
+          await this.kernel.updateMeta(
+            this.conversationId,
+            (meta) => {
+              meta.planProposed = proposed;
+            },
+            this.ctx,
+          );
+        });
+      }
       return;
     }
 
@@ -631,7 +654,7 @@ export class TurnEventProjector {
         await this.kernel.updateMeta(
           this.conversationId,
           (meta) => {
-            meta.modeId = modeId;
+            syncMetaModeId(meta, modeId);
           },
           this.ctx,
         );
@@ -650,14 +673,17 @@ export class TurnEventProjector {
     if (kind === "session_info_update") {
       const info = asRecord(u.sessionInfo) ?? u;
       const title = asString(info.title);
-      const goal = asRecord(u._meta)?.goal;
-      if (title || goal !== undefined) {
+      const metaRec = asRecord(u._meta) ?? asRecord(info._meta);
+      const goal = metaRec?.goal;
+      const planProposed = asString(metaRec?.planProposed);
+      if (title || goal !== undefined || planProposed) {
         this.enqueueStructural(async () => {
           await this.kernel.updateMeta(
             this.conversationId,
             (meta) => {
               if (title) meta.title = title;
               if (goal !== undefined) meta.goal = toStrictJson(goal);
+              if (planProposed) meta.planProposed = planProposed;
             },
             this.ctx,
           );

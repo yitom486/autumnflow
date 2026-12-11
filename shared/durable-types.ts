@@ -185,6 +185,8 @@ export type TranscriptEntryView =
 
 export type ConversationOrigin = "created" | "imported" | "forked" | "subagent";
 
+export type HostApprovalMode = "auto_all" | "auto_readonly" | "ask";
+
 export type ConversationMetaState = {
   agentId: string;
   externalSessionId: string | null;
@@ -195,6 +197,7 @@ export type ConversationMetaState = {
   parentConversationId: number | null;
   parentExternalSessionId: string | null;
   codeMode: boolean;
+  approvalMode?: HostApprovalMode;
   modeId: string | null;
   modes: JsonValue;
   configOptions: JsonValue[];
@@ -208,6 +211,41 @@ export type ConversationMetaState = {
   createdAt: number;
   updatedAt: number;
 };
+
+/**
+ * Synchronize `modeId`, `modes.currentModeId`, and any `mode` entry inside
+ * `configOptions` atomically so provider mode updates never drift across views.
+ */
+export function syncMetaModeId(meta: ConversationMetaState, modeId: string): void {
+  meta.modeId = modeId;
+  if (meta.modes && typeof meta.modes === "object" && !Array.isArray(meta.modes)) {
+    (meta.modes as Record<string, JsonValue>).currentModeId = modeId;
+  }
+  if (Array.isArray(meta.configOptions) && meta.configOptions.length > 0) {
+    meta.configOptions = meta.configOptions.map((item) => {
+      if (!item || typeof item !== "object" || Array.isArray(item)) return item;
+      const rec = item as Record<string, JsonValue>;
+      if (rec.id === "mode" || rec.configId === "mode" || rec.category === "mode") {
+        return { ...rec, currentValue: modeId };
+      }
+      return item;
+    });
+  }
+}
+
+/** Extract the active mode string from `configOptions` when a runtime exposes mode there. */
+export function extractModeFromConfigOptions(configOptions: readonly JsonValue[]): string | null {
+  for (const item of configOptions) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const rec = item as Record<string, JsonValue>;
+    if (rec.id === "mode" || rec.configId === "mode" || rec.category === "mode") {
+      if (typeof rec.currentValue === "string" && rec.currentValue.trim()) {
+        return rec.currentValue.trim();
+      }
+    }
+  }
+  return null;
+}
 
 export type LiveTurnStatus =
   | "idle"
@@ -270,6 +308,8 @@ export type PendingPermissionState = {
   opsRisk?: PermissionOpsRisk | null;
   toolCall: JsonValue;
   options: JsonValue[];
+  /** Structured provider/dialect questions (e.g. AskUserQuestion / cursor/ask_question). */
+  questions?: JsonValue[];
   createdAt: number;
 };
 

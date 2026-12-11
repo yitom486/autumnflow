@@ -208,6 +208,7 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
               additionalDirectories: args.additionalDirectories,
               title: args.title ?? null,
               codeMode: args.codeMode,
+              approvalMode: args.approvalMode,
               modeId: args.modeId ?? null,
               openImmediately: args.openImmediately,
             });
@@ -444,6 +445,16 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
 
           setMode: async ({ modeId }) => {
             await runtimeManager.setConversationMode(conversationId, modeId);
+            return { ok: true };
+          },
+
+          setApprovalMode: async ({ approvalMode }) => {
+            await runtimeManager.setConversationApprovalMode(conversationId, approvalMode);
+            return { ok: true };
+          },
+
+          dismissPlanProposed: async () => {
+            await runtimeManager.dismissConversationPlanProposed(conversationId);
             return { ok: true };
           },
 
