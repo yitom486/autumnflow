@@ -20,12 +20,54 @@ import { z } from "zod";
 import { listStudioSkills, getStudioSkill } from "./studio-skills";
 import { STUDIO_MCP_INSTRUCTIONS } from "./studio-tool-guidance";
 import { getStudioToolDescriptor } from "./studio-tools";
-import { isSkillEnabled, isToolEnabled } from "./capability-registry";
+import { studioMcpHealth } from "../runtime/mcp-health";
 import {
   presentResultId,
   PRESENT_SCHEMA_VERSION,
   type PresentResultKind,
 } from "../../src/lib/present-result";
+
+export interface CapabilityQueryHooks {
+  isToolEnabled: (name: string) => boolean;
+  isSkillEnabled: (name: string) => boolean;
+}
+
+let capabilityHooks: CapabilityQueryHooks = {
+  isToolEnabled: () => true,
+  isSkillEnabled: () => true,
+};
+
+/** Bind Durable CapabilitiesDoc queries so MCP tools/skills obey SQLite state. */
+export function setMcpCapabilityHooks(hooks: CapabilityQueryHooks): void {
+  capabilityHooks = hooks;
+  const runtime = activeRuntime;
+  if (runtime) {
+    for (const session of runtime.connections) {
+      applyToolSwitches(session.tools);
+    }
+  }
+}
+
+function isToolEnabled(name: string): boolean {
+  return capabilityHooks.isToolEnabled(name);
+}
+
+function isSkillEnabled(name: string): boolean {
+  return capabilityHooks.isSkillEnabled(name);
+}
+
+function isToolsListRequest(body: unknown): boolean {
+  if (!body || typeof body !== "object") return false;
+  if (Array.isArray(body)) {
+    return body.some(
+      (entry) =>
+        entry !== null &&
+        typeof entry === "object" &&
+        (entry as { method?: unknown }).method === "tools/list",
+    );
+  }
+  return (body as { method?: unknown }).method === "tools/list";
+}
 
 export interface McpServerInfo {
   port: number;
@@ -449,6 +491,7 @@ function closeSession(runtime: McpUiRuntime, session: McpUiSession): Promise<voi
   if (session.closing) return session.closing;
   session.closed = true;
   forgetSession(runtime, session);
+  studioMcpHealth.closed(session);
   // Protocol.close also closes its transport, terminating only this session's streams.
   session.closing = session.mcp.close().finally(() => runtime.connections.delete(session));
   return session.closing;
@@ -518,6 +561,7 @@ async function handleMcpRequest(runtime: McpUiRuntime, req: http.IncomingMessage
         session!.closed = true;
         forgetSession(runtime, session!);
         runtime.connections.delete(session!);
+        studioMcpHealth.closed(session!);
         protocolOnClose?.();
       };
     } else if (!session) {
@@ -531,7 +575,11 @@ async function handleMcpRequest(runtime: McpUiRuntime, req: http.IncomingMessage
       return;
     }
     if (created) trackRequest(session, res);
+    const listedTools = req.method === "POST" && isToolsListRequest(body);
     await session.transport.handleRequest(req, res, body);
+    if (listedTools && !session.closed && res.statusCode < 400) {
+      studioMcpHealth.discovered(session);
+    }
   } catch (err) {
     console.error("[MCP Server] Streamable HTTP request error:", err);
     if (!res.headersSent && !res.destroyed) rpcError(res, 500, -32603, "Internal MCP error");
@@ -557,8 +605,10 @@ async function closeRuntime(runtime: McpUiRuntime): Promise<void> {
   await stopped;
 }
 
+const DEFAULT_MCP_PORT = 25920;
+
 /** One HTTP listener, with independent MCP protocol state per client connection. */
-export function startMcpUiServer(preferredPort = 25920, options: McpUiServerOptions = {}): Promise<McpServerInfo> {
+export function startMcpUiServer(preferredPort?: number, options: McpUiServerOptions = {}): Promise<McpServerInfo> {
   return withLifecycle(async () => {
     if (activeRuntime?.info) return activeRuntime.info;
     const idleTimeout = options.sessionIdleTimeoutMs ?? 60 * 60 * 1000;
@@ -585,7 +635,11 @@ export function startMcpUiServer(preferredPort = 25920, options: McpUiServerOpti
       } else res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
     });
     try {
-      const port = process.env.MCP_PORT ? Number(process.env.MCP_PORT) : preferredPort;
+      const envPort =
+        process.env.MCP_PORT !== undefined && process.env.MCP_PORT.trim() !== ""
+          ? Number(process.env.MCP_PORT)
+          : undefined;
+      const port = preferredPort !== undefined ? preferredPort : (envPort ?? DEFAULT_MCP_PORT);
       const boundPort = await listenWithCascade(runtime.server, port);
       runtime.info = { port: boundPort, url: `http://127.0.0.1:${boundPort}/mcp`, name: "studio-ui", version: "1.0.0" };
       runtime.sweep = setInterval(() => {

@@ -175,4 +175,17 @@ describe("Studio MCP connection lifecycle", () => {
       expect(await response).toBe(200);
     } finally { request.destroy(); await response.catch(() => undefined); }
   });
+
+  it("gives explicit preferredPort precedence over inherited process.env.MCP_PORT", async () => {
+    const prevEnv = process.env.MCP_PORT;
+    process.env.MCP_PORT = "25999";
+    try {
+      await expect(startMcpUiServer(-1)).rejects.toThrow();
+      const ephemeral = await startMcpUiServer(0);
+      expect(ephemeral.port).not.toBe(25999);
+    } finally {
+      if (prevEnv === undefined) delete process.env.MCP_PORT;
+      else process.env.MCP_PORT = prevEnv;
+    }
+  });
 });

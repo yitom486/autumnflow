@@ -20,6 +20,72 @@ const sessionCwds = new Map<string, string>();
 const sessionMcpServers = new Map<string, unknown[]>();
 const sessionMeta = new Map<string, unknown>();
 const sessionAdditionalDirs = new Map<string, string[]>();
+const sessionModes = new Map<string, string>();
+const sessionThoughtLevels = new Map<string, string>();
+
+function buildMockConfigOptions(sessionId: string) {
+  const thoughtLevel = sessionThoughtLevels.get(sessionId) ?? "high";
+  sessionThoughtLevels.set(sessionId, thoughtLevel);
+  return [
+    {
+      id: "model",
+      name: "Model",
+      category: "model",
+      type: "select",
+      currentValue: "mock-default",
+      options: [
+        { value: "mock-default", name: "Mock Default Model" },
+        { value: "mock-fast", name: "Mock Fast Model" },
+      ],
+    },
+    ...(process.env.MOCK_PERMISSION_MODES === "1"
+      ? [
+          {
+            id: "thought_level",
+            name: "Thinking Level",
+            category: "thought_level",
+            type: "select",
+            currentValue: thoughtLevel,
+            options: [
+              { value: "low", name: "Low" },
+              { value: "medium", name: "Medium" },
+              { value: "high", name: "High" },
+              { value: "xhigh", name: "Extra" },
+            ],
+          },
+        ]
+      : [
+          {
+            id: "thought_mode",
+            name: "Thought Mode",
+            type: "boolean",
+            category: "thought",
+            currentValue: true,
+          },
+        ]),
+  ];
+}
+
+function buildMockModes(sessionId: string) {
+  if (process.env.MOCK_PERMISSION_MODES === "1") {
+    const current = sessionModes.get(sessionId) ?? "auto";
+    sessionModes.set(sessionId, current);
+    return {
+      currentModeId: current,
+      availableModes: [
+        { id: "read-only", name: "Read Only", description: "Read-only sandbox" },
+        { id: "auto", name: "Auto", description: "Workspace write sandbox" },
+        { id: "full-access", name: "Full Access", description: "Full host access" },
+      ],
+    };
+  }
+  const current = sessionModes.get(sessionId) ?? "agent";
+  sessionModes.set(sessionId, current);
+  return {
+    currentModeId: current,
+    availableModes: [{ id: "agent", name: "Agent Mode" }],
+  };
+}
 
 
 const app = acp
@@ -61,30 +127,8 @@ const app = acp
           { id: "mock-fast", name: "Mock Fast Model", description: "Fast offline model" },
         ],
       },
-      modes: {
-        currentModeId: "agent",
-        availableModes: [{ id: "agent", name: "Agent Mode" }],
-      },
-      configOptions: [
-        {
-          id: "model",
-          name: "Model",
-          category: "model",
-          type: "select",
-          currentValue: "mock-default",
-          options: [
-            { value: "mock-default", name: "Mock Default Model" },
-            { value: "mock-fast", name: "Mock Fast Model" },
-          ],
-        },
-        {
-          id: "thought_mode",
-          name: "Thought Mode",
-          type: "boolean",
-          category: "thought",
-          currentValue: true,
-        },
-      ],
+      modes: buildMockModes(sessionId),
+      configOptions: buildMockConfigOptions(sessionId),
     };
   })
   .onRequest(acp.methods.agent.session.list, async () => {
@@ -105,10 +149,7 @@ const app = acp
         currentModelId: "mock-default",
         availableModels: [{ id: "mock-default", name: "Mock Default Model", description: "Offline simulation model" }],
       },
-      modes: {
-        currentModeId: "agent",
-        availableModes: [{ id: "agent", name: "Agent Mode" }],
-      },
+      modes: buildMockModes(sessionId),
     };
   })
   .onRequest(acp.methods.agent.session.load, async (ctx: any) => {
@@ -122,10 +163,7 @@ const app = acp
         currentModelId: "mock-default",
         availableModels: [{ id: "mock-default", name: "Mock Default Model", description: "Offline simulation model" }],
       },
-      modes: {
-        currentModeId: "agent",
-        availableModes: [{ id: "agent", name: "Agent Mode" }],
-      },
+      modes: buildMockModes(sessionId),
     };
   })
   .onRequest(acp.methods.agent.session.close, async () => {
@@ -154,10 +192,56 @@ const app = acp
             type: "text",
             text: JSON.stringify({
               cwd: sessionCwds.get(sessionId),
+              mode: sessionModes.get(sessionId) ?? null,
+              thoughtLevel: sessionThoughtLevels.get(sessionId) ?? null,
               mcpServers: sessionMcpServers.get(sessionId),
               additionalDirectories: sessionAdditionalDirs.get(sessionId) || [],
               meta: sessionMeta.get(sessionId),
             }),
+          },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    // Scenario: Separated Reasoning + Terminal Tool + Streamdown Markdown
+    if (promptText.includes("trigger_think_and_tool")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "Step 1: Inspecting environment before running shell check." },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tool-exec-120fps",
+          title: "Run echo hello-120fps",
+          kind: "execute",
+          status: "in_progress",
+          rawInput: { command: "echo hello-120fps" },
+        },
+      });
+      await new Promise((r) => setTimeout(r, 25));
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tool-exec-120fps",
+          status: "completed",
+          rawOutput: { exitCode: 0, output: "hello-120fps" },
+        },
+      });
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "检查已完成：\n\n```ts\nexport const fps = 120;\n```\n",
           },
         },
       });
@@ -667,6 +751,37 @@ const app = acp
       console.error("[mock-agent pipeline error]", err);
       throw err;
     }
+  })
+  .onRequest(acp.methods.agent.session.setMode, async (ctx: any) => {
+    const { sessionId, modeId } = ctx.params as { sessionId: string; modeId: string };
+    sessionModes.set(sessionId, modeId);
+    await ctx.client.notify(acp.methods.client.session.update, {
+      sessionId,
+      update: {
+        sessionUpdate: "current_mode_update",
+        currentModeId: modeId,
+      },
+    });
+    return {};
+  })
+  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx: any) => {
+    const { sessionId, configId, value } = ctx.params as {
+      sessionId: string;
+      configId: string;
+      value: string;
+    };
+    if (configId === "thought_level") {
+      sessionThoughtLevels.set(sessionId, String(value));
+    }
+    const configOptions = buildMockConfigOptions(sessionId);
+    await ctx.client.notify(acp.methods.client.session.update, {
+      sessionId,
+      update: {
+        sessionUpdate: "config_option_update",
+        configOptions,
+      },
+    });
+    return { configOptions };
   })
   .onNotification(acp.methods.agent.session.cancel, (ctx: any) => {
     const { sessionId } = ctx.params as { sessionId: string };

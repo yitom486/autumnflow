@@ -1,0 +1,1181 @@
+/**
+ * AutumnFlow Runtime Manager — orchestrates all `ManagedAgentRuntime` instances
+ * alongside `AutumnFlowDurableKernel` and `TurnEventProjector`.
+ *
+ * Guarantees:
+ * - Every turn commits durably (`beginTurn`) before calling `promptSession`.
+ * - Streaming updates (`onSessionEvent` + `onSessionUpdate`) route through the
+ *   conversation's single authoritative `TurnEventProjector` into SQLite WAL.
+ * - Permissions and elicitations persist in `PendingInteractionsDoc` and resolve
+ *   cleanly across multi-window Chord clients or abort cleanly on cancel/exit.
+ * - Queued prompts in Durable `InboxDoc` auto-drain sequentially after a
+ *   successful turn settles, and survive host crashes untouched.
+ * - Full native & dialect operations (`steer`, `fork`, `rewind`, `compact`,
+ *   `modelVariantFamilies`, `trustedMcpTools`, `listSessions`, `importRemoteSession`)
+ *   execute cleanly through `AcpClientEngine`.
+ */
+import { randomUUID } from "node:crypto";
+import {
+  mergeTopLevelModelsIntoConfigOptions,
+  parseAcpConfigOptions,
+  type AcpElicitationResponse,
+  type AcpListSessionsOptions,
+  type AcpPermissionOutcome,
+  type AcpSessionEvent,
+  type AcpSessionPage,
+  type AppError,
+} from "@yitom/acp-client";
+import type { AcpTerminalOutputSnapshot } from "@yitom/acp-client/internal";
+import { setMcpCapabilityHooks, setStudioToolEnabled } from "../universal/mcp-ui-server";
+import { dangerousRootReason } from "../universal/security";
+import type { Observation } from "@earendil-works/pi-durable";
+import {
+  toStrictJson,
+  type CapabilitiesState,
+  type CustomAgentRecord,
+  type DurableImage,
+  type DurablePromptBlock,
+  type InboxItemState,
+  type JsonValue,
+  type TrustedMcpRule,
+  type TurnEntryData,
+} from "../../shared/durable-types";
+import {
+  AutumnFlowDurableKernel,
+  TurnEventProjector,
+} from "../durable";
+import {
+  BUILTIN_AGENT_PROFILES,
+  customRecordToProfile,
+  discoverLocalAgentRuntimes,
+  fetchOfficialRegistryCatalog,
+  loadExtraAgentProfilesFromEnv,
+  type ModelVariantGroupView,
+  type RuntimeAgentProfile,
+} from "./catalog";
+import {
+  ManagedAgentRuntime,
+  toAcpPromptBlocks,
+  type AgentRuntimeStatusView,
+} from "./agent-runtime";
+import { InteractionBroker } from "./interaction-broker";
+import {
+  foldReplayedUpdatesToEntries,
+  normalizePromptBlocks,
+  type ActiveWorkSummary,
+  type CompactConversationOptions,
+  type ForkConversationOptions,
+  type ResumePersistedWorkOptions,
+  type ResumePersistedWorkReport,
+  type RewindConversationOptions,
+  type SendMessageInput,
+  type SendMessageResult,
+} from "./replay-fold";
+import { ConversationSessionOps } from "./session-ops";
+
+export type {
+  ActiveWorkSummary,
+  CompactConversationOptions,
+  ForkConversationOptions,
+  ResumePersistedWorkOptions,
+  ResumePersistedWorkReport,
+  RewindConversationOptions,
+  SendMessageInput,
+  SendMessageResult,
+};
+
+interface ActiveTurnHandle {
+  conversationId: number;
+  agentId: string;
+  turnId: string;
+  projector: TurnEventProjector;
+  cancelled: boolean;
+  /** True when cancellation came from daemon/host shutdown rather than an explicit user stop. */
+  interruptedByShutdown?: boolean;
+  promise: Promise<void>;
+}
+
+const SHUTDOWN_INTERRUPTED_MESSAGE =
+  "后台守护进程重启，本轮任务已中断；已保留重启前的全部进度，不会自动重发 prompt。";
+const AUTO_RESUME_PROMPT =
+  "上一轮因后台守护进程重启而中断，请基于当前会话已保留的上下文继续完成剩余工作，不要重复已完成的步骤。";
+
+interface ReplayEntryCollector {
+  updates: Record<string, unknown>[];
+}
+
+export class RuntimeManager {
+  readonly kernel: AutumnFlowDurableKernel;
+
+  private readonly runtimes = new Map<string, ManagedAgentRuntime>();
+  private readonly statusListeners = new Set<(agentId: string, status: AgentRuntimeStatusView) => void>();
+
+  /** `${agentId}:${externalSessionId}` -> `conversationId` */
+  private readonly sessionToConversation = new Map<string, number>();
+  /** `conversationId` -> currently opened `externalSessionId` on the live runtime */
+  private readonly openedSessions = new Map<number, string>();
+  /** Temporary replay collectors for `importRemoteSession` */
+  private readonly replayCollectors = new Map<string, ReplayEntryCollector>();
+
+  private readonly activeTurns = new Map<number, ActiveTurnHandle>();
+  private readonly interactions: InteractionBroker;
+  private readonly sessionOps: ConversationSessionOps;
+
+  private capabilitiesSnapshot: CapabilitiesState = { tools: {}, skills: {} };
+  private capabilitiesObs: Observation<Readonly<CapabilitiesState>> | null = null;
+  private initialized = false;
+  private draining = false;
+  private readonly drainWaiters = new Set<() => void>();
+
+  constructor(kernel: AutumnFlowDurableKernel) {
+    this.kernel = kernel;
+    this.interactions = new InteractionBroker({
+      kernel,
+      resolveConversationId: (agentId, sessionId) =>
+        this.resolveConversationIdForSession(agentId, sessionId),
+    });
+    this.sessionOps = new ConversationSessionOps({
+      kernel,
+      getRuntime: (agentId) => this.getRuntime(agentId),
+      hasRuntime: (agentId) => this.hasRuntime(agentId),
+      hasActiveTurn: (conversationId) => this.activeTurns.has(conversationId),
+      ensureSessionOpen: (conversationId) => this.ensureSessionOpen(conversationId),
+      getOpenedSessionId: (conversationId) => this.openedSessions.get(conversationId),
+      registerOpenedSession: (agentId, conversationId, externalSessionId) => {
+        this.openedSessions.set(conversationId, externalSessionId);
+        this.sessionToConversation.set(`${agentId}:${externalSessionId}`, conversationId);
+      },
+    });
+  }
+
+  async init(): Promise<void> {
+    if (this.initialized) return;
+    this.initialized = true;
+
+    // 1. Bind Durable CapabilitiesDoc into studio-ui MCP server.
+    // Ensure CapabilitiesDoc exists in SQLite before observing it.
+    this.capabilitiesSnapshot = await this.kernel.getCapabilities();
+    setMcpCapabilityHooks({
+      isToolEnabled: (name) => this.capabilitiesSnapshot.tools[name] !== false,
+      isSkillEnabled: (name) => this.capabilitiesSnapshot.skills[name] !== false,
+    });
+    const obs = await this.kernel.observeCapabilities({
+      advance: (call) => {
+        if (call.kind === "value") {
+          const next = call.value;
+          this.capabilitiesSnapshot = {
+            tools: { ...next.tools },
+            skills: { ...next.skills },
+          };
+          for (const [toolName, enabled] of Object.entries(next.tools)) {
+            setStudioToolEnabled(toolName, Boolean(enabled));
+          }
+        }
+      },
+      end: () => {
+        this.capabilitiesObs = null;
+      },
+    });
+    this.capabilitiesObs = obs ?? null;
+
+    // 2. Register the 9 single-best built-in agent runtimes.
+    for (const profile of BUILTIN_AGENT_PROFILES) {
+      this.registerRuntime(profile);
+    }
+
+    // 3. Overlay ACP_AGENTS_JSON env profiles & Durable CustomAgentsDoc.
+    for (const envProfile of loadExtraAgentProfilesFromEnv()) {
+      this.registerRuntime(envProfile);
+    }
+    const customRecords = await this.kernel.listCustomAgents();
+    for (const rec of customRecords) {
+      this.registerRuntime(customRecordToProfile(rec));
+    }
+  }
+
+  private registerRuntime(profile: RuntimeAgentProfile): ManagedAgentRuntime {
+    const runtime = new ManagedAgentRuntime(profile, {
+      onStatusChange: (agentId, status) => {
+        if (!status.connected) {
+          this.handleRuntimeDisconnected(agentId);
+        }
+        for (const listener of this.statusListeners) {
+          try {
+            listener(agentId, status);
+          } catch (err) {
+            console.warn("[RuntimeManager] Status listener error:", err);
+          }
+        }
+      },
+      onSessionEvent: (agentId, event) => this.handleSessionEvent(agentId, event),
+      onSessionUpdate: (agentId, params) => this.handleSessionUpdate(agentId, params),
+      onPermissionRequest: (agentId, payload) =>
+        this.interactions.handlePermissionRequest(agentId, payload),
+      onElicitationRequest: (agentId, payload) =>
+        this.interactions.handleElicitationRequest(agentId, payload),
+      onElicitationComplete: (agentId, params) =>
+        this.interactions.handleElicitationComplete(agentId, params),
+    });
+    this.runtimes.set(profile.id, runtime);
+    return runtime;
+  }
+
+  private handleRuntimeDisconnected(agentId: string): void {
+    // Drop opened-session mappings for this disconnected agent so next turn re-opens/restores.
+    for (const [key, convId] of [...this.sessionToConversation.entries()]) {
+      if (key.startsWith(`${agentId}:`)) {
+        this.sessionToConversation.delete(key);
+        this.openedSessions.delete(convId);
+      }
+    }
+    this.interactions.cancelPendingForAgent(agentId);
+  }
+
+  // ── Runtime Catalog & Custom Agents ──
+
+  onRuntimeStatus(listener: (agentId: string, status: AgentRuntimeStatusView) => void): () => void {
+    this.statusListeners.add(listener);
+    return () => {
+      this.statusListeners.delete(listener);
+    };
+  }
+
+  listRuntimes(): AgentRuntimeStatusView[] {
+    return [...this.runtimes.values()].map((rt) => rt.status());
+  }
+
+  getRuntime(agentId: string): ManagedAgentRuntime {
+    const rt = this.runtimes.get(agentId);
+    if (!rt) {
+      throw new Error(`Unknown agent runtime: "${agentId}"`);
+    }
+    return rt;
+  }
+
+  hasRuntime(agentId: string): boolean {
+    return this.runtimes.has(agentId);
+  }
+
+  async upsertCustomAgent(record: CustomAgentRecord): Promise<AgentRuntimeStatusView> {
+    const id = record.id.trim();
+    if (!id) throw new Error("Custom agent id is required");
+    if (!record.command.trim()) throw new Error("Custom agent command is required");
+
+    const existing = this.runtimes.get(id);
+    if (existing) {
+      await existing.disconnect("Replaced by updated agent profile");
+    }
+
+    const saved = await this.kernel.upsertCustomAgent({ ...record, id });
+    const rt = this.registerRuntime(customRecordToProfile(saved));
+    const status = rt.status();
+    for (const listener of this.statusListeners) {
+      try {
+        listener(id, status);
+      } catch {
+        // ignore listener failure
+      }
+    }
+    return status;
+  }
+
+  async removeCustomAgent(agentId: string): Promise<boolean> {
+    const existing = this.runtimes.get(agentId);
+    if (!existing) return false;
+    if (existing.profile.builtin) {
+      throw new Error(`Cannot delete built-in agent "${agentId}"`);
+    }
+    await existing.disconnect("Custom agent removed");
+    this.runtimes.delete(agentId);
+    return this.kernel.removeCustomAgent(agentId);
+  }
+
+  discoverLocalRuntimes() {
+    return discoverLocalAgentRuntimes();
+  }
+
+  fetchOfficialRegistry(signal?: AbortSignal) {
+    return fetchOfficialRegistryCatalog(signal);
+  }
+
+  // ── Conversation & Session Lifecycle ──
+
+  async createConversation(input: {
+    agentId: string;
+    cwd?: string | null;
+    additionalDirectories?: string[];
+    title?: string | null;
+    codeMode?: boolean;
+    modeId?: string | null;
+    openImmediately?: boolean;
+  }): Promise<{ conversationId: number; externalSessionId: string | null }> {
+    const runtime = this.getRuntime(input.agentId);
+    if (input.cwd) {
+      const bad = dangerousRootReason(input.cwd);
+      if (bad) throw new Error(bad);
+      await this.kernel.recordWorkspace(input.cwd);
+    }
+
+    const { conversationId } = await this.kernel.createConversation({
+      agentId: runtime.id,
+      cwd: input.cwd ?? null,
+      additionalDirectories: input.additionalDirectories ?? [],
+      title: input.title ?? null,
+      origin: "created",
+      codeMode: Boolean(input.codeMode),
+    });
+
+    if (input.modeId?.trim()) {
+      const desiredMode = input.modeId.trim();
+      await this.kernel.updateMeta(conversationId, (draft) => {
+        draft.modeId = desiredMode;
+      });
+    }
+
+    if (input.openImmediately) {
+      const opened = await this.ensureSessionOpen(conversationId);
+      return { conversationId, externalSessionId: opened.externalSessionId };
+    }
+    return { conversationId, externalSessionId: null };
+  }
+
+  async ensureSessionOpen(
+    conversationId: number,
+    options?: {
+      restorePolicy?: "restore-or-create" | "restore-only";
+      suppressReplayUpdates?: boolean;
+    },
+  ): Promise<{ externalSessionId: string; restored: boolean }> {
+    const meta = await this.kernel.snapshotMeta(conversationId);
+    if (!meta) {
+      throw new Error(`Conversation ${conversationId} does not exist`);
+    }
+    const runtime = this.getRuntime(meta.agentId);
+    const alreadyOpen = this.openedSessions.get(conversationId);
+    if (alreadyOpen && runtime.connected && alreadyOpen === meta.externalSessionId) {
+      return { externalSessionId: alreadyOpen, restored: true };
+    }
+
+    const desiredModeId = meta.modeId?.trim() || null;
+
+    const opened = await runtime.openSession({
+      cwd: meta.cwd,
+      additionalDirectories: meta.additionalDirectories,
+      resumeSessionId: meta.externalSessionId,
+      restorePolicy: options?.restorePolicy ?? "restore-or-create",
+      codeMode: meta.codeMode,
+      trustedMcpTools: meta.trustedMcpTools,
+      suppressReplayUpdates: options?.suppressReplayUpdates ?? true,
+    });
+
+    const sessionId = opened.sessionId;
+    this.openedSessions.set(conversationId, sessionId);
+    this.sessionToConversation.set(`${meta.agentId}:${sessionId}`, conversationId);
+
+    // Re-apply persisted conversation mode via standard ACP `session/set_mode`
+    // only when the session opened in a different mode.
+    let effectiveModeId =
+      typeof opened.modes?.currentModeId === "string" ? opened.modes.currentModeId : null;
+    if (
+      desiredModeId &&
+      effectiveModeId !== desiredModeId &&
+      (!opened.modes?.availableModes ||
+        opened.modes.availableModes.some((m) => m.id === desiredModeId))
+    ) {
+      const applied = await runtime.setSessionMode(sessionId, desiredModeId);
+      if (applied.ok) {
+        effectiveModeId = desiredModeId;
+      } else {
+        console.warn(
+          `[RuntimeManager] Re-applying mode "${desiredModeId}" on ${meta.agentId}:${sessionId} failed: ${applied.error.message}`,
+        );
+      }
+    }
+
+    const commands = await runtime.waitForAvailableCommands(sessionId, 150);
+    const mergedConfigs = mergeTopLevelModelsIntoConfigOptions(
+      opened.configOptions,
+      opened as unknown as Record<string, unknown>,
+    );
+    const parsedConfigs = parseAcpConfigOptions(mergedConfigs);
+    const rolledOver =
+      Boolean(meta.externalSessionId) &&
+      opened.openReport.requestedSessionId === meta.externalSessionId &&
+      !opened.openReport.sessionRestored;
+
+    await this.kernel.updateMeta(conversationId, (draft) => {
+      draft.externalSessionId = sessionId;
+      if (opened.modes) {
+        const syncedModes = effectiveModeId
+          ? { ...opened.modes, currentModeId: effectiveModeId }
+          : opened.modes;
+        draft.modes = toStrictJson(syncedModes);
+        if (effectiveModeId) {
+          draft.modeId = effectiveModeId;
+        }
+      } else if (effectiveModeId) {
+        draft.modeId = effectiveModeId;
+      }
+      if (parsedConfigs.length > 0) {
+        draft.configOptions = parsedConfigs.map((c) => toStrictJson(c));
+      } else if (Array.isArray(opened.configOptions)) {
+        draft.configOptions = opened.configOptions.map((c) => toStrictJson(c));
+      }
+      if (commands && commands.length > 0) {
+        draft.availableCommands = commands.map((c) => toStrictJson(c));
+      }
+      draft.staleReason = rolledOver
+        ? `原远端会话 ${meta.externalSessionId} 不可恢复，已自动新建会话 ${sessionId}`
+        : null;
+    });
+
+    if (rolledOver) {
+      await this.kernel.appendNotice(conversationId, {
+        kind: "info",
+        message: `原远端会话（${meta.externalSessionId}）无法恢复，已开启新远端会话（${sessionId}），历史记录已在本地保留。`,
+        detail: null,
+        resetsAt: null,
+      });
+    }
+
+    return { externalSessionId: sessionId, restored: opened.openReport.sessionRestored };
+  }
+
+  async deleteConversation(conversationId: number, deleteRemote = false): Promise<void> {
+    if (this.activeTurns.has(conversationId)) {
+      await this.cancelTurn(conversationId);
+    }
+    const meta = await this.kernel.snapshotMeta(conversationId);
+    if (meta && meta.externalSessionId) {
+      const key = `${meta.agentId}:${meta.externalSessionId}`;
+      this.sessionToConversation.delete(key);
+      this.openedSessions.delete(conversationId);
+      if (deleteRemote && this.runtimes.has(meta.agentId)) {
+        const rt = this.getRuntime(meta.agentId);
+        if (rt.connected) {
+          await rt.deleteSession(meta.externalSessionId).catch((err) => {
+            console.warn(`[RuntimeManager] Remote deleteSession failed for ${meta.externalSessionId}:`, err);
+          });
+        }
+      }
+    }
+    await this.kernel.deleteConversation(conversationId);
+  }
+
+  async listRemoteSessions(agentId: string, options: AcpListSessionsOptions = {}): Promise<AcpSessionPage> {
+    const runtime = this.getRuntime(agentId);
+    return runtime.listSessions(options);
+  }
+
+  async importRemoteSession(
+    agentId: string,
+    externalSessionId: string,
+    options: { cwd?: string | null; title?: string | null } = {},
+  ): Promise<{ conversationId: number; importedEntries: number; reused: boolean }> {
+    const existing = await this.kernel.findByExternalSession(agentId, externalSessionId);
+    if (existing) {
+      return { conversationId: existing.conversationId, importedEntries: 0, reused: true };
+    }
+
+    const runtime = this.getRuntime(agentId);
+    const collectorKey = `${agentId}:${externalSessionId}`;
+    const collector: ReplayEntryCollector = { updates: [] };
+    this.replayCollectors.set(collectorKey, collector);
+
+    try {
+      const opened = await runtime.openSession({
+        cwd: options.cwd ?? null,
+        resumeSessionId: externalSessionId,
+        restorePolicy: "restore-only",
+        suppressReplayUpdates: false,
+      });
+
+      const { conversationId } = await this.kernel.createConversation({
+        agentId,
+        externalSessionId: opened.sessionId,
+        cwd: options.cwd ?? null,
+        title: options.title ?? null,
+        origin: "imported",
+      });
+
+      this.openedSessions.set(conversationId, opened.sessionId);
+      this.sessionToConversation.set(`${agentId}:${opened.sessionId}`, conversationId);
+
+      const commands = await runtime.waitForAvailableCommands(opened.sessionId, 150);
+      const parsedConfigs = parseAcpConfigOptions(
+        mergeTopLevelModelsIntoConfigOptions(
+          opened.configOptions,
+          opened as unknown as Record<string, unknown>,
+        ),
+      );
+      await this.kernel.updateMeta(conversationId, (draft) => {
+        if (opened.modes) {
+          draft.modes = toStrictJson(opened.modes);
+          if (typeof opened.modes.currentModeId === "string") {
+            draft.modeId = opened.modes.currentModeId;
+          }
+        }
+        if (parsedConfigs.length > 0) {
+          draft.configOptions = parsedConfigs.map((c) => toStrictJson(c));
+        }
+        if (commands && commands.length > 0) {
+          draft.availableCommands = commands.map((c) => toStrictJson(c));
+        }
+      });
+
+      const folded = foldReplayedUpdatesToEntries(collector.updates, this.kernel.now());
+      if (folded.length > 0) {
+        await this.kernel.appendImportedEntries(conversationId, folded);
+      }
+      return { conversationId, importedEntries: folded.length, reused: false };
+    } finally {
+      this.replayCollectors.delete(collectorKey);
+    }
+  }
+
+  // ── Turn Execution, Steering & Durable Inbox Auto-Drain ──
+
+  async sendMessage(conversationId: number, input: SendMessageInput): Promise<SendMessageResult> {
+    const meta = await this.kernel.snapshotMeta(conversationId);
+    if (!meta) {
+      throw new Error(`Conversation ${conversationId} does not exist`);
+    }
+
+    const blocks = normalizePromptBlocks(input);
+    const images = input.images ?? [];
+    const active = this.activeTurns.get(conversationId);
+
+    // During graceful daemon drain: allow mid-turn steering on an already active turn,
+    // but persist any new/queued submissions directly into Durable InboxDoc so the fresh
+    // daemon picks them up immediately on boot with zero interruption or data loss.
+    if (this.draining && !(active && input.delivery === "steer")) {
+      const queued = await this.kernel.enqueueSubmission(conversationId, {
+        requestId: input.requestId,
+        text: input.text,
+        displayText: input.displayText,
+        blocks,
+        images,
+      });
+      return {
+        outcome: "queued",
+        submissionId: queued.item.submissionId,
+        duplicate: queued.duplicate,
+      };
+    }
+
+    if (active) {
+      if (input.delivery === "steer") {
+        const runtime = this.getRuntime(meta.agentId);
+        if (runtime.capabilities.steering !== "inject") {
+          throw new Error(`Runtime "${meta.agentId}" does not support mid-turn steering`);
+        }
+        const extSessionId = this.openedSessions.get(conversationId) ?? meta.externalSessionId;
+        if (!extSessionId) {
+          throw new Error("Cannot steer before the remote session is established");
+        }
+        const steerRes = await runtime.steerSession(extSessionId, input.text, {
+          blocks: toAcpPromptBlocks(blocks),
+        });
+        if (!steerRes.ok) {
+          throw new Error(steerRes.error.message);
+        }
+        await this.kernel.appendImportedEntries(conversationId, [
+          {
+            kind: "af.user",
+            data: {
+              requestId: input.requestId ?? `steer-${randomUUID()}`,
+              text: input.text,
+              displayText: input.displayText ?? input.text,
+              blocks,
+              images,
+              externalMessageId: null,
+              createdAt: this.kernel.now(),
+            },
+          },
+        ]);
+        await this.kernel.patchLiveTurn(
+          conversationId,
+          (live) => {
+            if (live.active && live.turnId === active.turnId) {
+              live.status = "steering";
+              live.statusHint = "已注入中途指令…";
+            }
+          },
+          "immediate",
+        );
+        return { outcome: "steered", turnId: active.turnId };
+      }
+
+      // Default while running ("auto" | "queue"): durably enqueue into SQLite InboxDoc.
+      const queued = await this.kernel.enqueueSubmission(conversationId, {
+        requestId: input.requestId,
+        text: input.text,
+        displayText: input.displayText,
+        blocks,
+        images,
+      });
+      return {
+        outcome: "queued",
+        submissionId: queued.item.submissionId,
+        duplicate: queued.duplicate,
+      };
+    }
+
+    return this.startTurnInternal(conversationId, {
+      requestId: input.requestId,
+      text: input.text,
+      displayText: input.displayText,
+      blocks,
+      images,
+    });
+  }
+
+  private async startTurnInternal(
+    conversationId: number,
+    input: {
+      requestId?: string;
+      text: string;
+      displayText?: string;
+      blocks: DurablePromptBlock[];
+      images: DurableImage[];
+      fromSubmissionId?: number;
+    },
+  ): Promise<{ outcome: "started"; turnId: string; userEntryId: number; duplicate: boolean }> {
+    const meta = await this.kernel.snapshotMeta(conversationId);
+    if (!meta) throw new Error(`Conversation ${conversationId} does not exist`);
+
+    const begun = await this.kernel.beginTurn(conversationId, {
+      requestId: input.requestId,
+      text: input.text,
+      displayText: input.displayText,
+      blocks: input.blocks,
+      images: input.images,
+      fromSubmissionId: input.fromSubmissionId,
+    });
+
+    if (begun.duplicate) {
+      return {
+        outcome: "started",
+        turnId: begun.turnId,
+        userEntryId: begun.userEntryId,
+        duplicate: true,
+      };
+    }
+
+    const projector = new TurnEventProjector({
+      kernel: this.kernel,
+      conversationId,
+      turnId: begun.turnId,
+      onError: (err) => {
+        console.error(`[RuntimeManager] Projector error on conv ${conversationId}:`, err);
+      },
+    });
+
+    const handle: ActiveTurnHandle = {
+      conversationId,
+      agentId: meta.agentId,
+      turnId: begun.turnId,
+      projector,
+      cancelled: false,
+      promise: Promise.resolve(),
+    };
+    this.activeTurns.set(conversationId, handle);
+
+    handle.promise = this.runTurnLifecycle(handle, input.text, input.blocks);
+
+    return {
+      outcome: "started",
+      turnId: begun.turnId,
+      userEntryId: begun.userEntryId,
+      duplicate: false,
+    };
+  }
+
+  private async runTurnLifecycle(
+    handle: ActiveTurnHandle,
+    text: string,
+    blocks: DurablePromptBlock[],
+  ): Promise<void> {
+    const { conversationId, agentId, turnId, projector } = handle;
+    let status: TurnEntryData["status"] = "done";
+    let stopReason: string | null = "end_turn";
+    let errorMessage: string | null = null;
+    let errorKind: string | null = null;
+    let errorNextAction: string | null = null;
+
+    const applyCancelledOutcome = () => {
+      if (handle.interruptedByShutdown) {
+        status = "interrupted";
+        stopReason = "interrupted";
+        errorMessage = SHUTDOWN_INTERRUPTED_MESSAGE;
+        errorKind = "interrupted";
+        errorNextAction = "retry";
+      } else {
+        status = "cancelled";
+        stopReason = "cancelled";
+      }
+    };
+
+    try {
+      const runtime = this.getRuntime(agentId);
+      const { externalSessionId } = await this.ensureSessionOpen(conversationId);
+      if (handle.cancelled) {
+        applyCancelledOutcome();
+      } else {
+        await this.kernel.patchLiveTurn(
+          conversationId,
+          (live) => {
+            if (live.active && live.turnId === turnId) {
+              live.status = "running";
+              live.statusHint = null;
+            }
+          },
+          "immediate",
+        );
+
+        const res = await runtime.promptSession(externalSessionId, text, {
+          blocks: toAcpPromptBlocks(blocks),
+        });
+
+        if (handle.cancelled) {
+          applyCancelledOutcome();
+        } else if (!res.ok) {
+          const appErr: AppError = res.error;
+          status = appErr.code === "CANCELLED" ? "cancelled" : "error";
+          stopReason = status;
+          errorMessage = appErr.message;
+          errorKind = appErr.code;
+          errorNextAction = appErr.nextAction ?? null;
+        } else {
+          const raw =
+            res.value && typeof res.value === "object"
+              ? (res.value as Record<string, unknown>)
+              : null;
+          stopReason = typeof raw?.stopReason === "string" ? raw.stopReason : "end_turn";
+          if (stopReason === "cancelled" || stopReason === "canceled") {
+            status = "cancelled";
+          }
+        }
+      }
+    } catch (err) {
+      if (handle.cancelled) {
+        applyCancelledOutcome();
+      } else {
+        status = "error";
+        stopReason = "error";
+        errorMessage = err instanceof Error ? err.message : String(err);
+        errorKind =
+          err && typeof err === "object" && "code" in err && typeof (err as { code?: unknown }).code === "string"
+            ? (err as { code: string }).code
+            : "RUNTIME_ERROR";
+        errorNextAction =
+          err &&
+          typeof err === "object" &&
+          "nextAction" in err &&
+          typeof (err as { nextAction?: unknown }).nextAction === "string"
+            ? (err as { nextAction: string }).nextAction
+            : null;
+      }
+    } finally {
+      this.cancelPendingForConversation(conversationId);
+      await projector.flush().catch(() => {});
+      projector.dispose();
+
+      let nextQueued: InboxItemState | null = null;
+      try {
+        const settled = await this.kernel.settleTurn(conversationId, {
+          turnId,
+          status,
+          stopReason,
+          errorMessage,
+          errorKind,
+          errorNextAction,
+        });
+        nextQueued = settled.nextQueued;
+      } catch (err) {
+        console.error(`[RuntimeManager] settleTurn failed for conv ${conversationId}:`, err);
+      }
+
+      if (this.activeTurns.get(conversationId) === handle) {
+        this.activeTurns.delete(conversationId);
+      }
+      if (this.activeTurns.size === 0) {
+        this.notifyDrainWaiters();
+      }
+
+      // Auto-drain Durable InboxDoc only after a clean completion when not draining for restart.
+      if (status === "done" && nextQueued && !this.draining) {
+        void this.startTurnInternal(conversationId, {
+          requestId: nextQueued.requestId,
+          text: nextQueued.text,
+          displayText: nextQueued.displayText,
+          blocks: nextQueued.blocks,
+          images: nextQueued.images,
+          fromSubmissionId: nextQueued.submissionId,
+        }).catch((err) => {
+          console.error(`[RuntimeManager] Inbox drain failed for conv ${conversationId}:`, err);
+        });
+      }
+    }
+  }
+
+  /** Wait for an active turn to settle (primarily used in tests & shutdown). */
+  async waitForTurn(conversationId: number): Promise<void> {
+    const active = this.activeTurns.get(conversationId);
+    if (active) await active.promise;
+  }
+
+  async cancelTurn(
+    conversationId: number,
+    options: { reason?: "cancelled" | "interrupted" } = {},
+  ): Promise<void> {
+    const active = this.activeTurns.get(conversationId);
+    if (!active) return;
+    active.cancelled = true;
+    if (options.reason === "interrupted") {
+      active.interruptedByShutdown = true;
+    }
+    await this.kernel
+      .patchLiveTurn(
+        conversationId,
+        (live) => {
+          if (live.active && live.turnId === active.turnId) {
+            live.status = "cancelling";
+            live.statusHint =
+              options.reason === "interrupted"
+                ? "后台服务正在重启，正在保存本轮进度…"
+                : "正在取消本轮…";
+          }
+        },
+        "immediate",
+      )
+      .catch(() => {});
+
+    this.cancelPendingForConversation(conversationId);
+    const extSessionId = this.openedSessions.get(conversationId);
+    if (extSessionId && this.runtimes.has(active.agentId)) {
+      await this.getRuntime(active.agentId)
+        .cancelSession(extSessionId)
+        .catch(() => {});
+    }
+  }
+
+  // ── Native / Dialect Session Actions (delegated to ConversationSessionOps) ──
+
+  forkConversation(
+    conversationId: number,
+    options: ForkConversationOptions = {},
+  ): Promise<{ conversationId: number; atEntryId: number | null; externalSessionId: string | null }> {
+    return this.sessionOps.forkConversation(conversationId, options);
+  }
+
+  rewindConversation(
+    conversationId: number,
+    options: RewindConversationOptions = {},
+  ): Promise<{ result: JsonValue; dryRun: boolean }> {
+    return this.sessionOps.rewindConversation(conversationId, options);
+  }
+
+  compactConversation(
+    conversationId: number,
+    options: CompactConversationOptions = {},
+  ): Promise<{ result: JsonValue }> {
+    return this.sessionOps.compactConversation(conversationId, options);
+  }
+
+  setConversationMode(conversationId: number, modeId: string): Promise<void> {
+    return this.sessionOps.setConversationMode(conversationId, modeId);
+  }
+
+  setConversationConfigOption(
+    conversationId: number,
+    configId: string,
+    value: string | boolean,
+  ): Promise<void> {
+    return this.sessionOps.setConversationConfigOption(conversationId, configId, value);
+  }
+
+  setConversationModelVariant(
+    conversationId: number,
+    family: string,
+    effort?: string | null,
+  ): Promise<void> {
+    return this.sessionOps.setConversationModelVariant(conversationId, family, effort);
+  }
+
+  getConversationModelVariants(conversationId: number): Promise<ModelVariantGroupView> {
+    return this.sessionOps.getConversationModelVariants(conversationId);
+  }
+
+  setConversationTrustedMcpTools(
+    conversationId: number,
+    rules: TrustedMcpRule[],
+  ): Promise<void> {
+    return this.sessionOps.setConversationTrustedMcpTools(conversationId, rules);
+  }
+
+  readToolOutput(
+    filePath: string,
+    offset = 0,
+    limit = 64 * 1024,
+  ): Promise<{ text: string; offset: number; nextOffset: number | null; totalBytes: number }> {
+    return this.sessionOps.readToolOutput(filePath, offset, limit);
+  }
+
+  terminalDisplayOutput(
+    agentId: string,
+    sessionId: string,
+    terminalId: string,
+  ): AcpTerminalOutputSnapshot {
+    return this.sessionOps.terminalDisplayOutput(agentId, sessionId, terminalId);
+  }
+
+  // ── Inbound Event Routing from AcpClientEngine ──
+
+  private resolveConversationIdForSession(agentId: string, sessionId: string | undefined): number | null {
+    if (!sessionId) return null;
+    return this.sessionToConversation.get(`${agentId}:${sessionId}`) ?? null;
+  }
+
+  private handleSessionEvent(agentId: string, event: AcpSessionEvent): void {
+    const sessionId = "sessionId" in event && typeof event.sessionId === "string" ? event.sessionId : undefined;
+    const convId = this.resolveConversationIdForSession(agentId, sessionId);
+    if (convId === null) return;
+
+    const active = this.activeTurns.get(convId);
+    if (active) {
+      active.projector.handleSessionEvent(event);
+      return;
+    }
+
+    // Outside an active turn, still sync config_options / provider_notice into Durable meta.
+    if (event.type === "config_options") {
+      void this.kernel
+        .updateMeta(convId, (draft) => {
+          draft.configOptions = event.options.map((o) => toStrictJson(o));
+        })
+        .catch(() => {});
+    }
+  }
+
+  private handleSessionUpdate(agentId: string, params: Record<string, unknown>): void {
+    const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+    if (sessionId) {
+      const collector = this.replayCollectors.get(`${agentId}:${sessionId}`);
+      if (collector) {
+        collector.updates.push(params);
+        return;
+      }
+    }
+
+    const convId = this.resolveConversationIdForSession(agentId, sessionId);
+    if (convId === null) return;
+
+    const active = this.activeTurns.get(convId);
+    if (active) {
+      active.projector.handleRawUpdate(params);
+      return;
+    }
+
+    // Idle-time metadata updates (mode, config_options, available_commands, title).
+    const update =
+      params.update && typeof params.update === "object"
+        ? (params.update as Record<string, unknown>)
+        : params;
+    const kind = String(update.sessionUpdate ?? update.type ?? "");
+    if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
+      const modeId = update.currentModeId;
+      void this.kernel.updateMeta(convId, (draft) => { draft.modeId = modeId; }).catch(() => {});
+    } else if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
+      const options = update.configOptions.map((o) => toStrictJson(o));
+      void this.kernel.updateMeta(convId, (draft) => { draft.configOptions = options; }).catch(() => {});
+    } else if (kind === "available_commands_update" && Array.isArray(update.availableCommands)) {
+      const cmds = update.availableCommands.map((c) => toStrictJson(c));
+      void this.kernel.updateMeta(convId, (draft) => { draft.availableCommands = cmds; }).catch(() => {});
+    } else if (kind === "session_info_update" && typeof update.title === "string" && update.title.trim()) {
+      const title = update.title.trim();
+      void this.kernel.updateMeta(convId, (draft) => { draft.title = title; }).catch(() => {});
+    }
+  }
+
+  respondPermission(
+    conversationId: number,
+    permissionId: string,
+    outcome: AcpPermissionOutcome,
+  ): Promise<boolean> {
+    return this.interactions.respondPermission(conversationId, permissionId, outcome);
+  }
+
+  respondElicitation(
+    conversationId: number,
+    elicitationId: string,
+    response: AcpElicitationResponse,
+  ): Promise<boolean> {
+    return this.interactions.respondElicitation(conversationId, elicitationId, response);
+  }
+
+  private cancelPendingForConversation(conversationId: number): void {
+    this.interactions.cancelPendingForConversation(conversationId);
+  }
+
+  // ── Durable Boot Recovery, Drain & Graceful Shutdown ──
+
+  isDraining(): boolean {
+    return this.draining;
+  }
+
+  /**
+   * Enter graceful drain mode: stop starting new turns (queue incoming prompts
+   * into Durable `InboxDoc`) and let already-running turns finish naturally.
+   */
+  beginDrain(): void {
+    this.draining = true;
+    if (this.activeTurns.size === 0) {
+      this.notifyDrainWaiters();
+    }
+  }
+
+  /** Wait until all currently active turns finish (or `timeoutMs` expires). */
+  async waitForIdle(timeoutMs = 300_000): Promise<boolean> {
+    if (this.activeTurns.size === 0) return true;
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      const done = (idle: boolean) => {
+        if (settled) return;
+        settled = true;
+        this.drainWaiters.delete(onIdle);
+        if (timer) clearTimeout(timer);
+        resolve(idle);
+      };
+      const onIdle = () => done(true);
+      this.drainWaiters.add(onIdle);
+      const timer =
+        timeoutMs > 0 && Number.isFinite(timeoutMs)
+          ? setTimeout(() => done(this.activeTurns.size === 0), timeoutMs)
+          : null;
+      timer?.unref?.();
+    });
+  }
+
+  private notifyDrainWaiters(): void {
+    for (const waiter of [...this.drainWaiters]) {
+      waiter();
+    }
+  }
+
+  /**
+   * Resume durable work persisted across a daemon restart:
+   * - Non-interrupted conversations with queued `InboxDoc` items (e.g. queued
+   *   during a `--drain` upgrade) automatically begin draining immediately.
+   * - Conversations whose latest turn ended as `interrupted` never skip ahead
+   *   to queued follow-ups out-of-order; if `autoResumeInterrupted` is enabled,
+   *   a continuation turn starts first and subsequent inbox items drain after it.
+   */
+  async resumePersistedWork(
+    options: ResumePersistedWorkOptions = {},
+  ): Promise<ResumePersistedWorkReport> {
+    const report: ResumePersistedWorkReport = {
+      drainedConversations: [],
+      resumedConversations: [],
+      deferredInboxConversations: [],
+    };
+    if (this.draining) return report;
+
+    const autoDrainInbox = options.autoDrainInbox ?? true;
+    const autoResumeInterrupted =
+      options.autoResumeInterrupted ?? process.env.AUTUMNFLOW_AUTO_RESUME_INTERRUPTED === "1";
+    const recoveredSet = new Set(options.recoveredConversations ?? []);
+
+    const catalog = await this.kernel.snapshotCatalog();
+    if (!catalog) return report;
+    for (const row of Object.values(catalog.byId)) {
+      if (this.draining) break;
+      const convId = row.conversationId;
+      if (this.activeTurns.has(convId)) continue;
+      if (!this.runtimes.has(row.agentId)) continue;
+
+      const inbox = await this.kernel.snapshotInbox(convId);
+      const nextQueued = inbox?.items[0] ?? null;
+
+      let latestTurnId: string | null = null;
+      let latestTurnInterrupted = recoveredSet.has(convId);
+      if (latestTurnInterrupted || nextQueued || autoResumeInterrupted) {
+        const tail = await this.kernel.readEntriesWindow(convId, { limit: 1 });
+        const latest = tail.entries[tail.entries.length - 1];
+        if (latest?.kind === "af.turn") {
+          latestTurnId = latest.data.turnId;
+          if (latest.data.status === "interrupted") {
+            latestTurnInterrupted = true;
+          }
+        }
+      }
+
+      if (latestTurnInterrupted) {
+        if (autoResumeInterrupted) {
+          try {
+            await this.startTurnInternal(convId, {
+              requestId: `auto-resume-${convId}-${latestTurnId ?? "latest"}`,
+              text: AUTO_RESUME_PROMPT,
+              displayText: "继续执行（重启后自动接续）",
+              blocks: [{ type: "text", text: AUTO_RESUME_PROMPT }],
+              images: [],
+            });
+            report.resumedConversations.push(convId);
+          } catch (err) {
+            console.warn(`[RuntimeManager] Auto-resume failed for conv ${convId}:`, err);
+          }
+        } else if (nextQueued) {
+          report.deferredInboxConversations.push(convId);
+        }
+        continue;
+      }
+
+      if (autoDrainInbox && nextQueued) {
+        try {
+          await this.startTurnInternal(convId, {
+            requestId: nextQueued.requestId,
+            text: nextQueued.text,
+            displayText: nextQueued.displayText,
+            blocks: nextQueued.blocks,
+            images: nextQueued.images,
+            fromSubmissionId: nextQueued.submissionId,
+          });
+          report.drainedConversations.push(convId);
+        } catch (err) {
+          console.warn(`[RuntimeManager] Boot inbox drain failed for conv ${convId}:`, err);
+        }
+      }
+    }
+
+    return report;
+  }
+
+  inspectActiveWork(): ActiveWorkSummary {
+    return {
+      runningConversations: [...this.activeTurns.keys()],
+      activeTurns: this.activeTurns.size,
+      pendingPermissions: this.interactions.pendingPermissionCount,
+      pendingElicitations: this.interactions.pendingElicitationCount,
+      connectedAgents: [...this.runtimes.values()]
+        .filter((rt) => rt.connected)
+        .map((rt) => rt.id),
+      draining: this.draining,
+    };
+  }
+
+  async shutdown(): Promise<void> {
+    this.capabilitiesObs?.detach();
+    this.capabilitiesObs = null;
+
+    for (const convId of [...this.activeTurns.keys()]) {
+      await this.cancelTurn(convId, { reason: "interrupted" }).catch(() => {});
+    }
+    await Promise.allSettled([...this.activeTurns.values()].map((t) => t.promise));
+    await Promise.allSettled(
+      [...this.runtimes.values()].map((rt) => rt.disconnect("Gateway shutting down")),
+    );
+    this.sessionToConversation.clear();
+    this.openedSessions.clear();
+    this.interactions.clear();
+  }
+}

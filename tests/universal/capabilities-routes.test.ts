@@ -1,85 +1,77 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { capabilitiesRouter } from "../../server/universal/http/capabilities";
+import { startStudioCore, shutdownStudioCore } from "../../server/studio-core";
+import { rmTempDir } from "../helpers/tmp-cleanup";
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), "autumnflow-caps-route-"));
-process.env.AUTUMNFLOW_HOME = home;
+let tmpDir: string;
 
-const { capabilitiesRouter } = await import("../../server/universal/http/capabilities");
-const { universalRegistry } = await import("../../server/universal/registry");
-
-// The router is mounted at /api/universal/capabilities in routes.ts, so the
-// sub-router sees the paths relative to that mount point.
 function get(query = "") {
   return capabilitiesRouter.request(`http://localhost/${query}`);
 }
 
-function post(path: string, body: unknown) {
-  return capabilitiesRouter.request(`http://localhost${path}`, {
+function post(p: string, body: unknown) {
+  return capabilitiesRouter.request(`http://localhost${p}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
 }
 
-beforeEach(() => {
-  const file = path.join(home, "capabilities.json");
-  if (fs.existsSync(file)) fs.rmSync(file);
+beforeEach(async () => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-caps-route-"));
+  await startStudioCore({
+    dbPath: path.join(tmpDir, "test.sqlite"),
+    spoolDir: path.join(tmpDir, "spool"),
+  });
 });
 
-afterEach(() => {
-  vi.restoreAllMocks();
-  const file = path.join(home, "capabilities.json");
-  if (fs.existsSync(file)) fs.rmSync(file);
+afterEach(async () => {
+  await shutdownStudioCore();
+  rmTempDir(tmpDir);
 });
 
-describe("capabilities route", () => {
-  it("reports the tool catalogue and the skill list", async () => {
-    vi.spyOn(universalRegistry, "connFor").mockReturnValue({
-      status: () => ({ agentCapabilities: { mcpCapabilities: { http: true, stdio: false } } }),
-    } as any);
-    const body = await (await get("?agentId=codex")).json();
+describe("capabilities route (SQLite Durable CapabilitiesDoc)", () => {
+  it("reports the tool catalogue, McpConnectionHealth and the skill list", async () => {
+    const body: any = await (await get("?agentId=codex")).json();
     expect(body.ok).toBe(true);
     expect(body.mcp.tools.map((tool: { name: string }) => tool.name)).toContain("show_interactive_card");
     expect(body.mcp.tools.every((tool: { enabled: boolean }) => tool.enabled)).toBe(true);
-    expect(body.mcp.agentSupports).toEqual({ http: true, stdio: false });
+    expect(body.mcp.health).toBeDefined();
     expect(Array.isArray(body.skills)).toBe(true);
   });
 
   it("survives an unknown agent instead of failing the whole report", async () => {
-    vi.spyOn(universalRegistry, "connFor").mockImplementation(() => {
-      throw new Error("agent not connected");
-    });
     const response = await get("?agentId=ghost");
     expect(response.status).toBe(200);
-    const body = await response.json();
+    const body: any = await response.json();
     expect(body.ok).toBe(true);
     expect(body.mcp.agentSupports).toEqual({ http: false, stdio: false });
   });
 
-  it("turns a tool off and reports the new state", async () => {
+  it("turns a tool off and persists the new state in Durable SQLite", async () => {
     const response = await post("/tool", { name: "show_interactive_card", enabled: false });
     expect(response.status).toBe(200);
-    const body = await response.json();
+    const body: any = await response.json();
     expect(body.ok).toBe(true);
-    const after = await (await get()).json();
+    const after: any = await (await get()).json();
     const tool = after.mcp.tools.find((entry: { name: string }) => entry.name === "show_interactive_card");
     expect(tool.enabled).toBe(false);
   });
 
-  it("refuses an unknown tool or skill instead of writing it to the state file", async () => {
+  it("refuses an unknown tool or skill with 404", async () => {
     const tool = await post("/tool", { name: "not-a-tool", enabled: false });
     expect(tool.status).toBe(404);
     const skill = await post("/skill", { name: "not-a-skill", enabled: false });
     expect(skill.status).toBe(404);
-    expect(fs.existsSync(path.join(home, "capabilities.json"))).toBe(false);
   });
 
-  it("rejects a malformed body with a reason", async () => {
+  it("rejects a malformed body with 400 and a reason", async () => {
     const response = await post("/tool", { enabled: false });
     expect(response.status).toBe(400);
-    expect((await response.json()).error).toContain("invalid request body");
+    expect(((await response.json()) as any).error).toContain("invalid request body");
   });
 });

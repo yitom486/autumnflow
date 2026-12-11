@@ -7,7 +7,18 @@ import {
 } from "@yitom/acp-client/plugin";
 import { getStudioResourcesDir } from "./studio-resource-path";
 import { getBundledStudioSkillsDir } from "./studio-skills";
-import { isSkillEnabled } from "./capability-registry";
+import { getStudioCoreOrNull } from "../studio-core";
+
+async function loadDisabledSkills(): Promise<Set<string>> {
+  const core = getStudioCoreOrNull();
+  if (!core) return new Set();
+  const caps = await core.kernel.getCapabilities();
+  const disabled = new Set<string>();
+  for (const [name, enabled] of Object.entries(caps.skills)) {
+    if (enabled === false) disabled.add(name);
+  }
+  return disabled;
+}
 
 const SYSTEM_TEMPLATE = "# 附加指令\n\n在此填写通过本应用启动的 agent 应持续遵循的指令。\n规则与此文件会一起加载；实际优先级由运行时决定，不替换供应商内置系统提示词。\n";
 const DEFAULT_MCP = '{"mcpServers":[]}\n';
@@ -96,7 +107,14 @@ export class StudioAgentResources {
       if (Buffer.byteLength(this.rules) > 256 * 1024) throw new Error("Application rules exceed 256 KiB");
       await fs.writeFile(path.join(this.snapshot, "AGENTS.md"), this.rules, { mode: 0o600 });
       const skillSource = process.env.AUTUMNFLOW_SKILLS_DIR || path.join(this.source, "skills");
-      await copyMarkdown(skillSource, path.join(this.snapshot, "skills"), true, { bytes: 0 }, (name) => !isSkillEnabled(name));
+      const disabledSkills = await loadDisabledSkills();
+      await copyMarkdown(
+        skillSource,
+        path.join(this.snapshot, "skills"),
+        true,
+        { bytes: 0 },
+        (name) => disabledSkills.has(name),
+      );
       const config = JSON.parse(await fs.readFile(path.join(this.source, "mcp.json"), "utf8"));
       if (!config || !Array.isArray(config.mcpServers)) throw new Error("mcp.json must contain an ACP mcpServers array");
       for (const server of config.mcpServers) {

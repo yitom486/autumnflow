@@ -1,0 +1,781 @@
+/**
+ * Single managed ACP / native-protocol agent runtime backed directly by
+ * `@yitom/acp-client/plugin`'s `AcpClientEngine`.
+ *
+ * Unlike the previous `AgentConnection` (which bypassed `AcpClientEngine` with
+ * raw `sdkConnection` + manual RPC calls), `ManagedAgentRuntime` runs every
+ * agent through `AcpClientEngine` so all native tools, dialects, capability
+ * narrowing, trusted MCP auto-approval, MCP health recovery, steering, forking,
+ * rewinding, and compaction work uniformly across every runtime.
+ */
+import * as fsp from "node:fs/promises";
+import * as path from "node:path";
+import * as acp from "@agentclientprotocol/sdk/unstable";
+import {
+  DEFAULT_RUNTIME_REGISTRY,
+  parseMcpHttpSupported,
+  resolveDeclaredCapabilities,
+  type AcpAgentCapabilities,
+  type AcpAgentQuota,
+  type AcpAvailableCommand,
+  type AcpConnectionStatus,
+  type AcpElicitationCompleteNotification,
+  type AcpElicitationResponse,
+  type AcpListSessionsOptions,
+  type AcpPermissionOutcome,
+  type AcpPromptContentBlock,
+  type AcpRuntimePlugin,
+  type AcpSessionEvent,
+  type AcpSessionPage,
+  type AcpTrustedMcpRule,
+  type AppError,
+  type Result,
+} from "@yitom/acp-client";
+import {
+  AcpClientEngine,
+  createDefaultAcpPorts,
+  type AcpClientCallbacks,
+  type AcpCompactSessionOptions,
+  type AcpCreateSessionOptions,
+  type AcpForkSessionOptions,
+  type AcpPromptOptions,
+  type AcpRewindSessionOptions,
+  type AcpSessionOpened,
+  type AcpSteerOptions,
+} from "@yitom/acp-client/plugin";
+import type { AcpTerminalOutputSnapshot } from "@yitom/acp-client/internal";
+import { getMcpUiServerInfo } from "../universal/mcp-ui-server";
+import { ensureStudioResources } from "../universal/studio-agent-resources";
+import { TerminalAuthentication } from "../universal/terminal-auth";
+import { whichCommand } from "../universal/platform/spawn";
+import {
+  toStrictJson,
+  type DurablePromptBlock,
+  type JsonValue,
+  type TrustedMcpRule,
+} from "../../shared/durable-types";
+import {
+  computeModelVariantGroups,
+  resolveModelVariantSelection,
+  resolveNativeCodexHome,
+  resolveRuntimePlugin,
+  type ModelVariantGroupView,
+  type RuntimeAgentProfile,
+} from "./catalog";
+import {
+  createStudioAcpEngineTransport,
+  decorateTransportWithSessionCwd,
+  sessionCwdStorage,
+  StudioHostGuard,
+} from "./host-fs";
+import { getStudioMcpHealthSnapshot, studioMcpHealth, type McpHealthSnapshot } from "./mcp-health";
+
+export const CLIENT_GENERATIVE_UI_HINT = [
+  "【客户端交互能力与体验建议 / Client Interactive Capabilities】",
+  "当前客户端支持专用的富交互式 UI 与出版级矢量图表服务（MCP 服务：studio-ui）。请先通过本次会话的直接工具列表或运行时工具目录发现这些工具；若工具通过 execute/search 延迟暴露，请先检索目录并确认实际签名。仅在确认可用后按场景调用；发现或调用失败时说明具体限制，切勿承诺未验证的能力：",
+  "- 出版级矢量图表（render_editorial_diagram）：当呈现系统架构分层拓扑、服务调用时序、流程业务状态机、技术选型四象限决策矩阵或项目演进里程碑时，鼓励优先调用生成出版级矢量图表，代替原始简陋的 Mermaid 文本；",
+  "- 结构化富交互卡片（show_interactive_card）：当向用户提供方案对比决策(cardType='decision')、任务排查或门禁清单('checklist')、核心性能与指标看板('metrics')或表单填报('form')时直接渲染。调用时 data 必须携带非空内容（如 decision 必须含 options: [{ id, label, description, recommended }]，严禁传空数据）；",
+  "- 人机协同交互表单（prompt_form）与动态组件沙箱原型（render_react_sandbox）；",
+  "- 选项确认与技术路线决策：优先通过已协商支持的 ACP elicitation 表单向用户提问，并等待用户提交答案。运行时未提供该协议通道时，使用 show_interactive_card(cardType='decision') 或正文编号选项；",
+  "- 专业技能按需调取：查图表规范调用 get_studio_skill({name:\"diagram-design\"})，查交互卡片规范传 name:\"generative-ui\"；不确定时先调用 list_studio_skills 获取标识。",
+].join("\n");
+
+export interface AgentRuntimeStatusView {
+  id: string;
+  runtimeId: string;
+  name: string;
+  title: string;
+  description: string;
+  homepage: string | null;
+  command: string;
+  args: string[];
+  defaultCwd: string | null;
+  authHint: string;
+  installHint: string;
+  builtin: boolean;
+  connectionStatus: AcpConnectionStatus;
+  connected: boolean;
+  protocolVersion: number | null;
+  agentInfo: JsonValue;
+  agentCapabilities: JsonValue;
+  capabilities: AcpAgentCapabilities;
+  authMethods: JsonValue[];
+  authStatus: JsonValue;
+  meta: JsonValue;
+  quota: JsonValue;
+  resources: JsonValue;
+  mcpHealth: McpHealthSnapshot;
+  supportsModelVariantFamilies: boolean;
+  lastError: string | null;
+  startedAt: string | null;
+}
+
+export type RuntimePermissionHandler = NonNullable<AcpClientCallbacks["onPermissionRequest"]>;
+export type RuntimeElicitationHandler = NonNullable<AcpClientCallbacks["onElicitationRequest"]>;
+
+export interface ManagedRuntimeCallbacks {
+  onStatusChange?: (agentId: string, status: AgentRuntimeStatusView) => void;
+  onSessionEvent?: (agentId: string, event: AcpSessionEvent) => void;
+  onSessionUpdate?: (agentId: string, params: Record<string, unknown>) => void;
+  onPermissionRequest?: (
+    agentId: string,
+    payload: Parameters<RuntimePermissionHandler>[0],
+  ) => Promise<AcpPermissionOutcome>;
+  onElicitationRequest?: (
+    agentId: string,
+    payload: Parameters<RuntimeElicitationHandler>[0],
+  ) => Promise<AcpElicitationResponse>;
+  onElicitationComplete?: (agentId: string, params: AcpElicitationCompleteNotification) => void;
+  onActivity?: (agentId: string, sessionId: string, kind: string, detail?: unknown) => void;
+  onStderrLine?: (agentId: string, line: string) => void;
+}
+
+export interface OpenRuntimeSessionOptions {
+  cwd?: string | null;
+  additionalDirectories?: string[];
+  resumeSessionId?: string | null;
+  restorePolicy?: AcpCreateSessionOptions["restorePolicy"];
+  codeMode?: boolean;
+  trustedMcpTools?: TrustedMcpRule[];
+  mcpServers?: unknown[];
+  suppressReplayUpdates?: boolean;
+  nativeOptions?: Record<string, unknown>;
+}
+
+/** Convert Durable `TrustedMcpRule[]` into `@yitom/acp-client`'s `AcpTrustedMcpRule[]`. */
+export function toAcpTrustedMcpRules(rules: readonly TrustedMcpRule[] | undefined): AcpTrustedMcpRule[] {
+  if (!rules || rules.length === 0) return [];
+  const grouped = new Map<string, Set<string> | "*">();
+  for (const rule of rules) {
+    const serverName = rule.serverName.trim();
+    if (!serverName) continue;
+    const toolName = rule.toolName?.trim() || null;
+    if (!toolName || toolName === "*") {
+      grouped.set(serverName, "*");
+      continue;
+    }
+    const existing = grouped.get(serverName);
+    if (existing === "*") continue;
+    if (existing) existing.add(toolName);
+    else grouped.set(serverName, new Set([toolName]));
+  }
+  const out: AcpTrustedMcpRule[] = [];
+  for (const [serverName, tools] of grouped) {
+    out.push({
+      serverName,
+      tools: tools === "*" ? "*" : [...tools],
+    });
+  }
+  return out;
+}
+
+/** Convert Durable prompt blocks into official ACP v1 `AcpPromptContentBlock[]`. */
+export function toAcpPromptBlocks(blocks: readonly DurablePromptBlock[]): AcpPromptContentBlock[] {
+  const out: AcpPromptContentBlock[] = [];
+  for (const block of blocks) {
+    switch (block.type) {
+      case "text":
+        out.push({ type: "text", text: block.text });
+        break;
+      case "image": {
+        const commaIdx = block.data.startsWith("data:") ? block.data.indexOf(",") : -1;
+        const rawBase64 = commaIdx >= 0 ? block.data.slice(commaIdx + 1) : block.data;
+        out.push({ type: "image", mimeType: block.mimeType, data: rawBase64 });
+        break;
+      }
+      case "audio":
+        out.push({ type: "audio", mimeType: block.mimeType, data: block.data });
+        break;
+      case "resource_link":
+        out.push({
+          type: "resource_link",
+          uri: block.uri,
+          name: block.name || block.uri,
+          mimeType: block.mimeType,
+        });
+        break;
+      case "resource":
+        if (block.text !== null) {
+          out.push({
+            type: "resource",
+            resource: { uri: block.uri, text: block.text, mimeType: block.mimeType },
+          });
+        } else {
+          out.push({
+            type: "resource",
+            resource: { uri: block.uri, blob: block.blob ?? "", mimeType: block.mimeType },
+          });
+        }
+        break;
+    }
+  }
+  return out;
+}
+
+async function readConfiguredMcpServers(resourcesDir: string): Promise<unknown[]> {
+  try {
+    const raw = await fsp.readFile(path.join(resourcesDir, "mcp.json"), "utf8");
+    const parsed = JSON.parse(raw) as { mcpServers?: unknown };
+    if (!parsed || !Array.isArray(parsed.mcpServers)) return [];
+    return parsed.mcpServers.filter(
+      (entry) =>
+        entry !== null &&
+        typeof entry === "object" &&
+        typeof (entry as { name?: unknown }).name === "string" &&
+        (entry as { name: string }).name.trim().length > 0,
+    );
+  } catch {
+    return [];
+  }
+}
+
+export class ManagedAgentRuntime {
+  readonly profile: RuntimeAgentProfile;
+  readonly hostGuard: StudioHostGuard;
+
+  private readonly callbacks: ManagedRuntimeCallbacks;
+  private readonly terminalAuth: TerminalAuthentication;
+  private readonly plugin: AcpRuntimePlugin;
+  private engine: AcpClientEngine | null = null;
+  private connectInFlight: Promise<AgentRuntimeStatusView> | null = null;
+  private connectionStatus: AcpConnectionStatus = "disconnected";
+  private lastError: string | null = null;
+  private startedAt: string | null = null;
+  private lastQuota: AcpAgentQuota | null = null;
+  private configuredMcpServers: unknown[] = [];
+
+  constructor(profile: RuntimeAgentProfile, callbacks: ManagedRuntimeCallbacks = {}) {
+    this.profile = profile;
+    this.callbacks = callbacks;
+    this.hostGuard = new StudioHostGuard(profile.id, (sessionId, kind, detail) => {
+      this.callbacks.onActivity?.(profile.id, sessionId, kind, detail);
+    });
+    this.terminalAuth = new TerminalAuthentication({
+      id: profile.id,
+      name: profile.name,
+      title: profile.title,
+      command: profile.command,
+      args: profile.args,
+      env: profile.env,
+      defaultCwd: profile.defaultCwd ?? undefined,
+      builtin: profile.builtin,
+    });
+    this.plugin = resolveRuntimePlugin(profile, { ...process.env, ...profile.env });
+  }
+
+  get id(): string {
+    return this.profile.id;
+  }
+
+  get runtimePlugin(): AcpRuntimePlugin {
+    return this.engine?.runtimePlugin ?? this.plugin;
+  }
+
+  get connected(): boolean {
+    return Boolean(this.engine?.isConnected);
+  }
+
+  get capabilities(): AcpAgentCapabilities {
+    if (this.engine) return this.engine.capabilities;
+    return resolveDeclaredCapabilities(this.plugin.capabilities);
+  }
+
+  status(): AgentRuntimeStatusView {
+    const init = this.engine?.initializeResponse ?? null;
+    const rawCaps = (init?.agentCapabilities ?? null) as Record<string, unknown> | null;
+    const initMeta = (init?._meta ?? null) as Record<string, unknown> | null;
+    const capsMeta = (rawCaps?._meta ?? null) as Record<string, unknown> | null;
+
+    return {
+      id: this.profile.id,
+      runtimeId: this.profile.runtimeId,
+      name: this.profile.name,
+      title: this.profile.title,
+      description: this.profile.description,
+      homepage: this.profile.homepage,
+      command: this.profile.command,
+      args: [...this.profile.args],
+      defaultCwd: this.profile.defaultCwd,
+      authHint: this.profile.authHint,
+      installHint: this.profile.installHint,
+      builtin: this.profile.builtin,
+      connectionStatus: this.connectionStatus,
+      connected: this.connected,
+      protocolVersion: typeof init?.protocolVersion === "number" ? init.protocolVersion : null,
+      agentInfo: toStrictJson(init?.agentInfo ?? null),
+      agentCapabilities: toStrictJson(rawCaps),
+      capabilities: this.capabilities,
+      authMethods: Array.isArray(init?.authMethods)
+        ? init.authMethods.map((m) => toStrictJson(m))
+        : [],
+      authStatus: toStrictJson(initMeta?.authStatus ?? capsMeta?.authStatus ?? null),
+      meta: toStrictJson(initMeta),
+      quota: toStrictJson(this.lastQuota ?? this.engine?.getCachedQuota() ?? null),
+      resources: toStrictJson(this.engine?.resourceReport ?? null),
+      mcpHealth: getStudioMcpHealthSnapshot(),
+      supportsModelVariantFamilies: Boolean(this.runtimePlugin.dialect?.modelVariantFamilies),
+      lastError: this.lastError,
+      startedAt: this.startedAt,
+    };
+  }
+
+  private emitStatus(): void {
+    this.callbacks.onStatusChange?.(this.profile.id, this.status());
+  }
+
+  private resolveDefaultWorkspaceRoot(overrideCwd?: string | null): string {
+    const candidate = overrideCwd?.trim() || this.profile.defaultCwd?.trim() || process.cwd();
+    return path.resolve(candidate);
+  }
+
+  private buildExtraEnv(): Record<string, string | undefined> {
+    const env: Record<string, string | undefined> = { ...this.profile.env };
+    if (this.profile.runtimeId === "codex-native") {
+      const codexHome = resolveNativeCodexHome({ ...process.env, ...this.profile.env });
+      if (codexHome) env.CODEX_HOME = codexHome;
+    }
+    return env;
+  }
+
+  private async buildEngine(workspaceRoot: string): Promise<AcpClientEngine> {
+    const resourcesDir = await ensureStudioResources(CLIENT_GENERATIVE_UI_HINT);
+    this.configuredMcpServers = await readConfiguredMcpServers(resourcesDir);
+
+    const effectiveEnv = { ...process.env, ...this.buildExtraEnv() };
+    const basePlugin = resolveRuntimePlugin(this.profile, effectiveEnv);
+
+    const advertiseTerminalAuth = () => {
+      const resolved = whichCommand(this.profile.command) || this.profile.command;
+      return this.terminalAuth.available(resolved);
+    };
+
+    const decoratedPlugin: AcpRuntimePlugin = basePlugin.transport
+      ? {
+          ...basePlugin,
+          transport: decorateTransportWithSessionCwd(basePlugin.transport, this.hostGuard, {
+            advertiseTerminalAuth,
+          }),
+        }
+      : basePlugin;
+
+    const studioTransport = createStudioAcpEngineTransport(this.hostGuard, {
+      advertiseTerminalAuth,
+    });
+
+    const ports = createDefaultAcpPorts({
+      runtimeRegistry: DEFAULT_RUNTIME_REGISTRY,
+      overrides: {
+        transport: studioTransport,
+      },
+    });
+
+    return new AcpClientEngine(
+      {
+        runtime: decoratedPlugin,
+        workspaceRoot,
+        clientInfo: { name: "autumnflow", version: "0.2.0" },
+        env: this.buildExtraEnv(),
+        resources: {
+          directory: resourcesDir,
+          attachSkillsMcp: false,
+          configurationScope: "overlay",
+        },
+        callbacks: {
+          onStatusChange: (status, detail) => {
+            this.connectionStatus = status;
+            if (status === "error" && detail) {
+              this.lastError = detail;
+            } else if (status === "connected") {
+              this.lastError = null;
+              this.startedAt = new Date().toISOString();
+            } else if (status === "disconnected") {
+              this.startedAt = null;
+            }
+            this.emitStatus();
+          },
+          onSessionEvent: (event) => {
+            this.callbacks.onSessionEvent?.(this.profile.id, event);
+          },
+          onSessionUpdate: (params) => {
+            this.callbacks.onSessionUpdate?.(this.profile.id, params);
+          },
+          onPermissionRequest: async (payload) => {
+            if (!this.callbacks.onPermissionRequest) {
+              return { outcome: "cancelled" };
+            }
+            return this.callbacks.onPermissionRequest(this.profile.id, payload);
+          },
+          onElicitationRequest: async (payload) => {
+            if (!this.callbacks.onElicitationRequest) {
+              return { action: "cancel" };
+            }
+            return this.callbacks.onElicitationRequest(this.profile.id, payload);
+          },
+          onElicitationComplete: (params) => {
+            this.callbacks.onElicitationComplete?.(this.profile.id, params);
+          },
+          onMcpColdRestart: async () => {
+            await this.disconnect("MCP session recovery cold restart");
+            await this.connect(workspaceRoot);
+          },
+          onStderrLine: (line) => {
+            this.callbacks.onStderrLine?.(this.profile.id, line);
+          },
+          onLog: (level, message, meta) => {
+            if (level === "error") {
+              console.error(`[Runtime:${this.profile.id}] ${message}`, meta ?? "");
+            } else if (level === "warn") {
+              console.warn(`[Runtime:${this.profile.id}] ${message}`, meta ?? "");
+            }
+          },
+        },
+      },
+      ports,
+    );
+  }
+
+  async connect(workspaceRootOverride?: string | null): Promise<AgentRuntimeStatusView> {
+    if (this.engine?.isConnected) return this.status();
+    if (this.connectInFlight) return this.connectInFlight;
+
+    this.connectInFlight = (async () => {
+      try {
+        if (this.engine) {
+          await this.engine.disconnect("Reconnecting").catch(() => {});
+          this.engine = null;
+        }
+        const root = this.resolveDefaultWorkspaceRoot(workspaceRootOverride);
+        const engine = await this.buildEngine(root);
+        this.engine = engine;
+        const result = await engine.connect();
+        if (!result.ok) {
+          this.lastError = result.error.message;
+          this.connectionStatus = "error";
+          this.emitStatus();
+          throw new Error(result.error.message);
+        }
+        this.lastError = null;
+        this.connectionStatus = "connected";
+        this.emitStatus();
+        // Refresh quota in background (except claude-sdk, which reports live rate limits).
+        if (this.profile.runtimeId !== "claude-sdk") {
+          void this.refreshQuota().catch(() => {});
+        }
+        return this.status();
+      } finally {
+        this.connectInFlight = null;
+      }
+    })();
+
+    return this.connectInFlight;
+  }
+
+  async disconnect(reason?: string): Promise<void> {
+    this.terminalAuth.dispose();
+    this.hostGuard.releaseAll();
+    const engine = this.engine;
+    this.engine = null;
+    if (engine) {
+      await engine.disconnect(reason ?? "Disconnected by host").catch(() => {});
+    }
+    this.connectionStatus = "disconnected";
+    this.startedAt = null;
+    this.emitStatus();
+  }
+
+  private async requireEngine(cwd?: string | null): Promise<AcpClientEngine> {
+    if (!this.engine?.isConnected) {
+      await this.connect(cwd);
+    }
+    if (!this.engine?.isConnected) {
+      throw new Error(`Agent "${this.profile.id}" is not connected`);
+    }
+    return this.engine;
+  }
+
+  private buildSessionMcpServers(extra?: unknown[]): unknown[] {
+    const engine = this.engine;
+    const initCaps = (engine?.initializeResponse?.agentCapabilities ?? {}) as Record<string, unknown>;
+    const isNative = Boolean(this.runtimePlugin.transport);
+    const supportsHttp = isNative || parseMcpHttpSupported(initCaps);
+
+    const servers: unknown[] = [...this.configuredMcpServers, ...(extra ?? [])];
+    const hasStudioUi = servers.some(
+      (s) => s !== null && typeof s === "object" && (s as { name?: unknown }).name === "studio-ui",
+    );
+    const mcpInfo = getMcpUiServerInfo();
+    if (supportsHttp && mcpInfo && !hasStudioUi) {
+      servers.push({
+        name: "studio-ui",
+        type: "http",
+        url: mcpInfo.url,
+        headers: [],
+      });
+    }
+    return servers;
+  }
+
+  async openSession(options: OpenRuntimeSessionOptions = {}): Promise<AcpSessionOpened> {
+    const effectiveCwd = this.resolveDefaultWorkspaceRoot(options.cwd);
+    const roots = this.hostGuard.sessionRootsFor(effectiveCwd, options.additionalDirectories);
+    const engine = await this.requireEngine(effectiveCwd);
+    const mcpServers = this.buildSessionMcpServers(options.mcpServers);
+    const trustedMcpTools = toAcpTrustedMcpRules(options.trustedMcpTools);
+
+    const createOpts: AcpCreateSessionOptions = {
+      resumeSessionId: options.resumeSessionId ?? null,
+      restorePolicy: options.restorePolicy,
+      mcpServers,
+      mcpHealth: mcpServers.length > 0 ? studioMcpHealth : undefined,
+      ...(trustedMcpTools.length > 0 ? { trustedMcpTools } : {}),
+      ...(options.codeMode ? { codeMode: "on" as const } : {}),
+      ...(options.suppressReplayUpdates !== undefined
+        ? { suppressReplayUpdates: options.suppressReplayUpdates }
+        : {}),
+      ...(options.nativeOptions ? { nativeOptions: options.nativeOptions } : {}),
+    };
+
+    const result = await sessionCwdStorage.run(effectiveCwd, () => engine.createSession(createOpts));
+    if (!result.ok) {
+      throw this.toRuntimeError(result.error);
+    }
+    this.hostGuard.rememberSessionRoots(result.value.sessionId, roots);
+    return result.value;
+  }
+
+  async promptSession(
+    sessionId: string,
+    promptText: string,
+    options?: AcpPromptOptions,
+  ): Promise<Result<unknown, AppError>> {
+    const engine = await this.requireEngine();
+    return engine.promptSession(sessionId, promptText, options);
+  }
+
+  async steerSession(
+    sessionId: string,
+    promptText: string,
+    options?: AcpSteerOptions,
+  ): Promise<Result<unknown, AppError>> {
+    const engine = await this.requireEngine();
+    return engine.steerSession(sessionId, promptText, options);
+  }
+
+  async cancelSession(sessionId: string): Promise<Result<void, AppError>> {
+    if (!this.engine?.isConnected) {
+      return { ok: true, value: undefined };
+    }
+    return this.engine.cancelSession(sessionId);
+  }
+
+  async forkSession(
+    sessionId: string,
+    options?: AcpForkSessionOptions,
+  ): Promise<Result<AcpSessionOpened, AppError>> {
+    const engine = await this.requireEngine(options?.cwd);
+    const targetCwd = options?.cwd?.trim() || this.hostGuard.getSessionCwd(sessionId);
+    const result = targetCwd
+      ? await sessionCwdStorage.run(targetCwd, () => engine.forkSession(sessionId, options))
+      : await engine.forkSession(sessionId, options);
+    if (result.ok && targetCwd) {
+      this.hostGuard.rememberSessionRoots(result.value.sessionId, [targetCwd]);
+    }
+    return result;
+  }
+
+  async rewindSession(
+    sessionId: string,
+    options?: AcpRewindSessionOptions,
+  ): Promise<Result<unknown, AppError>> {
+    const engine = await this.requireEngine();
+    return engine.rewindSession(sessionId, options);
+  }
+
+  async compactSession(
+    sessionId: string,
+    options?: AcpCompactSessionOptions,
+  ): Promise<Result<unknown, AppError>> {
+    const engine = await this.requireEngine();
+    return engine.compactSession(sessionId, options);
+  }
+
+  async setSessionMode(sessionId: string, modeId: string): Promise<Result<unknown, AppError>> {
+    const engine = await this.requireEngine();
+    return engine.setSessionMode(sessionId, modeId);
+  }
+
+  async setSessionConfigOption(
+    sessionId: string,
+    configId: string,
+    value: string | boolean,
+  ): Promise<Result<unknown, AppError>> {
+    const engine = await this.requireEngine();
+    return engine.setSessionConfigOption(sessionId, configId, value);
+  }
+
+  async setSessionModelVariant(
+    sessionId: string,
+    rawConfigOptions: unknown,
+    family: string,
+    effort?: string | null,
+  ): Promise<Result<unknown, AppError>> {
+    const resolved = resolveModelVariantSelection(
+      this.runtimePlugin,
+      rawConfigOptions,
+      family,
+      effort,
+    );
+    if (!resolved) {
+      return {
+        ok: false,
+        error: {
+          code: "INVALID_ARGUMENT",
+          message: "No model config option available on this session",
+          stage: "configure",
+        },
+      };
+    }
+    return this.setSessionConfigOption(sessionId, resolved.configId, resolved.value);
+  }
+
+  computeModelVariants(rawConfigOptions: unknown): ModelVariantGroupView {
+    return computeModelVariantGroups(this.runtimePlugin, rawConfigOptions);
+  }
+
+  setSessionTrustedMcpTools(
+    sessionId: string,
+    rules: readonly TrustedMcpRule[],
+  ): Result<void, AppError> {
+    if (!this.engine?.isConnected) {
+      return {
+        ok: false,
+        error: { code: "ACP_NOT_CONNECTED", message: "Agent is not connected", stage: "configure" },
+      };
+    }
+    return this.engine.setSessionTrustedMcpTools(sessionId, toAcpTrustedMcpRules(rules));
+  }
+
+  async listSessions(options: AcpListSessionsOptions = {}): Promise<AcpSessionPage> {
+    const engine = await this.requireEngine(options.cwd ?? undefined);
+    const result = await engine.listSessions(options);
+    if (!result.ok) throw this.toRuntimeError(result.error);
+    return result.value;
+  }
+
+  async closeSession(sessionId: string): Promise<void> {
+    if (!this.engine?.isConnected) return;
+    const result = await this.engine.closeSession(sessionId);
+    this.hostGuard.forgetSession(sessionId);
+    if (!result.ok && result.error.code !== "ACP_UNSUPPORTED") {
+      throw this.toRuntimeError(result.error);
+    }
+  }
+
+  async deleteSession(sessionId: string): Promise<void> {
+    if (!this.engine?.isConnected) return;
+    const result = await this.engine.deleteSession(sessionId);
+    this.hostGuard.forgetSession(sessionId);
+    if (!result.ok && result.error.code !== "ACP_UNSUPPORTED") {
+      throw this.toRuntimeError(result.error);
+    }
+  }
+
+  getAvailableCommands(sessionId: string): AcpAvailableCommand[] | undefined {
+    return this.engine?.getAvailableCommands(sessionId);
+  }
+
+  waitForAvailableCommands(
+    sessionId: string,
+    timeoutMs = 150,
+  ): Promise<AcpAvailableCommand[] | undefined> {
+    if (!this.engine) return Promise.resolve(undefined);
+    return this.engine.waitForAvailableCommands(sessionId, timeoutMs);
+  }
+
+  async refreshQuota(sessionId?: string, force = false): Promise<AcpAgentQuota | null> {
+    if (this.profile.runtimeId === "claude-sdk") return this.lastQuota;
+    if (!this.engine) return this.lastQuota;
+    try {
+      const q = await this.engine.getQuota({ sessionId, force });
+      if (q) {
+        this.lastQuota = { ...q, runtimeId: this.profile.id };
+        this.emitStatus();
+      }
+      return this.lastQuota;
+    } catch {
+      return this.lastQuota;
+    }
+  }
+
+  async authenticate(methodId: string): Promise<
+    | { ok: true; terminal?: { ptyId: string; cwd: string } }
+    | { ok: false; error: string }
+  > {
+    const engine = await this.requireEngine();
+    const methods = engine.initializeResponse?.authMethods ?? [];
+    const method = methods.find((entry) => entry.id === methodId);
+    if (!method) {
+      return { ok: false, error: `Authentication method "${methodId}" not advertised by ${this.profile.id}` };
+    }
+    if (method.type === "terminal") {
+      const executable = whichCommand(this.profile.command) || this.profile.command;
+      if (this.profile.runtimeId === "codex-native") {
+        const home = resolveNativeCodexHome({ ...process.env, ...this.profile.env });
+        const terminal = this.terminalAuth.start(
+          executable,
+          { ...(method as acp.AuthMethodTerminal), env: home ? { CODEX_HOME: home } : {} },
+          ["login"],
+        );
+        return { ok: true, terminal };
+      }
+      const terminal = this.terminalAuth.start(executable, method as acp.AuthMethodTerminal);
+      return { ok: true, terminal };
+    }
+    const result = await engine.authenticate(methodId);
+    if (!result.ok) return { ok: false, error: result.error.message };
+    this.emitStatus();
+    return { ok: true };
+  }
+
+  async finishTerminalAuth(ptyId: string): Promise<AgentRuntimeStatusView> {
+    this.terminalAuth.finish(ptyId);
+    await this.disconnect("Completing terminal authentication");
+    return this.connect();
+  }
+
+  cancelTerminalAuth(ptyId: string): void {
+    this.terminalAuth.cancel(ptyId);
+  }
+
+  async logout(): Promise<void> {
+    const engine = await this.requireEngine();
+    const result = await engine.logout();
+    if (!result.ok) throw this.toRuntimeError(result.error);
+    this.emitStatus();
+  }
+
+  async requestAgent(method: string, params?: unknown): Promise<unknown> {
+    const engine = await this.requireEngine();
+    const result = await engine.requestAgent(method, params);
+    if (!result.ok) throw this.toRuntimeError(result.error);
+    return result.value;
+  }
+
+  terminalDisplayOutput(params: acp.TerminalOutputRequest): AcpTerminalOutputSnapshot {
+    return this.hostGuard.terminalDisplayOutput(params);
+  }
+
+  private toRuntimeError(error: AppError): Error {
+    const err = new Error(error.message) as Error & {
+      code?: string;
+      stage?: string;
+      nextAction?: string;
+      rpcCode?: number;
+    };
+    err.code = error.code;
+    err.stage = error.stage;
+    err.nextAction = error.nextAction;
+    err.rpcCode = error.rpcCode;
+    return err;
+  }
+}

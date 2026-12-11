@@ -1,60 +1,54 @@
 /**
- * Read-only active-work inspection for the native quit/update guard.
- * Counts running prompt turns, live terminal PTYs, pending permissions /
- * elicitations and active subagents. Never returns tool output or file bodies.
+ * Read-only active-work inspection for the Electron quit/update guard.
+ * Reads directly from `RuntimeManager` (active turns, pending permissions &
+ * elicitations) + `listPtySessions()`.
  */
 import { Hono } from "hono";
 import { json } from "./shared";
-import { turnRegistry } from "../turn-registry";
-import { universalRegistry } from "../registry";
+import { getStudioCoreOrNull } from "../../studio-core";
+import { getActiveDaemonClient } from "../../daemon";
 import { listPtySessions } from "../pty";
 
 export const activeWorkRouter = new Hono();
 
-activeWorkRouter.get("/", (c) => {
-  const turns = turnRegistry.listRunning().map((turn) => ({
-    turnId: turn.id,
-    agentId: turn.agentId,
-    sessionId: turn.sessionId,
-    ageMs: Date.now() - turn.createdAt,
-  }));
-  const connections = universalRegistry.listConnections().map((conn) => conn.inspectActiveWork());
-  const permissions = connections.flatMap((work) =>
-    work.permissions.map((permission) => ({
-      agentId: work.agentId,
-      sessionId: permission.sessionId,
-      permissionId: permission.permissionId,
-      title: String((permission.toolCall as any)?.title || (permission.toolCall as any)?.name || ""),
-    }))
-  );
-  const elicitations = connections.flatMap((work) =>
-    work.elicitations.map((elicitation) => ({
-      agentId: work.agentId,
-      sessionId: elicitation.sessionId,
-      elicitationId: elicitation.elicitationId,
-      message: elicitation.message,
-    }))
-  );
-  const subagents = connections.flatMap((work) =>
-    work.subagents.map((subagent) => ({ agentId: work.agentId, ...subagent }))
-  );
+activeWorkRouter.get("/", async () => {
+  const daemon = getActiveDaemonClient();
+  const core = daemon ? null : getStudioCoreOrNull();
+  const work =
+    (daemon ? await daemon.activeWork() : null) ??
+    core?.runtimeManager.inspectActiveWork() ?? {
+      runningConversations: [],
+      activeTurns: 0,
+      pendingPermissions: 0,
+      pendingElicitations: 0,
+      connectedAgents: [],
+    };
+
   const ptys = listPtySessions()
     .filter((pty) => !pty.exited)
     .map((pty) => ({ id: pty.id, cwd: pty.cwd, attached: pty.attached, grace: pty.grace }));
 
-  const count = turns.length + ptys.length + permissions.length + elicitations.length + subagents.length;
+  const count =
+    work.activeTurns + ptys.length + work.pendingPermissions + work.pendingElicitations;
   const summary = [
-    turns.length ? `${turns.length} 个运行中的对话轮次` : "",
+    work.activeTurns ? `${work.activeTurns} 个运行中的对话轮次` : "",
     ptys.length ? `${ptys.length} 个终端` : "",
-    permissions.length ? `${permissions.length} 个待确认权限` : "",
-    elicitations.length ? `${elicitations.length} 个待填写请求` : "",
-    subagents.length ? `${subagents.length} 个子任务` : "",
-  ].filter(Boolean).join("、");
+    work.pendingPermissions ? `${work.pendingPermissions} 个待确认权限` : "",
+    work.pendingElicitations ? `${work.pendingElicitations} 个待填写请求` : "",
+  ]
+    .filter(Boolean)
+    .join("、");
 
   return json({
     ok: true,
     count,
     summary,
-    active: { turns, ptys, permissions, elicitations, subagents },
+    active: {
+      turns: work.runningConversations.map((conversationId) => ({ conversationId })),
+      ptys,
+      permissionsCount: work.pendingPermissions,
+      elicitationsCount: work.pendingElicitations,
+      connectedAgents: work.connectedAgents,
+    },
   });
 });

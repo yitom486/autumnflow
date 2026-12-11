@@ -1,6 +1,6 @@
 // @vitest-environment node
 /**
- * 工作区写入白名单 + 终端 cwd 显式报错（安全修复回归，Mock 黑盒全链路）：
+ * 工作区写入白名单 + 软链接防逃逸 + 终端 cwd 显式报错（Mock 黑盒全链路）：
  * 智能体经 ACP fs/write_text_file 只能写会话工作区（session cwd +
  * additionalDirectories + ACP_WORKSPACE_ROOTS）之内；根外 / 软链接逃逸一律拒绝。
  */
@@ -9,9 +9,10 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { buildApp, shutdownBridges } from "../../server/gateway";
-import { universalRegistry } from "../../server/universal/registry";
+import { buildApp } from "../../server/gateway";
+import { startStudioCore, shutdownStudioCore } from "../../server/studio-core";
 import { dangerousRootReason, isPathAllowed } from "../../server/universal/security";
+import type { StudioCore } from "../../server/studio-core";
 import { authedRequest } from "../helpers/gateway-auth";
 import { rmTempDir } from "../helpers/tmp-cleanup";
 
@@ -24,109 +25,108 @@ const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acp-guard-")
 const workspace = path.join(base, "workspace");
 const extraDir = path.join(base, "extra");
 const outside = path.join(base, "outside");
+const dbDir = path.join(base, "db");
 
-beforeAll(() => {
-  for (const d of [workspace, extraDir, outside]) fs.mkdirSync(d, { recursive: true });
-  universalRegistry.upsertProfile({
+let core: StudioCore;
+
+beforeAll(async () => {
+  for (const d of [workspace, extraDir, outside, dbDir]) fs.mkdirSync(d, { recursive: true });
+  core = await startStudioCore({
+    dbPath: path.join(dbDir, "test.sqlite"),
+    spoolDir: path.join(dbDir, "spool"),
+  });
+  await core.runtimeManager.upsertCustomAgent({
     id: agentId,
     name: "mock-guard",
     title: "Mock Guard Agent",
+    description: null,
+    homepage: null,
+    runtimeId: null,
     command: process.platform === "win32" ? "bun.exe" : "bun",
     args: ["run", fixturePath],
     env: {},
+    defaultCwd: workspace,
+    authHint: null,
+    installHint: null,
   });
 });
 
 afterAll(async () => {
-  try {
-    await universalRegistry.connFor(agentId).disconnect();
-  } catch {
-    // 已断开：确定性无害
-  }
-  universalRegistry.removeProfile(agentId);
-  await shutdownBridges();
-  // Windows 上 mock 智能体 / 终端子进程可能还短暂占着目录，重试几次再删。
+  await shutdownStudioCore();
   rmTempDir(base);
 });
 
-async function newSession(body: Record<string, unknown>): Promise<string> {
-  const res = await app.fetch(
-    authedRequest(`http://127.0.0.1:3004/api/universal/agents/${agentId}/session/new`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    })
-  );
-  const data = (await res.json()) as { ok: boolean; result: { sessionId: string }; error?: string };
-  expect(data.ok, data.error).toBe(true);
-  return data.result.sessionId;
-}
-
-/** 跑一轮 prompt，返回 mock agent 回报的 GUARD:* 文本。 */
-async function guardTurn(sessionId: string, prompt: string): Promise<string> {
-  const res = await app.fetch(
-    authedRequest("http://127.0.0.1:3004/api/universal/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agentId, sessionId, prompt }),
-    })
-  );
-  const text = await res.text();
-  let out = "";
-  for (const line of text.split("\n")) {
-    if (!line.startsWith("data: ")) continue;
-    const evt = JSON.parse(line.slice(6));
-    const upd = evt.update;
-    if (upd?.sessionUpdate === "agent_message_chunk" && upd.content?.type === "text") out += upd.content.text;
+async function guardTurn(conversationId: number, prompt: string): Promise<string> {
+  await core.runtimeManager.sendMessage(conversationId, {
+    text: prompt,
+    delivery: "auto",
+  });
+  await core.runtimeManager.waitForTurn(conversationId);
+  const win = await core.kernel.readEntriesWindow(conversationId, { limit: 20 });
+  const turns = win.entries.filter((e) => e.kind === "af.turn");
+  const latest = turns[turns.length - 1];
+  if (!latest || latest.kind !== "af.turn") {
+    throw new Error("Expected committed af.turn entry");
   }
-  return out;
+  return latest.data.text;
 }
 
-describe("agent fs writes are confined to the session workspace", () => {
+describe("agent fs writes are confined to the session workspace (StudioHostGuard)", () => {
   it("allows writes inside session cwd and additionalDirectories", async () => {
-    const sid = await newSession({ cwd: workspace, additionalDirectories: [extraDir] });
+    const conv = await core.runtimeManager.createConversation({
+      agentId,
+      cwd: workspace,
+      additionalDirectories: [extraDir],
+      openImmediately: true,
+    });
     const inCwd = path.join(workspace, "sub", "a.txt");
-    expect(await guardTurn(sid, `trigger_fs_write ${inCwd}`)).toBe("GUARD:OK");
+    expect(await guardTurn(conv.conversationId, `trigger_fs_write ${inCwd}`)).toBe("GUARD:OK");
     expect(fs.readFileSync(inCwd, "utf8")).toBe("mock-write");
+
     const inExtra = path.join(extraDir, "b.txt");
-    expect(await guardTurn(sid, `trigger_fs_write ${inExtra}`)).toBe("GUARD:OK");
+    expect(await guardTurn(conv.conversationId, `trigger_fs_write ${inExtra}`)).toBe("GUARD:OK");
     expect(fs.existsSync(inExtra)).toBe(true);
   });
 
   it("rejects writes outside the allowed roots and never touches the file", async () => {
-    const sid = await newSession({ cwd: workspace });
+    const conv = await core.runtimeManager.createConversation({
+      agentId,
+      cwd: workspace,
+      openImmediately: true,
+    });
     const target = path.join(outside, "authorized_keys");
-    const report = await guardTurn(sid, `trigger_fs_write ${target}`);
+    const report = await guardTurn(conv.conversationId, `trigger_fs_write ${target}`);
     expect(report).toMatch(/^GUARD:ERR:/);
-    expect(report).toContain("outside the allowed workspace roots");
+    expect(report).toContain("outside allowed workspace roots");
     expect(fs.existsSync(target)).toBe(false);
   });
 
   it("rejects `..` traversal and symlink escapes out of the workspace", async () => {
-    const sid = await newSession({ cwd: workspace });
+    const conv = await core.runtimeManager.createConversation({
+      agentId,
+      cwd: workspace,
+      openImmediately: true,
+    });
     const traversal = path.join(workspace, "..", "outside", "t.txt");
-    expect(await guardTurn(sid, `trigger_fs_write ${traversal}`)).toMatch(/^GUARD:ERR:/);
+    expect(await guardTurn(conv.conversationId, `trigger_fs_write ${traversal}`)).toMatch(/^GUARD:ERR:/);
     expect(fs.existsSync(path.join(outside, "t.txt"))).toBe(false);
 
     if (process.platform !== "win32") {
       fs.symlinkSync(outside, path.join(workspace, "link-out"));
       const viaLink = path.join(workspace, "link-out", "s.txt");
-      expect(await guardTurn(sid, `trigger_fs_write ${viaLink}`)).toMatch(/^GUARD:ERR:/);
+      expect(await guardTurn(conv.conversationId, `trigger_fs_write ${viaLink}`)).toMatch(/^GUARD:ERR:/);
       expect(fs.existsSync(path.join(outside, "s.txt"))).toBe(false);
     }
   });
 
   it("refuses filesystem root / system dirs as a session workspace", async () => {
-    const res = await app.fetch(
-      authedRequest(`http://127.0.0.1:3004/api/universal/agents/${agentId}/session/new`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd: path.parse(workspace).root }),
-      })
-    );
-    const data = (await res.json()) as { ok: boolean; error: string };
-    expect(data.ok).toBe(false);
-    expect(data.error).toContain("session workspace rejected");
+    await expect(
+      core.runtimeManager.createConversation({
+        agentId,
+        cwd: path.parse(workspace).root,
+        openImmediately: true,
+      }),
+    ).rejects.toThrow(/根目录|工作区|rejected|workspace|root/i);
   });
 });
 
@@ -137,7 +137,7 @@ describe("workspace validate (adding a folder in the UI)", () => {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ path: p }),
-      })
+      }),
     );
     return { status: res.status, body: (await res.json()) as { ok: boolean; path?: string; error?: string } };
   }
@@ -160,8 +160,9 @@ describe("isPathAllowed / dangerousRootReason units", () => {
     expect(isPathAllowed(path.join(workspace, "x"), [workspace])).toBe(true);
     expect(isPathAllowed(path.join(outside, "x"), [workspace])).toBe(false);
     expect(isPathAllowed("", [workspace])).toBe(false);
-    // 根本身是危险目录时不算数
-    expect(isPathAllowed(path.join(path.parse(workspace).root, "anything"), [path.parse(workspace).root])).toBe(false);
+    expect(
+      isPathAllowed(path.join(path.parse(workspace).root, "anything"), [path.parse(workspace).root]),
+    ).toBe(false);
   });
 
   it("flags fs root and system dirs", () => {
@@ -173,14 +174,13 @@ describe("isPathAllowed / dangerousRootReason units", () => {
 
 describe("terminal cwd: explicit errors instead of silent fallback", () => {
   async function exec(body: Record<string, unknown>) {
-    const res = await app.fetch(
+    return app.fetch(
       authedRequest("http://127.0.0.1:3004/api/universal/terminal/exec", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
-      })
+      }),
     );
-    return res;
   }
 
   it("gateway terminal/exec: missing cwd dir → 400 with the path, nothing runs", async () => {
@@ -201,12 +201,22 @@ describe("terminal cwd: explicit errors instead of silent fallback", () => {
     expect(((await omitted.json()) as { error: string }).error).toBe("cwd is required");
   });
 
-  it("ACP terminal/create: missing cwd is reported back to the agent", async () => {
-    const sid = await newSession({ cwd: workspace });
-    const ghost = path.join(base, "nope-dir");
-    const report = await guardTurn(sid, `trigger_terminal_create ${ghost}`);
-    expect(report).toMatch(/^GUARD:ERR:/);
-    expect(report).toContain("cwd does not exist");
-    expect(await guardTurn(sid, `trigger_terminal_create ${workspace}`)).toBe("GUARD:OK");
+  it("ACP terminal/create: outside root and missing cwd are explicitly rejected back to the agent", async () => {
+    const conv = await core.runtimeManager.createConversation({
+      agentId,
+      cwd: workspace,
+      openImmediately: true,
+    });
+    const outsideGhost = path.join(base, "nope-dir");
+    const outsideReport = await guardTurn(conv.conversationId, `trigger_terminal_create ${outsideGhost}`);
+    expect(outsideReport).toMatch(/^GUARD:ERR:/);
+    expect(outsideReport).toContain("outside allowed workspace roots");
+
+    const insideGhost = path.join(workspace, "missing-subdir");
+    const missingReport = await guardTurn(conv.conversationId, `trigger_terminal_create ${insideGhost}`);
+    expect(missingReport).toMatch(/^GUARD:ERR:/);
+    expect(missingReport).toMatch(/does not exist|not a directory/i);
+
+    expect(await guardTurn(conv.conversationId, `trigger_terminal_create ${workspace}`)).toBe("GUARD:OK");
   });
 });

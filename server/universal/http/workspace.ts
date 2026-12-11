@@ -185,7 +185,7 @@ workspaceRouter.post("/validate", jsonBody(validateBody), (c) => {
     const bad = dangerousRootReason(resolved);
     if (bad) return json({ ok: false, error: bad }, 403);
     const isGit = fs.existsSync(path.join(resolved, ".git"));
-    return json({ ok: true, path: resolved, name: path.basename(resolved), isGit });
+    return json({ ok: true, path: resolved, name: path.basename(resolved), isGit, platform: process.platform });
   } catch (err: any) {
     console.error(`[Universal] workspace validate failed: ${err.message || err}`);
     return json({ ok: false, error: err.message || "校验工作区失败" }, 400);

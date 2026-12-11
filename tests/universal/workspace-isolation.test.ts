@@ -1,7 +1,14 @@
 // @vitest-environment node
-import { describe, it, expect, beforeEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { getSystemDirectoryRoots } from "../../server/universal/http/workspace";
-import { getWorkspaceEnv, isLocalMode, getWorkspaceStorageKey } from "../../src/stores/useStudioStore";
+import {
+  getWorkspaceEnv,
+  isLocalMode,
+  isPosixEnvironment,
+  getWorkspaceStorageKey,
+  setGatewayPlatform,
+  useStudioStore,
+} from "../../src/stores/useStudioStore";
 
 describe("WSL and Windows Environment Isolation", () => {
   const store = new Map<string, string>();
@@ -14,6 +21,12 @@ describe("WSL and Windows Environment Isolation", () => {
 
   beforeEach(() => {
     store.clear();
+    setGatewayPlatform(null);
+  });
+
+  afterEach(() => {
+    setGatewayPlatform(null);
+    vi.unstubAllGlobals();
   });
 
   it("identifies local Windows environment by default", () => {
@@ -45,6 +58,41 @@ describe("WSL and Windows Environment Isolation", () => {
       const localRoots = await getSystemDirectoryRoots();
       const localLabels = localRoots.map((r) => r.label);
       expect(localLabels.some((l) => l.includes("本地磁盘"))).toBe(true);
+    }
+  });
+
+  it("detects POSIX browsers when global process is absent and accepts Linux/macOS workspaces", () => {
+    const savedProcess = globalThis.process;
+    vi.stubGlobal("process", undefined);
+    try {
+      // Linux browser (e.g. Chrome on Ubuntu hitting localhost:25188)
+      vi.stubGlobal("navigator", { platform: "Linux x86_64", userAgent: "Mozilla/5.0 (X11; Linux x86_64)" });
+      expect(isPosixEnvironment()).toBe(true);
+
+      useStudioStore.setState({ currentWorkspace: null, recentWorkspaces: [] });
+      useStudioStore.getState().setWorkspace("/home/tty123/projects/javascript/autumnflow/");
+      expect(useStudioStore.getState().currentWorkspace).toBe("/home/tty123/projects/javascript/autumnflow");
+      expect(useStudioStore.getState().recentWorkspaces[0]?.path).toBe("/home/tty123/projects/javascript/autumnflow");
+
+      // macOS browser
+      vi.stubGlobal("navigator", { platform: "MacIntel", userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X)" });
+      expect(isPosixEnvironment()).toBe(true);
+
+      // Windows browser stays non-POSIX unless gateway reports POSIX platform
+      vi.stubGlobal("navigator", { platform: "Win32", userAgent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" });
+      expect(isPosixEnvironment()).toBe(false);
+
+      useStudioStore.setState({ currentWorkspace: null, recentWorkspaces: [] });
+      useStudioStore.getState().setWorkspace("/home/tty123/should-be-rejected-on-win");
+      expect(useStudioStore.getState().currentWorkspace).toBeNull();
+
+      // Once gateway reports Linux host platform, POSIX paths are accepted immediately
+      setGatewayPlatform("linux");
+      expect(isPosixEnvironment()).toBe(true);
+      useStudioStore.getState().setWorkspace("/home/tty123/projects/javascript/autumnflow");
+      expect(useStudioStore.getState().currentWorkspace).toBe("/home/tty123/projects/javascript/autumnflow");
+    } finally {
+      vi.stubGlobal("process", savedProcess);
     }
   });
 });

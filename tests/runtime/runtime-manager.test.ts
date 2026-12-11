@@ -1,0 +1,540 @@
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+import { AutumnFlowDurableKernel } from "../../server/durable";
+import {
+  BUILTIN_AGENT_PROFILES,
+  computeModelVariantGroups,
+  resolveRuntimePlugin,
+  RuntimeManager,
+  studioMcpHealth,
+} from "../../server/runtime";
+import { startMcpUiServer, stopMcpUiServer } from "../../server/universal/mcp-ui-server";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const FIXTURE_AGENT = path.resolve(__dirname, "../fixtures/mock-acp-agent.ts");
+
+async function waitUntil(
+  predicate: () => Promise<boolean> | boolean,
+  timeoutMs = 8000,
+  stepMs = 30,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((r) => setTimeout(r, stepMs));
+  }
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for condition`);
+}
+
+describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integration", () => {
+  let tempDir = "";
+  let workspaceA = "";
+  let workspaceB = "";
+  let outsideDir = "";
+  let kernel: AutumnFlowDurableKernel;
+  let manager: RuntimeManager;
+
+  beforeAll(async () => {
+    tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "af-runtime-test-"));
+    workspaceA = path.join(tempDir, "ws-a");
+    workspaceB = path.join(tempDir, "ws-b");
+    outsideDir = path.join(tempDir, "outside");
+    await fsp.mkdir(workspaceA, { recursive: true });
+    await fsp.mkdir(workspaceB, { recursive: true });
+    await fsp.mkdir(outsideDir, { recursive: true });
+
+    await startMcpUiServer(25960);
+
+    kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(tempDir, "runtime.sqlite"),
+      toolOutputsDir: path.join(tempDir, "tool-outputs"),
+    });
+    manager = new RuntimeManager(kernel);
+    await manager.init();
+
+    await manager.upsertCustomAgent({
+      id: "mock-acp",
+      name: "mock-acp",
+      title: "Mock ACP Agent",
+      description: "Black-box mock ACP stdio agent",
+      homepage: null,
+      runtimeId: "mock-acp",
+      command: process.platform === "win32" ? "bun.exe" : "bun",
+      args: ["run", FIXTURE_AGENT],
+      env: {},
+      defaultCwd: workspaceA,
+      authHint: null,
+      installHint: null,
+    });
+  }, 20000);
+
+  afterAll(async () => {
+    await manager?.shutdown();
+    await kernel?.close();
+    await stopMcpUiServer();
+    if (tempDir) {
+      await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 15000);
+
+  it("exposes exactly the 9 single-best built-in runtimes and attaches registry dialects to custom agents", () => {
+    const ids = BUILTIN_AGENT_PROFILES.map((p) => p.id);
+    expect(ids).toEqual([
+      "codex",
+      "claude",
+      "antigravity",
+      "opencode",
+      "cursor",
+      "copilot",
+      "gemini",
+      "deepseek",
+      "pi",
+    ]);
+    // Verify legacy antigravity-stdio bridge is retired in favor of native antigravity-cli.
+    expect(ids).not.toContain("antigravity-stdio");
+    const agy = BUILTIN_AGENT_PROFILES.find((p) => p.id === "antigravity")!;
+    expect(agy.runtimeId).toBe("antigravity-cli");
+    expect(resolveRuntimePlugin(agy).dialect).toBeDefined();
+
+    // Verify custom/registry agent (e.g. "kilo" / "cline" / "goose") auto-inherits curated dialect bundle.
+    const customCline = resolveRuntimePlugin({
+      id: "cline",
+      runtimeId: "cline",
+      name: "cline",
+      title: "Cline",
+      description: "",
+      homepage: null,
+      command: "cline",
+      args: ["--acp"],
+      env: {},
+      defaultCwd: null,
+      authHint: "",
+      installHint: "",
+      builtin: false,
+    });
+    expect(customCline.id).toBe("cline");
+    expect(customCline.manifest.command).toBe("cline");
+  });
+
+  it("serves multiple workspaces on one AcpClientEngine and enforces StudioHostGuard write boundaries", async () => {
+    const convA = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspaceA,
+      title: "Workspace A",
+    });
+    const convB = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspaceB,
+      title: "Workspace B",
+    });
+
+    await manager.sendMessage(convA.conversationId, { text: "trigger_inspect_session" });
+    await manager.waitForTurn(convA.conversationId);
+
+    await manager.sendMessage(convB.conversationId, { text: "trigger_inspect_session" });
+    await manager.waitForTurn(convB.conversationId);
+
+    const winA = await kernel.readEntriesWindow(convA.conversationId);
+    const winB = await kernel.readEntriesWindow(convB.conversationId);
+    const turnA = winA.entries.find((e) => e.kind === "af.turn");
+    const turnB = winB.entries.find((e) => e.kind === "af.turn");
+    expect(turnA?.kind).toBe("af.turn");
+    expect(turnB?.kind).toBe("af.turn");
+
+    const parsedA = JSON.parse(turnA!.kind === "af.turn" ? turnA!.data.text : "{}");
+    const parsedB = JSON.parse(turnB!.kind === "af.turn" ? turnB!.data.text : "{}");
+    expect(path.resolve(parsedA.cwd)).toBe(path.resolve(workspaceA));
+    expect(path.resolve(parsedB.cwd)).toBe(path.resolve(workspaceB));
+    // Verify studio-ui MCP server was injected automatically.
+    expect(
+      (parsedA.mcpServers as Array<{ name: string }>).some((s) => s.name === "studio-ui"),
+    ).toBe(true);
+
+    // Host FS write guard: allowed inside workspaceA, denied in outsideDir.
+    const insideTarget = path.join(workspaceA, "allowed.txt");
+    const outsideTarget = path.join(outsideDir, "blocked.txt");
+
+    await manager.sendMessage(convA.conversationId, { text: `trigger_fs_write ${insideTarget}` });
+    await manager.waitForTurn(convA.conversationId);
+    expect(await fsp.readFile(insideTarget, "utf8")).toBe("mock-write");
+
+    await manager.sendMessage(convA.conversationId, { text: `trigger_fs_write ${outsideTarget}` });
+    await manager.waitForTurn(convA.conversationId);
+    const latestA = await kernel.readEntriesWindow(convA.conversationId);
+    const lastTurn = latestA.entries[latestA.entries.length - 1];
+    expect(lastTurn.kind).toBe("af.turn");
+    if (lastTurn.kind === "af.turn") {
+      expect(lastTurn.data.text).toContain("GUARD:ERR:");
+    }
+    await expect(fsp.access(outsideTarget)).rejects.toThrow();
+  }, 20000);
+
+  it("persists permission & elicitation interactions in Durable SQLite and resolves them cleanly", async () => {
+    const { conversationId } = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspaceA,
+    });
+
+    // 1. Permission round-trip
+    await manager.sendMessage(conversationId, { text: "trigger_permission" });
+    await waitUntil(async () => {
+      const inter = await kernel.snapshotInteractions(conversationId);
+      return (inter?.permissions.length ?? 0) === 1;
+    });
+
+    const interPerm = await kernel.snapshotInteractions(conversationId);
+    const perm = interPerm!.permissions[0];
+    expect(perm.kind).toBe("permission");
+    const responded = await manager.respondPermission(conversationId, perm.permissionId, {
+      outcome: "selected",
+      optionId: "allow",
+    });
+    expect(responded).toBe(true);
+    await manager.waitForTurn(conversationId);
+
+    const afterPerm = await kernel.readEntriesWindow(conversationId);
+    const permTurn = afterPerm.entries[afterPerm.entries.length - 1];
+    expect(permTurn.kind).toBe("af.turn");
+    if (permTurn.kind === "af.turn") {
+      expect(permTurn.data.status).toBe("done");
+      expect(permTurn.data.text).toContain("allow");
+    }
+    expect((await kernel.snapshotInteractions(conversationId))?.permissions).toHaveLength(0);
+
+    // 2. Elicitation round-trip
+    await manager.sendMessage(conversationId, { text: "trigger_elicitation" });
+    await waitUntil(async () => {
+      const inter = await kernel.snapshotInteractions(conversationId);
+      return (inter?.elicitations.length ?? 0) === 1;
+    });
+
+    const interElicit = await kernel.snapshotInteractions(conversationId);
+    const elicit = interElicit!.elicitations[0];
+    expect(elicit.mode).toBe("form");
+    const elResponded = await manager.respondElicitation(conversationId, elicit.elicitationId, {
+      action: "accept",
+      content: { targetEnv: "staging" },
+    });
+    expect(elResponded).toBe(true);
+    await manager.waitForTurn(conversationId);
+
+    const afterElicit = await kernel.readEntriesWindow(conversationId);
+    const elicitTurn = afterElicit.entries[afterElicit.entries.length - 1];
+    expect(elicitTurn.kind).toBe("af.turn");
+    if (elicitTurn.kind === "af.turn") {
+      expect(elicitTurn.data.text).toContain("staging");
+    }
+  }, 20000);
+
+  it("auto-drains Durable InboxDoc sequentially and supports generative UI placeholders + cancel + MCP health", async () => {
+    const { conversationId } = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspaceA,
+    });
+
+    // Queue a second turn while the first is awaiting permission.
+    const first = await manager.sendMessage(conversationId, {
+      requestId: "req-1",
+      text: "trigger_permission",
+    });
+    expect(first.outcome).toBe("started");
+
+    await waitUntil(async () => {
+      const inter = await kernel.snapshotInteractions(conversationId);
+      return (inter?.permissions.length ?? 0) === 1;
+    });
+
+    const second = await manager.sendMessage(conversationId, {
+      requestId: "req-2",
+      text: "trigger_generative_ui",
+      delivery: "queue",
+    });
+    expect(second.outcome).toBe("queued");
+    expect((await kernel.snapshotInbox(conversationId))?.items).toHaveLength(1);
+
+    // Approve first turn -> second queued turn auto-drains and emits generative UI placeholders.
+    const perm = (await kernel.snapshotInteractions(conversationId))!.permissions[0];
+    await manager.respondPermission(conversationId, perm.permissionId, {
+      outcome: "selected",
+      optionId: "allow",
+    });
+
+    await waitUntil(async () => {
+      const win = await kernel.readEntriesWindow(conversationId);
+      const turns = win.entries.filter((e) => e.kind === "af.turn");
+      return turns.length === 2;
+    });
+
+    const win = await kernel.readEntriesWindow(conversationId);
+    const turns = win.entries.filter((e) => e.kind === "af.turn");
+    expect(turns).toHaveLength(2);
+    if (turns[1].kind === "af.turn") {
+      expect(turns[1].data.text).toContain("::acp-tool[tc-gen-decision]::");
+      expect(turns[1].data.toolCalls.some((t) => t.id === "tc-gen-decision")).toBe(true);
+    }
+    expect((await kernel.snapshotInbox(conversationId))?.items).toHaveLength(0);
+
+    // Verify cancellation settles cleanly.
+    await manager.sendMessage(conversationId, { text: "trigger_cancel" });
+    await waitUntil(async () => {
+      const live = await kernel.snapshotLive(conversationId);
+      return Boolean(live?.active && live.thought.includes("awaiting cancellation"));
+    });
+    await manager.cancelTurn(conversationId);
+    await manager.waitForTurn(conversationId);
+
+    const afterCancel = await kernel.readEntriesWindow(conversationId);
+    const cancelledTurn = afterCancel.entries[afterCancel.entries.length - 1];
+    expect(cancelledTurn.kind).toBe("af.turn");
+    if (cancelledTurn.kind === "af.turn") {
+      expect(cancelledTurn.data.status).toBe("cancelled");
+    }
+
+    // Verify shutdown-initiated interruption records explicit "interrupted" status & explanation.
+    await manager.sendMessage(conversationId, { text: "trigger_cancel" });
+    await waitUntil(async () => {
+      const live = await kernel.snapshotLive(conversationId);
+      return Boolean(live?.active && live.thought.includes("awaiting cancellation"));
+    });
+    await manager.cancelTurn(conversationId, { reason: "interrupted" });
+    await manager.waitForTurn(conversationId);
+
+    const afterInterrupt = await kernel.readEntriesWindow(conversationId);
+    const interruptedTurn = afterInterrupt.entries[afterInterrupt.entries.length - 1];
+    expect(interruptedTurn.kind).toBe("af.turn");
+    if (interruptedTurn.kind === "af.turn") {
+      expect(interruptedTurn.data.status).toBe("interrupted");
+      expect(interruptedTurn.data.stopReason).toBe("interrupted");
+      expect(interruptedTurn.data.errorMessage).toContain("守护进程重启");
+    }
+
+    // Verify McpConnectionHealth hooks observe tools/list on real studio-ui MCP server.
+    const beforeDiscoveries = studioMcpHealth.discoveries;
+    const mcpRes = await fetch("http://127.0.0.1:25960/mcp", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json, text/event-stream" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: {
+          protocolVersion: "2024-11-05",
+          capabilities: {},
+          clientInfo: { name: "health-test", version: "1.0.0" },
+        },
+      }),
+    });
+    expect(mcpRes.status).toBe(200);
+    const mcpSid = mcpRes.headers.get("mcp-session-id")!;
+    const listRes = await fetch("http://127.0.0.1:25960/mcp", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json, text/event-stream",
+        "mcp-session-id": mcpSid,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+    });
+    expect(listRes.status).toBe(200);
+    expect(studioMcpHealth.discoveries).toBeGreaterThan(beforeDiscoveries);
+    expect(studioMcpHealth.hasDiscoveredClient).toBe(true);
+  }, 25000);
+
+  it("drains active turns cleanly without interrupting, persists new prompts to InboxDoc, and resumes them on next boot", async () => {
+    const drainDir = await fsp.mkdtemp(path.join(os.tmpdir(), "af-drain-test-"));
+    const dbPath = path.join(drainDir, "drain.sqlite");
+    const spoolDir = path.join(drainDir, "spools");
+
+    const mockAgentConfig = {
+      id: "mock-acp",
+      name: "mock-acp",
+      title: "Mock ACP Agent",
+      description: "Drain & boot recovery mock agent",
+      homepage: null,
+      runtimeId: "mock-acp",
+      command: process.platform === "win32" ? "bun.exe" : "bun",
+      args: ["run", FIXTURE_AGENT],
+      env: {},
+      defaultCwd: workspaceA,
+      authHint: null,
+      installHint: null,
+    };
+
+    const kernel1 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+    const manager1 = new RuntimeManager(kernel1);
+    try {
+      await manager1.init();
+      await manager1.upsertCustomAgent(mockAgentConfig);
+
+      // Conv 1: active turn in flight when drain starts; new prompt queued during drain.
+      const conv1 = await manager1.createConversation({ agentId: "mock-acp", cwd: workspaceA });
+      // Conv 2: idle conversation receiving a prompt while daemon is draining -> must queue, not start.
+      const conv2 = await manager1.createConversation({ agentId: "mock-acp", cwd: workspaceA });
+      // Conv 3: interrupted turn + queued follow-up -> boot must preserve order unless autoResumeInterrupted is opted in.
+      const conv3 = await manager1.createConversation({ agentId: "mock-acp", cwd: workspaceA });
+
+      await manager1.sendMessage(conv3.conversationId, { text: "trigger_cancel" });
+      await waitUntil(async () => {
+        const live = await kernel1.snapshotLive(conv3.conversationId);
+        return Boolean(live?.active && live.thought.includes("awaiting cancellation"));
+      });
+      await manager1.cancelTurn(conv3.conversationId, { reason: "interrupted" });
+      await manager1.waitForTurn(conv3.conversationId);
+      await kernel1.enqueueSubmission(conv3.conversationId, {
+        requestId: "req-conv3-after-interrupt",
+        text: "trigger_inspect_session",
+        blocks: [{ type: "text", text: "trigger_inspect_session" }],
+      });
+
+      // Start an active turn on conv1 and wait for it to pause on permission.
+      const started = await manager1.sendMessage(conv1.conversationId, {
+        requestId: "req-conv1-active",
+        text: "trigger_permission",
+      });
+      expect(started.outcome).toBe("started");
+      await waitUntil(async () => ((await kernel1.snapshotInteractions(conv1.conversationId))?.permissions.length ?? 0) === 1);
+
+      // Enter drain mode: active turn keeps running; incoming prompts queue into Durable InboxDoc.
+      manager1.beginDrain();
+      expect(manager1.inspectActiveWork().draining).toBe(true);
+
+      const queuedDuringDrain1 = await manager1.sendMessage(conv1.conversationId, {
+        requestId: "req-conv1-queued",
+        text: "trigger_inspect_session",
+      });
+      expect(queuedDuringDrain1.outcome).toBe("queued");
+
+      const queuedDuringDrain2 = await manager1.sendMessage(conv2.conversationId, {
+        requestId: "req-conv2-queued",
+        text: "trigger_inspect_session",
+      });
+      expect(queuedDuringDrain2.outcome).toBe("queued");
+      expect(manager1.inspectActiveWork().runningConversations).toEqual([conv1.conversationId]);
+
+      const idlePromise = manager1.waitForIdle(8000);
+      const perm = (await kernel1.snapshotInteractions(conv1.conversationId))!.permissions[0];
+      await manager1.respondPermission(conv1.conversationId, perm.permissionId, {
+        outcome: "selected",
+        optionId: "allow",
+      });
+      expect(await idlePromise).toBe(true);
+
+      // Queued items MUST remain persisted in InboxDoc (not started on the dying manager).
+      expect((await kernel1.snapshotInbox(conv1.conversationId))?.items).toHaveLength(1);
+      expect((await kernel1.snapshotInbox(conv2.conversationId))?.items).toHaveLength(1);
+      await manager1.shutdown();
+      await kernel1.close();
+
+      // Boot fresh RuntimeManager #2 on the same SQLite DB (simulating post-restart daemon).
+      const kernel2 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+      const manager2 = new RuntimeManager(kernel2);
+      try {
+        await manager2.init();
+
+        // Default safe boot: drains non-interrupted conv1 & conv2, defers conv3's inbox so order is never violated.
+        const firstResume = await manager2.resumePersistedWork({ autoResumeInterrupted: false });
+        expect(firstResume.drainedConversations.sort((a, b) => a - b)).toEqual(
+          [conv1.conversationId, conv2.conversationId].sort((a, b) => a - b),
+        );
+        expect(firstResume.deferredInboxConversations).toEqual([conv3.conversationId]);
+        expect(firstResume.resumedConversations).toEqual([]);
+
+        await manager2.waitForTurn(conv1.conversationId);
+        await manager2.waitForTurn(conv2.conversationId);
+        expect((await kernel2.snapshotInbox(conv1.conversationId))?.items).toHaveLength(0);
+        expect((await kernel2.snapshotInbox(conv2.conversationId))?.items).toHaveLength(0);
+        expect((await kernel2.snapshotInbox(conv3.conversationId))?.items).toHaveLength(1);
+
+        // Opt-in autoResumeInterrupted: resumes conv3 first, then auto-drains its queued follow-up in order.
+        const secondResume = await manager2.resumePersistedWork({ autoResumeInterrupted: true });
+        expect(secondResume.resumedConversations).toEqual([conv3.conversationId]);
+
+        await waitUntil(async () => {
+          const inbox3 = await kernel2.snapshotInbox(conv3.conversationId);
+          const win3 = await kernel2.readEntriesWindow(conv3.conversationId, { limit: 20 });
+          const turns3 = win3.entries.filter((e) => e.kind === "af.turn");
+          return (inbox3?.items.length ?? 0) === 0 && turns3.length >= 3;
+        }, 12000);
+
+        const win3 = await kernel2.readEntriesWindow(conv3.conversationId, { limit: 20 });
+        const turns3 = win3.entries.filter((e) => e.kind === "af.turn");
+        expect(turns3).toHaveLength(3);
+        if (turns3[0].kind === "af.turn") expect(turns3[0].data.status).toBe("interrupted");
+        if (turns3[1].kind === "af.turn") expect(turns3[1].data.status).toBe("done");
+        if (turns3[2].kind === "af.turn") expect(turns3[2].data.status).toBe("done");
+      } finally {
+        await manager2.shutdown();
+        await kernel2.close();
+      }
+    } finally {
+      await manager1.shutdown().catch(() => {});
+      await kernel1.close().catch(() => {});
+      await fsp.rm(drainDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 30000);
+
+  it("does not swallow separate thought_level when Antigravity models have no collapsed variant suffixes", () => {
+    const agyProfile = BUILTIN_AGENT_PROFILES.find((p) => p.runtimeId === "antigravity-cli");
+    expect(agyProfile).toBeDefined();
+    const agyPlugin = resolveRuntimePlugin(agyProfile!);
+
+    // Real Antigravity payload: flat models + independent `thought_level` select option
+    const nativeOptions = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gemini-4-neon",
+        options: [
+          { value: "gemini-4-neon", name: "Gemini 4 Neon" },
+          { value: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+        ],
+      },
+      {
+        id: "thought_level",
+        name: "Thinking Level",
+        category: "thought_level",
+        type: "select",
+        currentValue: "high",
+        options: [
+          { value: "low", name: "Low" },
+          { value: "medium", name: "Medium" },
+          { value: "high", name: "High" },
+          { value: "xhigh", name: "Extra" },
+        ],
+      },
+    ];
+
+    const nativeResult = computeModelVariantGroups(agyPlugin, nativeOptions);
+    expect(nativeResult.supported).toBe(false);
+    expect(nativeResult.families).toEqual([]);
+
+    // Flattened variant models (when dialect actually collapses choices) MUST still be grouped
+    const codexProfile = BUILTIN_AGENT_PROFILES.find((p) => p.id === "codex");
+    const codexPlugin = resolveRuntimePlugin(codexProfile!);
+    const flattenedOptions = [
+      {
+        id: "model",
+        name: "Model",
+        category: "model",
+        type: "select",
+        currentValue: "gpt-5.4/high",
+        options: [
+          { value: "gpt-5.4/low", name: "GPT-5.4 (low)" },
+          { value: "gpt-5.4/high", name: "GPT-5.4 (high)" },
+        ],
+      },
+    ];
+    const codexResult = computeModelVariantGroups(codexPlugin, flattenedOptions);
+    if (codexPlugin.dialect?.modelVariantFamilies) {
+      expect(codexResult.supported).toBe(true);
+      expect(codexResult.families.length).toBe(1);
+      expect(codexResult.families[0].efforts.length).toBeGreaterThanOrEqual(2);
+    }
+  });
+});
