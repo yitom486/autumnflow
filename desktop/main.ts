@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import { fork, type ChildProcess } from "node:child_process";
 import { resolveRuntimeConfig } from "../shared/runtime-config";
 import { assertPortAvailable, PortUnavailableError } from "../server/port-availability";
+import { hydrateProcessPath } from "../server/universal/platform/shell-env";
 import { ensureGatewayToken, gatewayTokenPreview } from "../server/universal/security";
 import { initUpdater, checkForUpdatesFromMenu } from "./updater";
 import { buildAppMenu, type MenuActions } from "./menu";
@@ -31,6 +32,7 @@ import {
 } from "./crash-report";
 
 const isDev = !app.isPackaged && process.env.ELECTRON_DEV === "1";
+hydrateProcessPath();
 const runtime = resolveRuntimeConfig(process.env, process.argv, isDev ? "development" : "production");
 const PORT = runtime.gatewayPort;
 // 实际用的端口：默认就是 PORT，但被别的程序当成"临时端口"占着时，host 会

@@ -12,7 +12,12 @@ import {
   type CitationItem,
 } from "@/components/primitives/Citations";
 import { AcpMarkdownText } from "@/components/assistant/AcpMarkdown";
-import { resolveSettledToolStatus, toolActivityStatus } from "@/components/assistant/tool-widget-utils";
+import {
+  isBenignNoMatchExit,
+  resolveSettledToolStatus,
+  toolActivityStatus,
+  type WidgetTool,
+} from "@/components/assistant/tool-widget-utils";
 import { projectTranscriptAndLiveToMessages } from "@/lib/durable-view-adapter";
 
 describe("Stage 2: beUI AgentActivity & Citations", () => {
@@ -23,6 +28,90 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
     expect(toolActivityStatus("failed", false)).toBe("failed");
     expect(toolActivityStatus("cancelled", true)).toBe("cancelled");
     expect(toolActivityStatus("unrecognized", false)).toBe("unknown");
+  });
+
+  it("classifies POSIX no-match exit 1 from chained rg/command -v probes as no_match without masking real errors", () => {
+    const rgNoMatch: WidgetTool = {
+      id: "exec-1",
+      kind: "execute",
+      title:
+        "/usr/bin/zsh -lc \"cat /home/tty123/.agents/skills/architect/SKILL.md; git log -4; rg --files --hidden -g AGENTS.md -g '!node_modules'\"",
+      status: "failed",
+      exitCode: 1,
+      rawOutput: {
+        exitCode: 1,
+        aggregatedOutput: "# Architect\n## master...origin/master\nc36978f chore(release): v0.2.2\n",
+      },
+    };
+    expect(isBenignNoMatchExit(rgNoMatch)).toBe(true);
+    expect(toolActivityStatus("failed", false, rgNoMatch)).toBe("no_match");
+
+    const commandProbeMiss: WidgetTool = {
+      id: "exec-2",
+      kind: "execute",
+      title: "/usr/bin/zsh -lc \"sed -n '1,10p' server/durable/kernel.ts; command -v node bun\"",
+      status: "failed",
+      rawOutput: {
+        exitCode: 1,
+        aggregatedOutput: "export class AutumnFlowDurableKernel {}\n/home/tty123/.bun/bin/bun\n",
+      },
+    };
+    expect(isBenignNoMatchExit(commandProbeMiss)).toBe(true);
+    expect(toolActivityStatus("failed", false, commandProbeMiss)).toBe("no_match");
+
+    // Piped search with trailing filter (e.g. git diff | rg foo | head -20)
+    const pipedSearchMiss: WidgetTool = {
+      id: "exec-3",
+      kind: "execute",
+      title: "/usr/bin/zsh -lc \"git diff | rg 'NON_EXISTENT' | head -20\"",
+      status: "failed",
+      exitCode: 1,
+      rawOutput: { exitCode: 1, aggregatedOutput: "" },
+    };
+    expect(isBenignNoMatchExit(pipedSearchMiss)).toBe(true);
+    expect(toolActivityStatus("failed", false, pipedSearchMiss)).toBe("no_match");
+
+    // Genuine test failure MUST stay failed
+    const realTestFailure: WidgetTool = {
+      id: "exec-4",
+      kind: "execute",
+      title: "/usr/bin/zsh -lc 'bun run test tests/runtime/turn-admission.test.ts'",
+      status: "failed",
+      exitCode: 1,
+      rawOutput: {
+        exitCode: 1,
+        aggregatedOutput: "FAIL tests/runtime/turn-admission.test.ts\nAssertionError: expected 'started' to be 'queued'",
+      },
+    };
+    expect(isBenignNoMatchExit(realTestFailure)).toBe(false);
+    expect(toolActivityStatus("failed", false, realTestFailure)).toBe("failed");
+
+    // Real earlier command failure (No such file) MUST NOT be masked by trailing rg
+    const maskedRealError: WidgetTool = {
+      id: "exec-5",
+      kind: "execute",
+      title: "/usr/bin/zsh -lc \"cat missing.ts; rg -n foo src/\"",
+      status: "failed",
+      exitCode: 1,
+      rawOutput: {
+        exitCode: 1,
+        aggregatedOutput: "cat: missing.ts: No such file or directory\n",
+      },
+    };
+    expect(isBenignNoMatchExit(maskedRealError)).toBe(false);
+    expect(toolActivityStatus("failed", false, maskedRealError)).toBe("failed");
+
+    // Exit code 2 (e.g. rg syntax/CLI error) MUST stay failed
+    const rgSyntaxError: WidgetTool = {
+      id: "exec-6",
+      kind: "execute",
+      title: "/usr/bin/zsh -lc \"rg --not-a-flag foo\"",
+      status: "failed",
+      exitCode: 2,
+      rawOutput: { exitCode: 2, aggregatedOutput: "" },
+    };
+    expect(isBenignNoMatchExit(rgSyntaxError)).toBe(false);
+    expect(toolActivityStatus("failed", false, rgSyntaxError)).toBe("failed");
   });
 
   it("normalizes non-terminal tools on settled turns and preserves turnStatus in projected messages", () => {

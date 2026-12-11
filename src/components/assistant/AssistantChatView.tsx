@@ -748,7 +748,7 @@ const AssistantMessageView: React.FC<{
       running ? pendingPermissions.map((p) => p.toolCall?.toolCallId).filter(Boolean) : [],
     );
     return regularTools.map((tool) =>
-      toolActivityStatus(tool.status, Boolean(tool.id && awaitingApproval.has(tool.id))),
+      toolActivityStatus(tool.status, Boolean(tool.id && awaitingApproval.has(tool.id)), tool),
     );
   }, [pendingPermissions, regularTools, running]);
   const toolSummary = Object.entries(TOOL_ACTIVITY_LABELS).flatMap(([state, label]) => {

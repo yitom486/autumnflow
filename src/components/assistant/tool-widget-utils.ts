@@ -58,18 +58,341 @@ export const TOOL_ACTIVITY_LABELS = {
   running: "执行中",
   pending: "待执行",
   completed: "成功",
+  no_match: "无匹配",
   cancelled: "已取消",
   unknown: "状态未知",
 } as const;
 
-export function toolActivityStatus(status: string | undefined, awaitingApproval: boolean) {
+export type ToolActivityState = keyof typeof TOOL_ACTIVITY_LABELS;
+
+function readRecordField(obj: unknown, key: string): unknown {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
+  return (obj as Record<string, unknown>)[key];
+}
+
+export function extractExitCode(tc: Pick<WidgetTool, "exitCode" | "rawOutput">): number | undefined {
+  if (typeof tc.exitCode === "number" && Number.isFinite(tc.exitCode)) {
+    return tc.exitCode;
+  }
+  const candidates = [tc.rawOutput, readRecordField(tc, "result")];
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== "object" || Array.isArray(cand)) continue;
+    const rec = cand as Record<string, unknown>;
+    for (const key of ["exitCode", "exit_code", "code"]) {
+      if (typeof rec[key] === "number" && Number.isFinite(rec[key])) {
+        return rec[key] as number;
+      }
+    }
+  }
+  return undefined;
+}
+
+function rawFullCommand(
+  tc: Pick<WidgetTool, "title" | "rawInput"> & Partial<Pick<WidgetTool, "kind" | "name">>,
+): string {
+  const cmd = strField(tc.rawInput, ["CommandLine", "command", "cmd", "script", "code"]);
+  if (cmd) return cmd.trim();
+  return resolveWidgetKey(tc) === "terminal" ? (tc.title || "").trim() : "";
+}
+
+function unwrapShellLauncher(command: string): string {
+  const match = command.match(/^(?:\/[\w./-]+\/)?(?:ba|z|da|k|a)?sh\s+-[a-zA-Z]*c\s+([\s\S]+)$/);
+  if (!match) return command;
+  const body = match[1].trim();
+  if (body.length >= 2 && body.startsWith("\"") && body.endsWith("\"")) {
+    return body.slice(1, -1).replace(/\\(["\\])/g, "$1");
+  }
+  if (body.length >= 2 && body.startsWith("'") && body.endsWith("'")) {
+    return body.slice(1, -1).replace(/'\\''/g, "'");
+  }
+  return body;
+}
+
+function splitTopLevelShellSegments(script: string, separators: "statements" | "pipes"): string[] {
+  const segments: string[] = [];
+  let buf = "";
+  let quote: "'" | '"' | null = null;
+  let parenDepth = 0;
+
+  for (let i = 0; i < script.length; i++) {
+    const ch = script[i];
+    const next = script[i + 1];
+
+    if (quote === "'") {
+      buf += ch;
+      if (ch === "'") quote = null;
+      continue;
+    }
+
+    if (ch === "\\" && next !== undefined) {
+      buf += ch + next;
+      i++;
+      continue;
+    }
+
+    if (quote === '"') {
+      buf += ch;
+      if (ch === '"') quote = null;
+      continue;
+    }
+
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+
+    if (ch === "(") {
+      parenDepth++;
+      buf += ch;
+      continue;
+    }
+    if (ch === ")" && parenDepth > 0) {
+      parenDepth--;
+      buf += ch;
+      continue;
+    }
+
+    if (parenDepth === 0) {
+      if (separators === "statements") {
+        if (ch === ";" || ch === "\n") {
+          if (buf.trim()) segments.push(buf.trim());
+          buf = "";
+          continue;
+        }
+        if ((ch === "&" && next === "&") || (ch === "|" && next === "|")) {
+          if (buf.trim()) segments.push(buf.trim());
+          buf = "";
+          i++;
+          continue;
+        }
+      } else if (ch === "|" && next !== "|" && script[i - 1] !== "|") {
+        if (buf.trim()) segments.push(buf.trim());
+        buf = "";
+        continue;
+      }
+    }
+
+    buf += ch;
+  }
+
+  if (buf.trim()) segments.push(buf.trim());
+  return segments;
+}
+
+function tokenizeSimpleWords(segment: string): string[] {
+  const tokens: string[] = [];
+  let cur = "";
+  let quote: "'" | '"' | null = null;
+
+  for (let i = 0; i < segment.length; i++) {
+    const ch = segment[i];
+    const next = segment[i + 1];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "\\" && next !== undefined) {
+      cur += next;
+      i++;
+      continue;
+    }
+    if (quote === '"') {
+      if (ch === '"') quote = null;
+      else cur += ch;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur) {
+        tokens.push(cur);
+        cur = "";
+      }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) tokens.push(cur);
+  return tokens;
+}
+
+const PURE_FILTER_COMMANDS = new Set([
+  "head",
+  "tail",
+  "sort",
+  "uniq",
+  "cut",
+  "wc",
+  "tr",
+  "cat",
+  "tee",
+]);
+
+const BENIGN_NO_MATCH_COMMANDS = new Set([
+  "rg",
+  "grep",
+  "egrep",
+  "fgrep",
+  "ag",
+  "ack",
+  "ugrep",
+  "which",
+  "type",
+  "hash",
+  "whereis",
+  "test",
+  "[",
+  "[[",
+  "diff",
+  "cmp",
+  "pgrep",
+  "pidof",
+]);
+
+function extractStageInvocation(stage: string): { cmd: string; args: string[] } | null {
+  const words = tokenizeSimpleWords(stage);
+  let idx = 0;
+
+  while (idx < words.length) {
+    const w = words[idx];
+    if (w === "!" || /^[A-Za-z_][A-Za-z0-9_]*=/.test(w)) {
+      idx++;
+      continue;
+    }
+    const base = w.includes("/") ? w.slice(w.lastIndexOf("/") + 1) : w;
+    if (base === "env") {
+      idx++;
+      while (idx < words.length) {
+        const arg = words[idx];
+        if (arg === "-u" || arg === "-C") {
+          idx += 2;
+          continue;
+        }
+        if (arg.startsWith("-") || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) {
+          idx++;
+          continue;
+        }
+        break;
+      }
+      continue;
+    }
+    if (base === "timeout") {
+      idx += 2;
+      continue;
+    }
+    return { cmd: base, args: words.slice(idx + 1) };
+  }
+  return null;
+}
+
+function isBenignNoMatchInvocation(inv: { cmd: string; args: string[] }): boolean {
+  if (BENIGN_NO_MATCH_COMMANDS.has(inv.cmd)) return true;
+  if (inv.cmd === "command") {
+    return inv.args.some((a) => a === "-v" || a === "-V");
+  }
+  if (inv.cmd === "git") {
+    const sub = inv.args.find((a) => !a.startsWith("-"));
+    if (sub === "grep") return true;
+    if (sub === "diff" && inv.args.some((a) => a === "--quiet" || a === "--exit-code")) return true;
+  }
+  return false;
+}
+
+function collectToolOutputForErrorCheck(tc: WidgetTool): { combined: string; stderr: string } {
+  let combined = "";
+  let stderr = "";
+
+  if (typeof tc.rawOutput === "string") {
+    combined = tc.rawOutput;
+  } else if (tc.rawOutput && typeof tc.rawOutput === "object" && !Array.isArray(tc.rawOutput)) {
+    const rec = tc.rawOutput as Record<string, unknown>;
+    if (typeof rec.stderr === "string") stderr = rec.stderr;
+    if (typeof rec.aggregatedOutput === "string") combined = rec.aggregatedOutput;
+    else if (typeof rec.output === "string") combined = rec.output;
+    else if (typeof rec.stdout === "string") combined = rec.stdout;
+  }
+
+  if (!combined && Array.isArray(tc.content)) {
+    combined = tc.content
+      .map((block) => {
+        if (!block || typeof block !== "object") return "";
+        const inner = (block as { content?: { text?: unknown }; text?: unknown }).content;
+        if (inner && typeof inner.text === "string") return inner.text;
+        return typeof (block as { text?: unknown }).text === "string" ? String((block as { text?: unknown }).text) : "";
+      })
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  return { combined, stderr };
+}
+
+const GENUINE_CLI_ERROR_RE = new RegExp(
+  [
+    String.raw`^(?:zsh|bash|sh|dash|cat|sed|awk|rg|grep|git|cp|mv|rm|mkdir|chmod|node|bun|npm|pnpm|yarn|python3?):.*(?:No such file or directory|Permission denied|command not found|Not a directory|Is a directory|syntax error|parse error|unrecognized|invalid option|cannot open|failed to)`,
+    String.raw`^fatal:\s+`,
+    String.raw`^(?:AssertionError|SyntaxError|TypeError|ReferenceError|RangeError|SQLiteError):\s+`,
+    String.raw`^FAIL\s+\S+`,
+    String.raw`Failed Tests\s+\d+`,
+    String.raw`^error: script ".*" exited with code`,
+    String.raw`^error TS\d+:`,
+  ].join("|"),
+  "im",
+);
+
+/**
+ * Returns true when a shell/search tool exited with code `1` strictly due to a
+ * POSIX "no match / probe false" result (`rg`, `grep`, `git grep`, `command -v`,
+ * `which`, `test`, `diff`, etc.) with no genuine CLI or runtime error output.
+ * Never suppresses exit codes >= 2, test/build failures, or explicit errors.
+ */
+export function isBenignNoMatchExit(tc?: WidgetTool): boolean {
+  if (!tc) return false;
+  const exitCode = extractExitCode(tc);
+  if (exitCode !== 1) return false;
+  if (tc.rawError != null && String(tc.rawError).trim() !== "") return false;
+
+  const fullCmd = rawFullCommand(tc);
+  if (!fullCmd) return false;
+
+  const unwrapped = unwrapShellLauncher(fullCmd);
+  const statements = splitTopLevelShellSegments(unwrapped, "statements");
+  const lastStatement = statements[statements.length - 1];
+  if (!lastStatement) return false;
+
+  const pipeStages = splitTopLevelShellSegments(lastStatement, "pipes");
+  if (pipeStages.length === 0) return false;
+
+  let targetStageIdx = pipeStages.length - 1;
+  let inv = extractStageInvocation(pipeStages[targetStageIdx]);
+  while (inv && PURE_FILTER_COMMANDS.has(inv.cmd) && targetStageIdx > 0) {
+    targetStageIdx--;
+    inv = extractStageInvocation(pipeStages[targetStageIdx]);
+  }
+  if (!inv || !isBenignNoMatchInvocation(inv)) return false;
+
+  const { combined, stderr } = collectToolOutputForErrorCheck(tc);
+  if (stderr.trim().length > 0) return false;
+  if (combined && GENUINE_CLI_ERROR_RE.test(combined)) return false;
+
+  return true;
+}
+
+export function toolActivityStatus(
+  status: string | undefined,
+  awaitingApproval: boolean,
+  tool?: WidgetTool,
+): ToolActivityState {
   if (awaitingApproval && !isToolTerminal(status)) return "approval";
   if (status === "in_progress" || status === "running") return "running";
+  if (status === "failed" && isBenignNoMatchExit(tool)) return "no_match";
   if (status === "pending" || status === "completed" || status === "failed" || status === "cancelled") return status;
   return "unknown";
 }
-
-export type ToolActivityState = ReturnType<typeof toolActivityStatus>;
 
 export type WidgetKey = "terminal" | "file-read" | "file-edit" | "search";
 

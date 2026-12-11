@@ -28,6 +28,7 @@ import {
   type WidgetTool,
 } from "@/components/assistant/AcpToolWidgets";
 import {
+  extractExitCode,
   extractFileFromTool,
   isToolActive,
   resolveToolDisplayTitle,
@@ -81,23 +82,6 @@ function resolveCategory(tc: WidgetTool, widgetKey: string | null): SemanticTool
 function readUnknownField(obj: unknown, key: string): unknown {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
   return (obj as Record<string, unknown>)[key];
-}
-
-function extractExitCode(tc: WidgetTool): number | undefined {
-  if (typeof tc.exitCode === "number" && Number.isFinite(tc.exitCode)) {
-    return tc.exitCode;
-  }
-  const candidates = [tc.rawOutput, readUnknownField(tc, "result")];
-  for (const cand of candidates) {
-    if (!cand || typeof cand !== "object" || Array.isArray(cand)) continue;
-    const rec = cand as Record<string, unknown>;
-    for (const key of ["exitCode", "exit_code", "code"]) {
-      if (typeof rec[key] === "number" && Number.isFinite(rec[key])) {
-        return rec[key] as number;
-      }
-    }
-  }
-  return undefined;
 }
 
 function looksLikeUnifiedDiff(text: string): boolean {
@@ -284,8 +268,10 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
   const isRunning = state === "running";
   const isApproval = state === "approval";
   const isCancelled = state === "cancelled";
+  const isNoMatch = state === "no_match";
   const isFailed =
-    state === "failed" || (exitCode !== undefined && exitCode !== 0 && !isCancelled);
+    !isNoMatch &&
+    (state === "failed" || (exitCode !== undefined && exitCode !== 0 && !isCancelled));
 
   const { icon: CategoryIcon, label: categoryLabel } = CATEGORY_META[category];
   const Icon = isRunning
@@ -343,8 +329,11 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
             "h-4 min-w-[46px] justify-center shrink-0 px-1.5 font-mono text-[10px] leading-none tabular-nums",
             exitCode === 0
               ? "border-success/35 bg-success/10 text-success"
-              : "border-destructive/40 bg-destructive/10 text-destructive",
+              : isNoMatch
+                ? "border-border bg-muted/50 text-muted-foreground"
+                : "border-destructive/40 bg-destructive/10 text-destructive",
           )}
+          title={isNoMatch ? "查询或探测命令未命中（POSIX exit 1，非执行异常）" : undefined}
         >
           exit {exitCode}
         </Badge>
