@@ -11,6 +11,10 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.2.3] - 2026-12-11
+
+### Added
 - **POSIX 用户工具链 `PATH` 自动补全（`server/universal/platform/shell-env.ts`）**：桌面壳（Electron）、网关与独立常驻 Daemon 启动时自动发现并合并 `bun`、`fnm`、`nvm`、`volta`、`mise`、`asdf`、`nodenv`、`cargo`、`go`、`opencode`、`~/.local/bin` 与 Homebrew 路径（缺失 `node` 时带 1.5s 超时回退探测登录壳 `PATH`），确保从桌面图标启动后拉起的 Codex / Claude / Antigravity 等智能体与本机终端拥有一致的 `node` 与工具链环境。
 - **终端工具卡片精准区分只读查询 `exit 1`（无匹配）与真实失败**：在保留真实 `exit 1` 徽标的前提下，识别末尾为 `rg` / `grep` / `git grep` / `command -v` / `which` / `test` / `diff` 且无真实错误输出的 POSIX 未命中退出码，以中性「无匹配」状态展示并避免误计入「失败」统计；测试断言失败、编译错误及 `exit >= 2` 仍保持醒目红色「失败」。
 ### Fixed
@@ -481,7 +485,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.2...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.3...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -505,3 +509,4 @@
 [0.2.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.0
 [0.2.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.1
 [0.2.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.2
+[0.2.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.3
