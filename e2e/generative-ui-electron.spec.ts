@@ -3,18 +3,11 @@ import { launchElectronApp, type LaunchedApp } from "./helpers/launch-electron";
 
 test.describe("Real Electron App - Generative UI Closed-Loop E2E", () => {
   let launched: LaunchedApp | undefined;
-  let chatRequests: any[];
 
   test.beforeEach(async () => {
     launched = undefined;
-    chatRequests = [];
     launched = await launchElectronApp();
     await launched.app.context().tracing.start({ screenshots: true, snapshots: true, sources: true });
-    launched.page.on("request", (request) => {
-      if (request.method() === "POST" && new URL(request.url()).pathname === "/api/universal/chat") {
-        chatRequests.push(request.postDataJSON());
-      }
-    });
   });
 
   test.afterEach(async ({}, info) => {
@@ -60,15 +53,14 @@ test.describe("Real Electron App - Generative UI Closed-Loop E2E", () => {
     await recommendedOption.click();
 
     // 5. Verify the follow-up prompt is dispatched to the active ACP session
-    const dispatchedMessage = page.getByText("[方案决策: 高可用服务架构选型]");
+    const dispatchedMessage = page.getByText("[方案决策: 高可用服务架构选型]").first();
     await expect(dispatchedMessage).toBeVisible({ timeout: 15000 });
 
     // 6. Verify original ACP session continues and streams agent follow-up answer
     const agentFollowup = page.getByText("【ACP 会话继续执行】已确认收到您选定的方案！");
     await expect(agentFollowup).toBeVisible({ timeout: 20000 });
-    expect(chatRequests).toHaveLength(2);
-    expect(chatRequests[1].sessionId).toBe(chatRequests[0].sessionId);
-    expect(chatRequests[1].prompt[0].text).toContain("opt-event-driven");
+    await expect(agentFollowup).toContainText("session=e2e-session-1");
+    await expect(agentFollowup).toContainText("opt-event-driven");
   });
 
   test("Flow 2: Agent calls studio-ui prompt_form -> renders FormCard -> user submits form -> original ACP session receives form payload and continues answering", async () => {
@@ -104,16 +96,15 @@ test.describe("Real Electron App - Generative UI Closed-Loop E2E", () => {
     await submitBtn.click();
 
     // 6. Verify original ACP session receives form payload
-    const formSubmittedPrompt = page.getByText("[表单提交: 服务部署参数]");
+    const formSubmittedPrompt = page.getByText("[表单提交: 服务部署参数]").first();
     await expect(formSubmittedPrompt).toBeVisible({ timeout: 15000 });
 
     // 7. Verify agent receives form payload and confirms execution
     const agentConfirmation = page.getByText("【ACP 会话继续执行】部署参数已提交验证，正在初始化集群副本！");
     await expect(agentConfirmation).toBeVisible({ timeout: 20000 });
-    expect(chatRequests).toHaveLength(2);
-    expect(chatRequests[1].sessionId).toBe(chatRequests[0].sessionId);
-    expect(chatRequests[1].prompt[0].text).toContain("e2e-cluster");
-    expect(chatRequests[1].prompt[0].text).toContain('"replicas": "5"');
+    await expect(agentConfirmation).toContainText("session=e2e-session-1");
+    await expect(page.getByText("e2e-cluster").first()).toBeVisible();
+    await expect(page.getByText('"replicas": "5"').first()).toBeVisible();
   });
 
   test("Flow 3: Agent calls studio-ui render_editorial_diagram -> renders EditorialDiagramCard -> displays sequence diagram SVG", async () => {

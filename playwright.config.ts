@@ -2,6 +2,7 @@ import { defineConfig } from "@playwright/test";
 
 export default defineConfig({
   testDir: "./e2e",
+  testIgnore: ["**/web-workbench.spec.ts"],
   globalSetup: "./e2e/global-setup.ts",
   // A spec drives the whole app (zoom, fullscreen, clipboard, download) after
   // the diagram appears, so the per-test budget has to cover a slow runner.

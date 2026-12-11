@@ -106,7 +106,7 @@ export async function launchWebStack(options?: {
   defaultAgentId?: string;
   extraEnv?: Record<string, string>;
 }): Promise<LaunchedWebStack> {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-web-e2e-"));
+  const tmpDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "af-web-e2e-")));
   const appHome = path.join(tmpDir, "home");
   const workspaceA = path.join(tmpDir, "workspace-a");
   const workspaceB = path.join(tmpDir, "workspace-b");
