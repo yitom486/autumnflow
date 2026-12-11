@@ -146,3 +146,102 @@ export function stabilizeStreamingTable(text: string): string {
 export function preprocessMarkdown(text: string): string {
   return normalizeLooseEmphasis(normalizeDisplayMath(stabilizeStreamingTable(closeOpenFences(text))));
 }
+
+/**
+ * 查找最后一个安全的块级边界（空行 `\n\n` 之后，且该处没有未闭合的代码围栏、
+ * 没有未闭合的 `$$` 块公式，也不处于 GFM 表格中间）。
+ * 该边界之前的块已经稳定，流式追加后续字符时无需反复重跑全文正则。
+ */
+function findSafeCommitOffset(text: string): number {
+  const len = text.length;
+  let openFenceChar: string | null = null;
+  let openFenceLen = 0;
+  let inDisplayMath = false;
+  let lastSafeOffset = 0;
+  let lineStart = 0;
+
+  while (lineStart < len) {
+    const nl = text.indexOf("\n", lineStart);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = text.slice(lineStart, lineEnd).replace(/\r$/, "");
+
+    // Track fenced code blocks
+    const fenceMatch = line.match(FENCE);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      if (!openFenceChar) {
+        openFenceChar = marker[0];
+        openFenceLen = marker.length;
+      } else if (
+        marker[0] === openFenceChar &&
+        marker.length >= openFenceLen &&
+        line.trim() === marker
+      ) {
+        openFenceChar = null;
+        openFenceLen = 0;
+      }
+    } else if (!openFenceChar) {
+      // Track `$$` display math parity outside fenced code
+      const ddMatches = line.match(/\$\$/g);
+      if (ddMatches && ddMatches.length % 2 === 1) {
+        inDisplayMath = !inDisplayMath;
+      }
+    }
+
+    // Blank line outside open fence & display math -> safe block boundary after this newline
+    if (
+      nl !== -1 &&
+      !openFenceChar &&
+      !inDisplayMath &&
+      line.trim().length === 0 &&
+      lineStart > 0
+    ) {
+      // Keep the trailing line inside active tail if there's more text after the blank line
+      lastSafeOffset = nl + 1;
+    }
+
+    if (nl === -1) break;
+    lineStart = nl + 1;
+  }
+
+  return lastSafeOffset;
+}
+
+/**
+ * 增量块缓存预处理器（流式期间均摊 O(1)）：
+ * 已闭合的前序顶层块仅预处理一次并缓存；后续 token 到达时仅对末尾活跃块运行正则。
+ * 若发生非前缀变化（如轮次结束收缩正文），自动重置缓存。
+ */
+export function createIncrementalMarkdownPreprocessor(
+  extraTransform?: (chunk: string) => string,
+): (text: string) => string {
+  let committedSource = "";
+  let committedOutput = "";
+
+  const runChunk = (chunk: string) =>
+    extraTransform ? preprocessMarkdown(extraTransform(chunk)) : preprocessMarkdown(chunk);
+
+  return (text: string): string => {
+    if (!text) {
+      committedSource = "";
+      committedOutput = "";
+      return text;
+    }
+
+    if (committedSource && !text.startsWith(committedSource)) {
+      committedSource = "";
+      committedOutput = "";
+    }
+
+    const activeSlice = text.slice(committedSource.length);
+    const safeRel = findSafeCommitOffset(activeSlice);
+    if (safeRel > 0) {
+      const newlyCommitted = activeSlice.slice(0, safeRel);
+      committedSource += newlyCommitted;
+      committedOutput += runChunk(newlyCommitted);
+    }
+
+    const tail = text.slice(committedSource.length);
+    return committedOutput + (tail ? runChunk(tail) : "");
+  };
+}

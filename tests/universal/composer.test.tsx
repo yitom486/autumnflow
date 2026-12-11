@@ -25,6 +25,12 @@ function Harness(props: {
   onWithdraw: (id: string) => void;
   queuedPrompts?: QueuedPrompt[];
   initialText?: string;
+  connected?: boolean;
+  modes?: {
+    currentModeId?: string;
+    availableModes?: Array<{ id: string; name?: string; description?: string }>;
+  } | null;
+  onSetMode?: (modeId: string) => void;
 }) {
   useEffect(() => {
     // 输入框的文本以 store 草稿为准：预置内容就写这一份。
@@ -42,7 +48,9 @@ function Harness(props: {
     setAttachments: () => {},
     agentTitle: "Codex",
     configOptions: null,
-    connected: false,
+    connected: props.connected ?? false,
+    modes: props.modes ?? null,
+    onSetMode: props.onSetMode,
     currentWorkspace: "D:/repo",
     onQueue: props.onQueue,
     onSubmitPrompt: props.onSubmitPrompt,
@@ -59,7 +67,7 @@ async function renderComposer(props: Partial<React.ComponentProps<typeof Harness
   await act(async () => {
     root.render(
       h(QueryClientProvider, { client: qc },
-        h(AcpAssistantProvider, { onSend: () => {}, onStop: () => {} } as any,
+        h(AcpAssistantProvider, { messages: [], isRunning: Boolean(props.isStreaming), onSend: () => {}, onStop: () => {} },
           h(Harness, {
             isStreaming: false,
             onQueue: () => {},
@@ -181,16 +189,16 @@ describe("composer draft", () => {
   it("keeps each session's own text when switching between them", async () => {
     const { el, root } = await renderComposer();
     try {
-      await act(async () => { setStudio({ activeThreadId: "t-1", sessionId: "s-1" }); });
+      await act(async () => { setStudio({ activeConversationId: 1, sessionId: "s-1" }); });
       await act(async () => type(el, "我刚打的字"));
       expect(textareaValue(el)).toBe("我刚打的字");
 
       // 切到另一个会话：那边是空的
-      await act(async () => { setStudio({ activeThreadId: "t-2", sessionId: "s-2" }); });
+      await act(async () => { setStudio({ activeConversationId: 2, sessionId: "s-2" }); });
       expect(textareaValue(el)).toBe("");
 
       // 切回来：自己的字还在
-      await act(async () => { setStudio({ activeThreadId: "t-1", sessionId: "s-1" }); });
+      await act(async () => { setStudio({ activeConversationId: 1, sessionId: "s-1" }); });
       expect(textareaValue(el)).toBe("我刚打的字");
     } finally {
       root.unmount();
@@ -201,11 +209,11 @@ describe("composer draft", () => {
   it("does not bring back what the user cleared themselves", async () => {
     const { el, root } = await renderComposer();
     try {
-      await act(async () => { setStudio({ activeThreadId: "t-1", sessionId: "s-1" }); });
+      await act(async () => { setStudio({ activeConversationId: 1, sessionId: "s-1" }); });
       await act(async () => type(el, "先写点东西"));
       await act(async () => type(el, ""));
       expect(textareaValue(el)).toBe("");
-      await act(async () => { setStudio({ activeThreadId: "t-2", sessionId: "s-2" }); });
+      await act(async () => { setStudio({ activeConversationId: 2, sessionId: "s-2" }); });
       expect(textareaValue(el)).toBe("");
     } finally {
       root.unmount();
@@ -216,12 +224,52 @@ describe("composer draft", () => {
   it("does not bring back a prompt that was already sent", async () => {
     const { el, root } = await renderComposer();
     try {
-      await act(async () => { setStudio({ activeThreadId: "t-1", sessionId: "s-1" }); });
+      await act(async () => { setStudio({ activeConversationId: 1, sessionId: "s-1" }); });
       await act(async () => type(el, "发出去的消息"));
       await act(async () => pressEnter(el));
       expect(textareaValue(el)).toBe("");
-      await act(async () => { setStudio({ activeThreadId: "t-2", sessionId: "s-2" }); });
+      await act(async () => { setStudio({ activeConversationId: 2, sessionId: "s-2" }); });
       expect(textareaValue(el)).toBe("");
+    } finally {
+      root.unmount();
+      el.remove();
+    }
+  });
+});
+
+describe("composer permission mode passthrough", () => {
+  it("renders native session modes verbatim in the more popover and forwards changes via onSetMode", async () => {
+    const onSetMode = vi.fn();
+    const { el, root } = await renderComposer({
+      connected: true,
+      modes: {
+        currentModeId: "auto",
+        availableModes: [
+          { id: "read-only", name: "Read Only" },
+          { id: "auto", name: "Auto" },
+          { id: "full-access", name: "Full Access", description: "Full host access without approval prompts" },
+        ],
+      },
+      onSetMode,
+    });
+    try {
+      expect(el.querySelector('[data-testid="composer-permission"]')).toBeNull();
+      await act(async () => {
+        (el.querySelector('[data-testid="composer-more"]') as HTMLButtonElement).click();
+      });
+      const dialog = el.querySelector('[role="dialog"][aria-label="更多输入选项"]');
+      expect(dialog).toBeTruthy();
+      const select = dialog?.querySelector("select") as HTMLSelectElement;
+      expect(select?.value).toBe("auto");
+      const optionLabels = Array.from(select.options).map((o) => o.textContent);
+      expect(optionLabels).toEqual(["Read Only", "Auto", "Full Access"]);
+
+      await act(async () => {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLSelectElement.prototype, "value")!.set!;
+        setter.call(select, "full-access");
+        select.dispatchEvent(new Event("change", { bubbles: true }));
+      });
+      expect(onSetMode).toHaveBeenCalledWith("full-access");
     } finally {
       root.unmount();
       el.remove();

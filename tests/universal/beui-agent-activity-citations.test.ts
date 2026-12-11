@@ -12,7 +12,8 @@ import {
   type CitationItem,
 } from "@/components/primitives/Citations";
 import { AcpMarkdownText } from "@/components/assistant/AcpMarkdown";
-import { toolActivityStatus } from "@/components/assistant/tool-widget-utils";
+import { resolveSettledToolStatus, toolActivityStatus } from "@/components/assistant/tool-widget-utils";
+import { projectTranscriptAndLiveToMessages } from "@/lib/durable-view-adapter";
 
 describe("Stage 2: beUI AgentActivity & Citations", () => {
   it("keeps approvals, cancellations and unknown tool states distinct from success", () => {
@@ -22,6 +23,57 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
     expect(toolActivityStatus("failed", false)).toBe("failed");
     expect(toolActivityStatus("cancelled", true)).toBe("cancelled");
     expect(toolActivityStatus("unrecognized", false)).toBe("unknown");
+  });
+
+  it("normalizes non-terminal tools on settled turns and preserves turnStatus in projected messages", () => {
+    expect(resolveSettledToolStatus("in_progress", true, "cancelled")).toBe("in_progress");
+    expect(resolveSettledToolStatus("in_progress", false, "cancelled")).toBe("cancelled");
+    expect(resolveSettledToolStatus("running", false, "interrupted")).toBe("cancelled");
+    expect(resolveSettledToolStatus("pending", false, "error")).toBe("failed");
+    expect(resolveSettledToolStatus("in_progress", false, "done")).toBe("completed");
+    expect(resolveSettledToolStatus("failed", false, "cancelled")).toBe("failed");
+
+    const projected = projectTranscriptAndLiveToMessages(
+      {
+        entries: [
+          {
+            id: 24,
+            kind: "af.turn",
+            data: {
+              turnId: "turn-24",
+              externalTurnId: null,
+              userEntryId: 23,
+              status: "interrupted",
+              stopReason: "interrupted",
+              errorMessage: "后台守护进程重启，本轮任务已中断",
+              errorKind: "interrupted",
+              errorNextAction: "retry",
+              text: "我在核对新链路的测试结果。",
+              progressText: null,
+              thought: null,
+              thoughtTiming: null,
+              toolCalls: [],
+              plan: [],
+              contentBlocks: [],
+              artifacts: [],
+              images: [],
+              usage: null,
+              model: null,
+              mode: "auto",
+              startedAt: 1000,
+              completedAt: 2000,
+            },
+          },
+        ],
+        hasEarlier: false,
+        nextBeforeId: null,
+      },
+      undefined,
+    );
+    expect(projected).toHaveLength(1);
+    expect(projected[0].turnStatus).toBe("interrupted");
+    expect(projected[0].content).toBe("我在核对新链路的测试结果。");
+    expect(projected[0].errorMessage).toBe("后台守护进程重启，本轮任务已中断");
   });
 
   beforeAll(() => {
@@ -125,11 +177,15 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
     const disclosure = Array.from(el.querySelectorAll("button[aria-expanded]")).find((button) =>
       button.textContent?.includes("launch-plan.ts"));
     expect(disclosure?.getAttribute("aria-expanded")).toBe("false");
-    const details = document.getElementById(disclosure!.getAttribute("aria-controls")!);
-    expect(details?.hidden).toBe(true);
+    const detailsId = disclosure!.getAttribute("aria-controls")!;
+    // Bug #2 regression guard: collapsed ToolRow must NOT mount expandedContent in the DOM
+    expect(document.getElementById(detailsId)).toBeNull();
+    expect(el.textContent).not.toContain("完整操作输出");
     await act(async () => disclosure!.click());
     expect(disclosure?.getAttribute("aria-expanded")).toBe("true");
-    expect(details?.hidden).toBe(false);
+    const details = document.getElementById(detailsId);
+    expect(details).toBeTruthy();
+    expect(details?.textContent).toContain("完整操作输出");
 
     await act(async () => {
       root.unmount();

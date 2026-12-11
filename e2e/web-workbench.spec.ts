@@ -1,0 +1,276 @@
+import { expect, test } from "@playwright/test";
+import { launchWebStack, type LaunchedWebStack } from "./helpers/launch-web-stack";
+
+test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon + SQLite + Mock ACP)", () => {
+  let stack: LaunchedWebStack;
+
+  test.beforeEach(async () => {
+    stack = await launchWebStack({ defaultAgentId: "mock-alpha" });
+  });
+
+  test.afterEach(async () => {
+    if (!stack) return;
+    const errors = [...stack.pageErrors];
+    const serverErrors = [...stack.http5xx];
+    await stack.cleanup();
+    expect(errors, `Unexpected browser pageerror(s): ${errors.map((e) => e.message).join("; ")}`).toEqual([]);
+    expect(serverErrors, `Unexpected 5xx responses: ${JSON.stringify(serverErrors)}`).toEqual([]);
+  });
+
+  test("switches runtimes across welcome picker, header chip, sidebar project menu, and session settings", async () => {
+    const { page } = stack;
+
+    // 1. Welcome screen shows runtime picker with built-in + custom runtimes.
+    const welcomePicker = page.getByTestId("welcome-runtime-picker");
+    await expect(welcomePicker).toBeVisible({ timeout: 15_000 });
+    await expect(welcomePicker.locator('[data-runtime-id="codex"]')).toBeVisible();
+    await expect(welcomePicker.locator('[data-runtime-id="claude"]')).toBeVisible();
+    await expect(welcomePicker.locator('[data-runtime-id="mock-alpha"]')).toBeVisible();
+    await expect(welcomePicker.locator('[data-runtime-id="mock-beta"]')).toBeVisible();
+
+    // 2. Clicking Beta Runtime on the welcome picker switches runtime AND auto-connects in background.
+    await welcomePicker.locator('[data-runtime-id="mock-beta"]').click();
+    await expect(page.getByRole("heading", { name: "Beta Runtime" })).toBeVisible({ timeout: 10_000 });
+    await expect(page.getByTestId("agent-chip")).toContainText("Beta Runtime");
+    await expect(page.locator("textarea").first()).toHaveAttribute("placeholder", /Beta Runtime/);
+    await expect(page.getByText("已连接", { exact: true }).first()).toBeVisible({ timeout: 15_000 });
+
+    // 3. Switching via top-left header chip closes the popover immediately and switches to Alpha Runtime.
+    await page.getByTestId("agent-chip").click();
+    const agentDialog = page.getByRole("dialog", { name: "智能体状态" });
+    await expect(agentDialog).toBeVisible();
+    await agentDialog.getByRole("button", { name: /Alpha Runtime/ }).click();
+    await expect(agentDialog).toHaveCount(0);
+    await expect(page.getByTestId("agent-chip")).toContainText("Alpha Runtime");
+    await expect(page.getByRole("heading", { name: "Alpha Runtime" })).toBeVisible({ timeout: 10_000 });
+
+    // 4. Project row `...` menu in sidebar shows real actions (NOT broken rename/delete) and switches runtime on new session.
+    const sidebar = page.locator("aside").first();
+    const projectActionBtn = sidebar.getByRole("button", { name: "Actions for workspace-a" });
+    await projectActionBtn.click({ force: true });
+    const projectMenu = page.getByRole("menu");
+    await expect(projectMenu).toBeVisible();
+    await expect(projectMenu.getByText("选择运行时新建会话")).toBeVisible();
+    await expect(projectMenu.getByRole("button", { name: "重命名" })).toHaveCount(0);
+    await projectMenu.getByRole("button", { name: /Beta Runtime/ }).click();
+    await expect(page.getByTestId("agent-chip")).toContainText("Beta Runtime");
+
+    // 5. Session Settings modal also exposes runtime switcher.
+    await sidebar.getByRole("button", { name: "会话设置" }).click();
+    const runtimeSelect = page.getByLabel("智能体运行时");
+    await expect(runtimeSelect).toBeVisible();
+    await runtimeSelect.selectOption("mock-alpha");
+    await expect(page.getByTestId("agent-chip")).toContainText("Alpha Runtime");
+    await page.getByRole("button", { name: "取消" }).click();
+  });
+
+  test("streams chat across multiple runtimes, shows sidebar runtime badges, isolates workspaces, and persists across reload", async () => {
+    const { page, workspaceA, workspaceB } = stack;
+    const sidebar = page.locator("aside").first();
+    const input = page.locator("textarea").first();
+    await expect(input).toBeVisible({ timeout: 15_000 });
+
+    // 1. Send turn under Alpha Runtime in workspace-a.
+    await input.fill("trigger_inspect_session");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(workspaceA, {
+      timeout: 15_000,
+    });
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText("studio-ui");
+    // Sidebar session row displays Alpha Runtime badge!
+    await expect(sidebar.getByTitle("绑定运行时：Alpha Runtime")).toBeVisible({ timeout: 10_000 });
+
+    // 2. Native session modes render verbatim inside `…` popover and persist via ACP session/set_mode.
+    await page.getByTestId("composer-more").click();
+    const moreDialog = page.getByRole("dialog", { name: "更多输入选项" });
+    await expect(moreDialog).toBeVisible();
+    const modeSelect = moreDialog.locator("select").first();
+    await expect(modeSelect).toHaveValue("auto");
+    const optionTexts = await modeSelect.locator("option").allTextContents();
+    expect(optionTexts).toEqual(["Read Only", "Auto", "Full Access"]);
+    await modeSelect.selectOption("full-access");
+    await page.keyboard.press("Escape");
+
+    await input.fill("trigger_inspect_session");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText('"mode":"full-access"', {
+      timeout: 15_000,
+    });
+
+    // 3. Create a second session in the SAME workspace using Beta Runtime.
+    await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible({ timeout: 10_000 });
+    await page.getByTestId("welcome-runtime-picker").locator('[data-runtime-id="mock-beta"]').click();
+    await expect(page.getByTestId("agent-chip")).toContainText("Beta Runtime");
+
+    await input.fill("trigger_inspect_session");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(workspaceA, {
+      timeout: 15_000,
+    });
+    await expect(sidebar.getByTitle("绑定运行时：Beta Runtime")).toBeVisible({ timeout: 10_000 });
+    await expect(sidebar.getByTitle("绑定运行时：Alpha Runtime")).toBeVisible();
+
+    // 4. Hard browser reload restores Durable SQLite state via Chord WS intact.
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(workspaceA, {
+      timeout: 15_000,
+    });
+    await expect(sidebar.getByTitle("绑定运行时：Alpha Runtime")).toBeVisible({ timeout: 10_000 });
+    await expect(sidebar.getByTitle("绑定运行时：Beta Runtime")).toBeVisible();
+
+    // 5. Switch workspace to workspace-b via URL/workspace flow and confirm real cwd updates.
+    await page.goto(stack.appUrl(workspaceB), { waitUntil: "domcontentloaded" });
+    await expect(input).toBeVisible({ timeout: 15_000 });
+    await sidebar.getByRole("button", { name: "新会话", exact: true }).first().click();
+    await expect(page.getByText(workspaceB)).toBeVisible({ timeout: 10_000 });
+    await input.fill("trigger_inspect_session");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(workspaceB, {
+      timeout: 15_000,
+    });
+  });
+
+  test("completes ACP permission approval, survives gateway restart, and resumes interrupted turns with one click", async () => {
+    const { page } = stack;
+    const input = page.locator("textarea").first();
+    await expect(input).toBeVisible({ timeout: 15_000 });
+
+    // 1. Trigger a real ACP permission request and approve it from the browser modal.
+    await input.fill("trigger_permission");
+    await input.press("Enter");
+    const permDialog = page.getByRole("dialog", { name: "等待你的选择" });
+    await expect(permDialog).toBeVisible({ timeout: 15_000 });
+    await permDialog.getByRole("button", { name: /Allow|批准执行/ }).first().click();
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText("allow", {
+      timeout: 15_000,
+    });
+
+    // 2. Restart ONLY the HTTP Gateway — detached Chord Daemon keeps conversation alive!
+    await stack.restartGateway();
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText("allow", {
+      timeout: 15_000,
+    });
+
+    // 3. Interrupt an active turn by force-restarting the Daemon, verify `已中断` badge + one-click「继续执行」.
+    await input.fill("trigger_cancel");
+    await input.press("Enter");
+    await expect(page.getByRole("button", { name: "停止" })).toBeVisible({ timeout: 15_000 });
+
+    await stack.restartDaemon({ drain: false });
+    await page.reload({ waitUntil: "domcontentloaded" });
+
+    const interruptedBanner = page.locator('[data-turn-status="interrupted"]');
+    await expect(interruptedBanner).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByText("已中断", { exact: true })).toBeVisible();
+
+    const resumeBtn = page.getByRole("button", { name: "继续执行" });
+    await expect(resumeBtn).toBeVisible();
+    await resumeBtn.click();
+
+    // User bubble shows clean `继续执行` displayText and agent finishes the resumed turn!
+    await expect(page.locator('[data-from="user"]').last()).toContainText("继续执行", {
+      timeout: 10_000,
+    });
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      "All stream segments delivered successfully.",
+      { timeout: 15_000 },
+    );
+  });
+
+  test("renders native thinking level selector, separates Reasoning from Tool calls, and renders Streamdown markdown", async () => {
+    const { page } = stack;
+    const input = page.locator("textarea").first();
+    await expect(input).toBeVisible({ timeout: 15_000 });
+
+    // Establish ACP session via first prompt (auto-connects and hydrates session configOptions).
+    await input.fill("trigger_inspect_session");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      '"thoughtLevel":"high"',
+      { timeout: 15_000 },
+    );
+
+    // 1. Native `thought_level` select renders directly beside the model picker with verbatim agent labels.
+    const effortPill = page.getByTestId("composer-effort");
+    await expect(effortPill).toBeVisible({ timeout: 15_000 });
+    const effortSelect = effortPill.locator("select");
+    await expect(effortSelect).toHaveValue("high");
+    expect(await effortSelect.locator("option").allTextContents()).toEqual([
+      "Low",
+      "Medium",
+      "High",
+      "Extra",
+    ]);
+
+    // Switching thinking level persists to the real ACP agent via session/set_config_option.
+    await effortSelect.selectOption("xhigh");
+    await input.fill("trigger_inspect_session");
+    await input.press("Enter");
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      '"thoughtLevel":"xhigh"',
+      { timeout: 15_000 },
+    );
+
+    // 2. Turn with thought + execute tool + markdown renders separated ReasoningPanel & ToolActivityPanel + Streamdown code block.
+    await input.fill("trigger_think_and_tool");
+    await input.press("Enter");
+    const assistantCard = page.locator('[data-from="assistant"]').last();
+    await expect(assistantCard).toContainText("检查已完成", { timeout: 15_000 });
+    await expect(assistantCard.locator('[data-streamdown="code-block"]')).toBeVisible({
+      timeout: 10_000,
+    });
+
+    const reasoningRoot = assistantCard.locator('[data-slot="reasoning-root"]');
+    const toolGroupRoot = assistantCard.locator('[data-slot="tool-group-root"]');
+    await expect(reasoningRoot).toBeVisible();
+    await expect(toolGroupRoot).toBeVisible();
+    // Reasoning and Tools must be separate sibling panels (never nested inside each other).
+    await expect(reasoningRoot.locator('[data-slot="tool-group-root"]')).toHaveCount(0);
+    await expect(toolGroupRoot.locator('[data-slot="reasoning-root"]')).toHaveCount(0);
+
+    // Expand ReasoningPanel -> reveals thought trace.
+    await reasoningRoot.locator('[data-slot="reasoning-trigger"]').click();
+    await expect(reasoningRoot.locator("[data-reasoning-trace]")).toContainText(
+      "Step 1: Inspecting environment before running shell check.",
+    );
+
+    // Expand ToolActivityPanel -> shows exit 0 badge and expands terminal output cleanly.
+    await toolGroupRoot.locator('[data-slot="tool-group-trigger"]').click();
+    const toolCard = toolGroupRoot.locator('[data-slot="af-tool-card"]').first();
+    await expect(toolCard).toBeVisible();
+    await expect(toolCard).toContainText("exit 0");
+
+    // Geometric UI alignment regression checks:
+    // 1. Assistant message card left & right edges align flush with the Composer card below it.
+    const assistantBox = await assistantCard.locator(".acp-stream-ring").boundingBox();
+    const composerBox = await page.getByTestId("composer-card").boundingBox();
+    expect(assistantBox).toBeTruthy();
+    expect(composerBox).toBeTruthy();
+    expect(Math.abs(assistantBox!.x - composerBox!.x)).toBeLessThanOrEqual(2);
+    expect(
+      Math.abs((assistantBox!.x + assistantBox!.width) - (composerBox!.x + composerBox!.width)),
+    ).toBeLessThanOrEqual(2);
+
+    // 2. Tool row right-most chevron aligns vertically with the tool group header chevron.
+    const groupChevronBox = await toolGroupRoot
+      .locator('[data-slot="tool-group-trigger-chevron"]')
+      .boundingBox();
+    const rowChevronBox = await toolCard
+      .getByRole("button", { name: "展开工具详情" })
+      .boundingBox();
+    expect(groupChevronBox).toBeTruthy();
+    expect(rowChevronBox).toBeTruthy();
+    expect(
+      Math.abs(
+        (groupChevronBox!.x + groupChevronBox!.width / 2) -
+          (rowChevronBox!.x + rowChevronBox!.width / 2),
+      ),
+    ).toBeLessThanOrEqual(2);
+
+    await toolCard.locator('[data-slot="collapsible-trigger"]').click();
+    await expect(toolCard.locator('[data-slot="af-tool-terminal"]')).toContainText("echo hello-120fps");
+    await expect(toolCard.locator('[data-slot="af-tool-terminal"]')).toContainText("hello-120fps");
+  });
+});

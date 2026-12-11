@@ -1,205 +1,147 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { useMemo } from "react";
 import {
   AssistantRuntimeProvider,
-  createMessageQueue,
   useExternalStoreRuntime,
   type AppendMessage,
 } from "@assistant-ui/react";
-import { activeKey, sessionOf, useActiveSession, useStudioMessages, useStudioStore } from "@/stores/useStudioStore";
+import { activeKey, sessionOf, useActiveSession, useStudioStore } from "@/stores/useStudioStore";
 import { convertAcpMessages, extractAppendText } from "@/lib/acp-assistant";
-import { mergeAssistantTurns } from "@/lib/threads";
+import type { Message } from "@/lib/message-types";
+import type { SessionItem } from "@/components/universal/SessionRow";
 
 export interface AcpAssistantProviderProps {
   children: React.ReactNode;
+  /** Durable + live messages projected from Chord ConversationView. */
+  messages: Message[];
+  /** Whether the currently viewed conversation has an active turn running. */
+  isRunning: boolean;
+  /** Whether the Durable journal has older entries beyond the currently loaded window. */
+  hasEarlier?: boolean;
+  /** Fetch the next older page of Durable journal entries via Chord. */
+  onLoadEarlier?: () => Promise<void>;
+  /** Active Durable conversationId (null when on a fresh draft). */
+  conversationId?: number | null;
+  /** Conversations list projected from Chord ConversationList. */
+  conversations?: SessionItem[];
   onSend: (text?: string) => void | Promise<void>;
   onStop: () => void;
   onNewSession?: (targetCwd?: string) => void | Promise<void>;
-  onOpenSession?: (sessionId: string) => void | Promise<void>;
-  onDeleteSession?: (sessionId: string) => void | Promise<void>;
+  onOpenConversation?: (conversationId: number) => void | Promise<void>;
+  onDeleteConversation?: (conversationId: number) => void | Promise<void>;
+  onEditPrompt?: (text: string, parentMessageId?: string | null) => void | Promise<void>;
 }
 
-/** Thread-view page size: only the latest N messages enter the runtime. */
-export const ACP_THREAD_PAGE_SIZE = 30;
+/** Local render window page size so very long transcripts mount smoothly. */
+export const ACP_THREAD_PAGE_SIZE = 40;
 
 /**
- * Binds the existing zustand ACP store to assistant-ui via
- * ExternalStoreRuntime (docs: /docs/runtimes/custom/external-store).
+ * Binds Chord-synced Durable conversation transcripts to assistant-ui via
+ * ExternalStoreRuntime.
  *
- * State ownership stays in zustand + ACP gateway (consumeUniversalChat in
- * App.tsx). assistant-ui only renders + drives interactions:
- * - messages: converted live from useStudioStore (streaming-safe, immutable)
- * - onNew: user sent via assistant-ui composer -> existing handleSend
- * - onCancel: existing handleStop (abort + session/cancel RPC)
- * - onReload: re-send last user text through the same ACP path
- * - onEdit: truncate the ACP transcript at the edited message, then resend
- * - queue: sends during a run buffer and drain in order (排队); cancel
- *   pauses draining instead of dropping; edit/reload clear stale items
- * - threadList: binds multi-session tracking, switching, and new session creation
+ * State ownership lives strictly in the SQLite Durable kernel + Chord server:
+ * - messages: projected live from useConversationView(activeConversationId)
+ * - queueing: owned by Durable InboxDoc on the server (never lost on refresh)
+ * - onNew: dispatches through handleSend (starts turn or appends to Durable inbox)
+ * - onCancel: cancels the active turn via ConversationView.cancel
+ * - onReload: re-sends the last user message
+ * - onEdit: sends the edited prompt (or rewinds + resends when supported)
  */
 export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
   children,
+  messages,
+  isRunning,
+  hasEarlier = false,
+  onLoadEarlier,
+  conversationId = null,
+  conversations = [],
   onSend,
   onStop,
   onNewSession,
-  onOpenSession,
-  onDeleteSession,
+  onOpenConversation,
+  onDeleteConversation,
+  onEditPrompt,
 }) => {
-  const rawMessages = useStudioMessages();
-  // 视图自己的运行状态：别的会话在跑不该让这里的队列/发送按钮"忙"。
-  const isStreaming = useActiveSession((b) => b.running);
   const viewKey = useStudioStore(activeKey);
-  const activeSessionId = useStudioStore((s) => s.sessionId);
-  const activeThreadId = useStudioStore((s) => s.activeThreadId);
-  const studioThreads = useStudioStore((s) => s.threads);
-  const activeAgentId = useStudioStore((s) => s.activeAgentId);
+  const currentThreadId = conversationId != null ? String(conversationId) : "draft";
 
-  // Auto-heal: Ensure all consecutive assistant bubbles within the same turn are unified
-  const messages = useMemo(() => mergeAssistantTurns(rawMessages), [rawMessages]);
-
-  const currentThreadId = activeSessionId || activeThreadId || "default";
-
-  // Build the community component's thread list representation
   const threadListData = useMemo(() => {
-    const list = Object.values(studioThreads)
-      .filter((t) => !t.agentId || t.agentId === activeAgentId)
-      .map((t) => ({
-        status: "regular" as const,
-        id: t.sessionId || t.id,
-        title: t.title || (t.sessionId ? `会话 (${t.sessionId.slice(0, 8)})` : "新会话"),
-      }));
-    if (currentThreadId && !list.some((item) => item.id === currentThreadId)) {
+    const list = conversations.map((item) => ({
+      status: "regular" as const,
+      id: item.conversationId != null ? String(item.conversationId) : item.sessionId,
+      title: item.title || (item.conversationId != null ? `会话 #${item.conversationId}` : "新会话"),
+    }));
+    if (conversationId != null && !list.some((item) => item.id === currentThreadId)) {
       list.unshift({
         status: "regular" as const,
         id: currentThreadId,
-        title: activeSessionId ? `当前会话 (${activeSessionId.slice(0, 8)})` : "当前会话",
+        title: `会话 #${conversationId}`,
       });
     }
     return list;
-  }, [studioThreads, activeAgentId, currentThreadId, activeSessionId]);
+  }, [conversations, conversationId, currentThreadId]);
 
-  // Pagination: long ACP histories (session replay can be hundreds of
-  // messages) only expose the latest page to the runtime. Older pages load
-  // on demand via hasEarlier/onLoadEarlier ("加载更早的消息").
   const visibleCount = useActiveSession((session) => session.ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE);
-  const visibleMessages =
-    messages.length > visibleCount
-      ? messages.slice(messages.length - visibleCount)
-      : messages;
+  const hasLocalHidden = messages.length > visibleCount;
+  const visibleMessages = hasLocalHidden
+    ? messages.slice(messages.length - visibleCount)
+    : messages;
 
   const converted = useMemo(() => convertAcpMessages(visibleMessages), [visibleMessages]);
-
-  // Message queue (排队): sends during a run buffer instead of dropping.
-  // All runs funnel through onSend/handleSend, so run settle is observed
-  // via the isStreaming edges below; the driver only dispatches.
-  const onSendRef = useRef(onSend);
-  const busyEdges = useRef(0);
-  const wasRunning = useRef(isStreaming);
-  useLayoutEffect(() => {
-    onSendRef.current = onSend;
-  }, [onSend]);
-
-  const [queue] = useState(() => {
-    const controller = createMessageQueue({
-      run: async (message) => {
-        const edgesAtDispatch = busyEdges.current;
-        controller.notifyBusy();
-        try {
-          await onSendRef.current(extractAppendText(message));
-        } finally {
-          if (busyEdges.current === edgesAtDispatch && !wasRunning.current) {
-            controller.notifyIdle();
-          }
-        }
-      },
-    });
-    if (isStreaming) controller.notifyBusy();
-    return controller;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  });
-
-  // Busy/idle edges are edges of ONE session. Switching the view is not a run
-  // settling: re-sync to the new session without draining anything into it.
-  const queueKey = useRef(viewKey);
-  useEffect(() => {
-    if (queueKey.current !== viewKey) {
-      queueKey.current = viewKey;
-      queue.clear();
-      if (isStreaming) queue.notifyBusy();
-      else queue.notifyIdle();
-      wasRunning.current = isStreaming;
-      return;
-    }
-    if (!wasRunning.current && isStreaming) {
-      busyEdges.current++;
-      queue.notifyBusy();
-    }
-    if (wasRunning.current && !isStreaming) queue.notifyIdle();
-    wasRunning.current = isStreaming;
-  }, [isStreaming, queue, viewKey]);
 
   const runtime = useExternalStoreRuntime({
     messages: converted,
     convertMessage: (m) => m,
-    isRunning: isStreaming,
-    hasEarlier: messages.length > visibleMessages.length,
+    isRunning,
+    hasEarlier: hasLocalHidden || hasEarlier,
     onLoadEarlier: async () => {
-      const studio = useStudioStore.getState();
-      const count = sessionOf(studio, viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
-      studio.setVisibleMessageCount(viewKey, count + ACP_THREAD_PAGE_SIZE);
+      if (hasLocalHidden) {
+        const studio = useStudioStore.getState();
+        const count = sessionOf(studio, viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
+        studio.setVisibleMessageCount(viewKey, count + ACP_THREAD_PAGE_SIZE);
+      } else if (hasEarlier && onLoadEarlier) {
+        await onLoadEarlier();
+        const studio = useStudioStore.getState();
+        const count = sessionOf(studio, viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
+        studio.setVisibleMessageCount(viewKey, count + ACP_THREAD_PAGE_SIZE);
+      }
     },
-    queue: queue.adapter,
     onNew: async (message: AppendMessage) => {
-      onSend(extractAppendText(message));
+      await onSend(extractAppendText(message));
     },
     onCancel: async () => {
       onStop();
     },
-    // Regenerate last turn: re-send last user text through the same ACP path.
     onReload: async () => {
-      queue.clear();
-      const st = useStudioStore.getState();
-      const lastUser = [...sessionOf(st).messages].reverse().find((m) => m.role === "user");
-      if (lastUser) onSend(lastUser.content);
+      const lastUser = [...messages].reverse().find((m) => m.role === "user");
+      if (lastUser) await onSend(lastUser.content);
     },
     onEdit: async (message: AppendMessage) => {
-      queue.clear();
       const text = extractAppendText(message);
-      const st = useStudioStore.getState();
-      // Docs pattern: parentId points at the message before the edited one,
-      // so slice(0, index) drops the edited turn and everything after it.
-      const parentIdx = sessionOf(st).messages.findIndex((m) => m.id === message.parentId);
-      const truncated =
-        parentIdx >= 0 ? sessionOf(st).messages.slice(0, parentIdx + 1) : sessionOf(st).messages;
-      // Drop a trailing streaming assistant placeholder if present.
-      const clean =
-        truncated.length > 0 && truncated[truncated.length - 1].isStreaming
-          ? truncated.slice(0, -1)
-          : truncated;
-      st.setMessages(clean);
-      onSend(text);
+      if (onEditPrompt) {
+        await onEditPrompt(text, message.parentId);
+      } else {
+        await onSend(text);
+      }
     },
     adapters: {
       threadList: {
         threadId: currentThreadId,
         threads: threadListData,
         onSwitchToNewThread: async () => {
-          if (onNewSession) {
-            await onNewSession();
-          } else {
-            useStudioStore.getState().newThread(useStudioStore.getState().activeAgentId);
-          }
+          if (onNewSession) await onNewSession();
         },
         onSwitchToThread: async (targetId) => {
-          if (onOpenSession) {
-            await onOpenSession(targetId);
-          } else {
-            const st = useStudioStore.getState();
-            st.optimisticOpenSession(st.activeAgentId, targetId, "");
+          const numId = Number(targetId);
+          if (Number.isInteger(numId) && numId > 0 && onOpenConversation) {
+            await onOpenConversation(numId);
           }
         },
-        onDelete: onDeleteSession
+        onDelete: onDeleteConversation
           ? async (id) => {
-              await onDeleteSession(id);
+              const numId = Number(id);
+              if (Number.isInteger(numId) && numId > 0) {
+                await onDeleteConversation(numId);
+              }
             }
           : undefined,
       },

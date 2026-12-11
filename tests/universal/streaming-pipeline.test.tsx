@@ -1,0 +1,346 @@
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  COMPLEX_BLOCK_INTERVAL_MS,
+  extractOpenMermaidTail,
+  getComplexMarkdownRanges,
+  paceComplexMarkdown,
+} from "@/lib/streaming-markdown";
+import {
+  computeNextStreamPosition,
+  snapToSafeCodepointEnd,
+  useSmoothStreamText,
+} from "@/hooks/useSmoothStreamText";
+import {
+  createIncrementalMarkdownPreprocessor,
+  preprocessMarkdown,
+} from "@/lib/markdown-preprocess";
+import {
+  computeAnchorScrollDelta,
+  getNextFollowScrollTop,
+} from "@/lib/scroll-follow";
+import { useStickToBottom } from "@/hooks/useStickToBottom";
+import { AcpMarkdownText } from "@/components/assistant/AcpMarkdown";
+import { useStudioStore } from "@/stores/useStudioStore";
+import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
+import { MessagePrimitive, ThreadPrimitive } from "@assistant-ui/react";
+import type { Message } from "@/lib/message-types";
+
+beforeEach(() => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  document.body.innerHTML = "";
+  useStudioStore.getState().resetStudio();
+});
+
+describe("streaming-markdown scanner and pacing", () => {
+  it("finds exact source ranges for fenced code, GFM tables, and display math", () => {
+    const md = [
+      "Intro paragraph.",
+      "",
+      "```ts",
+      "const x = 1;",
+      "```",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "",
+      "$$",
+      "E = mc^2",
+      "$$",
+      "",
+      "Outro.",
+    ].join("\n");
+
+    const ranges = getComplexMarkdownRanges(md);
+    expect(ranges).toHaveLength(3);
+    expect(md.slice(ranges[0].start, ranges[0].end)).toBe("```ts\nconst x = 1;\n```\n");
+    expect(md.slice(ranges[1].start, ranges[1].end)).toBe("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
+    expect(md.slice(ranges[2].start, ranges[2].end)).toBe("$$\nE = mc^2\n$$\n");
+  });
+
+  it("paces complex blocks to 32ms batches while advancing prose normally", () => {
+    const md = "Hello\n\n```ts\nconst a = 1;\nconst b = 2;\n```";
+    const ranges = getComplexMarkdownRanges(md);
+    expect(ranges).toHaveLength(1);
+    const { start, end } = ranges[0];
+
+    // Before entering the fence, snap cleanly to fence start
+    expect(paceComplexMarkdown(ranges, 2, start + 5, 16)).toBe(start);
+    // Inside fence with < 32ms elapsed -> hold visibleLength
+    expect(paceComplexMarkdown(ranges, start, start + 8, COMPLEX_BLOCK_INTERVAL_MS - 1)).toBe(start);
+    // Once >= 32ms elapsed -> release full received block
+    expect(paceComplexMarkdown(ranges, start, start + 8, COMPLEX_BLOCK_INTERVAL_MS)).toBe(end);
+  });
+
+  it("detects unclosed trailing mermaid fences without affecting already-closed diagrams", () => {
+    expect(extractOpenMermaidTail("```mermaid\ngraph TD\n  A-->B\n```")).toBeNull();
+    expect(extractOpenMermaidTail("```mermaid\ngraph TD\n  A-->B")).toBe("graph TD\n  A-->B");
+    expect(
+      extractOpenMermaidTail(
+        "```mermaid\ngraph TD\n  A-->B\n```\n\nNext:\n```mermaid\nsequenceDiagram\n  Alice->>Bob: Hi",
+      ),
+    ).toBe("sequenceDiagram\n  Alice->>Bob: Hi");
+    expect(extractOpenMermaidTail("```ts\nconst mermaid = true;")).toBeNull();
+  });
+});
+
+describe("smooth stream math and surrogate safety", () => {
+  it("advances at the same physical speed across 60Hz and 240Hz frame intervals", () => {
+    const start = 0;
+    const target = 200;
+
+    // 4 frames at 60Hz (~64ms)
+    let pos60 = start;
+    for (let i = 0; i < 4; i++) {
+      pos60 = computeNextStreamPosition(pos60, target, 16);
+    }
+
+    // 16 frames at 240Hz (~64ms)
+    let pos240 = start;
+    for (let i = 0; i < 16; i++) {
+      pos240 = computeNextStreamPosition(pos240, target, 4);
+    }
+
+    expect(Math.abs(pos60 - pos240)).toBeLessThan(0.001);
+  });
+
+  it("never splits UTF-16 surrogate pairs (emoji)", () => {
+    const text = "ok 🚀 done";
+    const emojiStart = text.indexOf("🚀");
+    // Slicing mid-surrogate at emojiStart + 1 must advance to emojiStart + 2
+    expect(snapToSafeCodepointEnd(text, emojiStart + 1)).toBe(emojiStart + 2);
+    expect(text.slice(0, snapToSafeCodepointEnd(text, emojiStart + 1))).toBe("ok 🚀");
+  });
+
+  it("initializes without replaying and eases appended text over rAF", async () => {
+    let rafQueue: Array<(ts: number) => void> = [];
+    let now = 1000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let rendered = "";
+    function Harness({ text, running }: { text: string; running: boolean }) {
+      rendered = useSmoothStreamText(text, running, { forceEnable: true });
+      return <div data-out>{rendered}</div>;
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    // Mount mid-stream -> must show full initial text immediately (zero replay!)
+    await act(async () => {
+      root.render(<Harness text="Existing prefix" running={true} />);
+    });
+    expect(rendered).toBe("Existing prefix");
+
+    // Append 80 characters -> should advance smoothly, not jump instantaneously on first frame
+    const grown = "Existing prefix " + "a".repeat(80);
+    await act(async () => {
+      root.render(<Harness text={grown} running={true} />);
+    });
+    expect(rendered).toBe("Existing prefix");
+    expect(rafQueue.length).toBeGreaterThan(0);
+
+    // Tick 16ms frame -> partial catch-up
+    await act(async () => {
+      now += 16;
+      const cb = rafQueue.shift()!;
+      cb(now);
+    });
+    expect(rendered.length).toBeGreaterThan("Existing prefix".length);
+    expect(rendered.length).toBeLessThan(grown.length);
+
+    // Turn finishes -> immediately snaps to full text synchronously
+    await act(async () => {
+      root.render(<Harness text={grown} running={false} />);
+    });
+    expect(rendered).toBe(grown);
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+});
+
+describe("incremental markdown preprocessor", () => {
+  it("matches full preprocessMarkdown output across incremental chunks and resets on contraction", () => {
+    const inc = createIncrementalMarkdownPreprocessor();
+    const fullDoc = [
+      "第一段 **强调 **文本。",
+      "",
+      "```ts",
+      "const k = 1;",
+      "```",
+      "",
+      "| Col1 | Col2 |",
+      "| --- | --- |",
+      "| a | b",
+    ].join("\n");
+
+    let acc = "";
+    for (let i = 0; i < fullDoc.length; i += 7) {
+      acc = fullDoc.slice(0, i + 7);
+      expect(inc(acc)).toBe(preprocessMarkdown(acc));
+    }
+
+    // Contraction at turn end (e.g., partitionTurnContent)
+    const contracted = "### 总结\n完成。";
+    expect(inc(contracted)).toBe(preprocessMarkdown(contracted));
+  });
+});
+
+describe("AcpMarkdown streaming Mermaid placeholder", () => {
+  it("renders calm streaming placeholder while Mermaid fence is unclosed, then mounts diagram once closed", async () => {
+    useStudioStore.getState().setActiveConversationId(1, { sessionId: "mmd-stream" });
+
+    const components = { Text: AcpMarkdownText, Reasoning: () => null, tools: { Fallback: () => null } };
+    const MessageView = () => <MessagePrimitive.Parts components={components} />;
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const streamingMsg: Message = {
+      id: "m-mmd",
+      role: "assistant",
+      content: "架构如下：\n\n```mermaid\ngraph TD\n  A --> B",
+      isStreaming: true,
+      timestamp: "18:00",
+    };
+
+    await act(async () => {
+      root.render(
+        <AcpAssistantProvider messages={[streamingMsg]} isRunning={true} onSend={() => {}} onStop={() => {}}>
+          <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView }} />
+        </AcpAssistantProvider>,
+      );
+    });
+
+    expect(host.querySelector("[data-mermaid-streaming]")).toBeTruthy();
+    expect(host.querySelector("[data-mermaid-block]")).toBeNull();
+
+    // Closing the fence transitions cleanly to the real Mermaid block
+    const closedMsg: Message = {
+      ...streamingMsg,
+      content: "架构如下：\n\n```mermaid\ngraph TD\n  A --> B\n```\n",
+    };
+    await act(async () => {
+      root.render(
+        <AcpAssistantProvider messages={[closedMsg]} isRunning={true} onSend={() => {}} onStop={() => {}}>
+          <ThreadPrimitive.Messages components={{ AssistantMessage: MessageView }} />
+        </AcpAssistantProvider>,
+      );
+    });
+
+    expect(host.querySelector("[data-mermaid-streaming]")).toBeNull();
+    expect(host.querySelector("[data-mermaid-block]")).toBeTruthy();
+
+    await act(async () => root.unmount());
+    host.remove();
+  });
+});
+
+describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () => {
+  it("produces identical scroll progression at 60Hz and 240Hz and computes anchor delta", () => {
+    let top60 = 0;
+    for (let i = 0; i < 4; i++) top60 = getNextFollowScrollTop(top60, 500, 16);
+
+    let top240 = 0;
+    for (let i = 0; i < 16; i++) top240 = getNextFollowScrollTop(top240, 500, 4);
+
+    expect(Math.abs(top60 - top240)).toBeLessThan(0.01);
+    expect(getNextFollowScrollTop(499.5, 500, 16)).toBe(500);
+    expect(computeAnchorScrollDelta(120, 480)).toBe(360);
+  });
+
+  it("eases large block expansions smoothly and stops immediately when user pauses following", async () => {
+    let observeResize = () => {};
+    let rafQueue: Array<(ts: number) => void> = [];
+    let now = 2000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {
+      rafQueue = [];
+    });
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(cb: ResizeObserverCallback) {
+        observeResize = () =>
+          cb(
+            [{ target: viewport.firstElementChild!, contentRect: { width: 400, height: scrollHeight } } as ResizeObserverEntry],
+            this as unknown as ResizeObserver,
+          );
+      }
+      observe() {}
+      disconnect() {}
+    });
+
+    let scrollHeight = 1000;
+    let scrollTop = 600;
+    let viewport!: HTMLDivElement;
+    let scroll!: ReturnType<typeof useStickToBottom>;
+
+    function Harness() {
+      scroll = useStickToBottom({ smoothFollow: true, instantThresholdPx: 120 });
+      return (
+        <div ref={scroll.viewportRef}>
+          <div ref={scroll.contentRef} data-message-id="m1" />
+        </div>
+      );
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => root.render(<Harness />));
+      viewport = scroll.viewportRef.current!;
+      Object.defineProperties(viewport, {
+        clientHeight: { value: 400 },
+        scrollHeight: { get: () => scrollHeight },
+        scrollTop: {
+          get: () => scrollTop,
+          set: (v: number) => {
+            scrollTop = Math.min(v, scrollHeight - 400);
+          },
+        },
+      });
+      scroll.restoreTo(null);
+      expect(scrollTop).toBe(600);
+
+      // Large expansion (+400px > 120px threshold) -> enters damped rAF ease
+      scrollHeight = 1400;
+      observeResize();
+      expect(rafQueue.length).toBeGreaterThan(0);
+
+      now += 16;
+      rafQueue.shift()!(now);
+      expect(scrollTop).toBeGreaterThan(600);
+      expect(scrollTop).toBeLessThan(1000);
+
+      // User scrolls up -> immediately cancels easing and preserves reader position
+      const frozenTop = scrollTop;
+      scroll.pauseFollowing();
+      expect(rafQueue).toHaveLength(0);
+      expect(scrollTop).toBe(frozenTop);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+});

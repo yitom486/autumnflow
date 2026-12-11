@@ -1,7 +1,18 @@
 import { useCallback, useEffect, useRef } from "react";
+import { computeAnchorScrollDelta, getNextFollowScrollTop } from "@/lib/scroll-follow";
 
 /** 距底部小于该值视为“在底部”（与“回到底部”按钮隐藏的状态一致）。 */
 export const STICK_THRESHOLD_PX = 80;
+
+/** 小幅逐行增高在此像素内同步贴底（零帧滞后）；大块突增走 34ms 指数阻尼缓动。 */
+export const DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX = 120;
+
+export interface UseStickToBottomOptions {
+  /** Enable refresh-rate-independent exponential easing for large block expansions (default: true). */
+  smoothFollow?: boolean;
+  /** Growth deltas <= this threshold snap synchronously in ResizeObserver with zero frame lag. */
+  instantThresholdPx?: number;
+}
 
 export function distanceFromBottom(el: { scrollHeight: number; scrollTop: number; clientHeight: number }): number {
   return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
@@ -22,45 +33,111 @@ function nestedScrollHandles(target: EventTarget | null, viewport: HTMLElement, 
  * 流式输出跟随：用户在底部时，内容变高（ResizeObserver）就贴住底部；
  * 用户往上滚了就绝不强制滚动，直到他自己回到底部（或点“回到底部”）。
  * - 向上滚轮 / 触摸 / 方向键立即解除跟随，避免与用户“抢”滚动；
- * - 跟随在 ResizeObserver 回调里同步写 scrollTop：RO 在布局之后、绘制之前触发，
- *   这一帧就能把底部贴住。若改成再排一个 rAF，内容已经长高但滚动还没跟上，
- *   必然出现一帧“底部被顶上去再弹回来”的抖动。
- * - 不用 smooth 行为：连续的平滑动画互相打断才是抖动的来源，平滑感来自内容本身逐步增长。
+ * - 小幅逐行增高（≤ 120px）在 ResizeObserver 内同步写 scrollTop，零帧滞后无抖动；
+ * - 大块内容突增（代码块 / 表格 / 图表 / 工具卡片展开，> 120px）走 `τ = 34ms`
+ *   刷新率无关指数阻尼跟随，平滑过渡不生硬跳变，用户一动立刻取消缓动。
  */
-export function useStickToBottom<T extends HTMLElement = HTMLDivElement>() {
+export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
+  options: UseStickToBottomOptions = {},
+) {
+  const smoothFollow = options.smoothFollow ?? true;
+  const instantThresholdPx = options.instantThresholdPx ?? DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX;
   const viewportRef = useRef<T | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const pinned = useRef(true);
   const lastTop = useRef(0);
   /** 要放回的位置：内容还没长到那么高时先记着，长高了再放（用户一动就作废）。 */
   const pendingTop = useRef<number | null>(null);
+  const followRaf = useRef<number | null>(null);
+  const followLastTs = useRef<number>(0);
+
+  const cancelFollowEase = useCallback(() => {
+    if (followRaf.current !== null && typeof window !== "undefined") {
+      window.cancelAnimationFrame(followRaf.current);
+      followRaf.current = null;
+    }
+  }, []);
+
+  const snapToBottom = useCallback(() => {
+    const el = viewportRef.current;
+    if (!el || !pinned.current) return;
+    cancelFollowEase();
+    // 写 scrollHeight 会被浏览器夹到最大可滚动值，回读得到真实位置。
+    el.scrollTop = el.scrollHeight;
+    lastTop.current = el.scrollTop;
+  }, [cancelFollowEase]);
 
   const follow = useCallback(() => {
     const el = viewportRef.current;
     if (!el || !pinned.current) return;
-    // 写 scrollHeight 会被浏览器夹到最大可滚动值，回读得到真实位置。
-    el.scrollTop = el.scrollHeight;
-    lastTop.current = el.scrollTop;
-  }, []);
+
+    const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+    const delta = maxTop - el.scrollTop;
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (
+      !smoothFollow ||
+      reducedMotion ||
+      delta <= instantThresholdPx ||
+      typeof window === "undefined" ||
+      typeof window.requestAnimationFrame !== "function"
+    ) {
+      snapToBottom();
+      return;
+    }
+
+    // Already easing toward the live bottom; the active rAF tick reads fresh maxTop.
+    if (followRaf.current !== null) return;
+
+    followLastTs.current = performance.now();
+    const tick = (now: number) => {
+      const node = viewportRef.current;
+      if (!node || !pinned.current) {
+        followRaf.current = null;
+        return;
+      }
+      const targetMax = Math.max(0, node.scrollHeight - node.clientHeight);
+      const dt = Math.max(0, now - followLastTs.current);
+      followLastTs.current = now;
+      const nextTop = getNextFollowScrollTop(node.scrollTop, targetMax, dt);
+      node.scrollTop = nextTop;
+      lastTop.current = node.scrollTop;
+
+      if (Math.abs(targetMax - node.scrollTop) > 0.75) {
+        followRaf.current = window.requestAnimationFrame(tick);
+      } else {
+        node.scrollTop = targetMax;
+        lastTop.current = node.scrollTop;
+        followRaf.current = null;
+      }
+    };
+
+    followRaf.current = window.requestAnimationFrame(tick);
+  }, [smoothFollow, instantThresholdPx, snapToBottom]);
 
   const applyPending = useCallback(() => {
     const el = viewportRef.current;
     const top = pendingTop.current;
     if (!el || top === null) return;
+    cancelFollowEase();
     el.scrollTop = top;
     lastTop.current = el.scrollTop;
     if (Math.abs(el.scrollTop - top) < 1) pendingTop.current = null;
-  }, []);
+  }, [cancelFollowEase]);
 
-  /** 放回某个位置；null = 贴底。 */
+  /** 放回某个位置；null = 立即贴底。 */
   const restoreTo = useCallback(
     (top: number | null) => {
+      cancelFollowEase();
       pinned.current = top === null;
       pendingTop.current = top;
-      if (top === null) follow();
+      if (top === null) snapToBottom();
       else applyPending();
     },
-    [follow, applyPending]
+    [cancelFollowEase, snapToBottom, applyPending]
   );
 
   /** 现在的位置（还没放到位的，按要放的位置算）。 */
@@ -70,10 +147,32 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>() {
   );
 
   const pauseFollowing = useCallback(() => {
+    cancelFollowEase();
     pinned.current = false;
     pendingTop.current = null;
     if (viewportRef.current) lastTop.current = viewportRef.current.scrollTop;
-  }, []);
+  }, [cancelFollowEase]);
+
+  /** 历史消息向顶部追加前记录锚点，渲染完成后无跳动补偿 scrollTop。 */
+  const capturePrependAnchor = useCallback((): (() => void) => {
+    const el = viewportRef.current;
+    const content = contentRef.current;
+    if (!el || !content) return () => {};
+    const firstMsg = content.querySelector<HTMLElement>("[data-message-id]");
+    if (!firstMsg) return () => {};
+    const beforeTop = firstMsg.getBoundingClientRect().top;
+    return () => {
+      const node = viewportRef.current;
+      if (!node || !firstMsg.isConnected) return;
+      const afterTop = firstMsg.getBoundingClientRect().top;
+      const delta = computeAnchorScrollDelta(beforeTop, afterTop);
+      if (Math.abs(delta) > 0.5) {
+        cancelFollowEase();
+        node.scrollTop += delta;
+        lastTop.current = node.scrollTop;
+      }
+    };
+  }, [cancelFollowEase]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -138,6 +237,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>() {
     ro.observe(content);
     ro.observe(el);
     return () => {
+      cancelFollowEase();
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("touchmove", onTouchMove);
@@ -145,7 +245,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>() {
       el.removeEventListener("click", onDisclosure, true);
       ro.disconnect();
     };
-  }, [follow, applyPending, pauseFollowing, restoreTo]);
+  }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase]);
 
-  return { viewportRef, contentRef, restoreTo, position, pauseFollowing };
+  return { viewportRef, contentRef, restoreTo, position, pauseFollowing, capturePrependAnchor };
 }

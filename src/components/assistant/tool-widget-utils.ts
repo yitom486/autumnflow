@@ -15,9 +15,17 @@ export interface WidgetTool {
   completedAt?: number;
   name?: string;
   rawInput?: unknown;
+  content?: import("@agentclientprotocol/sdk").ToolCallContent[];
   locations?: Array<{ path: string; line?: number }>;
   rawOutput?: unknown;
   rawError?: unknown;
+  outputOverflow?: {
+    path: string;
+    totalBytes: number;
+    droppedBytes: number;
+    droppedLines: number;
+  } | null;
+  exitCode?: number | null;
 }
 
 export function isToolActive(status?: string): boolean {
@@ -26,6 +34,22 @@ export function isToolActive(status?: string): boolean {
 
 export function isToolTerminal(status?: string): boolean {
   return status === "completed" || status === "failed" || status === "cancelled";
+}
+
+/**
+ * Normalize a tool call's display status once its enclosing turn has already settled.
+ * Prevents historical settled turns (including pre-fix DB rows) from showing
+ * frozen `执行中` / `待执行` indicators forever.
+ */
+export function resolveSettledToolStatus(
+  status: ToolCallStatus,
+  running: boolean,
+  turnStatus?: "done" | "cancelled" | "error" | "interrupted",
+): ToolCallStatus {
+  if (running || !isToolActive(status)) return status;
+  if (turnStatus === "cancelled" || turnStatus === "interrupted") return "cancelled";
+  if (turnStatus === "error") return "failed";
+  return "completed";
 }
 
 export const TOOL_ACTIVITY_LABELS = {
@@ -44,6 +68,8 @@ export function toolActivityStatus(status: string | undefined, awaitingApproval:
   if (status === "pending" || status === "completed" || status === "failed" || status === "cancelled") return status;
   return "unknown";
 }
+
+export type ToolActivityState = ReturnType<typeof toolActivityStatus>;
 
 export type WidgetKey = "terminal" | "file-read" | "file-edit" | "search";
 
@@ -107,14 +133,19 @@ export function toolPath(tc: Pick<WidgetTool, "title" | "locations" | "rawInput"
   return extractFileFromTool(tc.title);
 }
 
-/** Best-effort command line: params -> title. */
-export function toolCommand(tc: Pick<WidgetTool, "title" | "rawInput">): string {
+/**
+ * Best-effort command line: reads explicit command fields from `rawInput`,
+ * and only falls back to `tc.title` when the tool is actually a terminal/execute tool.
+ */
+export function toolCommand(
+  tc: Pick<WidgetTool, "title" | "rawInput"> & Partial<Pick<WidgetTool, "kind" | "name">>,
+): string {
   const cmd = strField(tc.rawInput, ["CommandLine", "command", "cmd", "script", "code"]);
   if (cmd) {
     const oneLine = cmd.trim().replace(/\s+/g, " ");
     return oneLine.length > 200 ? oneLine.slice(0, 199) + "…" : oneLine;
   }
-  return tc.title;
+  return resolveWidgetKey(tc) === "terminal" ? tc.title : "";
 }
 
 /** Heuristic: at least 2 +/- content lines => looks like a diff. */

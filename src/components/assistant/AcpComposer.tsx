@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { configCurrentValue, findConfigOption, extractModelThinking, searchWorkspaceFiles, readWorkspaceFile, type Attachment, type ConfigOptionLike, type ModelCatalogEntry, type WorkspaceFileEntry } from "@/lib/universal-api";
+import type { ModelVariantGroupDto } from "../../../shared/contracts";
 import { matchMentionToken, applyMentionInsert, buildMentionAttachment, formatFileSize } from "@/lib/mention";
 import { ACP_PATH_MIME, decodeDragRefs, getActiveDragRefs, relativeToWorkspace, classifyOutsideFile, collectFolderFiles, stripMentionText, FOLDER_FILE_CAP, OUTSIDE_FILE_MAX, type DragRef } from "@/lib/composer-drop";
 import { fsList } from "@/lib/fs-api";
@@ -61,6 +62,12 @@ export interface AcpComposerProps {
   agentTitle: string;
   configOptions?: ConfigOptionLike[] | null;
   onSetConfig?: (configId: string, value: unknown) => void;
+  /** Session permission/execution modes (`session/set_mode`, e.g. Codex `read-only`/`auto`/`full-access`, Claude `bypassPermissions`). */
+  modes?: {
+    currentModeId?: string;
+    availableModes?: Array<{ id: string; name?: string; description?: string }>;
+  } | null;
+  onSetMode?: (modeId: string) => void;
   onBrowseModels?: () => void;
   hasModelCatalog?: boolean;
   connected?: boolean;
@@ -85,7 +92,12 @@ export interface AcpComposerProps {
    * 后恢复会话的那段时间里按 Enter，消息会静默留在输入框里发不出去）。
    */
   onSubmitPrompt?: (text: string) => void;
-  /** Interrupt the running turn and send this prompt right away. */
+  /** Grouped model family + reasoning effort variants derived by Chord AgentRuntime. */
+  modelVariants?: ModelVariantGroupDto | null;
+  onSelectModelVariant?: (family: string, effort?: string | null) => void;
+  /** True when the active runtime supports native mid-turn steer injection. */
+  supportsSteeringInject?: boolean;
+  /** Interrupt the running turn and send this prompt right away (or native mid-turn steer). */
   onSteer?: (text: string) => Promise<void>;
   currentWorkspace?: string | null;
   recentWorkspaces?: Array<{ path: string; name: string; lastOpened: number }>;
@@ -678,14 +690,27 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     );
   };
 
-  const renderSelect = (opt: ConfigOptionLike, icon: React.ReactNode) => (
-    <label key={opt.id} className="flex items-center gap-1 text-xs text-muted-foreground" title={opt.description || opt.name}>
-      {icon}
-      <select value={curVal(opt)} disabled={p.isStreaming} onChange={(e) => p.onSetConfig?.(opt.id, e.target.value)} className="bg-transparent border-0 rounded-lg px-1 py-1 text-xs font-medium text-foreground outline-none cursor-pointer max-w-[170px] @max-md:max-w-[96px] @max-xs:max-w-[52px] truncate disabled:opacity-50 hover:bg-muted/80">
-        {(opt.options || []).map(renderOptionItem)}
-      </select>
-    </label>
-  );
+  const optionKey = (opt: ConfigOptionLike) => opt.id || opt.configId || "";
+
+  const renderSelect = (opt: ConfigOptionLike, icon: React.ReactNode) => {
+    const id = optionKey(opt);
+    return (
+      <label key={id} className="flex items-center gap-1 text-xs text-muted-foreground" title={opt.description || opt.name}>
+        {icon}
+        <select value={curVal(opt)} disabled={p.isStreaming} onChange={(e) => p.onSetConfig?.(id, e.target.value)} className="bg-transparent border-0 rounded-lg px-1 py-1 text-xs font-medium text-foreground outline-none cursor-pointer max-w-[170px] @max-md:max-w-[96px] @max-xs:max-w-[52px] truncate disabled:opacity-50 hover:bg-muted/80">
+          {(opt.options || []).map(renderOptionItem)}
+        </select>
+      </label>
+    );
+  };
+
+  const activeVariantFamily = useMemo(() => {
+    if (!p.modelVariants?.supported || p.modelVariants.families.length === 0) return null;
+    return (
+      p.modelVariants.families.find((f) => f.id === p.modelVariants?.currentFamily) ??
+      p.modelVariants.families[0]
+    );
+  }, [p.modelVariants]);
 
   const canSendText = composerText.trim().length > 0;
   const canSendAny = canSendText || p.attachments.length > 0;
@@ -709,7 +734,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
   };
 
   return (
-    <div className="p-4 md:p-6 bg-background shrink-0 select-none">
+    <div className="pl-4 pr-[22px] md:pl-6 md:pr-[30px] py-4 bg-background shrink-0 select-none">
       <div className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto space-y-2">
         {notice && (
           <div role="alert" className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[12px] text-foreground">
@@ -779,6 +804,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
 
         <ComposerPrimitive.Root className="@container" onSubmit={clearDraft}>
           <div
+            data-testid="composer-card"
             className={`relative flex flex-col rounded-xl border bg-card transition-colors ${
               dragOver
                 ? "border-ring border-dashed"
@@ -835,7 +861,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                 )}
                 <div className="px-3 py-1 border-t border-border/60 text-[10px] text-muted-foreground/80 flex justify-between gap-2">
                   <span>↑↓ 选择 · Tab/回车 填入 · Esc 关闭</span>
-                  {p.isStreaming ? <span className="text-amber-600 dark:text-amber-400">生成中：仅浏览/填入，不会发送</span> : <span>智能体命令以 /命令 文本发送</span>}
+                  {p.isStreaming ? <span className="text-warning">生成中：仅浏览/填入，不会发送</span> : <span>智能体命令以 /命令 文本发送</span>}
                 </div>
               </div>
             )}
@@ -877,7 +903,13 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
               onChange={handleInputChange}
               onKeyDown={handleInputKeyDown}
               onPaste={handlePaste}
-              placeholder={p.isStreaming ? `${p.agentTitle} 正在响应中…可继续编辑，发送将排队；或点插队立即打断` : `给 ${p.agentTitle} 描述任务，@ 引用文件，/ 调用命令`}
+              placeholder={
+                p.isStreaming
+                  ? p.supportsSteeringInject
+                    ? `${p.agentTitle} 正在响应中…Enter 排队，或点「插话」实时注入当前轮次`
+                    : `${p.agentTitle} 正在响应中…可继续编辑，Enter 排队，或点「插队」立即打断`
+                  : `给 ${p.agentTitle} 描述任务，@ 引用文件，/ 调用命令`
+              }
               className="w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground/80 focus:outline-none max-h-48 min-h-[48px]"
             />
             <div className="flex items-center justify-between px-3 pb-2 pt-1 text-xs gap-2">
@@ -887,19 +919,77 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                 <input ref={fileRef} type="file" multiple accept={p.supportImage ? undefined : ".txt,.md,.json,.js,.ts,.tsx,.py,.log,.csv"} className="hidden" onChange={(e) => handleFiles(e.target.files)} />
                 {p.connected ? (
                   <>
-                    <div data-testid="composer-model" className="acp-pill flex items-center gap-1 min-w-0 bg-muted/40 hover:bg-muted/70 px-2 py-0.5 rounded-md border border-border/60 transition-colors">
-                      {modelOpt ? renderSelect(modelOpt, <Cpu className="w-3 h-3 text-muted-foreground shrink-0" />) : renderFallbackModel()}
-                    </div>
-                    {thinkOpt ? (
-                      <div data-testid="composer-effort" className="acp-pill flex items-center gap-1 min-w-0 bg-muted/40 hover:bg-muted/70 px-2 py-0.5 rounded-md border border-border/60 transition-colors">
-                        {renderSelect(thinkOpt, <Brain className="w-3 h-3 text-muted-foreground shrink-0" />)}
-                      </div>
-                    ) : modelThinking ? (
-                      <span className="hidden @sm:flex items-center gap-1 text-[11px] font-mono text-muted-foreground px-1.5 py-0.5 whitespace-nowrap" title={`思考: ${modelThinking}`}>
-                        <Brain className="w-3 h-3 text-muted-foreground shrink-0" />
-                        {modelThinking}
-                      </span>
-                    ) : null}
+                    {p.modelVariants?.supported && p.modelVariants.families.length > 0 && p.onSelectModelVariant ? (
+                      <>
+                        <div data-testid="composer-model" className="acp-pill flex items-center gap-1 min-w-0 bg-muted/40 hover:bg-muted/70 px-2 py-0.5 rounded-md border border-border/60 transition-colors">
+                          <label className="flex items-center gap-1 text-xs text-muted-foreground" title="模型族选择（自动解析思考挡位）">
+                            <Cpu className="w-3 h-3 text-muted-foreground shrink-0" />
+                            <select
+                              value={activeVariantFamily?.id || ""}
+                              disabled={p.isStreaming}
+                              onChange={(e) => {
+                                const nextFamily = p.modelVariants?.families.find((f) => f.id === e.target.value);
+                                if (!nextFamily) return;
+                                const keepEffort =
+                                  p.modelVariants?.currentEffort &&
+                                  nextFamily.efforts.some((eff) => eff.value === p.modelVariants?.currentEffort)
+                                    ? p.modelVariants.currentEffort
+                                    : nextFamily.defaultEffort ?? nextFamily.efforts[0]?.value ?? null;
+                                p.onSelectModelVariant?.(nextFamily.id, keepEffort);
+                              }}
+                              className="bg-transparent border-0 rounded-lg px-1 py-1 text-xs font-medium text-foreground outline-none cursor-pointer max-w-[170px] @max-md:max-w-[96px] @max-xs:max-w-[52px] truncate disabled:opacity-50 hover:bg-muted/80"
+                            >
+                              {p.modelVariants.families.map((fam) => (
+                                <option key={fam.id} value={fam.id} className="bg-card text-foreground">
+                                  {fam.label}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        </div>
+                        {activeVariantFamily && activeVariantFamily.efforts.length > 0 ? (
+                          <div data-testid="composer-effort" className="acp-pill flex items-center gap-1 min-w-0 bg-muted/40 hover:bg-muted/70 px-2 py-0.5 rounded-md border border-border/60 transition-colors">
+                            <label className="flex items-center gap-1 text-xs text-muted-foreground" title="推理深度 / 思考档位">
+                              <Brain className="w-3 h-3 text-muted-foreground shrink-0" />
+                              <select
+                                value={p.modelVariants.currentEffort || activeVariantFamily.defaultEffort || activeVariantFamily.efforts[0]?.value || ""}
+                                disabled={p.isStreaming}
+                                onChange={(e) =>
+                                  p.onSelectModelVariant?.(activeVariantFamily.id, e.target.value || null)
+                                }
+                                className="bg-transparent border-0 rounded-lg px-1 py-1 text-xs font-medium text-foreground outline-none cursor-pointer max-w-[110px] truncate disabled:opacity-50 hover:bg-muted/80"
+                              >
+                                {activeVariantFamily.efforts.map((eff) => (
+                                  <option key={eff.value} value={eff.value} className="bg-card text-foreground">
+                                    {eff.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </label>
+                          </div>
+                        ) : thinkOpt ? (
+                          <div data-testid="composer-effort" className="acp-pill flex items-center gap-1 min-w-0 bg-muted/40 hover:bg-muted/70 px-2 py-0.5 rounded-md border border-border/60 transition-colors">
+                            {renderSelect(thinkOpt, <Brain className="w-3 h-3 text-muted-foreground shrink-0" />)}
+                          </div>
+                        ) : null}
+                      </>
+                    ) : (
+                      <>
+                        <div data-testid="composer-model" className="acp-pill flex items-center gap-1 min-w-0 bg-muted/40 hover:bg-muted/70 px-2 py-0.5 rounded-md border border-border/60 transition-colors">
+                          {modelOpt ? renderSelect(modelOpt, <Cpu className="w-3 h-3 text-muted-foreground shrink-0" />) : renderFallbackModel()}
+                        </div>
+                        {thinkOpt ? (
+                          <div data-testid="composer-effort" className="acp-pill flex items-center gap-1 min-w-0 bg-muted/40 hover:bg-muted/70 px-2 py-0.5 rounded-md border border-border/60 transition-colors">
+                            {renderSelect(thinkOpt, <Brain className="w-3 h-3 text-muted-foreground shrink-0" />)}
+                          </div>
+                        ) : modelThinking ? (
+                          <span className="hidden @sm:flex items-center gap-1 text-[11px] font-mono text-muted-foreground px-1.5 py-0.5 whitespace-nowrap" title={`思考: ${modelThinking}`}>
+                            <Brain className="w-3 h-3 text-muted-foreground shrink-0" />
+                            {modelThinking}
+                          </span>
+                        ) : null}
+                      </>
+                    )}
                   </>
                 ) : (
                   <span className="text-[11px] text-muted-foreground whitespace-nowrap">未连接</span>
@@ -940,22 +1030,47 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                               <span className="text-muted-foreground">权限</span>
                               {renderSelect(permOpt, <ShieldCheck className="w-3 h-3 text-muted-foreground shrink-0" />)}
                             </div>
+                          ) : p.modes?.availableModes && p.modes.availableModes.length > 0 && p.onSetMode ? (
+                            <div className="flex items-center justify-between gap-2 px-1.5 py-0.5 rounded-md hover:bg-muted/50">
+                              <span className="text-muted-foreground">权限</span>
+                              <label className="flex items-center gap-1 text-xs">
+                                <ShieldCheck className="w-3 h-3 text-muted-foreground shrink-0" />
+                                <select
+                                  value={p.modes.currentModeId || p.modes.availableModes[0]?.id || ""}
+                                  disabled={p.isStreaming}
+                                  onChange={(e) => p.onSetMode?.(e.target.value)}
+                                  className="bg-transparent border-0 rounded px-1 py-0.5 text-xs font-medium text-foreground outline-none cursor-pointer max-w-[140px] truncate disabled:opacity-50"
+                                >
+                                  {p.modes.availableModes.map((mode) => (
+                                    <option
+                                      key={mode.id}
+                                      value={mode.id}
+                                      title={mode.description}
+                                      className="bg-card text-foreground"
+                                    >
+                                      {mode.name || mode.id}
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            </div>
                           ) : (
                             <div className="px-1.5 py-0.5 text-muted-foreground/70" title="该 Agent 未提供权限配置">权限：—</div>
                           )}
-                          {otherOpts.map((opt) =>
-                            opt.type === "boolean" ? (
-                              <label key={opt.id} className="flex items-center justify-between gap-2 px-1.5 py-1 rounded-md hover:bg-muted/50 cursor-pointer select-none" title={opt.description || opt.name}>
-                                <span className="text-muted-foreground">{opt.name || opt.id}</span>
-                                <input type="checkbox" checked={Boolean(opt.currentValue)} disabled={p.isStreaming} onChange={(e) => p.onSetConfig?.(opt.id, e.target.checked)} className="rounded border-border text-primary focus:ring-primary/20" />
+                          {otherOpts.map((opt) => {
+                            const id = optionKey(opt);
+                            return opt.type === "boolean" ? (
+                              <label key={id} className="flex items-center justify-between gap-2 px-1.5 py-1 rounded-md hover:bg-muted/50 cursor-pointer select-none" title={opt.description || opt.name}>
+                                <span className="text-muted-foreground">{opt.name || id}</span>
+                                <input type="checkbox" checked={Boolean(opt.currentValue)} disabled={p.isStreaming} onChange={(e) => p.onSetConfig?.(id, e.target.checked)} className="rounded border-border text-primary focus:ring-primary/20" />
                               </label>
                             ) : (
-                              <div key={opt.id} className="flex items-center justify-between gap-2 px-1.5 py-0.5 rounded-md hover:bg-muted/50">
-                                <span className="text-muted-foreground truncate">{opt.name || opt.id}</span>
+                              <div key={id} className="flex items-center justify-between gap-2 px-1.5 py-0.5 rounded-md hover:bg-muted/50">
+                                <span className="text-muted-foreground truncate">{opt.name || id}</span>
                                 {renderSelect(opt, <Settings2 className="w-3 h-3 text-muted-foreground shrink-0" />)}
                               </div>
-                            )
-                          )}
+                            );
+                          })}
                           {!thinkOpt && !modelThinking && <div className="px-1.5 py-0.5 text-muted-foreground/70">思考：该 Agent 未提供独立思考等级</div>}
                         </div>
                       )}
@@ -982,12 +1097,27 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                     {canSendText && (
                       <button
                         type="button"
+                        onClick={handleSendClick}
+                        title="加入排队队列：本轮完成后自动执行（持久化于 SQLite，刷新不丢失）"
+                        className="h-7 px-2 rounded-md border border-border text-muted-foreground hover:text-foreground hover:bg-accent flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors"
+                      >
+                        <Clock className="w-3 h-3" />
+                        <span>排队</span>
+                      </button>
+                    )}
+                    {canSendText && p.onSteer && (
+                      <button
+                        type="button"
                         onClick={handleSteer}
-                        title="插队发送：中断当前生成并立即发送（排队中的消息随后继续）"
+                        title={
+                          p.supportsSteeringInject
+                            ? "原生插话：不打断当前推理，实时将新指令注入本轮执行"
+                            : "插队发送：中断当前生成并立即发送（排队中的消息随后继续）"
+                        }
                         className="h-7 px-2.5 rounded-md border border-signal/50 text-signal hover:bg-signal/10 flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors"
                       >
                         <Zap className="w-3 h-3" />
-                        <span>插队</span>
+                        <span>{p.supportsSteeringInject ? "插话" : "插队"}</span>
                       </button>
                     )}
                     <ComposerPrimitive.Cancel asChild>
@@ -1166,7 +1296,11 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
           </div>
 
           <div className="text-[11px] font-mono text-muted-foreground/70 hidden @md:block truncate min-w-0">
-            {p.isStreaming ? "Enter 排队 · 插队立即打断 · Shift+Enter 换行" : "Enter 发送 · Shift+Enter 换行 · / 命令"}
+            {p.isStreaming
+              ? p.supportsSteeringInject
+                ? "Enter 排队 · 插话实时注入 · Shift+Enter 换行"
+                : "Enter 排队 · 插队立即打断 · Shift+Enter 换行"
+              : "Enter 发送 · Shift+Enter 换行 · / 命令"}
           </div>
         </div>
       </div>

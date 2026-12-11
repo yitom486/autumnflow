@@ -1,0 +1,701 @@
+import React, { memo, useCallback, useMemo, useRef, useState } from "react";
+import {
+  AlertCircle,
+  Bot,
+  ChevronDown,
+  FileDiff,
+  FileText,
+  Globe,
+  Loader2,
+  ScrollText,
+  Search,
+  Terminal,
+  Wrench,
+  XCircle,
+} from "lucide-react";
+import { useScrollLock } from "@assistant-ui/react";
+import {
+  CollapsibleContent,
+  CollapsibleRoot,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
+import { Badge } from "@/components/ui/badge";
+import { AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
+import { AcpToolContents } from "@/components/assistant/AcpToolContents";
+import {
+  DiffButton,
+  LiveElapsed,
+  type WidgetTool,
+} from "@/components/assistant/AcpToolWidgets";
+import {
+  extractFileFromTool,
+  isToolActive,
+  resolveToolDisplayTitle,
+  resolveWidgetKey,
+  strField,
+  TOOL_ACTIVITY_LABELS,
+  toolCommand,
+  toolPath,
+  toolText,
+  type ToolActivityState,
+} from "@/components/assistant/tool-widget-utils";
+import { useStudioStore } from "@/stores/useStudioStore";
+import { cn } from "@/lib/utils";
+
+const GROUP_ANIMATION_DURATION = 200;
+const CARD_ANIMATION_DURATION = 180;
+
+type SemanticToolCategory =
+  | "execute"
+  | "edit"
+  | "read"
+  | "search"
+  | "fetch"
+  | "subagent"
+  | "other";
+
+const CATEGORY_META: Record<
+  SemanticToolCategory,
+  { icon: React.ComponentType<{ className?: string }>; label: string }
+> = {
+  execute: { icon: Terminal, label: "终端" },
+  edit: { icon: FileDiff, label: "改动" },
+  read: { icon: FileText, label: "读取" },
+  search: { icon: Search, label: "检索" },
+  fetch: { icon: Globe, label: "请求" },
+  subagent: { icon: Bot, label: "子代理" },
+  other: { icon: Wrench, label: "工具" },
+};
+
+function resolveCategory(tc: WidgetTool, widgetKey: string | null): SemanticToolCategory {
+  if (widgetKey === "terminal") return "execute";
+  if (widgetKey === "file-edit") return "edit";
+  if (widgetKey === "file-read") return "read";
+  if (widgetKey === "search") return "search";
+  const hint = `${tc.kind || ""} ${tc.name || ""} ${tc.title || ""}`.toLowerCase();
+  if (/\b(fetch|web|http|url|browse)\b/.test(hint)) return "fetch";
+  if (/\b(subagent|agent|delegate|spawn)\b/.test(hint)) return "subagent";
+  return "other";
+}
+
+function readUnknownField(obj: unknown, key: string): unknown {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return undefined;
+  return (obj as Record<string, unknown>)[key];
+}
+
+function extractExitCode(tc: WidgetTool): number | undefined {
+  if (typeof tc.exitCode === "number" && Number.isFinite(tc.exitCode)) {
+    return tc.exitCode;
+  }
+  const candidates = [tc.rawOutput, readUnknownField(tc, "result")];
+  for (const cand of candidates) {
+    if (!cand || typeof cand !== "object" || Array.isArray(cand)) continue;
+    const rec = cand as Record<string, unknown>;
+    for (const key of ["exitCode", "exit_code", "code"]) {
+      if (typeof rec[key] === "number" && Number.isFinite(rec[key])) {
+        return rec[key] as number;
+      }
+    }
+  }
+  return undefined;
+}
+
+function looksLikeUnifiedDiff(text: string): boolean {
+  if (!text) return false;
+  return (
+    /(?:^|\n)@@ -\d+/.test(text) ||
+    (/(?:^|\n)--- /.test(text) && /(?:^|\n)\+\+\+ /.test(text))
+  );
+}
+
+function computeDiffStats(
+  tc: WidgetTool,
+  output: string,
+): { additions: number; deletions: number } | null {
+  let additions = 0;
+  let deletions = 0;
+
+  if (Array.isArray(tc.content)) {
+    for (const block of tc.content) {
+      if (!block || typeof block !== "object") continue;
+      if (block.type === "diff") {
+        const oldLines = typeof block.oldText === "string" ? block.oldText.split("\n").length : 0;
+        const newLines = typeof block.newText === "string" ? block.newText.split("\n").length : 0;
+        if (typeof block.oldText === "string" || typeof block.newText === "string") {
+          const oldSet = new Set((block.oldText || "").split("\n"));
+          const newSet = new Set((block.newText || "").split("\n"));
+          if (oldLines > 0 || newLines > 0) {
+            for (const line of (block.newText || "").split("\n")) {
+              if (!oldSet.has(line)) additions++;
+            }
+            for (const line of (block.oldText || "").split("\n")) {
+              if (!newSet.has(line)) deletions++;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  if (additions === 0 && deletions === 0 && looksLikeUnifiedDiff(output)) {
+    for (const line of output.split("\n")) {
+      if (line.startsWith("+") && !line.startsWith("+++")) additions++;
+      else if (line.startsWith("-") && !line.startsWith("---")) deletions++;
+    }
+  }
+
+  if (additions === 0 && deletions === 0) return null;
+  return { additions, deletions };
+}
+
+const CompactDiffBlock: React.FC<{ diff: string }> = memo(({ diff }) => {
+  const lines = useMemo(() => diff.split("\n"), [diff]);
+  return (
+    <div
+      data-slot="af-tool-diff"
+      className="max-h-56 overflow-auto overscroll-contain rounded-md border border-border/70 bg-background/80 font-mono text-[11px] leading-relaxed select-text"
+    >
+      <div className="min-w-fit py-1">
+        {lines.map((line, i) => {
+          const isHunk = line.startsWith("@@");
+          const isAdd = !line.startsWith("+++") && line.startsWith("+");
+          const isDel = !line.startsWith("---") && line.startsWith("-");
+          return (
+            <div
+              key={i}
+              className={cn(
+                "px-2.5 whitespace-pre",
+                isHunk && "bg-primary/10 text-primary font-medium py-0.5",
+                isAdd && "bg-success/12 text-success",
+                isDel && "bg-destructive/12 text-destructive",
+                !isHunk && !isAdd && !isDel && "text-muted-foreground",
+              )}
+            >
+              {line || " "}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
+CompactDiffBlock.displayName = "CompactDiffBlock";
+
+const CompactTerminalBlock: React.FC<{
+  command?: string;
+  output?: string;
+  err?: string;
+  isError?: boolean;
+}> = memo(({ command, output, err, isError }) => {
+  const trimmedOutput = useMemo(() => {
+    if (!output) return "";
+    if (command && output.startsWith(`$ ${command}`)) {
+      return output.slice(command.length + 2).trim();
+    }
+    return output;
+  }, [command, output]);
+
+  return (
+    <div
+      data-slot="af-tool-terminal"
+      className={cn(
+        "overflow-hidden rounded-md border bg-muted/40 font-mono text-[11px] select-text",
+        isError ? "border-destructive/40" : "border-border/70",
+      )}
+    >
+      {command && (
+        <div className="border-b border-border/60 bg-background/70 px-2.5 py-1.5 text-foreground/90 overflow-x-auto whitespace-pre">
+          <span className="select-none text-muted-foreground">$ </span>
+          {command}
+        </div>
+      )}
+      {trimmedOutput && (
+        <pre
+          className={cn(
+            "max-h-48 overflow-auto overscroll-contain px-2.5 py-2 leading-relaxed whitespace-pre-wrap break-words",
+            isError && !err ? "text-destructive" : "text-foreground/90",
+          )}
+        >
+          <code>{trimmedOutput}</code>
+        </pre>
+      )}
+      {err && (
+        <div className="border-t border-destructive/35 bg-destructive/5">
+          <div className="px-2.5 pt-1.5 text-[10px] font-sans font-medium text-destructive">
+            错误输出
+          </div>
+          <pre className="max-h-36 overflow-auto overscroll-contain px-2.5 py-1.5 leading-relaxed text-destructive whitespace-pre-wrap break-words">
+            <code>{err}</code>
+          </pre>
+        </div>
+      )}
+    </div>
+  );
+});
+
+CompactTerminalBlock.displayName = "CompactTerminalBlock";
+
+interface ToolActivityCardProps {
+  tool: WidgetTool;
+  state: ToolActivityState;
+}
+
+const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state }) => {
+  const cardRef = useRef<HTMLDivElement>(null);
+  const lockScroll = useScrollLock(cardRef, CARD_ANIMATION_DURATION);
+  const [open, setOpen] = useState(false);
+
+  const handleOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      lockScroll();
+      setOpen(nextOpen);
+    },
+    [lockScroll],
+  );
+
+  const displayTitle = resolveToolDisplayTitle(tool);
+  const widgetKey = resolveWidgetKey(tool);
+  const category = resolveCategory(tool, widgetKey);
+  const cmd = toolCommand(tool);
+  const isTerminal = widgetKey === "terminal";
+  const targetFile = isTerminal ? null : extractFileFromTool(displayTitle) || toolPath(tool);
+  const isFileTool = !isTerminal && (widgetKey === "file-edit" || widgetKey === "file-read" || Boolean(targetFile));
+
+  const output =
+    toolText(tool.rawOutput) ||
+    toolText(readUnknownField(tool, "output") ?? readUnknownField(tool, "result"));
+  const err = toolText(tool.rawError) || toolText(readUnknownField(tool, "error"));
+  const exitCode = extractExitCode(tool);
+  const diffStats = useMemo(() => computeDiffStats(tool, output), [tool, output]);
+  const isUnifiedDiff = useMemo(() => looksLikeUnifiedDiff(output), [output]);
+
+  const cleanTitle =
+    isFileTool && targetFile
+      ? targetFile
+      : isTerminal && cmd
+        ? cmd.trim().split("\n")[0].length > 84
+          ? `${cmd.trim().split("\n")[0].slice(0, 81)}…`
+          : cmd.trim().split("\n")[0]
+        : displayTitle.length > 84
+          ? `${displayTitle.slice(0, 81)}…`
+          : displayTitle;
+
+  const isRunning = state === "running";
+  const isApproval = state === "approval";
+  const isCancelled = state === "cancelled";
+  const isFailed =
+    state === "failed" || (exitCode !== undefined && exitCode !== 0 && !isCancelled);
+
+  const { icon: CategoryIcon, label: categoryLabel } = CATEGORY_META[category];
+  const Icon = isRunning
+    ? Loader2
+    : isApproval
+      ? AlertCircle
+      : isFailed && !isCancelled
+        ? XCircle
+        : CategoryIcon;
+
+  const hasBody = Boolean(
+    (output && output.trim()) ||
+      (err && err.trim()) ||
+      tool.outputOverflow ||
+      (tool.content && tool.content.length > 0) ||
+      (isTerminal && cmd) ||
+      isToolActive(tool.status) ||
+      isFailed,
+  );
+
+  const shortId = tool.id
+    ? tool.id.length > 12
+      ? `${tool.id.slice(0, 8)}…`
+      : tool.id
+    : null;
+
+  const openInTerminal = (e: React.MouseEvent) => {
+    e.stopPropagation();
+    if (!cmd) return;
+    const st = useStudioStore.getState();
+    const toolCwd =
+      strField(tool.rawInput, ["cwd", "workdir", "workDir", "dir", "directory"]) || null;
+    st.setTerminalCwd(toolCwd);
+    st.setTerminalPrefill(cmd);
+    st.setTerminalOpen(true);
+  };
+
+  const statusTone = isFailed
+    ? "text-destructive"
+    : isApproval
+      ? "text-warning"
+      : isRunning
+        ? "text-signal"
+        : "text-muted-foreground";
+
+  const rightControls = (
+    <div
+      className="ml-auto flex shrink-0 items-center gap-2"
+      onClick={(e) => e.stopPropagation()}
+    >
+      {category === "execute" && exitCode !== undefined && (
+        <Badge
+          variant="outline"
+          className={cn(
+            "h-4 min-w-[46px] justify-center shrink-0 px-1.5 font-mono text-[10px] leading-none tabular-nums",
+            exitCode === 0
+              ? "border-success/35 bg-success/10 text-success"
+              : "border-destructive/40 bg-destructive/10 text-destructive",
+          )}
+        >
+          exit {exitCode}
+        </Badge>
+      )}
+      {diffStats && (
+        <span className="inline-flex shrink-0 items-center gap-1 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums">
+          {diffStats.additions > 0 && (
+            <span className="text-success">+{diffStats.additions}</span>
+          )}
+          {diffStats.deletions > 0 && (
+            <span className="text-destructive">-{diffStats.deletions}</span>
+          )}
+        </span>
+      )}
+      {isFileTool && targetFile && <DiffButton file={targetFile} />}
+      {isTerminal && cmd && (
+        <button
+          type="button"
+          onClick={openInTerminal}
+          className="flex items-center gap-1 px-1.5 py-0.5 rounded-chip bg-field border border-line-strong hover:bg-hover-2 text-ink-2 text-[10px] font-sans transition-colors shrink-0 cursor-pointer"
+          title="在终端中打开（只填入、不自动执行）"
+        >
+          <Terminal className="w-3 h-3" />
+          <span className="sr-only lg:not-sr-only">终端打开</span>
+        </button>
+      )}
+      <span className="w-11 shrink-0 text-right">
+        {tool.startedAt != null && (
+          <LiveElapsed startedAt={tool.startedAt} completedAt={tool.completedAt} />
+        )}
+      </span>
+      <span className={cn("w-10 shrink-0 text-right text-[11px] whitespace-nowrap font-medium", statusTone)}>
+        {TOOL_ACTIVITY_LABELS[state]}
+      </span>
+    </div>
+  );
+
+  const leftSummary = (
+    <>
+      <Icon
+        className={cn(
+          "size-3.5 shrink-0",
+          isRunning &&
+            "animate-spin text-signal [animation-duration:0.7s] motion-reduce:animate-none",
+          isApproval && "text-warning animate-pulse motion-reduce:animate-none",
+          !isRunning && !isApproval && isFailed && !isCancelled && "text-destructive",
+          !isRunning && !isApproval && (!isFailed || isCancelled) && "text-muted-foreground",
+        )}
+      />
+      <span className="w-8 shrink-0 text-[11px] font-medium text-muted-foreground">
+        {categoryLabel}
+      </span>
+      <span
+        className={cn(
+          "min-w-0 flex-1 truncate text-left font-mono text-xs text-foreground/90",
+          isCancelled && "line-through text-muted-foreground",
+          isRunning && "shimmer shimmer-speed-140 motion-reduce:animate-none",
+        )}
+        title={
+          [targetFile || cmd || displayTitle, tool.id ? `ID: ${tool.id}` : ""]
+            .filter(Boolean)
+            .join(" · ")
+        }
+      >
+        {cleanTitle}
+      </span>
+    </>
+  );
+
+  if (!hasBody) {
+    return (
+      <div
+        data-slot="af-tool-card"
+        data-tool-status={state}
+        className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-3 py-1 text-xs"
+      >
+        {leftSummary}
+        {rightControls}
+        <span aria-hidden="true" className="w-4 shrink-0" />
+      </div>
+    );
+  }
+
+  return (
+    <CollapsibleRoot
+      ref={cardRef}
+      data-slot="af-tool-card"
+      data-tool-status={state}
+      open={open}
+      onOpenChange={handleOpenChange}
+      className="group/af-tool-card w-full min-w-0 rounded-lg transition-colors"
+      style={{ "--animation-duration": `${CARD_ANIMATION_DURATION}ms` } as React.CSSProperties}
+    >
+      <div className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-3 py-0.5 hover:bg-muted/45 transition-colors">
+        <CollapsibleTrigger className="group/trigger flex min-w-0 flex-1 items-center gap-2 py-1 text-left cursor-pointer outline-none active:scale-[0.995] transition-transform">
+          {leftSummary}
+        </CollapsibleTrigger>
+        {rightControls}
+        <button
+          type="button"
+          aria-label={open ? "收起工具详情" : "展开工具详情"}
+          aria-expanded={open}
+          onClick={() => handleOpenChange(!open)}
+          className="flex w-4 h-5 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer outline-none"
+        >
+          <ChevronDown
+            className={cn(
+              "size-3.5 shrink-0 transition-transform duration-180 ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:transition-none",
+              open ? "rotate-0" : "-rotate-90",
+            )}
+          />
+        </button>
+      </div>
+
+      <CollapsibleContent className="relative overflow-hidden text-xs outline-none data-closed:animate-collapsible-up data-open:animate-collapsible-down motion-reduce:animate-none">
+        <div className="flex flex-col gap-1.5 pl-9 pr-3 pt-1 pb-2.5">
+          {shortId && (
+            <div className="text-[10px] font-mono text-muted-foreground select-all">
+              call_id: {tool.id}
+            </div>
+          )}
+          <AcpToolContents content={tool.content} outputOverflow={tool.outputOverflow} />
+          {isUnifiedDiff ? (
+            <CompactDiffBlock diff={output} />
+          ) : isTerminal ? (
+            <CompactTerminalBlock
+              command={cmd}
+              output={output}
+              err={err}
+              isError={isFailed && !isCancelled}
+            />
+          ) : output || err ? (
+            <CompactTerminalBlock
+              output={output}
+              err={err}
+              isError={isFailed && !isCancelled}
+            />
+          ) : null}
+        </div>
+      </CollapsibleContent>
+    </CollapsibleRoot>
+  );
+});
+
+ToolActivityCard.displayName = "ToolActivityCard";
+
+export interface ToolActivityPanelProps {
+  messageId: string;
+  tools: WidgetTool[];
+  toolStates: ToolActivityState[];
+  toolSummary: string;
+  progress?: string | null;
+  running: boolean;
+  liveLabel: string;
+  /** Optional persisted manual disclosure choice (`undefined` = auto-open while working, collapse on complete). */
+  userOpen?: boolean;
+  onUserOpenChange?: (open: boolean) => void;
+  className?: string;
+}
+
+/**
+ * Dedicated 120fps Tool Activity & Progress Group (completely separated from ReasoningPanel):
+ * - Smooth 200ms `cubic-bezier(0.32, 0.72, 0, 1)` Base UI collapsible + `useScrollLock`.
+ * - 40ms staggered entrance for child tool cards.
+ * - Top 2px GPU-composited shimmer bar + spinning `0.7s` loader + `shimmer` live label while running.
+ */
+export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
+  ({
+    messageId,
+    tools,
+    toolStates,
+    toolSummary,
+    progress,
+    running,
+    liveLabel,
+    userOpen,
+    onUserOpenChange,
+    className,
+  }) => {
+    const groupRef = useRef<HTMLDivElement>(null);
+    const lockScroll = useScrollLock(groupRef, GROUP_ANIMATION_DURATION);
+    const [localUserOpen, setLocalUserOpen] = useState<boolean | undefined>(undefined);
+    const [progressExpanded, setProgressExpanded] = useState(false);
+
+    const effectiveUserOpen = userOpen !== undefined ? userOpen : localUserOpen;
+    const isOpen = effectiveUserOpen ?? running;
+
+    const handleOpenChange = useCallback(
+      (nextOpen: boolean) => {
+        lockScroll();
+        setLocalUserOpen(nextOpen);
+        onUserOpenChange?.(nextOpen);
+      },
+      [lockScroll, onUserOpenChange],
+    );
+
+    const hasProgress = Boolean(progress && progress.trim().length > 0);
+    const hasTools = tools.length > 0;
+    const visualState = running ? "working" : isOpen ? "open" : "closed";
+
+    return (
+      <CollapsibleRoot
+        ref={groupRef}
+        data-slot="tool-group-root"
+        data-state={visualState}
+        open={isOpen}
+        onOpenChange={handleOpenChange}
+        className={cn(
+          "group/tool-group-root relative w-full overflow-hidden rounded-xl border border-border/80 bg-surface/80 shadow-xs transition-colors",
+          className,
+        )}
+        style={{ "--animation-duration": `${GROUP_ANIMATION_DURATION}ms` } as React.CSSProperties}
+      >
+        {running && (
+          <div
+            aria-hidden="true"
+            className="af-shimmer-bar pointer-events-none absolute inset-x-0 top-0 h-[2px] bg-signal/15"
+          />
+        )}
+
+        <CollapsibleTrigger
+          data-slot="tool-group-trigger"
+          className="group/trigger flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:text-foreground active:scale-[0.995] cursor-pointer outline-none"
+        >
+          {running ? (
+            <Loader2
+              data-slot="tool-group-trigger-loader"
+              className="size-3.5 shrink-0 animate-spin text-signal [animation-duration:0.7s] motion-reduce:animate-none"
+            />
+          ) : hasTools ? (
+            <Wrench className="size-3.5 shrink-0 text-muted-foreground" />
+          ) : (
+            <ScrollText className="size-3.5 shrink-0 text-muted-foreground" />
+          )}
+
+          {running ? (
+            <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span
+                className="min-w-0 truncate font-medium text-foreground shimmer shimmer-speed-140 motion-reduce:animate-none"
+                title={liveLabel}
+              >
+                {liveLabel}
+              </span>
+              {toolSummary && (
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {toolSummary}
+                </span>
+              )}
+            </div>
+          ) : hasTools ? (
+            <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="font-medium text-foreground">工作记录</span>
+              {toolSummary && (
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  {toolSummary}
+                </span>
+              )}
+              {hasProgress && (
+                <span className="font-mono text-[10px] text-muted-foreground">
+                  · 阶段推进记录 (已收拢)
+                </span>
+              )}
+            </div>
+          ) : (
+            <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
+              <span className="font-medium text-foreground">阶段推进记录</span>
+              {hasProgress && (
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
+                  ({progress!.trim().length} 字 · (已收拢))
+                </span>
+              )}
+            </div>
+          )}
+
+          <ChevronDown
+            data-slot="tool-group-trigger-chevron"
+            className="ml-auto w-4 size-3.5 shrink-0 -rotate-90 text-muted-foreground transition-transform duration-200 ease-[cubic-bezier(0.32,0.72,0,1)] group-aria-expanded/trigger:rotate-0 motion-reduce:transition-none"
+          />
+        </CollapsibleTrigger>
+
+        <CollapsibleContent
+          data-slot="tool-group-content"
+          className={cn(
+            "relative overflow-hidden outline-none",
+            "group/collapsible-content ease-[cubic-bezier(0.32,0.72,0,1)] motion-reduce:animate-none",
+            "data-closed:animate-collapsible-up",
+            "data-open:animate-collapsible-down",
+            "data-closed:pointer-events-none",
+          )}
+        >
+          <div
+            className={cn(
+              "max-h-80 overflow-y-auto overscroll-contain border-t border-border/60 py-1.5 flex flex-col gap-0.5",
+              "[&>*]:animate-in [&>*]:fade-in-0 [&>*]:slide-in-from-top-1 [&>*]:duration-200 [&>*]:ease-[cubic-bezier(0.32,0.72,0,1)]",
+              "[&>*]:motion-reduce:animate-none",
+              "[&>*:nth-child(2)]:[animation-delay:40ms]",
+              "[&>*:nth-child(3)]:[animation-delay:80ms]",
+              "[&>*:nth-child(4)]:[animation-delay:120ms]",
+              "[&>*:nth-child(n+5)]:[animation-delay:160ms]",
+            )}
+          >
+            {hasProgress && (
+              <div
+                key={`${messageId}-progress`}
+                className="mx-3 my-0.5 rounded-lg border border-border/60 bg-muted/25 px-2.5 py-1.5"
+              >
+                {hasTools ? (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setProgressExpanded((v) => !v)}
+                      className="flex w-full items-center gap-2 text-left text-xs text-muted-foreground hover:text-foreground cursor-pointer"
+                    >
+                      <ScrollText className="size-3.5 shrink-0" />
+                      <span className="font-medium text-foreground/90">阶段推进记录</span>
+                      <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
+                        ({progress!.trim().length} 字 · {running ? "正在推进…" : "(已收拢)"})
+                      </span>
+                      <ChevronDown
+                        className={cn(
+                          "ml-auto size-3.5 shrink-0 -rotate-90 transition-transform duration-200",
+                          progressExpanded && "rotate-0",
+                        )}
+                      />
+                    </button>
+                    {progressExpanded && (
+                      <div className="mt-1.5 max-h-52 overflow-y-auto overscroll-contain border-t border-border/50 pt-1.5 text-xs text-muted-foreground">
+                        <AcpStandaloneMarkdown content={progress!} />
+                      </div>
+                    )}
+                  </>
+                ) : (
+                  <div className="max-h-56 overflow-y-auto overscroll-contain text-xs text-muted-foreground">
+                    <AcpStandaloneMarkdown content={progress!} />
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tools.map((tc, index) => (
+              <ToolActivityCard
+                key={tc.id || `tc-${index}`}
+                tool={tc}
+                state={toolStates[index] ?? "unknown"}
+              />
+            ))}
+          </div>
+        </CollapsibleContent>
+      </CollapsibleRoot>
+    );
+  },
+);
+
+ToolActivityPanel.displayName = "ToolActivityPanel";

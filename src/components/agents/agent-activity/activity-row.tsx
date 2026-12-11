@@ -5,12 +5,14 @@ import {
   FileText,
   Globe2,
   ImageIcon,
+  Loader2,
   MessageSquare,
   PencilLine,
   Search,
   Sparkles,
   SquareTerminal,
   Wrench,
+  XCircle,
 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { useId, useState } from "react";
@@ -184,13 +186,40 @@ function ToolRow({ item }: { item: AgentActivityTool }) {
   const detailsId = useId();
   const action = item.action.charAt(0).toUpperCase() + item.action.slice(1);
   const hasDetails = Boolean(item.expandedContent);
+  const rawStatus = (item.status || "").toLowerCase();
+  const isRunning = rawStatus === "running" || rawStatus === "in_progress" || rawStatus === "pending";
+  const isFailed = rawStatus === "failed" || rawStatus === "error";
+  const isCancelled = rawStatus === "cancelled" || rawStatus === "canceled";
   const label = (
     <>
-      <span aria-hidden="true" className="grid size-4 shrink-0 place-items-center text-muted-foreground">
-        <ActionIcon action={item.action} />
+      <span
+        aria-hidden="true"
+        className={cn(
+          "grid size-4 shrink-0 place-items-center",
+          isRunning
+            ? "text-signal"
+            : isFailed
+              ? "text-destructive"
+              : "text-muted-foreground",
+        )}
+      >
+        {isRunning ? (
+          <Loader2 className="size-3.5 animate-spin [animation-duration:0.7s] motion-reduce:animate-none" />
+        ) : isFailed ? (
+          <XCircle className="size-3.5" />
+        ) : (
+          <ActionIcon action={item.action} />
+        )}
       </span>
       <span className="shrink-0 font-medium text-foreground">{action}</span>
-      <span className="min-w-0 flex-1 truncate text-left font-mono text-xs text-muted-foreground" title={typeof item.target === "string" ? item.target : undefined}>
+      <span
+        className={cn(
+          "min-w-0 flex-1 truncate text-left font-mono text-xs text-muted-foreground",
+          isRunning && "shimmer shimmer-speed-140 text-foreground/90 motion-reduce:animate-none",
+          isCancelled && "line-through",
+        )}
+        title={typeof item.target === "string" ? item.target : undefined}
+      >
         {item.target}
       </span>
     </>
@@ -225,8 +254,8 @@ function ToolRow({ item }: { item: AgentActivityTool }) {
         ) : null}
         {item.extra && <div className="shrink-0 flex items-center gap-1.5">{item.extra}</div>}
       </div>
-      {hasDetails && (
-        <div id={detailsId} hidden={!expanded} className="py-1 pl-6 pr-1">
+      {hasDetails && expanded && (
+        <div id={detailsId} className="py-1 pl-6 pr-1">
           {item.expandedContent}
         </div>
       )}

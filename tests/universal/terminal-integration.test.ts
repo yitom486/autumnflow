@@ -1,39 +1,78 @@
 import { describe, it, expect } from "vitest";
 import { createElement as h } from "react";
 import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
-import { TerminalCard } from "@/components/assistant/AcpToolWidgets";
-import { applyTerminalCap, TERMINAL_OUTPUT_CAP, defaultTerminalGeom, clampTerminalGeom, moveTerminalGeom, resizeTerminalGeom, buildXtermTheme, readTerminalCssVars, isLightTerminalTheme, buildTerminalExportFilename, newPtyId } from "@/components/universal/TerminalDrawer";
+import { act } from "react";
+import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
+import { AssistantChatView } from "@/components/assistant/AssistantChatView";
+import type { Message } from "@/lib/message-types";
+import {
+  applyTerminalCap,
+  TERMINAL_OUTPUT_CAP,
+  defaultTerminalGeom,
+  clampTerminalGeom,
+  moveTerminalGeom,
+  resizeTerminalGeom,
+  buildXtermTheme,
+  readTerminalCssVars,
+  isLightTerminalTheme,
+  buildTerminalExportFilename,
+  newPtyId,
+} from "@/components/universal/TerminalDrawer";
 import { useStudioStore } from "@/stores/useStudioStore";
 
+let termMsgSeq = 0;
+
+async function renderToolMessage(toolCalls: NonNullable<Message["toolCalls"]>) {
+  const messages: Message[] = [
+    {
+      id: `m-term-${++termMsgSeq}`,
+      role: "assistant",
+      content: "执行完成",
+      timestamp: "10:00",
+      toolCalls,
+    },
+  ];
+  const el = document.createElement("div");
+  document.body.appendChild(el);
+  const root = createRoot(el);
+  await act(async () => {
+    root.render(
+      h(
+        AcpAssistantProvider,
+        { messages, isRunning: false, onSend: () => {}, onStop: () => {} },
+        h(AssistantChatView, { messages, agentName: "Codex", onSelectSuggestion: () => {} }),
+      ),
+    );
+  });
+  const groupBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+    b.textContent?.includes("工作记录"),
+  );
+  if (groupBtn) {
+    await act(async () => groupBtn.click());
+  }
+  return { el, root };
+}
+
 describe("terminal integration (P0/P1)", () => {
-  it("TerminalCard offers open-in-terminal that only prefills (never executes)", async () => {
+  it("terminal tool row offers open-in-terminal that only prefills (never executes)", async () => {
     useStudioStore.setState({ terminalOpen: false, terminalPrefill: null } as any);
-    const el = document.createElement("div");
-    document.body.appendChild(el);
-    const root = createRoot(el);
-    await act(async () => {
-      root.render(
-        h(TerminalCard, {
-          tc: {
-            id: "t1",
-            title: "npm install",
-            kind: "terminal",
-            status: "completed",
-            rawInput: { command: "npm install" },
-          } as any,
-        })
-      );
-    });
+    const { el, root } = await renderToolMessage([
+      {
+        id: "t1",
+        title: "npm install",
+        kind: "execute",
+        status: "completed",
+        rawInput: { command: "npm install" },
+      },
+    ]);
     const btn = Array.from(el.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("终端打开")
+      b.textContent?.includes("终端打开"),
     );
     expect(btn).toBeTruthy();
     await act(async () => {
       (btn as HTMLElement).click();
     });
     const st = useStudioStore.getState();
-    // 只预填 + 弹起抽屉：执行仍需用户在终端按回车
     expect(st.terminalPrefill).toBe("npm install");
     expect(st.terminalOpen).toBe(true);
     root.unmount();
@@ -43,25 +82,19 @@ describe("terminal integration (P0/P1)", () => {
 
   it("open-in-terminal carries the tool cwd (null falls back to workspace)", async () => {
     useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null } as any);
-    const el = document.createElement("div");
-    document.body.appendChild(el);
-    const root = createRoot(el);
-    await act(async () => {
-      root.render(
-        h(TerminalCard, {
-          tc: {
-            id: "t-cwd",
-            title: "go build ./...",
-            kind: "terminal",
-            status: "completed",
-            rawInput: { command: "go build ./...", cwd: "D:/repo/proj" },
-          } as any,
-        })
-      );
-    });
+    const { el, root } = await renderToolMessage([
+      {
+        id: "t-cwd",
+        title: "go build ./...",
+        kind: "execute",
+        status: "completed",
+        rawInput: { command: "go build ./...", cwd: "D:/repo/proj" },
+      },
+    ]);
     const btn = Array.from(el.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("终端打开")
+      b.textContent?.includes("终端打开"),
     );
+    expect(btn).toBeTruthy();
     await act(async () => {
       (btn as HTMLElement).click();
     });
@@ -79,16 +112,11 @@ describe("terminal integration (P0/P1)", () => {
   });
 
   it("hides the open-in-terminal entry when no command is present", async () => {
-    const el = document.createElement("div");
-    document.body.appendChild(el);
-    const root = createRoot(el);
-    await act(async () => {
-      root.render(
-        h(TerminalCard, { tc: { id: "t2", title: "", kind: "terminal", status: "completed" } as any })
-      );
-    });
+    const { el, root } = await renderToolMessage([
+      { id: "t2", title: "", kind: "execute", status: "completed" },
+    ]);
     expect(
-      Array.from(el.querySelectorAll("button")).some((b) => b.textContent?.includes("终端打开"))
+      Array.from(el.querySelectorAll("button")).some((b) => b.textContent?.includes("终端打开")),
     ).toBe(false);
     root.unmount();
     el.remove();
@@ -127,15 +155,11 @@ describe("terminal integration (P0/P1)", () => {
   it("moves and resizes with edge fixing at minimum size", () => {
     const g = { x: 100, y: 100, w: 500, h: 300 };
     expect(moveTerminalGeom(g, 20, -30, 1600, 900)).toMatchObject({ x: 120, y: 70, w: 500, h: 300 });
-    // 东边拉宽 / 南边拉高
     expect(resizeTerminalGeom(g, "se", 40, 50, 1600, 900)).toMatchObject({ w: 540, h: 350 });
-    // 西边右拉：x 前进、宽收缩
     expect(resizeTerminalGeom(g, "w", 60, 0, 1600, 900)).toMatchObject({ x: 160, w: 440 });
-    // 西边压到最小宽：对侧边（右）固定，x 回退
     const squeezed = resizeTerminalGeom(g, "w", 400, 0, 1600, 900);
     expect(squeezed.w).toBe(380);
     expect(squeezed.x).toBe(100 + 500 - 380);
-    // 北边下拉：y 前进、高收缩
     expect(resizeTerminalGeom(g, "n", 0, 40, 1600, 900)).toMatchObject({ y: 140, h: 260 });
   });
 
@@ -147,7 +171,6 @@ describe("terminal integration (P0/P1)", () => {
     expect(dark.cursor).toBe("#257");
     expect(dark.white).toBe("#fafafa");
     const light = buildXtermTheme(vars, true);
-    // 浅色下 black/white 对调，否则白底看不见字
     expect(light.black).toBe("#737373");
     expect(light.white).toBe("#262626");
     expect(light.red).toBe("#dc2626");
@@ -161,7 +184,7 @@ describe("terminal integration (P0/P1)", () => {
 
   it("builds export filenames from workspace short name", () => {
     expect(buildTerminalExportFilename("D:/project/js/Electron/antigravity-acp", 1234567890)).toBe(
-      "terminal-antigravity-acp-1234567890.log"
+      "terminal-antigravity-acp-1234567890.log",
     );
     expect(buildTerminalExportFilename("", 1)).toBe("terminal-terminal-1.log");
   });

@@ -1,4 +1,3 @@
-import { permissionInScope, elicitationInScope } from "@/lib/interaction-scope";
 import React from "react";
 import {
   ActionBarPrimitive,
@@ -10,9 +9,7 @@ import {
 } from "@assistant-ui/react";
 import {
   ArrowDown,
-  ArrowRight,
   CornerDownLeft,
-  Brain,
   Check,
   ChevronDown,
   ChevronLeft,
@@ -20,25 +17,28 @@ import {
   Copy,
   History,
   Pencil,
+  Play,
   RefreshCw,
   Bot,
   User,
-  Wrench,
   Info,
-  SquareTerminal,
-  Terminal,
-  FileText,
-  PencilLine,
-  Search,
   Plus,
+  GitFork,
+  RotateCcw,
+  Minimize2,
+  AlertTriangle,
+  Target,
+  FileCode2,
+  FolderDown,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AcpMarkdownText, AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
 import { AcpContentBlocks, AcpSessionArtifacts } from "./AcpSessionArtifacts";
-import { AcpToolContents } from "./AcpToolContents";
 import { AcpImagePart } from "@/components/assistant/AcpMedia";
+import { ReasoningPanel } from "@/components/assistant/ReasoningPanel";
+import { ToolActivityPanel } from "@/components/assistant/ToolActivityPanel";
 import { TurnChanges } from "@/components/assistant/TurnChanges";
 import { TurnDiffViewer } from "@/components/assistant/TurnDiffViewer";
 import {
@@ -47,15 +47,7 @@ import {
   MessageBubbleContent,
   MessageContent,
 } from "@/components/agents/message";
-import {
-  DiffButton,
-  FileEditCard,
-  FileReadCard,
-  LiveElapsed,
-  SearchCard,
-  TerminalCard,
-  type WidgetTool,
-} from "@/components/assistant/AcpToolWidgets";
+import type { WidgetTool } from "@/components/assistant/AcpToolWidgets";
 import {
   isGenerativeTool,
   AcpGenerativeToolCard,
@@ -64,39 +56,48 @@ import {
   type GenerativeCardAction,
 } from "@/components/assistant/toolkit";
 import {
-  extractFileFromTool,
   fmtElapsed,
   resolveToolDisplayTitle,
-  resolveWidgetKey,
   toolPath,
-  toolCommand,
-  toolText,
-  strField,
   isToolActive,
+  resolveSettledToolStatus,
   toolActivityStatus,
   TOOL_ACTIVITY_LABELS,
 } from "@/components/assistant/tool-widget-utils";
 import type { Message } from "@/lib/message-types";
+import type { AgentSummary, PendingElicitation, PendingPermission } from "@/lib/universal-api";
+import type { AgentCapabilitiesView } from "../../../shared/contracts";
 import { partitionTurnContent } from "@/lib/threads";
 import type { UsageState } from "@/stores/useStudioStore";
-import { activeKey, sessionOf, useStudioMessages, useStudioStore } from "@/stores/useStudioStore";
+import { activeKey, sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { useStickToBottom } from "@/hooks/useStickToBottom";
 import { cn } from "@/lib/utils";
 import { MessageScroller } from "@/components/primitives/MessageScroller";
 import { ActionSwap, MagneticButton } from "@/components/atoms/MotionButtons";
 import { Citations, type CitationItem } from "@/components/primitives/Citations";
 import { Loader } from "@/components/motion/loader";
-import { AgentActivity, type AgentActivityItem } from "@/components/agents/agent-activity";
-import { ThinkingShimmer } from "@/components/agents/loading-states/thinking-shimmer";
 import { ReasoningText } from "@/components/agents/loading-states/reasoning-text";
-import { TextScramble } from "@/components/motion/text-scramble";
-import { TextShimmer } from "@/components/motion/text-shimmer";
-import { FolderDown } from "lucide-react";
 import { ACP_PATH_MIME, decodeDragRefs, getActiveDragRefs } from "@/lib/composer-drop";
 import { sendDropToComposer } from "@/lib/composer-bridge";
 
 export interface AssistantChatViewProps {
+  /** Durable + live messages projected from Chord ConversationView. */
+  messages: Message[];
+  /** Pending permissions belonging to the currently active conversation. */
+  pendingPermissions?: PendingPermission[];
+  /** Pending elicitations belonging to the currently active conversation. */
+  pendingElicitations?: PendingElicitation[];
+  /** Active runtime capabilities (drives checkpoint fork / rewind controls). */
+  capabilities?: AgentCapabilitiesView | null;
+  /** Optional session goal (`session_info_update._meta.goal`). */
+  goal?: string | null;
+  /** Optional proposed plan markdown (`plan_proposed`). */
+  planProposed?: string | null;
   agentName?: string;
+  /** Available ACP runtimes for switching directly from the new-session welcome screen. */
+  agents?: AgentSummary[];
+  activeAgentId?: string;
+  onSelectAgent?: (agentId: string) => void;
   onSelectSuggestion: (prompt: string) => void;
   onOpenDiff?: (filePath?: string | null) => void;
   /** 会话横幅：已连接但无活动会话时提示建会话/失败原因。 */
@@ -110,7 +111,37 @@ export interface AssistantChatViewProps {
   cwd?: string | null;
   /** 生成式卡片交互回传回调 */
   onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
+  /** Fork the conversation at a durable entryId (when capabilities.fork === "checkpoint"). */
+  onForkAtEntry?: (entryId: number) => void | Promise<void>;
+  /** Rewind the conversation to a durable entryId (when capabilities.rewind). */
+  onRewindToEntry?: (entryId: number, dryRun?: boolean) => void | Promise<void>;
+  /** One-click resume on the latest interrupted or cancelled assistant turn. */
+  onResumeInterrupted?: (message: Message) => void | Promise<void>;
 }
+
+interface ChatViewContextValue {
+  messages: Message[];
+  messagesById: Map<string, Message>;
+  pendingPermissions: PendingPermission[];
+  pendingElicitations: PendingElicitation[];
+  capabilities: AgentCapabilitiesView | null;
+  onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
+  onForkAtEntry?: (entryId: number) => void | Promise<void>;
+  onRewindToEntry?: (entryId: number, dryRun?: boolean) => void | Promise<void>;
+  onResumeInterrupted?: (message: Message) => void | Promise<void>;
+}
+
+const EMPTY_CHAT_VIEW_CONTEXT: ChatViewContextValue = {
+  messages: [],
+  messagesById: new Map(),
+  pendingPermissions: [],
+  pendingElicitations: [],
+  capabilities: null,
+};
+
+const ChatViewContext = React.createContext<ChatViewContextValue>(EMPTY_CHAT_VIEW_CONTEXT);
+
+const seenMessageIds = new Set<string>();
 
 // ---------- part renderers (Text 由 AcpMarkdownText 直供 primitive) ----------
 
@@ -119,8 +150,9 @@ const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }
   const [elapsed, setElapsed] = React.useState(() =>
     startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 100) / 10) : 0
   );
-  const hasPendingPermission = useStudioStore((s) => s.pendingPerms.some(p => permissionInScope(p, s.activeAgentId, s.sessionId)));
-  const hasPendingElicitation = useStudioStore((s) => s.pendingElic.some(e => elicitationInScope(e, s.activeAgentId, s.sessionId)));
+  const { pendingPermissions, pendingElicitations } = React.useContext(ChatViewContext);
+  const hasPendingPermission = pendingPermissions.length > 0;
+  const hasPendingElicitation = pendingElicitations.length > 0;
 
   React.useEffect(() => {
     if (hasPendingPermission || hasPendingElicitation) return;
@@ -184,6 +216,18 @@ const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }
  */
 function useSessionDisclosure(id: string): [boolean, (open: boolean) => void] {
   const open = useStudioStore((s) => sessionOf(s).ui.open[id] ?? false);
+  const setOpen = React.useCallback(
+    (next: boolean) => {
+      const s = useStudioStore.getState();
+      s.setUiOpen(activeKey(s), id, next);
+    },
+    [id]
+  );
+  return [open, setOpen];
+}
+
+function useOptionalSessionDisclosure(id: string): [boolean | undefined, (open: boolean) => void] {
+  const open = useStudioStore((s) => sessionOf(s).ui.open[id]);
   const setOpen = React.useCallback(
     (next: boolean) => {
       const s = useStudioStore.getState();
@@ -327,6 +371,9 @@ const SUGGESTIONS = [
 
 const AssistantWelcome: React.FC<{
   agentName: string;
+  agents?: AgentSummary[];
+  activeAgentId?: string;
+  onSelectAgent?: (agentId: string) => void;
   onSelectSuggestion: (prompt: string) => void;
   connected?: boolean;
   sessionId?: string | null;
@@ -334,8 +381,20 @@ const AssistantWelcome: React.FC<{
   sessionLoading?: boolean;
   onEnsureSession?: () => void;
   cwd?: string | null;
-}> = ({ agentName, onSelectSuggestion, connected, sessionId, sessionError, sessionLoading, onEnsureSession, cwd }) => (
-  <div className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto pt-[10vh] pb-8 px-2 space-y-6">
+}> = ({
+  agentName,
+  agents,
+  activeAgentId,
+  onSelectAgent,
+  onSelectSuggestion,
+  connected,
+  sessionId,
+  sessionError,
+  sessionLoading,
+  onEnsureSession,
+  cwd,
+}) => (
+  <div className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto pt-[10vh] pb-8 space-y-6">
     <div className="space-y-1.5 select-none">
       <h2 className="text-[22px] leading-tight font-semibold text-foreground tracking-[-0.01em]">
         {agentName}
@@ -352,6 +411,43 @@ const AssistantWelcome: React.FC<{
         <span className="truncate" title={cwd || undefined}>{cwd || "未选择工作区"}</span>
       </div>
     </div>
+
+    {agents && agents.length > 1 && onSelectAgent && (
+      <div className="space-y-1.5" data-testid="welcome-runtime-picker">
+        <div className="text-[11px] font-medium text-muted-foreground px-1">选择运行时</div>
+        <div className="flex flex-wrap gap-1.5">
+          {agents.map((ag) => {
+            const isActive = ag.id === activeAgentId;
+            const isConnected = Boolean(ag.status?.connected);
+            const label = ag.title.replace(/\s*\([^)]*\)/g, "").trim();
+            return (
+              <button
+                key={ag.id}
+                type="button"
+                data-runtime-id={ag.id}
+                aria-pressed={isActive}
+                onClick={() => onSelectAgent(ag.id)}
+                title={ag.description || label}
+                className={cn(
+                  "inline-flex items-center gap-1.5 h-7 px-2.5 rounded-md border text-xs transition-colors cursor-pointer",
+                  isActive
+                    ? "border-primary/60 bg-primary/10 text-foreground font-medium"
+                    : "border-border bg-card/50 text-muted-foreground hover:text-foreground hover:bg-accent",
+                )}
+              >
+                <span
+                  className={cn(
+                    "w-1.5 h-1.5 rounded-full shrink-0",
+                    isConnected ? "bg-success" : "bg-muted-foreground/40",
+                  )}
+                />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    )}
 
     {connected && !sessionId && (
       <div
@@ -402,16 +498,10 @@ const AssistantWelcome: React.FC<{
   </div>
 );
 
-const GenerativeActionContext = React.createContext<
-  ((action: GenerativeCardAction) => void | Promise<void>) | undefined
->(undefined);
-
 const AssistantInlineToolPart: React.FC<{ toolCallId: string }> = ({ toolCallId }) => {
   const messageId = useAuiState((s) => s.message.id);
-  const tc = useStudioStore((s) =>
-    sessionOf(s).messages.find((m) => m.id === messageId)?.toolCalls?.find((t) => t.id === toolCallId)
-  );
-  const onGenerativeAction = React.useContext(GenerativeActionContext);
+  const { messagesById, onGenerativeAction } = React.useContext(ChatViewContext);
+  const tc = messagesById.get(messageId)?.toolCalls?.find((t) => t.id === toolCallId);
   if (!tc || !isGenerativeTool(tc)) return null;
   return (
     <AcpGenerativeToolCard
@@ -455,15 +545,13 @@ const AssistantMessageBody: React.FC = React.memo(() => (
   </div>
 ));
 
-/** 入场动效播完就记下来：由状态决定播不播，不靠组件挂载。 */
+/** 入场动效播完就记下来：避免同一消息在虚拟滚动/状态刷新后重复弹入。 */
 function markMessageSeen(id: string | undefined) {
-  if (!id) return;
-  const message = sessionOf(useStudioStore.getState()).messages.find((m) => m.id === id);
-  if (!message || message.seenAt) return;
-  useStudioStore.getState().patchMessage(id, { seenAt: Date.now() });
+  if (id) seenMessageIds.add(id);
 }
 
-const enterAnimation = (seenAt: number | undefined) => (seenAt ? "" : "animate-fade-slide-in");
+const enterAnimation = (id: string | undefined, seenAt: number | undefined) =>
+  seenAt || (id && seenMessageIds.has(id)) ? "" : "animate-fade-slide-in";
 const handleEnterAnimationEnd = (id: string | undefined) => (event: React.AnimationEvent) => {
   if (event.target === event.currentTarget) markMessageSeen(id);
 };
@@ -471,7 +559,8 @@ const handleEnterAnimationEnd = (id: string | undefined) => (event: React.Animat
 const UserMessageView: React.FC = () => {
   const messageId = useAuiState((s) => s.message.id);
   const isEditing = useAuiState((s) => s.message.composer.isEditing);
-  const acp = useStudioStore((s) => sessionOf(s).messages.find((m) => m.id === messageId));
+  const { messagesById } = React.useContext(ChatViewContext);
+  const acp = messagesById.get(messageId);
   const [copied, setCopied] = React.useState(false);
   const copy = () => {
     const text = acp?.content || "";
@@ -488,7 +577,7 @@ const UserMessageView: React.FC = () => {
       data-message-id={messageId}
       data-preview-text={acp?.content || ""}
       data-from="user"
-      className={cn("flex gap-3 justify-end items-start group", enterAnimation(acp?.seenAt))}
+      className={cn("flex gap-3 justify-end items-start group", enterAnimation(messageId, acp?.seenAt))}
       onAnimationEnd={handleEnterAnimationEnd(messageId)}
     >
       <MessageContent className="items-end max-w-[80%]">
@@ -596,15 +685,25 @@ const AssistantMessageView: React.FC<{
   agentName: string;
   cwd?: string | null;
   onNewSession?: () => void;
-  onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
-}> = ({ agentName, cwd, onNewSession, onGenerativeAction }) => {
+}> = ({ agentName, cwd, onNewSession }) => {
   const messageId = useAuiState((s) => s.message.id);
   const running = useAuiState((s) => s.message.status?.type === "running");
+  const threadRunning = useAuiState((s) => s.thread.isRunning);
   const isCopied = useAuiState((s) => s.message.isCopied);
-  const acp = useStudioStore((s) => sessionOf(s).messages.find((m) => m.id === messageId));
+  const {
+    messages,
+    messagesById,
+    pendingPermissions,
+    capabilities,
+    onForkAtEntry,
+    onRewindToEntry,
+    onResumeInterrupted,
+  } = React.useContext(ChatViewContext);
+  const acp = messagesById.get(messageId);
   const isSystem = acp?.role === "system";
   const [turnChangesOpen, setTurnChangesOpen] = React.useState(false);
-  const [activityOpen, setActivityOpen] = useSessionDisclosure(`${messageId}:activity`);
+  const [reasoningOpen, setReasoningOpen] = useOptionalSessionDisclosure(`${messageId}:reasoning`);
+  const [activityOpen, setActivityOpen] = useOptionalSessionDisclosure(`${messageId}:activity`);
   const [citationsOpen, setCitationsOpen] = useSessionDisclosure(`${messageId}:citations`);
 
   const { progress, conclusion } = React.useMemo(
@@ -630,22 +729,26 @@ const AssistantMessageView: React.FC<{
 
   // 常规工具（命令执行、文件编辑等）保持在折叠区；生成式 UI 工具内嵌于正文流渲染
   const regularTools = React.useMemo(() => {
-    return (acp?.toolCalls || []).filter((tc) => !isGenerativeTool(tc));
-  }, [acp?.toolCalls]);
+    const tools = (acp?.toolCalls || []).filter((tc) => !isGenerativeTool(tc));
+    if (running) return tools;
+    return tools.map((tc) => {
+      const normalized = resolveSettledToolStatus(tc.status, false, acp?.turnStatus);
+      return normalized === tc.status ? tc : { ...tc, status: normalized };
+    });
+  }, [acp?.toolCalls, acp?.turnStatus, running]);
 
   const activeTools = React.useMemo(
-    () => regularTools.filter((t) => isToolActive(t.status)),
-    [regularTools]
+    () => (running ? regularTools.filter((t) => isToolActive(t.status)) : []),
+    [regularTools, running]
   );
-  const pendingPerms = useStudioStore((s) => s.pendingPerms);
-  const activeAgentId = useStudioStore((s) => s.activeAgentId);
-  const activeSessionId = useStudioStore((s) => s.sessionId);
   const toolStates = React.useMemo(() => {
-    const awaitingApproval = new Set(pendingPerms
-      .filter((p) => permissionInScope(p, activeAgentId, activeSessionId))
-      .map((p) => p.toolCall?.toolCallId));
-    return regularTools.map((tool) => toolActivityStatus(tool.status, Boolean(tool.id && awaitingApproval.has(tool.id))));
-  }, [activeAgentId, activeSessionId, pendingPerms, regularTools]);
+    const awaitingApproval = new Set(
+      running ? pendingPermissions.map((p) => p.toolCall?.toolCallId).filter(Boolean) : [],
+    );
+    return regularTools.map((tool) =>
+      toolActivityStatus(tool.status, Boolean(tool.id && awaitingApproval.has(tool.id))),
+    );
+  }, [pendingPermissions, regularTools, running]);
   const toolSummary = Object.entries(TOOL_ACTIVITY_LABELS).flatMap(([state, label]) => {
     const count = toolStates.filter((toolState) => toolState === state).length;
     return count ? [`${label} ${count}`] : [];
@@ -653,181 +756,19 @@ const AssistantMessageView: React.FC<{
   const latestTool = activeTools.length > 0 ? activeTools[activeTools.length - 1] : null;
   const liveLabel = toolStates.includes("approval") ? "正在等待工具审批" : latestTool
     ? `正在调用 ${resolveToolDisplayTitle(latestTool)}…`
-    : (acp?.statusHint || "模型思考与工具执行推进中…");
+    : (acp?.statusHint || "正在执行工具…");
 
-  const activityItems = React.useMemo<AgentActivityItem[]>(() => {
-    const items: AgentActivityItem[] = [];
-
-    // 1. 思考过程 (Thinking Trace)
-    if (acp?.thought) {
-      const doneMs =
-        acp.thoughtTiming?.startedAt != null && acp.thoughtTiming.completedAt != null
-          ? acp.thoughtTiming.completedAt - acp.thoughtTiming.startedAt
-          : null;
-      items.push({
-        id: `${messageId}-thought`,
-        type: "trace",
-        kind: "thinking",
-        label: "思考过程",
-        detail: (
-          <span className="font-mono text-[10px] text-muted-foreground">
-            ({acp.thought.length} 字
-            {doneMs != null ? ` · 用时 ${fmtElapsed(doneMs)}` : ""})
-          </span>
-        ),
-        defaultExpanded: true,
-        fullContent: (
-          <div data-reasoning-trace={messageId} className="relative mt-1 pl-3 border-l-2 border-primary/40 text-[12.5px] leading-relaxed text-muted-foreground font-sans break-words max-h-[300px] overflow-y-auto overscroll-contain select-text">
-            <AcpStandaloneMarkdown content={acp.thought} />
-          </div>
-        ),
-      });
-    }
-
-    // 2. 阶段推进记录 (Progress Trace)
-    if (progress && progress.trim()) {
-      items.push({
-        id: `${messageId}-progress`,
-        type: "trace",
-        kind: "write",
-        label: "阶段推进记录",
-        detail: (
-          <span className="font-mono text-[10px] text-muted-foreground">
-            ({progress.trim().length} 字 · {running ? "正在推进…" : "(已收拢)"})
-          </span>
-        ),
-        fullContent: (
-          <div className="mt-1 rounded-lg border border-border/60 bg-muted/20 p-2.5 max-h-[220px] overflow-y-auto overscroll-contain text-xs text-muted-foreground leading-relaxed break-words font-sans">
-            <AcpStandaloneMarkdown content={progress} />
-          </div>
-        ),
-      });
-    }
-
-    // 3. 常规工具调用 (Regular Tools)
-    for (const [index, tc] of regularTools.entries()) {
-      const displayTitle = resolveToolDisplayTitle(tc);
-      const targetFile = extractFileFromTool(displayTitle) || toolPath(tc);
-      const widgetKey = resolveWidgetKey(tc);
-      const isFileTool = widgetKey === "file-edit" || widgetKey === "file-read" || !!targetFile;
-      const cmd = toolCommand(tc);
-      const isTerminal = widgetKey === "terminal" || !!cmd;
-      const output = toolText(tc.rawOutput) || toolText((tc as any).output ?? (tc as any).result);
-      const err = toolText(tc.rawError) || toolText((tc as any).error);
-      const hasDetails = Boolean((output && output.trim()) || (err && err.trim()));
-      const shortId = tc.id ? (tc.id.length > 12 ? `${tc.id.slice(0, 8)}…` : tc.id) : null;
-
-      const cleanTitle =
-        isFileTool && targetFile
-          ? targetFile
-          : isTerminal && cmd
-            ? (cmd.trim().split("\n")[0].length > 80 ? `${cmd.trim().split("\n")[0].slice(0, 77)}…` : cmd.trim().split("\n")[0])
-            : (displayTitle.length > 80 ? `${displayTitle.slice(0, 77)}…` : displayTitle);
-
-      const openInTerminal = () => {
-        if (!cmd) return;
-        const st = useStudioStore.getState();
-        const toolCwd =
-          strField(tc.rawInput, ["cwd", "workdir", "workDir", "dir", "directory"]) || null;
-        st.setTerminalCwd(toolCwd);
-        st.setTerminalPrefill(cmd);
-        st.setTerminalOpen(true);
-      };
-
-      const actionKind =
-        widgetKey === "terminal"
-          ? "run"
-          : widgetKey === "file-read"
-            ? "read"
-            : widgetKey === "file-edit"
-              ? "edit"
-              : widgetKey === "search"
-                ? "search"
-                : (tc.kind || "run");
-
-      items.push({
-        id: tc.id || `tc-${items.length}`,
-        type: "tool",
-        action: actionKind as any,
-        target: cleanTitle,
-        status: tc.status,
-        extra: (
-          <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-            {shortId && (
-              <span
-                className="hidden lg:inline text-xs text-muted-foreground font-mono select-all cursor-default"
-                title={`调用 ID: ${tc.id}`}
-              >
-                {shortId}
-              </span>
-            )}
-            <LiveElapsed startedAt={tc.startedAt} completedAt={tc.completedAt} />
-            {isFileTool && targetFile && <DiffButton file={targetFile} />}
-            {isTerminal && cmd && (
-              <button
-                type="button"
-                onClick={openInTerminal}
-                className="flex items-center gap-1 px-1.5 py-0.5 rounded-chip bg-field border border-line-strong hover:bg-hover-2 text-ink-2 text-[10px] font-sans transition-colors shrink-0 cursor-pointer"
-                title="在终端中打开（只填入、不自动执行）"
-              >
-                <Terminal className="w-3 h-3" />
-                <span className="sr-only lg:not-sr-only">终端打开</span>
-              </button>
-            )}
-            <span className="text-xs text-muted-foreground whitespace-nowrap">{TOOL_ACTIVITY_LABELS[toolStates[index]]}</span>
-          </div>
-        ),
-        expandedContent:
-          hasDetails || tc.content?.length || isToolActive(tc.status) || tc.status === "failed" ? (
-            <div className="space-y-1 mt-1">
-              <AcpToolContents content={tc.content} />
-              {(output || err) && (
-                <div className="rounded-control border border-line bg-inset/70 overflow-hidden font-mono text-[11px]">
-                  {output && (
-                    <pre className="max-h-40 overflow-auto overscroll-contain px-3 py-2 text-ink whitespace-pre-wrap break-words">
-                      <code>{output}</code>
-                    </pre>
-                  )}
-                  {err && <div className="border-t border-destructive/30">
-                    <div className="px-3 pt-2 text-xs font-medium text-ink">错误输出</div>
-                    <pre className="max-h-32 overflow-auto overscroll-contain px-3 py-2 text-ink whitespace-pre-wrap break-words">
-                      <code>{err}</code>
-                    </pre>
-                  </div>}
-                </div>
-              )}
-            </div>
-          ) : undefined,
-      });
-    }
-
-    return items;
-  }, [acp?.thought, acp?.thoughtTiming, progress, regularTools, running, messageId, toolStates]);
-
-  const activitySummary = React.useMemo(() => {
-    const thoughtMs =
-      acp?.thoughtTiming?.startedAt != null && acp.thoughtTiming.completedAt != null
-        ? acp.thoughtTiming.completedAt - acp.thoughtTiming.startedAt
-        : null;
-
-    if (toolSummary) {
-      return (
-        <span className="flex items-baseline gap-x-2 gap-y-1 flex-wrap text-xs">
-          <span className="text-foreground">工作记录</span>
-          <span className="font-mono tabular-nums">{toolSummary}</span>
-          {thoughtMs != null && (
-            <span className="text-[10px] text-muted-foreground font-mono">
-              · 思考用时 {fmtElapsed(thoughtMs)}
-            </span>
-          )}
-        </span>
-      );
-    }
-    if (acp?.thought) {
-      return <span>思考过程{thoughtMs != null ? ` · 用时 ${fmtElapsed(thoughtMs)}` : ""}</span>;
-    }
-    return <span>工作记录</span>;
-  }, [toolSummary, acp?.thought, acp?.thoughtTiming]);
+  const hasProgress = Boolean(progress && progress.trim().length > 0);
+  const isThinkingLive = Boolean(
+    running &&
+      acp?.thought &&
+      acp.thoughtTiming?.completedAt == null &&
+      (regularTools.length === 0 || (activeTools.length === 0 && Boolean(acp.statusHint?.includes("思考")))),
+  );
+  const showToolPanel =
+    regularTools.length > 0 ||
+    hasProgress ||
+    (running && Boolean(acp?.statusHint) && !isThinkingLive);
 
   const citations: CitationItem[] = React.useMemo(() => {
     if (acp?.citations && Array.isArray(acp.citations) && acp.citations.length > 0) {
@@ -899,7 +840,7 @@ const AssistantMessageView: React.FC<{
         data-message-id={messageId}
         data-preview-text=""
         data-from="assistant"
-        className={cn("flex gap-3 justify-start items-start group", enterAnimation(acp?.seenAt))}
+        className={cn("flex gap-3 justify-start items-start group", enterAnimation(messageId, acp?.seenAt))}
         onAnimationEnd={handleEnterAnimationEnd(messageId)}
       >
         <MessageAvatar>
@@ -917,8 +858,10 @@ const AssistantMessageView: React.FC<{
   }
 
   // 如果某轮助手消息非运行中且完全未产生任何正文、思考、工具调用或图片（例如刚开始就被取消），不渲染幽灵空卡
+  const hasTerminalNotice = !running && Boolean(acp.turnStatus && acp.turnStatus !== "done");
   const isEmptyTurn =
     !running &&
+    !hasTerminalNotice &&
     !acp.content &&
     !acp.thought &&
     !acp.artifacts?.length &&
@@ -930,6 +873,18 @@ const AssistantMessageView: React.FC<{
     return null;
   }
 
+  const contentDuplicatesBanner =
+    (acp.errorMessage != null && acp.content === acp.errorMessage) ||
+    acp.content === "_已取消本轮响应。_" ||
+    (acp.errorMessage != null && acp.content === `**执行失败**：${acp.errorMessage}`);
+  const showTurnStatusBanner = hasTerminalNotice && !contentDuplicatesBanner;
+  const isLatestMessage = messages[messages.length - 1]?.id === messageId;
+  const canResumeInterrupted =
+    !running &&
+    isLatestMessage &&
+    Boolean(onResumeInterrupted) &&
+    (acp.turnStatus === "interrupted" || acp.turnStatus === "cancelled");
+
   return (
     <MessagePrimitive.Root
       id={messageId}
@@ -937,16 +892,10 @@ const AssistantMessageView: React.FC<{
       data-message-id={messageId}
       data-preview-text=""
       data-from="assistant"
-      className={cn("flex gap-3 justify-start items-start group", enterAnimation(acp?.seenAt))}
+      className={cn("w-full group", enterAnimation(messageId, acp?.seenAt))}
       onAnimationEnd={handleEnterAnimationEnd(messageId)}
     >
-      <MessageAvatar className={cn(
-        "transition-colors",
-        running ? "bg-primary text-primary-foreground border-primary/40 shadow-sm" : "bg-muted text-foreground"
-      )}>
-        <Bot className="w-4 h-4" />
-      </MessageAvatar>
-      <MessageContent className="min-w-0 max-w-full">
+      <MessageContent className="w-full min-w-0 max-w-full">
         <div
           data-streaming={running ? "true" : "false"}
           className="acp-stream-ring relative w-full rounded-2xl"
@@ -962,6 +911,16 @@ const AssistantMessageView: React.FC<{
             >
               <div className="flex items-center justify-between gap-4 text-[11px] pb-2 border-b border-border/70">
           <div className="flex items-center gap-2 min-w-0">
+            <span
+              className={cn(
+                "inline-flex size-5 shrink-0 items-center justify-center rounded-md border transition-colors",
+                running
+                  ? "bg-primary text-primary-foreground border-primary/40 shadow-xs"
+                  : "bg-muted text-foreground border-border",
+              )}
+            >
+              <Bot className="w-3 h-3" />
+            </span>
             <span className="font-semibold text-foreground shrink-0">
               {isSystem ? "System" : agentName}
             </span>
@@ -973,6 +932,21 @@ const AssistantMessageView: React.FC<{
             {acp?.mode && acp.mode !== "default" && (
               <Badge variant="outline" className="text-[10px] h-4 px-1.5 font-mono text-muted-foreground shrink-0">
                 {acp.mode}
+              </Badge>
+            )}
+            {!running && acp?.turnStatus === "interrupted" && (
+              <Badge variant="warning" className="text-[10px] h-4 px-1.5 shrink-0">
+                已中断
+              </Badge>
+            )}
+            {!running && acp?.turnStatus === "cancelled" && (
+              <Badge variant="neutral" className="text-[10px] h-4 px-1.5 shrink-0">
+                已取消
+              </Badge>
+            )}
+            {!running && acp?.turnStatus === "error" && (
+              <Badge variant="destructive" className="text-[10px] h-4 px-1.5 shrink-0">
+                执行失败
               </Badge>
             )}
           </div>
@@ -1026,60 +1000,31 @@ const AssistantMessageView: React.FC<{
 
         {/* 等待态已提前 return 胶囊；此处只有到达过 token 的消息 */}
         <>
-          {/* 过程区：AgentActivity 统一自适应执行流 (思考链 + 阶段推进记录 + 工具调用流) */}
-          {(activityItems.length > 0 || (running && !!acp?.statusHint)) && (
-            <div className="rounded-xl border border-line/70 bg-surface/80 p-2.5 shadow-xs transition-colors">
-              <AgentActivity
-                open={activityOpen}
-                onOpenChange={setActivityOpen}
-                items={activityItems}
-                status={running ? "working" : "complete"}
-                duration={
-                  acp?.startedAt != null && acp?.completedAt != null
-                    ? (acp.completedAt - acp.startedAt) / 1000
-                    : 0
-                }
-                collapseOnComplete={true}
-                maxHeight={280}
-                activeLabel={
-                  <ThinkingShimmer duration={1.8} className="font-medium text-foreground">
-                    {liveLabel}
-                  </ThinkingShimmer>
-                }
-                summary={activitySummary}
-                renderWorkingStatus={({ label, duration }) => (
-                  <div className="flex w-full items-center gap-x-2 gap-y-1 flex-wrap text-xs min-w-0">
-                    <Loader
-                      variant="ascii-braille"
-                      size={13}
-                      speed={0.8}
-                      className="text-primary font-bold shrink-0"
-                    />
-                    {/* 状态标签只占一行：工具名可能是一整条命令，展开成三行会把
-                        下面的工具列表挤到屏外。 */}
-                    <span className="min-w-0 flex-1 truncate" title={typeof label === "string" ? label : undefined}>
-                      {typeof label === "string" ? (
-                        <ThinkingShimmer duration={1.8} className="font-medium text-foreground">
-                          {label}
-                        </ThinkingShimmer>
-                      ) : (
-                        label
-                      )}
-                    </span>
-                    {toolSummary && (
-                      <span className="basis-full sm:basis-auto font-mono tabular-nums text-muted-foreground">
-                        {toolSummary}
-                      </span>
-                    )}
-                    {duration > 0 && (
-                      <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-muted-foreground ml-auto">
-                        {Math.round(duration)}s
-                      </span>
-                    )}
-                  </div>
-                )}
-              />
-            </div>
+          {/* 独立思考链面板：与工具调用清晰解耦，流式期顶部 2px 扫光 + 贴底预览，结束后平滑收拢 */}
+          {acp.thought && (
+            <ReasoningPanel
+              messageId={messageId}
+              thought={acp.thought}
+              thoughtTiming={acp.thoughtTiming}
+              isThinkingLive={isThinkingLive}
+              userOpen={reasoningOpen}
+              onUserOpenChange={setReasoningOpen}
+            />
+          )}
+
+          {/* 独立工具调用与阶段推进面板：120fps 平滑折叠 + 40ms 阶梯入场 + 语义状态/终端/Diff */}
+          {showToolPanel && (
+            <ToolActivityPanel
+              messageId={messageId}
+              tools={regularTools}
+              toolStates={toolStates}
+              toolSummary={toolSummary}
+              progress={progress}
+              running={running}
+              liveLabel={liveLabel}
+              userOpen={activityOpen}
+              onUserOpenChange={setActivityOpen}
+            />
           )}
           {editedFiles.length > 0 && !running && (
             <TurnDiffViewer
@@ -1089,11 +1034,61 @@ const AssistantMessageView: React.FC<{
               onOpenChangesModal={() => setTurnChangesOpen(true)}
             />
           )}
-          <GenerativeActionContext.Provider value={onGenerativeAction}>
-            <AssistantMessageBody />
-            <AcpContentBlocks blocks={acp.contentBlocks} />
-            <AcpSessionArtifacts entries={acp.artifacts} />
-          </GenerativeActionContext.Provider>
+          <AssistantMessageBody />
+          <AcpContentBlocks blocks={acp.contentBlocks} />
+          <AcpSessionArtifacts entries={acp.artifacts} />
+          {showTurnStatusBanner && (
+            <div
+              data-turn-status={acp.turnStatus}
+              className={cn(
+                "mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border px-3 py-2 text-xs leading-relaxed",
+                acp.turnStatus === "error"
+                  ? "border-destructive/40 bg-destructive/10 text-destructive"
+                  : acp.turnStatus === "interrupted"
+                    ? "border-warning/40 bg-warning/10 text-warning"
+                    : "border-border bg-muted/40 text-muted-foreground",
+              )}
+            >
+              {acp.turnStatus === "cancelled" ? (
+                <Info className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="min-w-0 flex-1">
+                {acp.turnStatus === "interrupted"
+                  ? acp.errorMessage || "本轮任务因服务重启中断，已保留重启前的全部进度；点击继续可接续执行。"
+                  : acp.turnStatus === "error"
+                    ? `本轮执行失败：${acp.errorMessage || "未知错误"}`
+                    : acp.errorMessage || "本轮已停止，以上为停止前保留的部分进度；点击继续可接续当前会话。"}
+              </span>
+              {canResumeInterrupted && (
+                <button
+                  type="button"
+                  disabled={threadRunning}
+                  onClick={() => void onResumeInterrupted?.(acp)}
+                  className="ml-auto inline-flex items-center gap-1.5 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                  title="自动重连并通过当前会话上下文接续执行"
+                >
+                  <Play className="w-3 h-3" />
+                  <span>继续执行</span>
+                </button>
+              )}
+            </div>
+          )}
+          {!showTurnStatusBanner && canResumeInterrupted && (
+            <div data-turn-status={acp.turnStatus} className="mt-2 flex items-center justify-end">
+              <button
+                type="button"
+                disabled={threadRunning}
+                onClick={() => void onResumeInterrupted?.(acp)}
+                className="inline-flex items-center gap-1.5 rounded-md bg-primary px-2.5 py-1 text-[11px] font-medium text-primary-foreground hover:bg-primary/90 transition-colors cursor-pointer disabled:opacity-50 shrink-0"
+                title="自动重连并通过当前会话上下文接续执行"
+              >
+                <Play className="w-3 h-3" />
+                <span>继续执行</span>
+              </button>
+            </div>
+          )}
           {citations.length > 0 && <Citations citations={citations} idPrefix={`msg-${messageId}`} open={citationsOpen} onOpenChange={setCitationsOpen} />}
           {acp?.content && /Reasoning Cache Expired|referenced reasoning item .* expired/i.test(acp.content) && (
             <div className="mt-2.5 p-3 rounded-lg border border-warning/40 bg-warning/10 flex items-center justify-between gap-3 text-xs">
@@ -1102,7 +1097,6 @@ const AssistantMessageView: React.FC<{
                 type="button"
                 onClick={() => {
                   if (onNewSession) onNewSession();
-                  else useStudioStore.getState().newThread(useStudioStore.getState().activeAgentId);
                 }}
                 className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-primary text-primary-foreground text-xs font-medium hover:bg-primary/90 transition-colors cursor-pointer shrink-0"
               >
@@ -1160,6 +1154,26 @@ const AssistantMessageView: React.FC<{
                 <RefreshCw className="w-3.5 h-3.5" />
               </MagneticButton>
             </ActionBarPrimitive.Reload>
+            {acp.entryId != null && capabilities?.fork === "checkpoint" && onForkAtEntry && (
+              <MagneticButton
+                strength={0.2}
+                onClick={() => void onForkAtEntry(acp.entryId!)}
+                className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
+                title="从此检查点创建分支会话"
+              >
+                <GitFork className="w-3.5 h-3.5" />
+              </MagneticButton>
+            )}
+            {acp.entryId != null && capabilities?.rewind && onRewindToEntry && (
+              <MagneticButton
+                strength={0.2}
+                onClick={() => void onRewindToEntry(acp.entryId!, false)}
+                className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
+                title="回滚对话与文件至此检查点"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+              </MagneticButton>
+            )}
           </ActionBarPrimitive.Root>
         </div>
             </MessageBubbleContent>
@@ -1176,9 +1190,16 @@ const AssistantMessageView: React.FC<{
   );
 };
 
+function formatResetsAt(val: string | number | null | undefined): string | null {
+  if (val == null) return null;
+  const d = new Date(val);
+  if (Number.isNaN(d.getTime())) return String(val);
+  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
 const SystemMessageView: React.FC = () => {
   const messageId = useAuiState((s) => s.message.id);
-  const messages = useStudioMessages();
+  const { messages } = React.useContext(ChatViewContext);
   const idx = messages.findIndex((m) => m.id === messageId);
   const [open, setOpen] = useSessionDisclosure(`${messageId}:system`);
 
@@ -1200,9 +1221,27 @@ const SystemMessageView: React.FC = () => {
 
   if (cluster.length === 0) return null;
 
-  // 单条系统消息：保持经典胶囊
+  // 单条系统消息：按语义类型渲染 notice / compaction / rewind / 普通记录
   if (cluster.length === 1) {
-    const content = cluster[0].content || "";
+    const item = cluster[0];
+    const content = item.content || "";
+    const resetLabel = formatResetsAt(item.resetsAt);
+    const pillClass =
+      item.systemKind === "notice"
+        ? item.noticeKind === "error"
+          ? "bg-destructive/10 border-destructive/40 text-destructive"
+          : item.noticeKind === "quota" || item.noticeKind === "retry"
+            ? "bg-warning/10 border-warning/40 text-warning"
+            : "bg-muted/60 border-border/70 text-muted-foreground"
+        : "bg-muted/60 border-border/70 text-muted-foreground";
+    const IconComp =
+      item.systemKind === "compaction"
+        ? Minimize2
+        : item.systemKind === "rewind"
+          ? RotateCcw
+          : item.systemKind === "notice" && item.noticeKind !== "info"
+            ? AlertTriangle
+            : Info;
     return (
       <MessagePrimitive.Root
         id={messageId}
@@ -1211,9 +1250,14 @@ const SystemMessageView: React.FC = () => {
         data-from="system"
         className="w-full flex items-center justify-center my-3 px-4 select-none animate-fade-slide-in"
       >
-        <div className="inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full bg-muted/60 border border-border/70 text-muted-foreground text-xs shadow-xs max-w-xl text-center">
-          <Info className="w-3.5 h-3.5 text-muted-foreground/80 shrink-0" />
+        <div className={cn("inline-flex items-center gap-2 px-3.5 py-1.5 rounded-full border text-xs shadow-xs max-w-xl text-center", pillClass)}>
+          <IconComp className="w-3.5 h-3.5 shrink-0 opacity-85" />
           <span className="leading-relaxed">{content}</span>
+          {resetLabel && (
+            <span className="font-mono text-[10px] opacity-80 shrink-0">
+              · 恢复时间 {resetLabel}
+            </span>
+          )}
         </div>
       </MessagePrimitive.Root>
     );
@@ -1267,8 +1311,7 @@ const ThreadMessageRouter: React.FC<{
   agentName: string;
   cwd?: string | null;
   onNewSession?: () => void;
-  onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
-}> = ({ agentName, cwd, onNewSession, onGenerativeAction }) => {
+}> = ({ agentName, cwd, onNewSession }) => {
   const role = useAuiState((s) => s.message.role);
   if (role === "user") return <UserMessageView />;
   if (role === "system") return <SystemMessageView />;
@@ -1277,12 +1320,11 @@ const ThreadMessageRouter: React.FC<{
       agentName={agentName}
       cwd={cwd}
       onNewSession={onNewSession}
-      onGenerativeAction={onGenerativeAction}
     />
   );
 };
 
-const ThreadLoadEarlier: React.FC = () => {
+const ThreadLoadEarlier: React.FC<{ onWillLoadEarlier?: () => void }> = ({ onWillLoadEarlier }) => {
   const visible = useAuiState((s) => s.thread.hasEarlier || s.thread.isLoadingEarlier);
   const loading = useAuiState((s) => s.thread.isLoadingEarlier);
   if (!visible) return null;
@@ -1290,6 +1332,7 @@ const ThreadLoadEarlier: React.FC = () => {
     <div className="flex justify-center pb-4">
       <ThreadPrimitive.LoadEarlier asChild>
         <button
+          onClick={() => onWillLoadEarlier?.()}
           className="px-3 py-1.5 rounded-full border border-border bg-card/90 text-xs text-muted-foreground hover:text-primary hover:border-primary/40 shadow-sm transition-colors disabled:opacity-60"
           title="加载更早的历史消息"
         >
@@ -1305,7 +1348,16 @@ const ThreadLoadEarlier: React.FC = () => {
 // ---------- root view (composer 由 App 包在同一 Provider 内渲染) ----------
 
 export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
+  messages,
+  pendingPermissions = [],
+  pendingElicitations = [],
+  capabilities = null,
+  goal,
+  planProposed,
   agentName = "Agent",
+  agents,
+  activeAgentId,
+  onSelectAgent,
   onSelectSuggestion,
   connected,
   sessionId,
@@ -1315,9 +1367,48 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   onNewSession,
   cwd,
   onGenerativeAction,
+  onForkAtEntry,
+  onRewindToEntry,
+  onResumeInterrupted,
 }) => {
-  const { viewportRef, contentRef, restoreTo, position, pauseFollowing } = useStickToBottom<HTMLDivElement>();
+  const { viewportRef, contentRef, restoreTo, position, pauseFollowing, capturePrependAnchor } = useStickToBottom<HTMLDivElement>();
   const [dragOver, setDragOver] = React.useState(false);
+  const pendingAnchorRestoreRef = React.useRef<(() => void) | null>(null);
+  const firstMessageId = messages[0]?.id ?? null;
+
+  React.useLayoutEffect(() => {
+    const restore = pendingAnchorRestoreRef.current;
+    if (!restore) return;
+    pendingAnchorRestoreRef.current = null;
+    restore();
+  }, [firstMessageId]);
+
+  const chatViewCtx = React.useMemo<ChatViewContextValue>(() => {
+    const messagesById = new Map<string, Message>();
+    for (const m of messages) {
+      messagesById.set(m.id, m);
+    }
+    return {
+      messages,
+      messagesById,
+      pendingPermissions,
+      pendingElicitations,
+      capabilities,
+      onGenerativeAction,
+      onForkAtEntry,
+      onRewindToEntry,
+      onResumeInterrupted,
+    };
+  }, [
+    messages,
+    pendingPermissions,
+    pendingElicitations,
+    capabilities,
+    onGenerativeAction,
+    onForkAtEntry,
+    onRewindToEntry,
+    onResumeInterrupted,
+  ]);
 
   // 滚动位置是会话的：切走时记下，切回来原样放回（新会话的内容晚一两帧才铺上，
   // 放不到位的会等内容长高再放）；没离开过的会话贴底。
@@ -1355,6 +1446,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   };
 
   return (
+    <ChatViewContext.Provider value={chatViewCtx}>
     <ThreadPrimitive.Root
       className="flex-1 flex flex-col min-h-0 bg-background relative overflow-hidden"
       onDragOver={handleDragOver}
@@ -1393,6 +1485,9 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           <ThreadPrimitive.Empty>
             <AssistantWelcome
               agentName={agentName}
+              agents={agents}
+              activeAgentId={activeAgentId}
+              onSelectAgent={onSelectAgent}
               onSelectSuggestion={onSelectSuggestion}
               connected={connected}
               sessionId={sessionId}
@@ -1402,15 +1497,39 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
               cwd={cwd}
             />
           </ThreadPrimitive.Empty>
-          <div ref={contentRef} className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto space-y-6 px-3 sm:px-4">
-            <ThreadLoadEarlier />
+          <div ref={contentRef} className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto space-y-6">
+            {goal && (
+              <div className="rounded-xl border border-border bg-card/80 px-3.5 py-2.5 flex items-start gap-2.5 text-xs">
+                <Target className="w-3.5 h-3.5 text-primary shrink-0 mt-0.5" />
+                <div className="min-w-0">
+                  <div className="text-[10px] font-medium uppercase tracking-wide text-muted-foreground">当前目标</div>
+                  <div className="text-foreground leading-relaxed break-words">{goal}</div>
+                </div>
+              </div>
+            )}
+            {planProposed && (
+              <div className="rounded-xl border border-border bg-card/90 px-3.5 py-3 space-y-2 text-xs">
+                <div className="flex items-center gap-2 font-medium text-foreground">
+                  <FileCode2 className="w-3.5 h-3.5 text-primary shrink-0" />
+                  <span>提议的执行方案</span>
+                </div>
+                <div className="max-h-60 overflow-y-auto overscroll-contain text-muted-foreground">
+                  <AcpStandaloneMarkdown content={planProposed} />
+                </div>
+              </div>
+            )}
+            <ThreadLoadEarlier
+              onWillLoadEarlier={() => {
+                pauseFollowing();
+                pendingAnchorRestoreRef.current = capturePrependAnchor();
+              }}
+            />
             <ThreadPrimitive.Messages>
               {() => (
                 <ThreadMessageRouter
                   agentName={agentName}
                   cwd={cwd}
                   onNewSession={onNewSession}
-                  onGenerativeAction={onGenerativeAction}
                 />
               )}
             </ThreadPrimitive.Messages>
@@ -1431,11 +1550,12 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
         </ThreadPrimitive.Viewport>
       </MessageScroller>
     </ThreadPrimitive.Root>
+    </ChatViewContext.Provider>
   );
 };
 
 export const AssistantLoadingSkeleton: React.FC = () => (
-  <div className="space-y-2 py-1 max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto px-3 sm:px-4">
+  <div className="space-y-2 py-1 max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto">
     <Skeleton className="h-3.5 w-[92%]" />
     <Skeleton className="h-3.5 w-[78%]" />
     <Skeleton className="h-3.5 w-[64%]" />

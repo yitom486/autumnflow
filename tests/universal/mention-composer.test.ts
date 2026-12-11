@@ -72,7 +72,7 @@ describe("@-mention composer integration", () => {
     await act(async () => {
       root.render(
         h(QueryClientProvider, { client: qc },
-          h(AcpAssistantProvider, { onSend: () => {}, onStop: () => {} } as any,
+          h(AcpAssistantProvider, { messages: [], isRunning: false, onSend: () => {}, onStop: () => {} },
             h(Harness, { onAttachments: (a) => (latest = a) })))
       );
     });

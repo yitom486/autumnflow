@@ -544,7 +544,7 @@ export const AcpGenerativeToolCard: React.FC<{
       }
       if (options.length === 0) {
         return (
-          <div className="my-2.5 rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground max-w-xl">
+          <div className="my-2.5 w-full rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground">
             <div className="flex items-center gap-2 font-medium mb-1">
               <HelpCircle className="w-4 h-4 text-primary shrink-0" />
               <span>{title}</span>
@@ -609,7 +609,7 @@ export const AcpGenerativeToolCard: React.FC<{
       }
       if (items.length === 0) {
         return (
-          <div className="my-2.5 rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground max-w-xl">
+          <div className="my-2.5 w-full rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground">
             <div className="flex items-center gap-2 font-medium mb-1">
               <ListChecks className="w-4 h-4 text-primary shrink-0" />
               <span>{title}</span>
@@ -661,7 +661,7 @@ export const AcpGenerativeToolCard: React.FC<{
       }
       if (metrics.length === 0) {
         return (
-          <div className="my-2.5 rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground max-w-xl">
+          <div className="my-2.5 w-full rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground">
             <div className="flex items-center gap-2 font-medium mb-1">
               <BarChart3 className="w-4 h-4 text-primary shrink-0" />
               <span>{title}</span>
@@ -723,7 +723,7 @@ export const AcpGenerativeToolCard: React.FC<{
       }
       if (fields.length === 0) {
         return (
-          <div className="my-2.5 rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground max-w-xl">
+          <div className="my-2.5 w-full rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground">
             <div className="flex items-center gap-2 font-medium mb-1">
               <SlidersHorizontal className="w-4 h-4 text-primary shrink-0" />
               <span>{title}</span>

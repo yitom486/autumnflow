@@ -3,9 +3,11 @@ import type { ContentBlock } from "@agentclientprotocol/sdk";
 import { artifactKey, type SessionArtifact } from "../../../shared/acp-session-state";
 import { AcpStandaloneMarkdown } from "./AcpMarkdown";
 import { AcpImageView } from "./AcpMedia";
-import { useStudioStore } from "@/stores/useStudioStore";
-import { sessionRpc } from "@/lib/universal-api";
 import { Button } from "@/components/atoms/Button";
+import { withChordRef } from "@/lib/chord-client";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ConversationView } from "../../../shared/contracts";
+import { useStudioStore } from "@/stores/useStudioStore";
 
 function ResourceUri({ uri, title }: { uri: string; title?: string }) {
   const external = /^https?:\/\//i.test(uri);
@@ -30,7 +32,7 @@ export function AcpContentBlocks({ blocks }: { blocks?: ContentBlock[] | null })
 const compactionStatus = (status: string) => ({ in_progress: "正在整理上下文", completed: "上下文整理完成", failed: "上下文整理失败", cancelled: "上下文整理已取消" }[status] ?? status);
 
 export function AcpSessionArtifacts({ entries }: { entries?: SessionArtifact[] }) {
-  const agentId = useStudioStore(state => state.activeAgentId);
+  const activeConversationId = useStudioStore(state => state.activeConversationId);
   const [cancelling, setCancelling] = useState<string | null>(null);
   const [error, setError] = useState("");
   return <div className="space-y-2">{entries?.map(entry => {
@@ -47,10 +49,10 @@ export function AcpSessionArtifacts({ entries }: { entries?: SessionArtifact[] }
       case "compaction": title = compactionStatus(entry.value.status); content = <>{entry.value.error && <p role="alert" className="text-destructive whitespace-pre-wrap">{entry.value.error}</p>}<AcpContentBlocks blocks={entry.value.summary} /></>; break;
       case "message": title = "会话消息"; content = <><p className="text-xs text-muted-foreground break-all">{entry.value.senderSessionId ?? "发送方"} → {entry.value.recipientSessionId ?? "当前会话"}</p><AcpContentBlocks blocks={entry.value.content} /></>; break;
       case "subagent": title = entry.value.title || "子任务"; content = <><p className="whitespace-pre-wrap">{entry.value.description}</p>{entry.value.state && <p className="text-xs text-muted-foreground">{({ running: "执行中", idle: "已就绪", requires_action: "等待处理", unknown: "状态未确认" }[entry.value.state.state] ?? entry.value.state.state)}</p>}
-        {entry.value.capabilities?.cancel != null && <Button size="xs" disabled={cancelling === entry.value.sessionId} onClick={async () => {
+        {entry.value.capabilities?.cancel != null && activeConversationId != null && <Button size="xs" disabled={cancelling === entry.value.sessionId} onClick={async () => {
           const sessionId = entry.value.sessionId;
           setCancelling(sessionId); setError("");
-          try { await sessionRpc(agentId, "cancel", { sessionId }); }
+          try { await withChordRef(ConversationView, { conversationId: activeConversationId }, (ref) => ref.cancel(BACKGROUND_CONTEXT)); }
           catch (err) { setError(err instanceof Error ? err.message : "取消失败"); }
           finally { setCancelling(null); }
         }}>{cancelling === entry.value.sessionId ? "正在停止…" : "停止子任务"}</Button>}

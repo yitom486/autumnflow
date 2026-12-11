@@ -1,19 +1,30 @@
-import React, { Suspense, lazy, memo, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import React, { Suspense, lazy, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
-  MarkdownTextPrimitive,
-  memoizeMarkdownComponents,
   useIsMarkdownCodeBlock,
   type CodeHeaderProps,
 } from "@assistant-ui/react-markdown";
-import "@assistant-ui/react-markdown/styles/dot.css";
+import { cjk } from "@streamdown/cjk";
+import {
+  defaultComponents,
+  defaultRehypePlugins,
+  Streamdown,
+  useIsCodeFenceIncomplete,
+  type PluginConfig,
+} from "streamdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
 import ReactMarkdown from "react-markdown";
-import { Check, Copy, CornerDownLeft, Info, Lightbulb, AlertCircle, AlertTriangle, ShieldAlert } from "lucide-react";
+import { Check, Copy, CornerDownLeft, Info, Lightbulb, AlertCircle, AlertTriangle, Loader2, ShieldAlert } from "lucide-react";
 import { useMessagePartText, type TextMessagePartComponent } from "@assistant-ui/react";
-import { closeOpenFences, hasMath, preprocessMarkdown } from "@/lib/markdown-preprocess";
+import {
+  hasMath,
+  normalizeDisplayMath,
+  normalizeLooseEmphasis,
+  preprocessMarkdown,
+} from "@/lib/markdown-preprocess";
+import { extractOpenMermaidTail } from "@/lib/streaming-markdown";
+import { useSmoothStreamText } from "@/hooks/useSmoothStreamText";
 import { getMathPlugins, loadMathPlugins, subscribeMath } from "@/components/assistant/math-plugins";
-import { useDeviceFps } from "@/lib/fps-adaptive";
 import { cn } from "@/lib/utils";
 import { AcpImageView, isSafeLinkHref, isSafeMediaSrc } from "@/components/assistant/AcpMedia";
 import { Citation } from "@/components/primitives/Citations";
@@ -206,37 +217,37 @@ const ALERT_STYLES: Record<string, {
   label: string;
 }> = {
   NOTE: {
-    border: "border-blue-500/30",
-    bg: "bg-blue-500/10",
-    text: "text-blue-500",
+    border: "border-primary/30",
+    bg: "bg-primary/8",
+    text: "text-primary",
     icon: Info,
     label: "Note",
   },
   TIP: {
-    border: "border-emerald-500/30",
-    bg: "bg-emerald-500/10",
-    text: "text-emerald-500",
+    border: "border-success/35",
+    bg: "bg-success/10",
+    text: "text-success",
     icon: Lightbulb,
     label: "Tip",
   },
   IMPORTANT: {
-    border: "border-purple-500/30",
-    bg: "bg-purple-500/10",
-    text: "text-purple-500",
+    border: "border-signal/35",
+    bg: "bg-signal/10",
+    text: "text-signal",
     icon: AlertCircle,
     label: "Important",
   },
   WARNING: {
-    border: "border-amber-500/30",
-    bg: "bg-amber-500/10",
-    text: "text-amber-500",
+    border: "border-warning/35",
+    bg: "bg-warning/10",
+    text: "text-warning",
     icon: AlertTriangle,
     label: "Warning",
   },
   CAUTION: {
-    border: "border-rose-500/30",
-    bg: "bg-rose-500/10",
-    text: "text-rose-500",
+    border: "border-destructive/35",
+    bg: "bg-destructive/10",
+    text: "text-destructive",
     icon: ShieldAlert,
     label: "Caution",
   },
@@ -550,23 +561,50 @@ const acpComponents = memoizeStableMarkdownComponents({
  */
 const AcpMermaidDiagram = lazy(() => import("./AcpMermaidDiagram"));
 
-const MermaidBlock: React.FC<{ code: string }> = ({ code }) => (
-  <div data-mermaid-block>
-    <Suspense
-      fallback={
-        <div
-          className="my-2 flex items-center gap-2 rounded-lg border border-border bg-background/60 px-3 py-4 text-xs text-muted-foreground"
-          role="status"
-        >
-          <span className="w-2 h-2 rounded-full bg-primary animate-pulse shrink-0" />
-          <span className="animate-pulse">图表组件加载中…</span>
-        </div>
-      }
-    >
-      <AcpMermaidDiagram code={code} />
-    </Suspense>
+interface StreamingMarkdownContextValue {
+  readonly isStreaming: boolean;
+  readonly openMermaidTail: string | null;
+}
+
+const StreamingMarkdownContext = React.createContext<StreamingMarkdownContextValue>({
+  isStreaming: false,
+  openMermaidTail: null,
+});
+
+const MermaidStreamingPlaceholder: React.FC = () => (
+  <div
+    data-mermaid-streaming
+    role="status"
+    className="my-2 flex items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2.5 text-xs text-muted-foreground"
+  >
+    <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none text-primary shrink-0" />
+    <span>Mermaid 图表流式生成中，闭合后自动渲染交互视图…</span>
   </div>
 );
+
+const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
+  const { isStreaming, openMermaidTail } = useContext(StreamingMarkdownContext);
+  if (isStreaming && openMermaidTail !== null && code.trim() === openMermaidTail) {
+    return <MermaidStreamingPlaceholder />;
+  }
+  return (
+    <div data-mermaid-block>
+      <Suspense
+        fallback={
+          <div
+            className="my-2 flex items-center gap-2 rounded-lg border border-border bg-background/60 px-3 py-4 text-xs text-muted-foreground"
+            role="status"
+          >
+            <span className="w-2 h-2 rounded-full bg-primary animate-pulse shrink-0" />
+            <span className="animate-pulse">图表组件加载中…</span>
+          </div>
+        }
+      >
+        <AcpMermaidDiagram code={code} />
+      </Suspense>
+    </div>
+  );
+};
 
 const ReactPreviewBlock: React.FC<{ code: string }> = ({ code }) => (
   <Suspense
@@ -592,55 +630,337 @@ const HtmlPreviewBlock: React.FC<{ code: string }> = ({ code }) => (
   </Suspense>
 );
 
-const customByLanguage = {
-  mermaid: { SyntaxHighlighter: MermaidBlock },
-  "react-preview": { SyntaxHighlighter: ReactPreviewBlock },
-  "tsx-preview": { SyntaxHighlighter: ReactPreviewBlock },
-  "jsx-preview": { SyntaxHighlighter: ReactPreviewBlock },
-  "html-preview": { SyntaxHighlighter: HtmlPreviewBlock },
-  "ui-preview": { SyntaxHighlighter: ReactPreviewBlock },
-};
-
 const BASE_REMARK = [remarkGfm];
 const BASE_REHYPE = [rehypeRaw];
-const fencesOnly = (t: string) => closeOpenFences(t);
+
+type StreamdownPluginKey = "code" | "math";
+
+// Keep `@streamdown/cjk` eager (1.8 KB) so streaming Chinese text never triggers mid-stream remounts.
+const cachedStreamdownPlugins: PluginConfig = { cjk };
+const inflightStreamdownLoads: Partial<Record<StreamdownPluginKey, Promise<void>>> = {};
+
+async function loadStreamdownPlugin(key: StreamdownPluginKey): Promise<void> {
+  if (cachedStreamdownPlugins[key]) return;
+  if (!inflightStreamdownLoads[key]) {
+    inflightStreamdownLoads[key] = (async () => {
+      if (key === "code") {
+        const mod = await import("@streamdown/code");
+        cachedStreamdownPlugins.code = mod.code;
+      } else if (key === "math") {
+        const [mod] = await Promise.all([
+          import("@streamdown/math"),
+          import("katex/dist/katex.min.css"),
+        ]);
+        cachedStreamdownPlugins.math = mod.createMathPlugin({ singleDollarTextMath: true });
+      }
+    })();
+  }
+  await inflightStreamdownLoads[key];
+}
+
+const [defaultHardenFn, defaultHardenOpts] = Array.isArray(defaultRehypePlugins.harden)
+  ? (defaultRehypePlugins.harden as [unknown, Record<string, unknown>])
+  : [defaultRehypePlugins.harden, {}];
+
+const customSanitizePlugin = (() => {
+  const rawSanitize = defaultRehypePlugins.sanitize;
+  if (Array.isArray(rawSanitize) && rawSanitize.length >= 2 && rawSanitize[1] && typeof rawSanitize[1] === "object") {
+    const schema = rawSanitize[1] as { tagNames?: string[]; [key: string]: unknown };
+    const nextTags = Array.isArray(schema.tagNames)
+      ? Array.from(new Set([...schema.tagNames, "mark", "abbr"]))
+      : undefined;
+    return [rawSanitize[0], { ...schema, ...(nextTags ? { tagNames: nextTags } : {}) }];
+  }
+  return rawSanitize;
+})();
+
+const STREAMDOWN_REHYPE_PLUGINS = [
+  defaultRehypePlugins.raw,
+  customSanitizePlugin,
+  ...(defaultRehypePlugins.undoubleClobberPrefix
+    ? [defaultRehypePlugins.undoubleClobberPrefix]
+    : []),
+  [defaultHardenFn, { ...defaultHardenOpts, linkBlockPolicy: "text-only" }],
+] as NonNullable<React.ComponentProps<typeof Streamdown>["rehypePlugins"]>;
+
+const STREAMDOWN_CONTROLS = {
+  code: true,
+  table: true,
+} as const;
+
+const STREAMDOWN_SHIKI_THEME: NonNullable<React.ComponentProps<typeof Streamdown>["shikiTheme"]> = [
+  "github-light",
+  "github-dark",
+];
+
+const STREAMING_ANIMATION = {
+  animation: "fadeIn",
+  duration: 140,
+  easing: "ease-out",
+  sep: "word",
+  stagger: 12,
+  maxBacklogMs: 260,
+} as const;
+
+function extractNodeText(children: React.ReactNode): string {
+  if (typeof children === "string" || typeof children === "number") return String(children);
+  if (Array.isArray(children)) return children.map(extractNodeText).join("");
+  if (React.isValidElement<{ children?: React.ReactNode }>(children)) {
+    return extractNodeText(children.props.children);
+  }
+  return "";
+}
+
+/** Normalize LaTeX `\[...\]` / `\(...\)` & loose CJK emphasis without closing open fences (Streamdown handles incomplete fences natively). */
+function normalizeForStreamdown(md: string): string {
+  if (!md) return md;
+  let out = md;
+  if (out.includes("\\[") || out.includes("\\(")) {
+    out = out.replace(
+      /(```[\s\S]*?```|`[^`\n]*`)|(\\\[([\s\S]*?)\\\])|(\\\(([^\n]+?)\\\))/g,
+      (full, code, _block, blockInner, _inline, inlineInner) => {
+        if (code) return code;
+        if (typeof blockInner === "string") return `\n\n$$\n${blockInner.trim()}\n$$\n\n`;
+        if (typeof inlineInner === "string") return `$${inlineInner}$`;
+        return full;
+      },
+    );
+  }
+  if (out.includes("$$")) {
+    out = normalizeDisplayMath(out);
+  }
+  if (out.includes("*") || out.includes("_")) {
+    out = normalizeLooseEmphasis(out);
+  }
+  return out;
+}
+
+const PreviewableStreamdownCode: React.FC<{
+  lang: string;
+  code: string;
+  codeProps: React.ComponentProps<typeof defaultComponents.code>;
+}> = memo(({ lang, code, codeProps }) => {
+  const [showPreview, setShowPreview] = useState(false);
+  return (
+    <div className="my-2 space-y-1.5">
+      <div className="flex items-center justify-end">
+        <button
+          type="button"
+          onClick={() => setShowPreview((prev) => !prev)}
+          className={cn(
+            "px-2 py-0.5 rounded-md text-[11px] font-sans font-medium transition-colors border border-border cursor-pointer",
+            showPreview
+              ? "bg-primary text-primary-foreground border-primary"
+              : "bg-muted/60 text-foreground hover:bg-accent",
+          )}
+          title={showPreview ? "隐藏实时预览" : "实时渲染并预览此交互组件"}
+        >
+          {showPreview ? "隐藏预览" : "运行预览"}
+        </button>
+      </div>
+      {showPreview && (
+        <Suspense
+          fallback={
+            <div className="p-3 text-xs text-muted-foreground animate-pulse border border-border rounded-lg bg-background/60">
+              沙箱加载中…
+            </div>
+          }
+        >
+          <ReactArtifactCard
+            code={code}
+            template={lang === "html" ? "html" : "react"}
+            title={`${lang} 原型预览`}
+          />
+        </Suspense>
+      )}
+      <defaultComponents.code {...codeProps} />
+    </div>
+  );
+});
+
+const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>["components"]> = {
+  blockquote: AcpBlockquote,
+  a: function StreamdownAcpLink({ className, href, children, ...props }: any) {
+    if (!isSafeLinkHref(href)) {
+      return <span className="text-muted-foreground">{children}</span>;
+    }
+    const text = extractNodeText(children).trim();
+    const citationMatch = text.match(/^\[?(\d+)\]?$/);
+    if (citationMatch) {
+      const idx = parseInt(citationMatch[1], 10);
+      return (
+        <Citation
+          citationId={`ref-${idx}`}
+          index={idx}
+          idPrefix="source"
+          label={`查看引用 ${idx}`}
+          className={className}
+        />
+      );
+    }
+    return (
+      <a
+        className={cn("text-primary underline-offset-2 hover:underline", className)}
+        target="_blank"
+        rel="noreferrer"
+        href={href}
+        {...props}
+      >
+        {children}
+      </a>
+    );
+  },
+  img: function StreamdownAcpImg({ src, alt }: any) {
+    if (!isSafeMediaSrc(src)) {
+      return (
+        <span className="text-muted-foreground text-xs">
+          {typeof alt === "string" && alt ? alt : "（已拦截不安全图片地址）"}
+        </span>
+      );
+    }
+    return <AcpImageView src={src} alt={typeof alt === "string" ? alt : undefined} />;
+  },
+  code: function StreamdownAcpCode(props: React.ComponentProps<typeof defaultComponents.code>) {
+    const incomplete = useIsCodeFenceIncomplete();
+    const { isStreaming, openMermaidTail } = useContext(StreamingMarkdownContext);
+    const isBlock = (props as Record<string, unknown>)["data-block"] === "true";
+    const className = typeof props.className === "string" ? props.className : "";
+    const langMatch = /language-([-\w]+)/.exec(className);
+    const lang = langMatch?.[1]?.toLowerCase() ?? "";
+
+    if (isBlock && lang) {
+      const rawCode = extractNodeText(props.children).replace(/\n$/, "");
+      if (lang === "mermaid") {
+        if (incomplete || (isStreaming && openMermaidTail !== null && rawCode.trim() === openMermaidTail)) {
+          return <MermaidStreamingPlaceholder />;
+        }
+        return <MermaidBlock code={rawCode} />;
+      }
+      if (
+        lang === "react-preview" ||
+        lang === "tsx-preview" ||
+        lang === "jsx-preview" ||
+        lang === "ui-preview"
+      ) {
+        if (!incomplete) return <ReactPreviewBlock code={rawCode} />;
+      }
+      if (lang === "html-preview") {
+        if (!incomplete) return <HtmlPreviewBlock code={rawCode} />;
+      }
+      if (
+        (lang === "react" || lang === "tsx" || lang === "jsx" || lang === "html") &&
+        !incomplete &&
+        rawCode.trim().length > 0
+      ) {
+        return <PreviewableStreamdownCode lang={lang} code={rawCode} codeProps={props} />;
+      }
+    }
+    return <defaultComponents.code {...props} />;
+  },
+  kbd: ({ className, ...props }: any) => (
+    <kbd
+      className={cn(
+        "inline-flex items-center justify-center font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded border border-border bg-muted/80 text-foreground shadow-xs select-all mx-0.5 align-middle tracking-tight",
+        className,
+      )}
+      {...props}
+    />
+  ),
+  mark: ({ className, ...props }: any) => (
+    <mark className={cn("bg-primary/20 text-foreground px-1 py-0.5 rounded font-medium", className)} {...props} />
+  ),
+  details: ({ className, ...props }: any) => (
+    <details
+      className={cn(
+        "my-2 rounded-lg border border-border bg-muted/30 p-2.5 text-xs transition-colors open:bg-muted/50",
+        className,
+      )}
+      {...props}
+    />
+  ),
+  summary: ({ className, ...props }: any) => (
+    <summary
+      className={cn(
+        "font-medium text-foreground cursor-pointer select-none outline-none py-0.5 hover:text-primary transition-colors flex items-center gap-1.5",
+        className,
+      )}
+      {...props}
+    />
+  ),
+};
 
 const AcpMarkdownContent = memo(() => {
-  const components = useMemo(() => acpComponents, []);
-  const byLanguage = useMemo(() => customByLanguage, []);
-  const { smoothOptions } = useDeviceFps();
   const part = useMessagePartText();
-  const text = part.text;
+  const isRunning = part.status.type === "running";
   /**
-   * 打字机只在「这一 part 仍在生成」时启用。
-   *
-   * 轮次结束时 `convertAcpMessage` 会把正文收缩为结论（`partitionTurnContent` 把过程段落
-   * 收进折叠区），正文不再是 displayedText 的前缀——此时若继续走 smooth，
-   * `useSmooth` 会命中 `!text.startsWith(displayedText)` 并清空重打，用户看到的就是
-   * 每轮结束时整段答案“消失再重新打一遍”。关闭 smooth 后收尾只发生一次结构变化，
-   * 不会再有重打动画。
+   * 120fps Streamdown 流式渲染管线（对齐 tele_bot）：
+   * - `useSmoothStreamText` 采用 τ=60ms 刷新率无关指数平滑 + UTF-16 代理对安全截断；
+   * - `Streamdown` 提供块级冻结缓存（前序闭合块零重解析）+ 词级 GPU 淡入动画（140ms / 12ms stagger）
+   *   + 原生 `parseIncompleteMarkdown` + `@streamdown/cjk` 中文标点零抖动；
+   * - 代码高亮（`@streamdown/code`）与公式（`@streamdown/math`）按需懒加载，不阻塞首屏。
    */
-  const smooth = process.env.NODE_ENV === "test" || part.status.type !== "running" ? false : smoothOptions;
-  const math = useSyncExternalStore(subscribeMath, getMathPlugins, getMathPlugins);
-  const needsMath = useMemo(() => hasMath(text), [text]);
+  const smoothText = useSmoothStreamText(part.text, isRunning);
+  const normalized = useMemo(() => normalizeForStreamdown(smoothText), [smoothText]);
+  const [, setPluginTick] = useState(0);
+
+  const needsCode = normalized.includes("```") || normalized.includes("~~~");
+  const needsMath = useMemo(() => hasMath(normalized), [normalized]);
+
   useEffect(() => {
-    if (needsMath && !math) void loadMathPlugins();
-  }, [needsMath, math]);
-  const useMath = needsMath && !!math;
-  const remarkPlugins = useMemo(() => (useMath ? [...BASE_REMARK, ...math!.remark] : BASE_REMARK), [useMath, math]);
-  const rehypePlugins = useMemo(() => (useMath ? [rehypeRaw, ...math!.rehype] : BASE_REHYPE), [useMath, math]);
-  const preprocess = useMemo(() => (useMath ? (t: string) => preprocessMarkdown(math!.preprocess(t)) : preprocessMarkdown), [useMath, math]);
+    let cancelled = false;
+    const needed: StreamdownPluginKey[] = [];
+    if (needsCode && !cachedStreamdownPlugins.code) needed.push("code");
+    if (needsMath && !cachedStreamdownPlugins.math) needed.push("math");
+    if (needed.length === 0) return;
+    void Promise.all(needed.map((k) => loadStreamdownPlugin(k))).then(() => {
+      if (!cancelled) setPluginTick((n) => n + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsCode, needsMath]);
+
+  const activePlugins = useMemo<PluginConfig>(() => {
+    const out: PluginConfig = { cjk: cachedStreamdownPlugins.cjk };
+    if (cachedStreamdownPlugins.code) out.code = cachedStreamdownPlugins.code;
+    if (cachedStreamdownPlugins.math) out.math = cachedStreamdownPlugins.math;
+    return out;
+  }, [Boolean(cachedStreamdownPlugins.code), Boolean(cachedStreamdownPlugins.math)]);
+
+  const openMermaidTail = useMemo(
+    () => (isRunning ? extractOpenMermaidTail(smoothText) : null),
+    [isRunning, smoothText],
+  );
+  const streamCtx = useMemo<StreamingMarkdownContextValue>(
+    () => ({ isStreaming: isRunning, openMermaidTail }),
+    [isRunning, openMermaidTail],
+  );
+
+  const everStreamedRef = useRef(isRunning);
+  if (isRunning) {
+    everStreamedRef.current = true;
+  }
+
   return (
-    <MarkdownTextPrimitive
-      defer={false}
-      remarkPlugins={remarkPlugins}
-      rehypePlugins={rehypePlugins}
-      preprocess={preprocess}
-      className="acp-md acp-preview-body text-sm leading-relaxed break-words text-foreground"
-      components={components}
-      componentsByLanguage={byLanguage}
-      smooth={smooth}
-    />
+    <StreamingMarkdownContext.Provider value={streamCtx}>
+      <div className="acp-md af-streamdown acp-preview-body min-w-0 max-w-full text-sm leading-relaxed break-words text-foreground">
+        <Streamdown
+          mode={isRunning || everStreamedRef.current ? "streaming" : "static"}
+          isAnimating={isRunning}
+          animated={isRunning ? STREAMING_ANIMATION : false}
+          components={streamdownComponents}
+          caret={undefined}
+          parseIncompleteMarkdown={isRunning}
+          plugins={activePlugins}
+          rehypePlugins={STREAMDOWN_REHYPE_PLUGINS}
+          controls={STREAMDOWN_CONTROLS}
+          shikiTheme={STREAMDOWN_SHIKI_THEME}
+          className="text-sm leading-relaxed"
+        >
+          {normalized}
+        </Streamdown>
+      </div>
+    </StreamingMarkdownContext.Provider>
   );
 });
 
