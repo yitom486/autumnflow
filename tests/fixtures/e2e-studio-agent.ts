@@ -125,6 +125,48 @@ const app = acp.agent({ name: "e2e-agent" })
       await new Promise(resolve => setTimeout(resolve, 1200));
       return { stopReason: "end_turn" };
     }
+    if (fullText === "E2E_SWITCH_BACK_LIVE") {
+      const blocks = Array.from(
+        { length: 8 },
+        (_, i) => `存量段落 ${i + 1}：这一段在切换会话之前就已经生成完毕，切回时不应当被 opacity:0 隐藏或从头打字机重播。`,
+      ).join("\n\n");
+      await text(ctx, sessionId, `${blocks}\n\n存量前半段标记_READY`);
+      // Stay actively running long enough for the test to switch away and switch back.
+      await new Promise(resolve => setTimeout(resolve, 3500));
+      for (const piece of ["\n\n后续增量：", "只平滑揭示", "真正新到达的片段。", "增量尾段标记_APPENDED"]) {
+        await text(ctx, sessionId, piece);
+        await new Promise(resolve => setTimeout(resolve, 60));
+      }
+      await new Promise(resolve => setTimeout(resolve, 800));
+      return { stopReason: "end_turn" };
+    }
+    if (fullText === "E2E_HEAVY_TOOLS") {
+      const bigLog = Array.from({ length: 650 }, (_, i) => `heavy-log-line-${i}: ${"x".repeat(36)}`).join("\n");
+      for (let i = 0; i < 45; i++) {
+        const toolCallId = `heavy-tool-${i}`;
+        const snapshot = {
+          type: "commandExecution",
+          id: toolCallId,
+          command: `bun test --filter suite-${i}`,
+          exitCode: 0,
+          aggregatedOutput: bigLog,
+        };
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: "tool_call_update",
+            toolCallId,
+            title: `bun test --filter suite-${i}`,
+            kind: "execute",
+            status: "completed",
+            rawInput: snapshot,
+            rawOutput: snapshot,
+          },
+        });
+      }
+      await text(ctx, sessionId, "HEAVY_TOOLS_DONE");
+      return { stopReason: "end_turn" };
+    }
     if (fullText.startsWith("E2E_PERMISSION")) {
       await ctx.client.notify(acp.methods.client.session.update, { sessionId, update: { sessionUpdate: "tool_call", toolCallId: `approval-${sessionId}`, title: "E2E 安全操作", kind: "execute", status: "pending" } });
       // A real reverse ACP request. No command executes in this fixture.
