@@ -12,6 +12,9 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+### Fixed
+- **修复终端 / 搜索 / 改文件命令提及生成式工具名时被误劫持为空交互卡片**：抽离严格的 [generative-tool-matcher.ts](src/components/assistant/generative-tool-matcher.ts)，按工具 `kind` / `name` 与 `rawInput.command` 直接排除 shell、读/改文件与检索类内置工具，仅认领真实的 `studio-ui` MCP、Antigravity `call_mcp_tool` 及带显式调用上下文的 OpenCode PTC 沙箱调用。
+
 ## [0.2.3] - 2026-12-11
 
 ### Added

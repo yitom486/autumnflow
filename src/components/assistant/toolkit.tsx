@@ -15,8 +15,18 @@ import {
 } from "./EditorialDiagramCard";
 import { HelpCircle, SlidersHorizontal, ListChecks, BarChart3 } from "lucide-react";
 import type { GenerativeCardAction } from "@/lib/present-result";
+import {
+  normalizeGenerativeToolName,
+  resolveGenerativeToolName,
+  isGenerativeTool,
+} from "./generative-tool-matcher";
 
 export type { GenerativeCardAction };
+export {
+  normalizeGenerativeToolName,
+  resolveGenerativeToolName,
+  isGenerativeTool,
+};
 
 /**
  * 现代 assistant-ui 生成式 UI 组件白名单注册表（符合 GenerativeUIComponentRegistry 规范）
@@ -141,108 +151,6 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent> =
  * 兼容性保留导出，避免废弃注册带来的 runtime context 警告
  */
 export const StudioGenerativeToolUIs: React.FC = () => null;
-
-/**
- * 规范化生成式工具名：支持多种代理客户端的调用和命名格式，包括：
- * - "render_editorial_diagram"
- * - "studio-ui_render_editorial_diagram"
- * - "studio-ui.render_editorial_diagram"
- * - "studio-ui/render_editorial_diagram"
- * - "tools[\"studio-ui\"].render_editorial_diagram"
- * - "await tools[\"studio-ui\"].render_editorial_diagram({ ... })"
- */
-export function normalizeGenerativeToolName(name?: string): string {
-  if (!name || typeof name !== "string") return "";
-  const str = name.trim();
-
-  // 1. 优先使用非字母数字前界匹配 4 大原生生成式工具名
-  //    真 agent (OpenCode / Claude) 常发 studio-ui__render_editorial_diagram，
-  //    \b 跨不过下划线 _，因此用 (?:^|[^a-zA-Z0-9]) 覆盖前缀下划线、双下划线或表达式。
-  const match = str.match(
-    /(?:^|[^a-zA-Z0-9])(render_editorial_diagram|show_interactive_card|render_react_sandbox|prompt_form)\b/i
-  );
-  if (match) {
-    return match[1].toLowerCase();
-  }
-
-  // 2. 剥离可能的代理调用前缀与参数括号
-  let clean = str.toLowerCase();
-  clean = clean.replace(/^.*tools\s*\[\s*["']?studio[-_]ui["']?\s*\]\.?/i, "");
-  clean = clean.replace(/^(?:mcp__)?(?:tools?__)?studio[-_]ui[:_./]+/i, "");
-  clean = clean.split(/[({\s]/)[0];
-
-  // 3. 兼容 MCP 命名空间分隔（studio-ui__xxx / mcp__studio-ui__xxx）
-  let namespaced = clean.replace(/^mcp__/i, "");
-  if (namespaced.includes("__")) {
-    const segs = namespaced.split("__").filter(Boolean);
-    namespaced = segs.length > 0 ? segs[segs.length - 1] : namespaced;
-  }
-  namespaced = namespaced.replace(/^_+|_+$/g, "");
-  if (namespaced && isGenerativeToolName(namespaced)) {
-    return namespaced;
-  }
-  return clean;
-}
-
-/**
- * 脚本类候选（code/script）必须是真实的 studio-ui 调用上下文，
- * 否则注释/字符串里顺带一提工具名也会误判成卡片（从工具组消失 + 渲染空卡）。
- * 真调用形如 tools["studio-ui"].xxx( 或 studio-ui.xxx(。
- */
-function hasStudioUiCallContext(code: string): boolean {
-  return /tools\s*\[\s*["']?studio-ui/i.test(code) || /studio-ui\s*[._]\s*\w+\s*\(/i.test(code);
-}
-
-export function resolveGenerativeToolName(tcOrName: any): string {
-  if (!tcOrName) return "";
-  if (typeof tcOrName === "string") {
-    const clean = normalizeGenerativeToolName(tcOrName);
-    return isGenerativeToolName(clean) ? clean : "";
-  }
-  const rawCode = typeof tcOrName.rawInput?.code === "string" ? tcOrName.rawInput.code : undefined;
-  const rawScript =
-    typeof tcOrName.rawInput?.script === "string" ? tcOrName.rawInput.script : undefined;
-  let input = tcOrName.rawInput;
-  if (typeof input === "string") {
-    try { input = JSON.parse(input); } catch { input = undefined; }
-  }
-  const candidates: unknown[] = [
-    tcOrName.name,
-    input?.ToolName,
-    tcOrName.title,
-    tcOrName.id,
-    tcOrName.kind,
-    tcOrName.rawOutput?.metadata?.toolCalls?.[0]?.tool,
-    tcOrName.rawOutput?.tool,
-    rawCode && hasStudioUiCallContext(rawCode) ? rawCode : undefined,
-    rawScript && hasStudioUiCallContext(rawScript) ? rawScript : undefined,
-    tcOrName.rawInput?.command,
-    tcOrName.rawInput?.CommandLine,
-    typeof tcOrName.rawInput === "string" ? tcOrName.rawInput : undefined,
-    typeof tcOrName.rawOutput === "string" ? tcOrName.rawOutput : undefined,
-  ];
-  for (const c of candidates) {
-    if (typeof c === "string") {
-      const clean = normalizeGenerativeToolName(c);
-      if (isGenerativeToolName(clean)) return clean;
-    }
-  }
-  return "";
-}
-
-export function isGenerativeTool(tcOrName: any): boolean {
-  if (!tcOrName) return false;
-  return Boolean(resolveGenerativeToolName(tcOrName));
-}
-
-function isGenerativeToolName(clean: string): boolean {
-  return (
-    clean === "show_interactive_card" ||
-    clean === "render_editorial_diagram" ||
-    clean === "render_react_sandbox" ||
-    clean === "prompt_form"
-  );
-}
 
 /**
  * 图表类型推断（纯函数，可测）：显式 diagramType 优先；缺失时按 data 形状推断，
