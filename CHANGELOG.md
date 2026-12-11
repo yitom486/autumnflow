@@ -12,10 +12,14 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 - **SQLite Durable 持久化内核（`server/durable/`）**：基于 `@earendil-works/pi-durable` 与 `@earendil-works/chord` 建立单一 WAL 事实源（`~/.autumnflow/autumnflow.sqlite`），统一持久化会话目录、每轮完整 transcript（含思考链、工具调用、计划、用量、产物）、流式快照（`LiveTurnDoc`）、待发送队列（`InboxDoc`）、待处理审批/表单、MCP 与技能开关及自定义 Agent；超大工具输出自动溢写至 `~/.autumnflow/tool-output/` 并支持按段分页查看。
-- **Chord 实时状态与生命周期引擎（`shared/contracts/`、`server/chord/`、`src/lib/chord-client.ts`）**：通过 `/api/chord` WebSocket 提供 `StudioCatalog`、`ConversationList`、`ConversationView`、`AgentRuntime` 四大增量同步契约，多窗口实时同步并彻底移除手写 SSE 重连循环、三套前端流式 reducer 与权限/提问轮询。
-- **`@yitom/acp-client` 原生工具与方言全面接入（`server/runtime/`）**：收拢为 9 个单最佳内置运行时（`codex`、`claude`、`antigravity`、`opencode`、`cursor`、`copilot`、`gemini`、`deepseek`、`pi`），全部走 `AcpClientEngine` 并接入原生能力：实时插话（`steer`）、检查点 Fork、对话/文件回滚（含 Dry-Run）、上下文压缩（含聚焦指令）、模型族 + 思考档位联动、会话级 `trustedMcpTools` 一键信任、Antigravity 安全警告横幅与 `McpConnectionHealth` 监控。
+- **独立常驻 StudioCore Daemon 与崩溃重启自动续跑（`server/daemon/`、`server/runtime/`）**：将 SQLite 内核、ACP 子进程与活跃轮次托管至独立常驻进程，支持 `--drain` 优雅排空与无缝重启；进程发生 `SIGKILL`/OOM 等异常崩溃后，重启默认自动基于 SQLite WAL 上下文（原始目标、已完成/中断工具、末尾输出摘要）续跑未完成任务并按 FIFO 顺序排空队列，内置防死循环熔断器（连续 2 次中断自动熔断并退回手动一键「继续执行」）。
+- **Chord 实时状态与生命周期引擎（`shared/contracts/`、`server/chord/`、`src/lib/chord-client.ts`）**：通过 `/api/chord` WebSocket 提供 `StudioCatalog`、`ConversationList`、`ConversationView`、`AgentRuntime` 四大严格 Schema 校验的增量同步契约，多窗口实时同步并彻底移除手写 SSE 重连循环、三套前端流式 reducer 与权限/提问轮询。
+- **`@yitom/acp-client` 原生工具与方言全面接入（`server/runtime/`）**：收拢为 9 个单最佳内置运行时（`codex`、`claude`、`antigravity`、`opencode`、`cursor`、`copilot`、`gemini`、`deepseek`、`pi`），全部走 `AcpClientEngine` 并接入原生能力：实时插话（`steer`）、检查点 Fork、对话/文件回滚（含 Dry-Run）、上下文压缩（含聚焦指令）、模型族与原生思考档位联动、会话级 `trustedMcpTools` 一键信任、Antigravity 安全警告横幅与 `McpConnectionHealth` 监控。
+- **120fps 流式渲染与思考/工具分栏面板（`src/components/assistant/`、`src/lib/streaming-markdown.ts`）**：升级刷新率无关的平滑流式输出（`τ = 60ms` 代理对安全切分、`τ = 34ms` 阻尼跟底、代码块/表格/数学公式防闪烁批释放），彻底分离「思考过程」与「工具执行」面板，补齐欢迎页与侧栏多运行时切换入口，并对齐工具卡片布局。
+- **全栈门禁与工程质量基建**：新增 UI 语义色审计脚本（`bun run audit:ui`）、全栈 Chromium Web E2E（覆盖独立 Daemon + Chord + 真实 `SIGKILL` 崩溃自动恢复 + 多运行时切换），CI 升级为并行构建、双系统单测与 4 分片 Electron E2E，Release 增加前置 `preflight` 校验与单次建版防竞态。
 
 ### Fixed
+- 修复带附件提示词在 ACP 线上重复发送文本的问题；补齐 Elicitation 表单/URL 弹窗宿主能力与会话隔离；修复子智能体（`opencode/child-session`）事件串入主会话与 prompt 总用量覆盖上下文窗口的问题；修复桌面打包后内置技能目录路径解析与标题栏主题重试定时器卸载竞态。
 - 修复工具调用 UI 的多项根因问题：非终端工具不再被误判为终端行（`isTerminal` 严格匹配 `widgetKey === "terminal"`）；折叠状态的 `ToolRow` 不再预先挂载详情与轮询终端；移除残留死代码组件并接入溢写输出分页查看器；宿主文件读取补齐流式字节上限与防符号链接逃逸校验。
 - 消息入场动效改成**由状态决定**而不是由组件挂载决定：消息上记一个"已播过"的标记，播完写回。切会话、重启都不会把整段历史重放一遍；新到达的消息照常播一次。回放出来的历史消息直接标记成已播过。
 - 修复切回后台会话时主界面变回"静态历史"的问题：以前切回来会先用本地缓存瞬间渲染，随后又拿 agent 的历史回放把消息整个替换掉——回放是重建的死快照（用户消息带着注入的上下文原文、工具调用和卡片都是重新生成的、展开状态全丢）。现在本地已有消息就不再回放覆盖，回放只给真正的冷会话铺底。

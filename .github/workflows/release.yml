@@ -22,11 +22,15 @@ env:
 
 jobs:
   preflight:
-    # 在昂贵的三端打包启动前，先快速校验 tag 版本号、CHANGELOG、UI 规范、类型与测试，
-    # 并提前创建一次 GitHub Release，彻底消除三端并行创建 Release 的竞态条件。
-    name: Preflight & Create Release
+    # 在昂贵的三端打包启动前，先快速校验 tag 版本号、CHANGELOG、UI 规范、类型、测试，
+    # 一次性构建跨平台通用的 dist/ + electron-dist/，并单次创建 GitHub Release，
+    # 彻底消除三端重复构建与并发创建 Release 的竞态条件。
+    name: Preflight, Build App & Create Release
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
         with:
@@ -51,13 +55,15 @@ jobs:
       - name: Extract and validate CHANGELOG release notes
         run: bun scripts/release-notes.ts "${{ github.ref_name }}" --out release-notes.md
 
-      - name: Cache Bun install cache
+      - name: Cache Bun & Electron (Linux)
         uses: actions/cache@v6
         with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          path: |
+            ~/.bun/install/cache
+            ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+            ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
@@ -68,8 +74,24 @@ jobs:
       - name: Typecheck (app + server + shared + desktop)
         run: bun run typecheck
 
-      - name: Unit & integration tests
+      - name: Unit & integration tests (Linux)
         run: bunx vitest run
+
+      - name: Web build (Vite)
+        run: bunx vite build
+
+      - name: Electron bundle
+        run: bun run build:electron
+
+      - name: Upload shared release app build
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-app-build
+          path: |
+            dist
+            electron-dist
+          retention-days: 1
+          if-no-files-found: error
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v3
@@ -77,7 +99,7 @@ jobs:
           body_path: release-notes.md
 
   build:
-    name: Build ${{ matrix.name }}
+    name: Package ${{ matrix.name }}
     needs: preflight
     timeout-minutes: 30
     strategy:
@@ -109,6 +131,9 @@ jobs:
               release/*.deb
               release/latest-linux.yml
     runs-on: ${{ matrix.os }}
+    env:
+      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
         with:
@@ -118,28 +143,39 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Cache Bun install cache
+      - name: Cache Bun & Electron (POSIX)
+        if: matrix.os != 'windows-latest'
         uses: actions/cache@v6
         with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          path: |
+            ~/.bun/install/cache
+            ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+            ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-
+
+      - name: Cache Electron binary (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-electron-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Typecheck (app + server + shared + desktop)
-        run: bun run typecheck
+      - name: Download shared release app build
+        uses: actions/download-artifact@v8
+        with:
+          name: release-app-build
+          path: .
 
-      - name: Unit & integration tests
+      # Linux unit tests already passed in preflight; run platform-specific suites on Windows & macOS.
+      - name: Unit & integration tests (${{ matrix.name }})
+        if: matrix.os != 'ubuntu-latest'
         run: bunx vitest run
-
-      - name: Web build
-        run: bun run build
-
-      - name: Electron bundle
-        run: bun run build:electron
 
       - name: Package ${{ matrix.platform }}
         run: bun run ${{ matrix.package_script }}

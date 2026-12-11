@@ -13,14 +13,16 @@ env:
   BUN_VERSION: "1.4.4"
 
 jobs:
-  verify:
-    name: Verify (${{ matrix.os }})
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+  build:
+    # Build OS-agnostic renderer (`dist/`) and Electron CJS bundles (`electron-dist/`)
+    # once on fast Linux (~1m), alongside static checks, then fan out to Web E2E and
+    # 4-shard Windows Electron E2E immediately without waiting for slow Windows unit tests.
+    name: Build & Static Checks (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
 
@@ -31,10 +33,12 @@ jobs:
       - name: Cache Bun install cache
         uses: actions/cache@v6
         with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          path: |
+            ~/.bun/install/cache
+            ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+            ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
@@ -45,36 +49,38 @@ jobs:
       - name: Typecheck (app + server + shared + desktop)
         run: bun run typecheck
 
-      - name: Unit & integration tests
-        run: bunx vitest run
-
-      - name: Web build
-        run: bun run build
+      # Typecheck already ran `tsc --noEmit` above, so invoke Vite directly to avoid double-tsc.
+      - name: Web build (Vite)
+        run: bunx vite build
 
       - name: Electron bundle check
         run: bun run build:electron
 
-      - name: Desktop runtime staging check
+      - name: Desktop runtime staging check (Linux)
         run: bun run stage:desktop
 
-      - name: Upload Windows E2E build artifacts
-        if: matrix.os == 'windows-latest'
+      - name: Upload shared app build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: electron-build-windows
+          name: app-build
           path: |
             dist
             electron-dist
           retention-days: 1
           if-no-files-found: error
 
-  web-e2e:
-    # Full-stack Chromium E2E against standalone Chord StudioCore daemon,
-    # SQLite WAL durable recovery (including hard SIGKILL auto-resume),
-    # multi-runtime switching, and card alignment checks.
-    name: Web E2E (Daemon + Chord + SIGKILL Recovery)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
+  unit:
+    # Runs immediately at t=0 in parallel with `build` on both Linux and Windows.
+    name: Unit & Integration Tests (${{ matrix.os }})
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
 
@@ -82,19 +88,70 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Cache Bun install cache
+      - name: Cache Bun & Electron (Linux)
+        if: matrix.os == 'ubuntu-latest'
         uses: actions/cache@v6
         with:
-          path: ~/.bun/install/cache
-          key: ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          path: |
+            ~/.bun/install/cache
+            ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-${{ env.BUN_VERSION }}-
+            ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-
+
+      # On Windows NTFS, restoring tens of thousands of tiny files in ~/.bun/install/cache
+      # is slower than downloading; cache only the single large Electron binary archive.
+      - name: Cache Electron binary (Windows)
+        if: matrix.os == 'windows-latest'
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-electron-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-electron-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Web build
-        run: bun run build
+      - name: Unit & integration tests
+        run: bunx vitest run
+
+  web-e2e:
+    # Full-stack Chromium E2E against standalone Chord StudioCore daemon,
+    # SQLite WAL durable recovery (including hard SIGKILL auto-resume),
+    # multi-runtime switching, and card alignment checks. Reuses `app-build`.
+    name: Web E2E (Daemon + Chord + SIGKILL Recovery)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+      electron_config_cache: ${{ runner.temp }}/electron-cache
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun & Electron (Linux)
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.bun/install/cache
+            ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-
+
+      - name: Install (frozen lockfile)
+        run: bun install --frozen-lockfile
+
+      - name: Download shared app build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: app-build
+          path: .
 
       - name: Ensure Chromium available
         run: |
@@ -119,18 +176,20 @@ jobs:
           if-no-files-found: ignore
 
   e2e:
-    # The Electron shell has no other coverage: the universal suite exercises
-    # the gateway in-process. This job exercises the packaged shell, tray/background
-    # policy, and real HTTP/Chord surface across two parallel Playwright shards,
-    # reusing the prebuilt dist/ + electron-dist/ artifacts from verify (windows-latest).
-    name: Electron E2E (Shard ${{ matrix.shard }}/2)
-    needs: verify
+    # Exercises the real Electron desktop shell, tray/background policy, Windows
+    # runtime staging (Shard 1), and live Chord/HTTP surface across 4 parallel
+    # shards, reusing `app-build` produced by `build` (~1m after push).
+    name: Electron E2E (Shard ${{ matrix.shard }}/4)
+    needs: build
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2]
+        shard: [1, 2, 3, 4]
+    env:
+      ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
+      electron_config_cache: ${{ runner.temp }}/electron-cache
     steps:
       - uses: actions/checkout@v7
 
@@ -138,27 +197,29 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Cache Bun & Electron binaries
+      - name: Cache Electron binary (Windows)
         uses: actions/cache@v6
         with:
-          path: |
-            ~/.bun/install/cache
-            ~/AppData/Local/electron/Cache
-          key: ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          path: ${{ runner.temp }}/electron-cache
+          key: ${{ runner.os }}-electron-${{ hashFiles('bun.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bun-electron-${{ env.BUN_VERSION }}-
+            ${{ runner.os }}-electron-
 
       - name: Install (frozen lockfile)
         run: bun install --frozen-lockfile
 
-      - name: Download prebuilt Windows artifacts
+      - name: Download shared app build artifacts
         uses: actions/download-artifact@v8
         with:
-          name: electron-build-windows
+          name: app-build
           path: .
 
-      - name: Electron E2E (Shard ${{ matrix.shard }}/2)
-        run: bunx playwright test --shard=${{ matrix.shard }}/2
+      - name: Desktop runtime staging check (Windows)
+        if: matrix.shard == 1
+        run: bun run stage:desktop
+
+      - name: Electron E2E (Shard ${{ matrix.shard }}/4)
+        run: bunx playwright test --shard=${{ matrix.shard }}/4
         env:
           # The dev-window spec needs an interactive Windows desktop to assert
           # on visible native windows; it is skipped on CI by the spec itself.
@@ -167,7 +228,7 @@ jobs:
 
       # Without the report and the traces a failed e2e run is undiagnosable:
       # the console output only says which locator timed out.
-      - name: Upload E2E report (Shard ${{ matrix.shard }}/2)
+      - name: Upload E2E report (Shard ${{ matrix.shard }}/4)
         if: always()
         uses: actions/upload-artifact@v7
         with:
