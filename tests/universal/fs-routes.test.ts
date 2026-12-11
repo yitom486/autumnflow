@@ -22,33 +22,45 @@ process.env.ACP_TRASH_DIR = path.join(base, "trash");
 
 afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
 
+type FsEntry = { name: string; path: string; type: string };
+type FsResponse = {
+  entries: FsEntry[];
+  text?: string;
+  mtimeMs?: number;
+  conflict?: boolean;
+  trashed?: string;
+  total?: number;
+  truncated?: boolean;
+  [key: string]: unknown;
+};
+
 const U = "http://localhost/api/universal/fs";
 const q = (o: Record<string, string>) => new URLSearchParams({ cwd: root, ...o }).toString();
 async function get(p: string) {
   const res = (await handleUniversal(authedRequest(`${U}${p}`, { method: "GET" })))!;
-  return { status: res.status, data: await res.json() };
+  return { status: res.status, data: (await res.json()) as FsResponse };
 }
 async function post(p: string, body: Record<string, unknown>) {
   const res = (await handleUniversal(authedRequest(`${U}${p}`, { method: "POST", body: JSON.stringify({ cwd: root, ...body }), headers: { "Content-Type": "application/json" } })))!;
-  return { status: res.status, data: await res.json() };
+  return { status: res.status, data: (await res.json()) as FsResponse };
 }
 
 describe("fs routes", () => {
   it("lists one directory level, dirs first, hiding .git/node_modules", async () => {
     const r = await get(`/list?${q({ dir: "" })}`);
     expect(r.status).toBe(200);
-    const names = r.data.entries.map((e: any) => e.name);
+    const names = r.data.entries.map((e) => e.name);
     expect(names).not.toContain(".git");
     expect(names).not.toContain("node_modules");
     expect(names.indexOf("src")).toBeLessThan(names.indexOf("README.md"));
     const sub = await get(`/list?${q({ dir: "src" })}`);
-    expect(sub.data.entries.map((e: any) => e.path)).toEqual(["src/a.ts"]);
+    expect(sub.data.entries.map((e) => e.path)).toEqual(["src/a.ts"]);
   });
 
   it("marks symlinks that leave the workspace as non-expandable", async () => {
     if (!linked) return;
     const r = await get(`/list?${q({ dir: "" })}`);
-    expect(r.data.entries.find((e: any) => e.name === "escape").type).toBe("other");
+    expect(r.data.entries.find((e) => e.name === "escape").type).toBe("other");
     expect((await get(`/list?${q({ dir: "escape" })}`)).status).toBe(403);
     expect((await get(`/read?${q({ path: "escape/secret.txt" })}`)).status).toBe(403);
   });
@@ -175,13 +187,13 @@ describe("fs routes", () => {
     fs.writeFileSync(path.join(root, "secret.txt"), "x");
     fs.writeFileSync(path.join(root, "keep.ts"), "x");
 
-    const shown = (await get(`/list?${q({ dir: "" })}`)).data.entries.map((e: any) => e.name);
+    const shown = (await get(`/list?${q({ dir: "" })}`)).data.entries.map((e) => e.name);
     expect(shown).not.toContain("build");
     expect(shown).not.toContain("debug.log");
     expect(shown).not.toContain("secret.txt");
     expect(shown).toContain("keep.ts");
 
-    const all = (await get(`/list?${q({ dir: "", hidden: "1" })}`)).data.entries.map((e: any) => e.name);
+    const all = (await get(`/list?${q({ dir: "", hidden: "1" })}`)).data.entries.map((e) => e.name);
     expect(all).toContain("build");
     expect(all).toContain("debug.log");
     fs.rmSync(path.join(root, ".gitignore"));

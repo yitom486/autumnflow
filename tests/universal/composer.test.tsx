@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
-import { createElement as h, useEffect } from "react";
+import { createElement as h, useEffect, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -56,7 +56,7 @@ function Harness(props: {
     onSubmitPrompt: props.onSubmitPrompt,
     onWithdraw: props.onWithdraw,
     queuedPrompts: props.queuedPrompts,
-  } as any);
+  } as unknown as ComponentProps<typeof AcpComposer>);
 }
 
 async function renderComposer(props: Partial<React.ComponentProps<typeof Harness>> = {}) {
@@ -67,13 +67,18 @@ async function renderComposer(props: Partial<React.ComponentProps<typeof Harness
   await act(async () => {
     root.render(
       h(QueryClientProvider, { client: qc },
-        h(AcpAssistantProvider, { messages: [], isRunning: Boolean(props.isStreaming), onSend: () => {}, onStop: () => {} },
-          h(Harness, {
+        h(AcpAssistantProvider, {
+          messages: [],
+          isRunning: Boolean(props.isStreaming),
+          onSend: () => {},
+          onStop: () => {},
+          children: h(Harness, {
             isStreaming: false,
             onQueue: () => {},
             onWithdraw: () => {},
             ...props,
-          } as any)))
+          } as ComponentProps<typeof Harness>),
+        }))
     );
   });
   return { el, root };

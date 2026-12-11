@@ -2,6 +2,12 @@ import { describe, it, expect } from "vitest";
 import { convertAcpMessage, convertAcpMessages } from "@/lib/acp-assistant";
 import { mergeAssistantTurns } from "@/lib/threads";
 import type { Message } from "@/lib/message-types";
+import type { ThreadMessageLike } from "@assistant-ui/react";
+
+function contentParts(content: ThreadMessageLike["content"]) {
+  if (!Array.isArray(content)) throw new Error("expected content parts");
+  return content;
+}
 
 /**
  * 流式渲染的身份稳定性约束。
@@ -45,8 +51,8 @@ describe("streaming identity stability", () => {
       toolCalls: [{ id: "t1", title: "read a.ts", kind: "file", status: "completed" }],
     } as unknown as Message;
 
-    const plainParts = convertAcpMessage(assistant).content as any[];
-    const toolParts = convertAcpMessage(withTool).content as any[];
+    const plainParts = contentParts(convertAcpMessage(assistant).content);
+    const toolParts = contentParts(convertAcpMessage(withTool).content);
 
     const plainText = plainParts.find((p) => p.type === "text");
     const toolText = toolParts.find((p) => p.type === "text");
@@ -60,7 +66,7 @@ describe("streaming identity stability", () => {
 
   it("gives the reasoning part a stable id too", () => {
     const withThought = { ...assistant, thought: "想一想" } as unknown as Message;
-    const parts = convertAcpMessage(withThought).content as any[];
+    const parts = contentParts(convertAcpMessage(withThought).content);
     const reasoning = parts.find((p) => p.type === "reasoning");
     expect(reasoning?.id).toBe("thought");
   });

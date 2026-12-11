@@ -7,9 +7,9 @@ const SESSION_FIELDS = new Set<keyof SessionState>(["draft", "attachments", "ui"
  * to the store, per-conversation UI fields (`draft`, `attachments`, `ui`) go to
  * the active conversation's bucket after any pointer change in the same patch.
  */
-export function setStudio(patch: Record<string, any>): void {
-  const top: Record<string, any> = {};
-  const session: Record<string, any> = {};
+export function setStudio(patch: Partial<SessionState> & Record<string, unknown>): void {
+  const top: Record<string, unknown> = {};
+  const session: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(patch)) {
     if (SESSION_FIELDS.has(k as keyof SessionState)) session[k] = v;
     else top[k] = v;

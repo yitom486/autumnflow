@@ -26,13 +26,13 @@ const realFetch = globalThis.fetch;
 beforeEach(() => {
   clearGatewayToken();
   setGatewayBase("");
-  delete (window as any).autumnflow;
+  delete window.autumnflow;
   window.history.replaceState(null, "", "/");
 });
 
 afterEach(() => {
   globalThis.fetch = realFetch;
-  delete (window as any).autumnflow;
+  delete window.autumnflow;
 });
 
 describe("gateway token bootstrap", () => {
@@ -51,7 +51,7 @@ describe("gateway token bootstrap", () => {
 
   it("prefers the Electron preload token and does not persist it", async () => {
     localStorage.setItem(GATEWAY_TOKEN_STORAGE_KEY, "stale");
-    (window as any).autumnflow = { platform: "linux", versions: {}, getGatewayToken: async () => "from-electron" };
+    window.autumnflow = { platform: "linux", versions: {}, getGatewayToken: async () => "from-electron" };
     expect(await bootstrapGatewayToken()).toBe("from-electron");
     expect(getGatewayToken()).toBe("from-electron");
     expect(localStorage.getItem(GATEWAY_TOKEN_STORAGE_KEY)).toBe("stale");
@@ -62,7 +62,7 @@ describe("gateway token bootstrap", () => {
   });
 
   it("cookie mode never reads the preload token or injects Authorization/query", async () => {
-    (window as any).autumnflow = {
+    window.autumnflow = {
       platform: "win32",
       authMode: "cookie",
       versions: {},
@@ -102,15 +102,15 @@ describe("token injection", () => {
 
 describe("verifyGatewayToken", () => {
   it("maps gateway 401 to unauthorized, agent 401 / 200 to ok, network error to unreachable", async () => {
-    globalThis.fetch = (async () => Response.json({ ok: false, gatewayUnauthorized: true }, { status: 401 })) as typeof fetch;
+    globalThis.fetch = (async () => Response.json({ ok: false, gatewayUnauthorized: true }, { status: 401 })) as unknown as typeof fetch;
     expect(await verifyGatewayToken()).toBe("unauthorized");
-    globalThis.fetch = (async () => Response.json({ ok: false, authRequired: true }, { status: 401 })) as typeof fetch;
+    globalThis.fetch = (async () => Response.json({ ok: false, authRequired: true }, { status: 401 })) as unknown as typeof fetch;
     expect(await verifyGatewayToken()).toBe("ok");
-    globalThis.fetch = (async () => Response.json({ ok: true })) as typeof fetch;
+    globalThis.fetch = (async () => Response.json({ ok: true })) as unknown as typeof fetch;
     expect(await verifyGatewayToken()).toBe("ok");
     globalThis.fetch = (async () => {
       throw new TypeError("fetch failed");
-    }) as typeof fetch;
+    }) as unknown as typeof fetch;
     expect(await verifyGatewayToken()).toBe("unreachable");
   });
 });

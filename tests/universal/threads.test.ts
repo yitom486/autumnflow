@@ -12,15 +12,16 @@ import {
   toEnvironmentNativeCwd,
   type ChatThread,
 } from "../../src/lib/threads";
+import type { Message } from "../../src/lib/message-types";
 
-function msg(role: "user" | "assistant", content: string, extra: object = {}) {
+function msg(role: Message["role"], content: string, extra: Partial<Message> = {}): Message {
   return {
     id: `m-${Math.random().toString(36).slice(2)}`,
     role,
     content,
     timestamp: new Date().toISOString(),
     ...extra,
-  } as any;
+  };
 }
 
 function thread(partial: Partial<ChatThread> & { id: string; agentId: string }): ChatThread {
@@ -162,9 +163,9 @@ describe("threads (per-agent persisted records)", () => {
     // through setWorkspace and crash with `e.trim is not a function`.
     expect(toEnvironmentNativeCwd(undefined)).toBe("");
     expect(toEnvironmentNativeCwd(null)).toBe("");
-    expect(toEnvironmentNativeCwd({} as any)).toBe("");
-    expect(toEnvironmentNativeCwd(42 as any)).toBe("");
-    expect(toEnvironmentNativeCwd({ path: "D:/x" } as any)).toBe("");
+    expect(toEnvironmentNativeCwd({} as unknown as string)).toBe("");
+    expect(toEnvironmentNativeCwd(42 as unknown as string)).toBe("");
+    expect(toEnvironmentNativeCwd({ path: "D:/x" } as unknown as string)).toBe("");
     expect(toEnvironmentNativeCwd("  D:\\pythonProject\\pyqt  ")).toBe("D:/pythonProject/pyqt");
   });
 
@@ -179,8 +180,8 @@ describe("threads (per-agent persisted records)", () => {
     expect(deriveSessionTitle([msg("user", "2026 年 10 月计划")])).toBe("2026 年 10 月计划");
     expect(deriveSessionTitle([])).toBeNull();
     expect(deriveSessionTitle([msg("user", "a".repeat(80))])).toHaveLength(43); // 42 + ellipsis
-    expect(titleForThread({ title: "已命名", messages: [] } as any)).toBe("已命名");
-    expect(titleForThread({ title: null, messages: [msg("user", "回退标题")] } as any)).toBe("回退标题");
+    expect(titleForThread({ title: "已命名", messages: [] })).toBe("已命名");
+    expect(titleForThread({ title: null, messages: [msg("user", "回退标题")] })).toBe("回退标题");
   });
 
   test("recognizes empty threads and placeholder agent titles", () => {

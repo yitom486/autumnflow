@@ -1,13 +1,13 @@
 import { describe, it, expect, vi } from "vitest";
 import { act } from "react";
-import { createElement as h } from "react";
+import { createElement as h, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { renderToString as renderHtml } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StudioHeader } from "../../src/components/universal/StudioHeader";
 
 const renderToString = (element: Parameters<typeof renderHtml>[0]) =>
-  renderHtml(h(QueryClientProvider, { client: new QueryClient() }, element));
+  renderHtml(h(QueryClientProvider, { client: new QueryClient(), children: element }));
 
 describe("StudioHeader modern UI", () => {
   it("StudioHeader renders clean 52px single header with agent selector, title, and actions", () => {
@@ -19,6 +19,7 @@ describe("StudioHeader modern UI", () => {
             name: "Codex",
             title: "Codex (OpenAI)",
             description: "Agent",
+            command: "codex",
             status: { connected: true, pid: 57124, protocolVersion: 1 },
           },
         ],
@@ -43,6 +44,11 @@ describe("StudioHeader modern UI", () => {
         onOpenChanges: () => {},
         onCloseSession: () => {},
         onDeleteSession: () => {},
+        currentWorkspace: null,
+        recentWorkspaces: [],
+        onSelectWorkspace: () => {},
+        terminalOpen: false,
+        onToggleTerminal: () => {},
         onClearMessages: () => {},
       })
     );
@@ -91,7 +97,7 @@ describe("StudioHeader modern UI", () => {
       onCloseSession: () => {},
       onDeleteSession: () => {},
       onClearMessages: () => {},
-    } as any;
+    } as unknown as ComponentProps<typeof StudioHeader>;
 
     const el = document.createElement("div");
     document.body.appendChild(el);
@@ -153,7 +159,7 @@ describe("StudioHeader modern UI", () => {
         onCloseSession: () => {},
         onDeleteSession: () => {},
         onClearMessages: () => {},
-      } as any)
+      } as unknown as ComponentProps<typeof StudioHeader>)
     );
     // Credits-only quotas (DeepSeek Account) used to render nothing in the chip.
     // React server rendering splits adjacent text nodes with comments.
@@ -190,7 +196,7 @@ describe("StudioHeader modern UI", () => {
         onCloseSession: () => {},
         onDeleteSession: () => {},
         onClearMessages: () => {},
-      } as any)
+      } as unknown as ComponentProps<typeof StudioHeader>)
     );
     expect(html).toContain("当前会话");
     // Visible text must not be the opaque id (it may still exist in title="...").
@@ -202,7 +208,7 @@ describe("StudioHeader modern UI", () => {
     const onNewSession = vi.fn();
     const baseProps = {
       agents: [
-        { id: "codex", name: "Codex", title: "Codex", status: { connected: true } },
+        { id: "codex", name: "Codex", title: "Codex", command: "codex", status: { connected: true } },
         { id: "opencode", name: "OpenCode", title: "OpenCode", status: { connected: false } },
       ],
       activeAgentId: "codex",
@@ -229,7 +235,7 @@ describe("StudioHeader modern UI", () => {
       onCloseSession: () => {},
       onDeleteSession: () => {},
       onClearMessages: () => {},
-    } as any;
+    } as unknown as ComponentProps<typeof StudioHeader>;
 
     const el = document.createElement("div");
     document.body.appendChild(el);

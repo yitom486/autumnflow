@@ -191,15 +191,15 @@ test.describe("ACP reverse interactions", () => {
 
   test("URL consent returns accept and completion after chat closes clears the waiting card", async ({}, info) => {
     const { page } = launched;
-    await page.evaluate(() => { (window as any).__openedUrls = []; window.open = ((url: string) => { (window as any).__openedUrls.push(url); return null; }) as typeof window.open; });
+    await page.evaluate(() => { window.__openedUrls! = []; window.open = ((url: string) => { window.__openedUrls!.push(url); return null; }) as typeof window.open; });
     await send("E2E_URL_ELICITATION");
     await expect(page.getByText("https://accounts.example.org/connect", { exact: true })).toBeVisible({ timeout: 15000 });
-    expect(await page.evaluate(() => (window as any).__openedUrls)).toEqual([]);
+    expect(await page.evaluate(() => window.__openedUrls!)).toEqual([]);
     await info.attach("url-consent", { body: await page.screenshot(), contentType: "image/png" });
     await page.getByRole("button", { name: "同意并在浏览器中打开", exact: true }).click();
     await expect(page.getByText("ACP_URL_RESULT", { exact: false })).toContainText('"action":"accept"');
     await expect(page.getByText("已同意打开，等待外部流程完成…", { exact: true })).toBeVisible();
     await expect(page.getByText("已同意打开，等待外部流程完成…", { exact: true })).toHaveCount(0, { timeout: 10000 });
-    expect(await page.evaluate(() => (window as any).__openedUrls)).toEqual(["https://accounts.example.org/connect"]);
+    expect(await page.evaluate(() => window.__openedUrls!)).toEqual(["https://accounts.example.org/connect"]);
   });
 });

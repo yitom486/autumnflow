@@ -35,7 +35,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
 
   beforeEach(() => {
     // Suppress happy-dom's benign script loading error inside iframe srcDoc
-    console.error = (...args: any[]) => {
+    console.error = (...args: unknown[]) => {
       const msg = typeof args[0] === "string" ? args[0] : "";
       if (msg.includes("JavaScript file loading is disabled") || msg.includes("Failed to load script")) {
         return;

@@ -31,9 +31,10 @@ beforeEach(() => {
       },
     ],
   });
-  globalThis.fetch = (async (url: any) => {
-    const u = String(url);
-    const json = (data: any) => ({ ok: true, json: async () => data });
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const u = url;
+    const json = (data: unknown) => ({ ok: true, json: async () => data }) as unknown as Response;
     if (u === "/api/universal/workspace/default") return json({ ok: true, path: "/repo", name: "repo" });
     if (u.includes("/git/status")) {
       return json({
@@ -55,7 +56,7 @@ beforeEach(() => {
       });
     }
     throw new Error("unexpected fetch: " + u);
-  }) as any;
+  }) as unknown as typeof fetch;
 });
 
 afterEach(() => {

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createElement as h, useEffect, useState } from "react";
+import { createElement as h, useEffect, useState, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -10,17 +10,23 @@ import { useStudioStore } from "@/stores/useStudioStore";
 import type { Attachment } from "@/lib/universal-api";
 
 const realFetch = globalThis.fetch;
+const testGlobal = globalThis as typeof globalThis & { __fetchCalls: string[] };
+
+function jsonResponse(data: unknown): Response {
+  return { ok: true, json: async () => data } as unknown as Response;
+}
 
 // NOTE: this env never fires component-side real timers inside act()
 // (verified with a minimal probe), so the debounced search is driven
 // with fake timers here. Production browsers are unaffected.
 beforeEach(() => {
   vi.useFakeTimers();
-  (globalThis as any).__fetchCalls = [];
-  globalThis.fetch = (async (url: any) => {
-    (globalThis as any).__fetchCalls.push(String(url));
-    const u = String(url);
-    const json = (data: any) => ({ ok: true, json: async () => data });
+  testGlobal.__fetchCalls = [];
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    testGlobal.__fetchCalls.push(url);
+    const u = url;
+    const json = jsonResponse;
     if (u.includes("/workspace/files")) {
       return json({ ok: true, repo: "D:/repo", files: [{ path: "src/a.ts", size: 100, mtimeMs: 0 }], truncated: false });
     }
@@ -28,7 +34,7 @@ beforeEach(() => {
       return json({ ok: true, repo: "D:/repo", file: "src/a.ts", mimeType: "text/plain", size: 12, text: "export {};", truncated: false });
     }
     throw new Error("unexpected fetch: " + u);
-  }) as any;
+  }) as unknown as typeof fetch;
 });
 
 afterEach(() => {
@@ -51,7 +57,7 @@ function Harness({ onAttachments }: { onAttachments: (a: Attachment[]) => void }
     commands: [],
     supportImage: true,
     attachments,
-    setAttachments: (a) => {
+    setAttachments: (a: Attachment[]) => {
       setAttachments(a);
       onAttachments(a);
     },
@@ -59,7 +65,7 @@ function Harness({ onAttachments }: { onAttachments: (a: Attachment[]) => void }
     configOptions: null,
     connected: false,
     currentWorkspace: "D:/repo",
-  } as any);
+  } as unknown as ComponentProps<typeof AcpComposer>);
 }
 
 describe("@-mention composer integration", () => {
@@ -72,8 +78,13 @@ describe("@-mention composer integration", () => {
     await act(async () => {
       root.render(
         h(QueryClientProvider, { client: qc },
-          h(AcpAssistantProvider, { messages: [], isRunning: false, onSend: () => {}, onStop: () => {} },
-            h(Harness, { onAttachments: (a) => (latest = a) })))
+          h(AcpAssistantProvider, {
+            messages: [],
+            isRunning: false,
+            onSend: () => {},
+            onStop: () => {},
+            children: h(Harness, { onAttachments: (a: Attachment[]) => (latest = a) }),
+          }))
       );
     });
     // 多轮小步推进 fake 时钟：让 mount effect -> setText -> 搜索 effect ->
@@ -84,7 +95,7 @@ describe("@-mention composer integration", () => {
       });
     }
     // 下拉出现候选
-    expect((globalThis as any).__fetchCalls.join("\n")).toContain("/workspace/files");
+    expect(testGlobal.__fetchCalls.join("\n")).toContain("/workspace/files");
     expect(el.innerHTML).toContain("src/a.ts");
     // 点击选中 -> 读文件 -> 附件 chip（含资源文本）
     const row = Array.from(el.querySelectorAll("div")).find((d) =>

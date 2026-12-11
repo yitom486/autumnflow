@@ -127,6 +127,7 @@
     "build": "tsc && vite build",
     "audit:ui": "bun scripts/audit-ui.ts",
     "typecheck": "tsc --noEmit && tsc --noEmit -p tsconfig.desktop.json",
+    "check:any": "bun scripts/check-no-any.ts",
     "build:electron": "bun desktop/build.ts",
     "stage:desktop": "bun desktop/stage.ts",
     "package:win": "bun desktop/stage.ts win32 && bunx electron-builder --win nsis dir --publish never",

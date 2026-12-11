@@ -10,12 +10,12 @@ describe("WSL Native Environment Integration & E2E Isolation Tests", () => {
 
   beforeEach(() => {
     store.clear();
-    (globalThis as any).localStorage = {
+    globalThis.localStorage = {
       getItem: (k: string) => store.get(k) || null,
       setItem: (k: string, v: string) => store.set(k, String(v)),
       removeItem: (k: string) => store.delete(k),
       clear: () => store.clear(),
-    };
+    } as unknown as Storage;
   });
 
   describe("1. Gateway Port & Base Lifecycle", () => {

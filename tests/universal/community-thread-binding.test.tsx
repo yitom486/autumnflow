@@ -7,7 +7,9 @@ import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvide
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 import type { Message } from "@/lib/message-types";
 
-function ThreadRuntimeProbe({ onProbe }: { onProbe: (aui: any) => void }) {
+type Aui = ReturnType<typeof useAui>;
+
+function ThreadRuntimeProbe({ onProbe }: { onProbe: (aui: Aui) => void }) {
   const aui = useAui();
   onProbe(aui);
   return null;
@@ -26,7 +28,7 @@ describe("community component thread & session bindings", () => {
       { conversationId: 202, sessionId: "202", agentId: "codex", title: "测试会话 2" },
     ];
 
-    let probedAui: any = null;
+    let probedAui: Aui | null = null;
     const el = document.createElement("div");
     document.body.appendChild(el);
     const root = createRoot(el);

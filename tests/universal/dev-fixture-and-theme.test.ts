@@ -6,13 +6,18 @@ import { badgeVariants } from "../../src/components/ui/badge";
 
 describe("light diff comment contrast", () => {
   it("swaps only the comment token colour in github-light-high-contrast", () => {
-    const src: any = (lightTheme as any).default ?? lightTheme;
-    const patched = patchLightThemeComments(src);
-    const comment = patched.tokenColors.find((t: any) => [].concat(t.scope).includes("comment" as never));
-    expect(comment.settings.foreground).toBe(LIGHT_COMMENT_COLOR);
+    type ThemeToken = { scope?: string | string[]; settings?: { foreground?: string } };
+    type ThemeLike = { tokenColors: ThemeToken[]; default?: ThemeLike };
+    const imported = lightTheme as unknown as ThemeLike;
+    const src = imported.default ?? imported;
+    const patched = patchLightThemeComments(src) as ThemeLike;
+    const isComment = (token: ThemeToken) =>
+      Array.isArray(token.scope) ? token.scope.includes("comment") : token.scope === "comment";
+    const comment = patched.tokenColors.find(isComment);
+    expect(comment?.settings?.foreground).toBe(LIGHT_COMMENT_COLOR);
     // 原主题对象不被改写，其余 token 原样保留
-    const orig = src.tokenColors.find((t: any) => [].concat(t.scope).includes("comment" as never));
-    expect(orig.settings.foreground.toLowerCase()).toBe("#66707b");
+    const orig = src.tokenColors.find(isComment);
+    expect(orig?.settings?.foreground?.toLowerCase()).toBe("#66707b");
     expect(patched.tokenColors.length).toBe(src.tokenColors.length);
   });
 });

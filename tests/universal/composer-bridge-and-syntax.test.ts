@@ -94,7 +94,7 @@ describe("codemirror syntax highlight style", () => {
   it("defines acpHighlight with semantic syntax variables", () => {
     expect(acpHighlight).toBeDefined();
     // acpHighlight should have rules defined
-    expect((acpHighlight as any).style).toBeDefined();
+    expect((acpHighlight as unknown as { style?: unknown }).style).toBeDefined();
   });
 });
 

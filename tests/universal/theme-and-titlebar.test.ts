@@ -70,6 +70,7 @@ describe("Theme Store & Window TitleBar & StudioHeader", () => {
             id: "codex",
             name: "Codex",
             title: "Codex (OpenAI)",
+            command: "codex",
             status: { connected: true, pid: 12345 },
           },
         ],

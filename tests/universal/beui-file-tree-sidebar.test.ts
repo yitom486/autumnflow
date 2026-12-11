@@ -45,7 +45,7 @@ describe("Stage 3: beUI FileTree, AISidebar & SharedLayoutBg", () => {
           dispatchEvent: () => true,
           ready: Promise.resolve(),
           finished: Promise.resolve(),
-        } as any);
+        } as unknown as Animation);
     }
   });
 

@@ -39,8 +39,13 @@ async function renderToolMessage(toolCalls: NonNullable<Message["toolCalls"]>) {
     root.render(
       h(
         AcpAssistantProvider,
-        { messages, isRunning: false, onSend: () => {}, onStop: () => {} },
-        h(AssistantChatView, { messages, agentName: "Codex", onSelectSuggestion: () => {} }),
+        {
+          messages,
+          isRunning: false,
+          onSend: () => {},
+          onStop: () => {},
+          children: h(AssistantChatView, { messages, agentName: "Codex", onSelectSuggestion: () => {} }),
+        },
       ),
     );
   });
@@ -55,7 +60,7 @@ async function renderToolMessage(toolCalls: NonNullable<Message["toolCalls"]>) {
 
 describe("terminal integration (P0/P1)", () => {
   it("terminal tool row offers open-in-terminal that only prefills (never executes)", async () => {
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null } as any);
+    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null });
     const { el, root } = await renderToolMessage([
       {
         id: "t1",
@@ -77,11 +82,11 @@ describe("terminal integration (P0/P1)", () => {
     expect(st.terminalOpen).toBe(true);
     root.unmount();
     el.remove();
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null } as any);
+    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null });
   });
 
   it("open-in-terminal carries the tool cwd (null falls back to workspace)", async () => {
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null } as any);
+    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null });
     const { el, root } = await renderToolMessage([
       {
         id: "t-cwd",
@@ -103,7 +108,7 @@ describe("terminal integration (P0/P1)", () => {
     expect(st.terminalCwd).toBe("D:/repo/proj");
     root.unmount();
     el.remove();
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null } as any);
+    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null });
   });
 
   it("generates stable-format pty ids", () => {

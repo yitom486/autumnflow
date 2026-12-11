@@ -34,7 +34,7 @@ describe("Stage 5: beUI Animated ContextMenu & AISidebar for Universal Sidebar",
           dispatchEvent: () => true,
           ready: Promise.resolve(),
           finished: Promise.resolve(),
-        } as any);
+        } as unknown as Animation);
     }
   });
 

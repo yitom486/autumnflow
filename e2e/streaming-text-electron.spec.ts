@@ -15,7 +15,7 @@ test("tool events keep revealed text and a matching prefix streams only its suff
     await expect(body).toContainText(prefix, { timeout: 15000 });
     await body.evaluate((node, expected) => {
       const results = { regressions: [] as string[], frames: 0, active: true };
-      (window as any).__textStability = results;
+      window.__textStability! = results;
       const sample = () => {
         results.frames++;
         if (!node.isConnected || !(node.textContent || "").startsWith(expected)) {
@@ -27,7 +27,7 @@ test("tool events keep revealed text and a matching prefix streams only its suff
     }, prefix);
     await expect(body).toContainText(suffix, { timeout: 15000 });
     const result = await page.evaluate(() => {
-      const result = (window as any).__textStability;
+      const result = window.__textStability!;
       result.active = false;
       return { frames: result.frames, regressions: result.regressions };
     });

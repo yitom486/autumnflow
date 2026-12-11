@@ -49,6 +49,9 @@ jobs:
       - name: Typecheck (app + server + shared + desktop)
         run: bun run typecheck
 
+      - name: No explicit any
+        run: bun run check:any
+
       # Typecheck already ran `tsc --noEmit` above, so invoke Vite directly to avoid double-tsc.
       - name: Web build (Vite)
         run: bunx vite build --manifest

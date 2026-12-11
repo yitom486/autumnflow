@@ -73,12 +73,12 @@ test.describe("MCP graphics and reasoning packet boundaries", () => {
   test("live newline-heavy reasoning with changing packet IDs and 230ms pauses stays one trace", async () => {
     const { page } = launched;
     await page.evaluate(() => {
-      (window as any).__reasoningMax = 0;
+      window.__reasoningMax! = 0;
       const observer = new MutationObserver(() => {
-        (window as any).__reasoningMax = Math.max((window as any).__reasoningMax, document.querySelectorAll("[data-reasoning-trace]").length);
+        window.__reasoningMax! = Math.max(window.__reasoningMax!, document.querySelectorAll("[data-reasoning-trace]").length);
       });
       observer.observe(document.body, { childList: true, subtree: true });
-      (window as any).__reasoningObserver = observer;
+      window.__reasoningObserver! = observer;
     });
     await send("E2E_REASONING_CHUNKS");
     // 首包多久到取决于整机负载（同一实例前面刚跑完三个图表用例），给足时间；
@@ -90,7 +90,7 @@ test.describe("MCP graphics and reasoning packet boundaries", () => {
     await expect(trace).toHaveCount(1);
     await expect(trace).toContainText("推理段落 0");
     await expect(trace).toContainText("推理段落 39");
-    expect(await page.evaluate(() => (window as any).__reasoningMax)).toBe(1);
-    await page.evaluate(() => (window as any).__reasoningObserver.disconnect());
+    expect(await page.evaluate(() => window.__reasoningMax!)).toBe(1);
+    await page.evaluate(() => window.__reasoningObserver!.disconnect());
   });
 });

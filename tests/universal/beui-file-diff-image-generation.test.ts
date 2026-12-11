@@ -36,7 +36,7 @@ describe("Stage 4: beUI FileDiff & ImageGeneration", () => {
           dispatchEvent: () => true,
           ready: Promise.resolve(),
           finished: Promise.resolve(),
-        } as any);
+        } as unknown as Animation);
     }
   });
 

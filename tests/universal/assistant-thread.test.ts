@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { createElement as h } from "react";
+import { createElement as h, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
@@ -49,11 +49,13 @@ async function mountView(opts: {
     const running = merged.isRunning ?? false;
     return act(async () => {
       root.render(
-        h(
-          AcpAssistantProvider,
-          { messages: msgs, isRunning: running, onSend: () => {}, onStop: () => {} },
-          merged.composer
-            ? h(AcpComposer, { ...composerProps, ...merged.composer } as any)
+        h(AcpAssistantProvider, {
+          messages: msgs,
+          isRunning: running,
+          onSend: () => {},
+          onStop: () => {},
+          children: merged.composer
+            ? h(AcpComposer, { ...composerProps, ...merged.composer } as unknown as ComponentProps<typeof AcpComposer>)
             : h(AssistantChatView, {
                 messages: msgs,
                 pendingPermissions: merged.pendingPermissions ?? [],
@@ -61,8 +63,8 @@ async function mountView(opts: {
                 agentName: "Codex",
                 onSelectSuggestion: () => {},
                 ...(merged.chatProps ?? {}),
-              } as any),
-        ),
+              } as unknown as ComponentProps<typeof AssistantChatView>),
+        }),
       );
     });
   };
@@ -417,7 +419,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
           agentId: "opencode",
           sessionId: "session-a",
           message: "Question",
-          schema: { mode: "form", message: "Question", requestedSchema: { properties: {} } } as any,
+          schema: { mode: "form", message: "Question", requestedSchema: { properties: {} } } as unknown as PendingElicitation["schema"],
         },
       ],
     });
@@ -668,6 +670,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       isStreaming: false,
     };
     const converted = convertAcpMessage(historicalMsg);
+    if (!Array.isArray(converted.content)) throw new Error("expected content parts");
     const textPart = converted.content.find((p) => p.type === "text") as {
       type: "text";
       text: string;

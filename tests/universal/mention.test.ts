@@ -32,7 +32,8 @@ describe("@-mention helpers", () => {
     const t = buildMentionAttachment({
       repo: "/r", file: "big.txt", mimeType: "text/plain", size: 70000, text: "x", truncated: true,
     });
-    expect(String((t.block as any).resource.text)).toContain("truncated");
+    const resource = t.block.resource as { text?: unknown } | undefined;
+    expect(String(resource?.text)).toContain("truncated");
   });
 
   it("formats file sizes", () => {

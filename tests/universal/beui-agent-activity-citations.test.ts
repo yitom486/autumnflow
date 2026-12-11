@@ -185,7 +185,7 @@ describe("Stage 2: beUI AgentActivity & Citations", () => {
           dispatchEvent: () => true,
           ready: Promise.resolve(),
           finished: Promise.resolve(),
-        } as any);
+        } as unknown as Animation);
     }
   });
 

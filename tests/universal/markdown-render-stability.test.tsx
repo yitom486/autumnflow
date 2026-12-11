@@ -10,6 +10,7 @@ import {
 } from "@/components/assistant/AcpMarkdown";
 import { preprocessMarkdown } from "@/lib/markdown-preprocess";
 import { convertAcpMessage } from "@/lib/acp-assistant";
+import type { Message } from "@/lib/message-types";
 
 describe("Stable Markdown Block Memoization & Monotonic Streaming", () => {
   it("never re-renders completed tables or earlier paragraphs when subsequent tokens stream in", async () => {
@@ -18,20 +19,20 @@ describe("Stable Markdown Block Memoization & Monotonic Streaming", () => {
     let p2RenderCount = 0;
 
     const components = memoizeStableMarkdownComponents({
-      table: ({ children, ...props }: any) => {
+      table: ({ children, ...props }: React.ComponentPropsWithoutRef<"table">) => {
         tableRenderCount++;
         return <table data-testid="table" {...props}>{children}</table>;
       },
-      p: ({ children, ...props }: any) => {
+      p: ({ children, ...props }: React.ComponentPropsWithoutRef<"p">) => {
         const text = String(children);
         if (text.includes("Paragraph 1")) p1RenderCount++;
         if (text.includes("Paragraph 2")) p2RenderCount++;
         return <p {...props}>{children}</p>;
       },
-      tbody: ({ children, ...props }: any) => <tbody {...props}>{children}</tbody>,
-      tr: ({ children, ...props }: any) => <tr {...props}>{children}</tr>,
-      td: ({ children, ...props }: any) => <td {...props}>{children}</td>,
-      th: ({ children, ...props }: any) => <th {...props}>{children}</th>,
+      tbody: ({ children, ...props }: React.ComponentPropsWithoutRef<"tbody">) => <tbody {...props}>{children}</tbody>,
+      tr: ({ children, ...props }: React.ComponentPropsWithoutRef<"tr">) => <tr {...props}>{children}</tr>,
+      td: ({ children, ...props }: React.ComponentPropsWithoutRef<"td">) => <td {...props}>{children}</td>,
+      th: ({ children, ...props }: React.ComponentPropsWithoutRef<"th">) => <th {...props}>{children}</th>,
     });
 
     let setTextFn: (t: string) => void = () => {};
@@ -93,15 +94,17 @@ describe("Stable Markdown Block Memoization & Monotonic Streaming", () => {
   it("preserves strictly monotonic text stream in convertAcpMessage during active streaming", () => {
     const longContent =
       "正在分析代码结构并执行第一阶段探索任务...\n核对配置文件规范性...\n确认系统环境...\n\n### 总结\n全量改动已就绪，所有模块均已对齐。";
-    const streamingMsg: any = {
+    const streamingMsg: Message = {
       id: "streaming-1",
       role: "assistant",
       content: longContent,
       isStreaming: true,
       toolCalls: [{ id: "t1", title: "read_file", status: "completed" }],
+      timestamp: new Date().toISOString(),
     };
 
     const converted = convertAcpMessage(streamingMsg);
+    if (!Array.isArray(converted.content)) throw new Error("expected content parts");
     const textPart = converted.content.find((p) => p.type === "text") as { type: "text"; text: string };
     expect(textPart).toBeDefined();
     // In streaming mode, content MUST NOT be heuristically sliced into conclusion, preventing text collapse/restart!
@@ -110,6 +113,7 @@ describe("Stable Markdown Block Memoization & Monotonic Streaming", () => {
     // Once streaming settles (completed turn), partitioning takes place for clean summary layout
     const completedMsg = { ...streamingMsg, isStreaming: false };
     const convertedCompleted = convertAcpMessage(completedMsg);
+    if (!Array.isArray(convertedCompleted.content)) throw new Error("expected content parts");
     const completedTextPart = convertedCompleted.content.find((p) => p.type === "text") as { type: "text"; text: string };
     expect(completedTextPart.text).toBe("### 总结\n全量改动已就绪，所有模块均已对齐。");
   });

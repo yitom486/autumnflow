@@ -40,7 +40,7 @@ describe("Stage 1: beUI Motion & MessageScroller & PreviewRail", () => {
           dispatchEvent: () => true,
           ready: Promise.resolve(),
           finished: Promise.resolve(),
-        } as any);
+        } as unknown as Animation);
     }
   });
 

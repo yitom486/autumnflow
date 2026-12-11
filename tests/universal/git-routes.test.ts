@@ -42,7 +42,7 @@ describe("git inspection routes", () => {
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.ok).toBe(true);
-    expect(data.files.map((f: any) => f.path).sort()).toEqual(["a.txt", "new.txt"]);
+    expect((data.files as Array<{ path: string }>).map((f) => f.path).sort()).toEqual(["a.txt", "new.txt"]);
     expect(typeof data.branch).toBe("string");
   });
 

@@ -138,7 +138,7 @@ const app = acp
       ],
     };
   })
-  .onRequest(acp.methods.agent.session.resume, async (ctx: any) => {
+  .onRequest(acp.methods.agent.session.resume, async (ctx) => {
     const sessionId = ctx.params.sessionId || `mock-resumed-session-${++sessSeq}`;
     if (ctx.params.cwd) sessionCwds.set(sessionId, ctx.params.cwd);
     if (ctx.params.mcpServers) sessionMcpServers.set(sessionId, ctx.params.mcpServers || []);
@@ -152,7 +152,7 @@ const app = acp
       modes: buildMockModes(sessionId),
     };
   })
-  .onRequest(acp.methods.agent.session.load, async (ctx: any) => {
+  .onRequest(acp.methods.agent.session.load, async (ctx) => {
     const sessionId = ctx.params.sessionId || `mock-loaded-session-${++sessSeq}`;
     if (ctx.params.cwd) sessionCwds.set(sessionId, ctx.params.cwd);
     if (ctx.params.mcpServers) sessionMcpServers.set(sessionId, ctx.params.mcpServers || []);
@@ -177,13 +177,13 @@ const app = acp
     }
     return {};
   })
-  .onRequest(acp.methods.agent.session.prompt, async (ctx: any) => {
-    const { sessionId, prompt } = ctx.params as { sessionId: string; prompt: any[] };
-    const promptText = (prompt || [])
-      .map((b: any) => (b.type === "text" ? b.text : ""))
+  .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
+    const { sessionId, prompt } = ctx.params;
+    const promptText = (prompt ?? [])
+      .map((b) => (b.type === "text" ? b.text : ""))
       .join(" ");
 
-    const imageBlocks = (prompt || []).filter((b: any) => b.type === "image");
+    const imageBlocks = (prompt ?? []).filter((b) => b.type === "image");
 
     cancelledSessions.delete(sessionId);
 
@@ -298,9 +298,9 @@ const app = acp
       };
 
       // MCP Discovery
-      const mcpServers = (sessionMcpServers.get(sessionId) || []) as any[];
-      const studioMcp = mcpServers.find((s) => s.name === "studio-ui");
-      let mcpDiscovery: any = { error: "studio-ui not found" };
+      const mcpServers = (sessionMcpServers.get(sessionId) || []) as Array<{ name?: string; url?: string }>;
+      const studioMcp = mcpServers.find((server) => server.name === "studio-ui");
+      let mcpDiscovery: Record<string, unknown> = { error: "studio-ui not found" };
 
       if (studioMcp?.url) {
         try {
@@ -352,8 +352,8 @@ const app = acp
             skillContent: getData.result?.content?.[0]?.text || "",
             skillTitle: getData.result?.data?.title || "",
           };
-        } catch (err: any) {
-          mcpDiscovery = { error: err.message };
+        } catch (err: unknown) {
+          mcpDiscovery = { error: err instanceof Error ? err.message : String(err) };
         }
       }
 
@@ -380,19 +380,19 @@ const app = acp
       let report: string;
       try {
         if (kind === "fs_write") {
-          await (ctx.client as any).request(acp.methods.client.fs.writeTextFile, { sessionId, path: arg, content: "mock-write" });
+          await ctx.client.request(acp.methods.client.fs.writeTextFile, { sessionId, path: arg, content: "mock-write" });
         } else {
-          const created = await (ctx.client as any).request(acp.methods.client.terminal.create, {
+          const created = await ctx.client.request(acp.methods.client.terminal.create, {
             sessionId,
             command: process.platform === "win32" ? "cmd.exe" : "true",
             args: process.platform === "win32" ? ["/c", "exit 0"] : [],
             cwd: arg,
           });
-          await (ctx.client as any).request(acp.methods.client.terminal.release, { sessionId, terminalId: created.terminalId });
+          await ctx.client.request(acp.methods.client.terminal.release, { sessionId, terminalId: created.terminalId });
         }
         report = "GUARD:OK";
-      } catch (err: any) {
-        report = `GUARD:ERR:${err?.message || String(err)}`;
+      } catch (err: unknown) {
+        report = `GUARD:ERR:${err instanceof Error ? err.message : String(err)}`;
       }
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId,
@@ -404,7 +404,7 @@ const app = acp
     // Scenario: Interactive Permission Request
     // Scenario: Host approval strategy test (read-only permission request)
     if (promptText.includes("trigger_host_approval_read")) {
-      const outcome = await (ctx.client as any).request(
+      const outcome = await ctx.client.request(
         acp.methods.client.session.requestPermission,
         {
           sessionId,
@@ -431,7 +431,7 @@ const app = acp
 
     // Scenario: Host approval strategy test (normal execute permission request)
     if (promptText.includes("trigger_host_approval_exec")) {
-      const outcome = await (ctx.client as any).request(
+      const outcome = await ctx.client.request(
         acp.methods.client.session.requestPermission,
         {
           sessionId,
@@ -505,7 +505,7 @@ const app = acp
         },
       ];
 
-      const outcome = await (ctx.client as any).request(
+      const outcome = await ctx.client.request(
         acp.methods.client.session.requestPermission,
         {
           sessionId,
@@ -542,7 +542,7 @@ const app = acp
           },
         });
 
-        const outcome = await (ctx.client as any).request(
+        const outcome = await ctx.client.request(
           acp.methods.client.session.requestPermission,
           {
             sessionId,
@@ -576,7 +576,7 @@ const app = acp
     // Scenario: Interactive Elicitation Request
     if (promptText.includes("trigger_elicitation")) {
       try {
-        const elRes = await (ctx.client as any).request(
+        const elRes = await ctx.client.request(
           acp.methods.client.elicitation.create,
           {
             mode: "form",
@@ -940,7 +940,7 @@ const app = acp
       throw err;
     }
   })
-  .onRequest(acp.methods.agent.session.setMode, async (ctx: any) => {
+  .onRequest(acp.methods.agent.session.setMode, async (ctx) => {
     const { sessionId, modeId } = ctx.params as { sessionId: string; modeId: string };
     sessionModes.set(sessionId, modeId);
     await ctx.client.notify(acp.methods.client.session.update, {
@@ -952,7 +952,7 @@ const app = acp
     });
     return {};
   })
-  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx: any) => {
+  .onRequest(acp.methods.agent.session.setConfigOption, async (ctx) => {
     const { sessionId, configId, value } = ctx.params as {
       sessionId: string;
       configId: string;
@@ -973,7 +973,7 @@ const app = acp
     });
     return { configOptions };
   })
-  .onNotification(acp.methods.agent.session.cancel, (ctx: any) => {
+  .onNotification(acp.methods.agent.session.cancel, (ctx) => {
     const { sessionId } = ctx.params as { sessionId: string };
     cancelledSessions.add(sessionId);
   });

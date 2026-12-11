@@ -92,14 +92,15 @@ describe("AutumnFlow - 5-Digit MCP Server & Generative UI", () => {
 
     const converted = convertAcpMessages([msg]);
     expect(converted.length).toBe(1);
-    const part0 = converted[0].content[0] as any;
+    if (!Array.isArray(converted[0].content)) throw new Error("expected content parts");
+    const part0 = converted[0].content[0];
     expect(part0.type).toBe("tool-call");
     expect(part0.toolName).toBe("show_interactive_card");
     expect(part0.args.title).toBe("重构技术选型");
     expect(part0.args.cardType).toBe("decision");
     expect(part0.result).toEqual({ status: "ok" });
 
-    const part1 = converted[0].content[1] as any;
+    const part1 = converted[0].content[1];
     expect(part1.type).toBe("tool-call");
     expect(part1.toolName).toBe("render_react_sandbox");
     expect(part1.args.code).toContain("Timer");

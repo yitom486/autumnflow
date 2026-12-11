@@ -20,13 +20,13 @@ function fetchMock() {
     const u = String(input);
     if (u.includes("/workspace/wsl-distros")) return Response.json({ ok: true, distros: ["Ubuntu", "Debian"] });
     return Response.json({ ok: false, error: "unexpected" }, { status: 404 });
-  }) as typeof fetch;
+  }) as unknown as typeof fetch;
 }
 
 beforeEach(() => {
   fetchMock();
   setGatewayBase("");
-  useStudioStore.setState({ currentWorkspace: null, recentWorkspaces: [] } as any);
+  useStudioStore.setState({ currentWorkspace: null, recentWorkspaces: [] });
   useWorkbenchStore.setState({ settingsOpen: false });
 });
 
@@ -34,7 +34,7 @@ afterEach(() => {
   globalThis.fetch = realFetch;
   window.prompt = realPrompt;
   setGatewayBase("");
-  useStudioStore.setState({ currentWorkspace: null, recentWorkspaces: [] } as any);
+  useStudioStore.setState({ currentWorkspace: null, recentWorkspaces: [] });
   useWorkbenchStore.setState({ settingsOpen: false });
 });
 
@@ -78,7 +78,7 @@ describe("StatusBar remote corner", () => {
   });
 
   it("shows WSL: <distro> when the workspace is inside WSL", async () => {
-    useStudioStore.setState({ currentWorkspace: "\\\\wsl$\\Ubuntu\\home\\u\\proj" } as any);
+    useStudioStore.setState({ currentWorkspace: "\\\\wsl$\\Ubuntu\\home\\u\\proj" });
     const { el, root, qc } = await renderBar();
     expect(cornerButton(el)?.textContent).toContain("WSL: Ubuntu");
     root.unmount();
@@ -99,7 +99,7 @@ describe("StatusBar remote corner", () => {
     useStudioStore.setState({
       currentWorkspace: "D:\\r",
       recentWorkspaces: [{ path: "\\\\wsl$\\Ubuntu\\home\\u\\proj", name: "proj", lastOpened: 1 }],
-    } as any);
+    });
     const { el, root, qc } = await renderBar();
     await act(async () => {
       cornerButton(el)?.click();
@@ -116,7 +116,7 @@ describe("StatusBar remote corner", () => {
 
   it("shows the real server error instead of a vague hint", async () => {
     globalThis.fetch = (async () =>
-      Response.json({ ok: false, error: "本机未安装 WSL：请在管理员 PowerShell 跑 wsl --install" }, { status: 500 })) as typeof fetch;
+      Response.json({ ok: false, error: "本机未安装 WSL：请在管理员 PowerShell 跑 wsl --install" }, { status: 500 })) as unknown as typeof fetch;
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const el = document.createElement("div");
     document.body.appendChild(el);

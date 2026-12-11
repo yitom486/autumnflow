@@ -17,7 +17,7 @@ test.describe("Diagram components through real Electron, ACP and MCP", () => {
     await launched.app.evaluate(async ({ clipboard, ClipboardItem }) => {
       const items = await clipboard.read();
       // An empty Windows clipboard can expose a read item with no MIME types.
-      (globalThis as any).__diagramClipboard = await Promise.all(items.filter(item => item.types.length).map(async item =>
+      globalThis.__diagramClipboard = await Promise.all(items.filter(item => item.types.length).map(async item =>
         new ClipboardItem(Object.fromEntries(await Promise.all(item.types.map(async type => [type, await item.getType(type)])))),
       ));
     });
@@ -35,7 +35,7 @@ test.describe("Diagram components through real Electron, ACP and MCP", () => {
         await launched.app.context().tracing.stop();
       }
       await launched.app.evaluate(async ({ clipboard }) => {
-        const original = (globalThis as any).__diagramClipboard;
+        const original = globalThis.__diagramClipboard;
         if (!Array.isArray(original)) return; // Setup failed before changing clipboard contents.
         if (original.length) await clipboard.write(original);
         else clipboard.clear();

@@ -12,7 +12,7 @@ describe("session client UI isolation", () => {
     useStudioStore.getState().setActiveConversationId(101, { agentId: "codex", sessionId: "s-101" });
     useStudioStore.getState().setDraft("A 会话草稿");
     useStudioStore.getState().setAttachments([
-      { id: "att-1", name: "a.ts", mimeType: "text/plain", size: 12, block: { type: "text", text: "a" } } as any,
+      { id: "att-1", name: "a.ts", mimeType: "text/plain", size: 12, block: { type: "text", text: "a" } } satisfies Attachment,
     ]);
 
     useStudioStore.getState().setActiveConversationId(202, { agentId: "codex", sessionId: "s-202" });

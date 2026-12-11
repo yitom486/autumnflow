@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createElement as h } from "react";
+import { createElement as h, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react-dom/test-utils";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -7,13 +7,19 @@ import { TurnChanges } from "@/components/assistant/TurnChanges";
 
 const realFetch = globalThis.fetch;
 const realConfirm = globalThis.confirm;
+const testGlobal = globalThis as typeof globalThis & { __calls: string[] };
+
+function jsonResponse(data: unknown): Response {
+  return { ok: true, json: async () => data } as unknown as Response;
+}
 
 beforeEach(() => {
-  (globalThis as any).__calls = [];
-  globalThis.fetch = (async (url: any, init?: any) => {
-    (globalThis as any).__calls.push(`${init?.method || "GET"} ${String(url)}`);
-    const u = String(url);
-    const json = (data: any) => ({ ok: true, json: async () => data });
+  testGlobal.__calls = [];
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    testGlobal.__calls.push(`${init?.method || "GET"} ${url}`);
+    const u = url;
+    const json = jsonResponse;
     if (u.includes("/git/status")) {
       return json({ ok: true, repo: "D:/repo", branch: "main", files: [{ path: "a.ts", status: "M", staged: false }] });
     }
@@ -21,7 +27,7 @@ beforeEach(() => {
       return json({ ok: true });
     }
     throw new Error("unexpected fetch: " + u);
-  }) as any;
+  }) as unknown as typeof fetch;
 });
 
 afterEach(() => {
@@ -30,7 +36,7 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-async function renderTurnChanges(props: any) {
+async function renderTurnChanges(props: ComponentProps<typeof TurnChanges>) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   const el = document.createElement("div");
   document.body.appendChild(el);
@@ -68,21 +74,21 @@ describe("TurnChanges (per-turn revert)", () => {
         await new Promise((r) => setTimeout(r, 50));
       });
     }
-    expect((globalThis as any).__calls.join("\n")).toContain("POST");
-    expect((globalThis as any).__calls.join("\n")).toContain("/git/restore");
+    expect(testGlobal.__calls.join("\n")).toContain("POST");
+    expect(testGlobal.__calls.join("\n")).toContain("/git/restore");
     expect(el.innerHTML).toContain("已还原 a.ts");
     root.unmount();
     el.remove();
   });
 
   it("hides revert actions outside a git repo", async () => {
-    globalThis.fetch = (async (url: any) => {
-      const u = String(url);
-      if (u.includes("/git/status")) {
-        return { ok: true, json: async () => ({ ok: false, error: "该目录不是 git 仓库" }) };
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.includes("/git/status")) {
+        return jsonResponse({ ok: false, error: "该目录不是 git 仓库" });
       }
-      throw new Error("unexpected fetch: " + u);
-    }) as any;
+      throw new Error("unexpected fetch: " + url);
+    }) as unknown as typeof fetch;
     const { el, root } = await renderTurnChanges({
       open: true, onClose: () => {}, cwd: "D:/plain", files: ["a.ts"],
     });

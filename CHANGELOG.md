@@ -12,6 +12,7 @@
 ### Changed
 - **TypeScript 开启全量 `strict`**：在原有 `strictNullChecks` 基础上补齐 `noImplicitAny`、`strictFunctionTypes`、`strictBindCallApply`、`strictPropertyInitialization`、`noImplicitThis`、`useUnknownInCatchVariables`、`alwaysStrict`；`src/`、`server/`、`shared/`、`desktop/` 不再使用显式 `any`，外部输入统一先收窄为 `unknown`。`bun run typecheck` 与 `bunx vitest run` 全绿。
 - **文档补齐当前架构**：新增 `docs/06_current_architecture.md`，重写 `docs/README.md` 索引，修正 README 中过时的 `3004` 端口、测试命令和文档入口；将 00–05 等 Antigravity 适配器时期的文档标记为历史资料，避免与 0.2.x 的 Durable + Chord + Daemon 架构混淆。
+- **测试代码清零显式 `any` 并加门禁**：`tests/`、`e2e/` 的 142 处测试夹具 / mock `any` 全部收窄为 SDK 类型、`ComponentProps`、`Partial<State>` 或局部的 `unknown` + 守卫；新增 `scripts/check-no-any.ts`（基于 TypeScript AST，不受注释里的英文 “any” 干扰）和 `bun run check:any`，CI 在 typecheck 后执行，防止回归。测试代码暂不接入全量 strict（仍有历史类型漂移），本次先保证显式 any 为零、653 个用例全绿。
 - **代码变更弹窗改用统一行级 diff**：`GitChangesModal` 的前后对照不再把整份文件交给 `CodeComparison`（该组件的 `transformerNotationDiff` 只识别 `[!code ++]` 标记，普通 git diff 不会产生任何行级高亮），改为复用 `FileDiff` 的 `DiffLines` 核心：前后对照与统一视图共享同一份 `parseUnifiedDiff` 结果，支持行号、hunk 头、增删行对齐、拖选与长行换行；`FileDiff` 的 diff 配色同步收敛到 `success` / `destructive` 语义 token，UI 审计保持 0 违规。
 
 ### Added

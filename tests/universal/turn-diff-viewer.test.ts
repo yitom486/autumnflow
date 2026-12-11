@@ -26,7 +26,7 @@ describe("TurnDiffViewer Component", () => {
           dispatchEvent: () => true,
           ready: Promise.resolve(),
           finished: Promise.resolve(),
-        } as any);
+        } as unknown as Animation);
     }
   });
 
@@ -74,7 +74,7 @@ describe("TurnDiffViewer Component", () => {
         "-export const Button = () => <button />;",
         "+export const Button = () => <button className='btn' />;",
       ].join("\n"),
-    } as any);
+    } as unknown as Awaited<ReturnType<typeof universalApi.gitFile>>);
 
     const container = document.createElement("div");
     document.body.appendChild(container);

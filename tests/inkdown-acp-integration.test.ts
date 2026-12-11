@@ -209,7 +209,7 @@ describe("@yitom/acp-client integration in antigravity-acp", () => {
         version: "1.0.0",
       },
       callbacks: {
-        onSessionUpdate: (u: any) => {
+        onSessionUpdate: (u) => {
           const upd = u?.update ?? u;
           if (upd?.sessionUpdate === "agent_message_chunk" && upd?.content?.type === "text") {
             sessionReport += upd.content.text;

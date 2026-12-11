@@ -6,7 +6,12 @@ import { editorialCases, mermaidCases, mindmapCode, flowJoinCase } from "./diagr
 import { contextUsage, promptUsage } from "./usage-sample";
 
 // Model decisions are scripted; MCP discovery and tool execution use the real server.
-const sessions = new Map<string, { mcpServers: any[]; presented?: string; title?: string; parentID?: string }>();
+type E2EMcpServer = {
+  name: string;
+  url?: string;
+  headers?: Array<{ name: string; value: string }>;
+};
+const sessions = new Map<string, { mcpServers: E2EMcpServer[]; presented?: string; title?: string; parentID?: string }>();
 if (process.env.ACP_E2E_SUBAGENTS === "1") sessions.set("external-history", { mcpServers: [], title: "外部已有会话" });
 let sequence = 0;
 const modelState = {
@@ -19,7 +24,7 @@ async function callStudio(sessionId: string, name: string, args: Record<string, 
   if (!endpoint?.url) throw new Error("studio-ui was not injected into session/new");
   const client = new Client({ name: "e2e-studio-agent", version: "1.0.0" });
   try {
-    const headers = Object.fromEntries((endpoint.headers || []).map((h: any) => [h.name, h.value]));
+    const headers = Object.fromEntries((endpoint.headers ?? []).map((h) => [h.name, h.value]));
     await client.connect(new StreamableHTTPClientTransport(new URL(endpoint.url), { requestInit: { headers } }));
     const catalog = await client.listTools();
     if (!catalog.tools.some((tool) => tool.name === name)) throw new Error(`MCP tool missing: ${name}`);
@@ -29,7 +34,7 @@ async function callStudio(sessionId: string, name: string, args: Record<string, 
   } finally { await client.close(); }
 }
 
-async function text(ctx: any, sessionId: string, value: string) {
+async function text(ctx: { client: acp.AgentContext }, sessionId: string, value: string) {
   await ctx.client.notify(acp.methods.client.session.update, {
     sessionId,
     update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: value } },
@@ -46,23 +51,23 @@ const app = acp.agent({ name: "e2e-agent" })
   .onRequest(acp.methods.agent.session.list, async () => ({
     sessions: [...sessions.entries()].map(([sessionId, session]) => ({ sessionId, cwd: process.cwd(), title: session.title })),
   }))
-  .onRequest(acp.methods.agent.session.new, async (ctx: any) => {
+  .onRequest(acp.methods.agent.session.new, async (ctx) => {
     const sessionId = `e2e-session-${++sequence}`;
     sessions.set(sessionId, { mcpServers: ctx.params.mcpServers || [] });
     if (process.env.ACP_E2E_SESSION_DELAY_MS) await new Promise((r) => setTimeout(r, Number(process.env.ACP_E2E_SESSION_DELAY_MS)));
     return { sessionId, ...modelState };
   })
-  .onRequest(acp.methods.agent.session.load, async (ctx: any) => {
+  .onRequest(acp.methods.agent.session.load, async (ctx) => {
     if (!sessions.has(ctx.params.sessionId)) throw new Error("Unknown session");
     return { ...modelState };
   })
-  .onRequest(acp.methods.agent.session.prompt, async (ctx: any) => {
+  .onRequest(acp.methods.agent.session.prompt, async (ctx) => {
     const { sessionId, prompt } = ctx.params;
     const state = sessions.get(sessionId);
     if (!state) throw new Error("Unknown session");
     const fullText = prompt
-      .map((block: any) => String(block.text || ""))
-      .filter((t: string) => !t.trimStart().startsWith("<acp-compat-context"))
+      .map((block) => (block.type === "text" ? block.text : ""))
+      .filter((value) => !value.trimStart().startsWith("<acp-compat-context"))
       .join(" ");
     if (fullText === "E2E_USAGE" || fullText === "E2E_USAGE_ONLY") {
       if (fullText === "E2E_USAGE") {

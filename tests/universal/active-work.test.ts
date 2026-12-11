@@ -9,6 +9,13 @@ import { rmTempDir } from "../helpers/tmp-cleanup";
 
 let tmpDir: string | null = null;
 
+type ActiveWorkBody = {
+  ok: boolean;
+  count: number;
+  active: { turns: unknown[]; permissionsCount?: number };
+  summary?: string;
+};
+
 afterEach(async () => {
   vi.restoreAllMocks();
   await shutdownStudioCore();
@@ -21,7 +28,7 @@ afterEach(async () => {
 describe("active work inspection (Durable RuntimeManager)", () => {
   it("reports nothing when idle", async () => {
     const res = await activeWorkRouter.request("http://localhost/");
-    const body: any = await res.json();
+    const body = (await res.json()) as ActiveWorkBody;
     expect(body.ok).toBe(true);
     expect(body.count).toBe(0);
     expect(body.active.turns).toEqual([]);
@@ -42,7 +49,7 @@ describe("active work inspection (Durable RuntimeManager)", () => {
     });
 
     const res = await activeWorkRouter.request("http://localhost/");
-    const body: any = await res.json();
+    const body = (await res.json()) as ActiveWorkBody;
     expect(body.ok).toBe(true);
     expect(body.count).toBe(2);
     expect(body.active.turns).toEqual([{ conversationId: 42 }]);

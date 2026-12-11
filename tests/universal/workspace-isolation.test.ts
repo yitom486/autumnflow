@@ -12,7 +12,7 @@ import {
 
 describe("WSL and Windows Environment Isolation", () => {
   const store = new Map<string, string>();
-  (globalThis as any).localStorage = {
+  globalThis.localStorage = {
     getItem: (k: string) => store.get(k) || null,
     setItem: (k: string, v: string) => store.set(k, String(v)),
     removeItem: (k: string) => store.delete(k),
