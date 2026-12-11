@@ -1,0 +1,36 @@
+export {
+  DAEMON_PROTOCOL_VERSION,
+  daemonChordWsUrl,
+  daemonHttpBaseUrl,
+  isProcessAlive,
+  readDaemonDescriptor,
+  removeDaemonDescriptor,
+  resolveDaemonStatePath,
+  writeDaemonDescriptor,
+  type DaemonActiveWorkSummary,
+  type DaemonDescriptor,
+  type DaemonHealthResponse,
+} from "./protocol";
+export {
+  startStudioDaemonServer,
+  type RunningStudioDaemon,
+  type StartStudioDaemonOptions,
+} from "./core-daemon";
+export {
+  StudioDaemonClient,
+  drainAndRestartDaemon,
+  ensureStudioDaemon,
+  getActiveDaemonClient,
+  probeDaemonUrl,
+  probeExistingDaemon,
+  resolveStudioBackend,
+  setActiveDaemonClient,
+  spawnDetachedDaemon,
+  type DrainAndRestartDaemonOptions,
+  type EnsureDaemonOptions,
+  type ProbeDaemonOptions,
+  type ResolveStudioBackendOptions,
+  type SpawnDaemonOptions,
+  type StudioBackendHandle,
+  type StudioDaemonClientOptions,
+} from "./client";

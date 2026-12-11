@@ -5,36 +5,17 @@
  */
 import { Hono } from "hono";
 import { handleUniversal } from "./universal/routes";
-import { universalRegistry } from "./universal/registry";
+import { shutdownStudioCore, startStudioCore } from "./studio-core";
+import { getActiveDaemonClient, resolveStudioBackend, setActiveDaemonClient } from "./daemon";
 import { corsHeaders as secureCorsHeaders, ensureGatewayToken, gatewaySessionCookie, requireAuth } from "./universal/security";
-import { ensureAppHome } from "./universal/app-paths";
+import { setupEnv } from "./universal/runtime-env";
 import { resolveRuntimeConfig } from "../shared/runtime-config";
 import * as path from "node:path";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import { staticFileResponse } from "./static-files";
 import { stopMcpUiServer } from "./universal/mcp-ui-server";
 
-export function setupEnv() {  // 生成/复用网关 token 并注入进程环境，同一机器前后端共享（详见 universal/security.ts）。
-  // 首次运行先把 ~/.acp-studio 复制到 ~/.autumnflow；之后的读写只走新目录。
-  ensureAppHome();
-  const token = ensureGatewayToken();
-  if (!process.env.ACP_GATEWAY_TOKEN) process.env.ACP_GATEWAY_TOKEN = token;
-
-  // 确保在 Linux / WSL 环境下，PATH 始终优先包含 ~/.bun/bin 和 ~/.local/bin，
-  // 避免子进程穿透到 Windows 挂载过来的 /mnt/c/... 中的 node.exe / npx 造成极端慢速与跨系统问题。
-  if (process.platform === "linux") {
-    const home = os.homedir();
-    const bunBin = path.join(home, ".bun", "bin");
-    const localBin = path.join(home, ".local", "bin");
-    const existing = process.env.PATH || "";
-    const parts = existing.split(path.delimiter);
-    const toAdd = [bunBin, localBin, "/usr/local/bin"].filter((p) => !parts.includes(p) && fs.existsSync(p));
-    if (toAdd.length > 0) {
-      process.env.PATH = [...toAdd, existing].join(path.delimiter);
-    }
-  }
-}
+export { setupEnv };
 
 const runtime = resolveRuntimeConfig();
 export const PORT = runtime.gatewayPort;
@@ -140,11 +121,19 @@ export function buildApp() {
 }
 
 export async function shutdownBridges() {
-  // Let agents release their MCP connections before stopping the shared listener.
-  await universalRegistry.shutdown().catch((err) => {
-    console.warn(`[Server] 关闭 agent 桥接失败：${(err as Error)?.message || err}`);
+  // When attached to a persistent out-of-process daemon, detaching the gateway
+  // must NEVER terminate StudioCore or running ACP agent turns.
+  if (getActiveDaemonClient()) {
+    setActiveDaemonClient(null);
+    return;
+  }
+  // Let Chord host, agents, and Durable kernel close before stopping the MCP listener.
+  await shutdownStudioCore().catch((err) => {
+    console.warn(`[Server] 关闭 StudioCore 失败：${(err as Error)?.message || err}`);
   });
   await stopMcpUiServer().catch((err) => {
     console.warn(`[Server] 关闭 MCP UI 服务失败: ${(err as Error)?.message || err}`);
   });
 }
+
+export { startStudioCore, resolveStudioBackend };

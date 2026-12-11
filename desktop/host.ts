@@ -13,13 +13,15 @@ import {
   buildApp,
   setupEnv,
   shutdownBridges,
+  resolveStudioBackend,
 } from "../server/gateway";
 import { resolveAvailablePort } from "../server/port-availability";
 import { attachPtyUpgrade } from "../server/universal/pty";
+import { attachNodeChordProxy, attachNodeChordWebSocket } from "../server/chord";
 import { setTrashImpl } from "../server/universal/http/files";
 import { warmWorkspaceRoots } from "../server/universal/http/workspace";
-import { flushSessionJournal, getSessionJournal } from "../server/universal/session-journal";
-import { startMcpUiServer, stopMcpUiServer } from "../server/universal/mcp-ui-server";
+import { startMcpUiServer } from "../server/universal/mcp-ui-server";
+import { resolveRuntimeConfig } from "../shared/runtime-config";
 
 type HostMessage =
   | { type: "ready"; port: number }
@@ -37,6 +39,7 @@ function send(message: HostMessage): void {
 
 let shuttingDown = false;
 let netServer: ReturnType<typeof serve> | null = null;
+let detachChordWs: (() => void) | null = null;
 
 const pendingTrash = new Map<
   string,
@@ -70,18 +73,14 @@ async function shutdown(reason = "shutdown"): Promise<void> {
   shuttingDown = true;
   console.log(`[Host] shutting down (${reason})`);
   try {
+    detachChordWs?.();
+    detachChordWs = null;
     netServer?.close();
   } catch (err) {
     console.warn("[Host] gateway close failed:", err);
   }
   await shutdownBridges().catch((err) => {
     console.warn("[Host] bridge shutdown failed:", err);
-  });
-  await flushSessionJournal().catch((err) => {
-    console.warn("[Host] session journal flush failed:", err);
-  });
-  await stopMcpUiServer().catch((err) => {
-    console.warn("[Host] MCP UI shutdown failed:", err);
   });
   send({ type: "shutdown-ack" });
   // Let the parent receive the ack before the process disappears.
@@ -90,31 +89,42 @@ async function shutdown(reason = "shutdown"): Promise<void> {
 
 async function main(): Promise<void> {
   setupEnv();
-  void getSessionJournal()?.prune().catch((err) => {
-    console.warn("[Host] session journal prune failed:", err);
-  });
-  // 预热 WSL 发行版列表：wsl.exe 冷启动要十几秒，放在后台跑，目录选择器
-  // 就不会再被它卡住（本地 Windows 工作区也一样——快捷项和列表在同一个响应里）。
   void warmWorkspaceRoots();
-  await startMcpUiServer(MCP_PORT).catch((err) => {
-    console.warn(`[Host] MCP UI server failed to start: ${(err as Error)?.message || err}`);
+
+  const runtimeConfig = resolveRuntimeConfig();
+  const backend = await resolveStudioBackend({
+    mode: runtimeConfig.mode,
+    daemonEnabled: runtimeConfig.daemonEnabled,
+    daemonUrl: runtimeConfig.daemonUrl,
+    daemonPort: runtimeConfig.daemonPort,
+    mcpPort: MCP_PORT,
   });
 
+  if (backend.kind === "local") {
+    await startMcpUiServer(MCP_PORT).catch((err) => {
+      console.warn(`[Host] MCP UI server failed to start: ${(err as Error)?.message || err}`);
+    });
+  }
+
   const app = buildApp();
-  // 端口被别的程序当成"临时端口"占着时（Windows 动态端口范围 1024–15000，
-  // 出站连接会随机占用里面的端口），往后找一个能用的，别让应用起不来。
   const gatewayPort = await resolveAvailablePort(PORT, { host: "127.0.0.1", service: "Gateway" });
+  const backendLabel =
+    backend.kind === "daemon"
+      ? `chord daemon proxy -> ${backend.client.baseUrl}`
+      : "chord ws ready";
   netServer = serve(
     { fetch: app.fetch, port: gatewayPort, hostname: "127.0.0.1" },
     (info) => {
-      console.log(`[Host] gateway listening at http://127.0.0.1:${info.port}`);
+      console.log(`[Host] gateway listening at http://127.0.0.1:${info.port} (${backendLabel})`);
     }
   );
-  // Never cut long-lived SSE streams.
   const httpServer = netServer as unknown as { requestTimeout: number; headersTimeout: number };
   httpServer.requestTimeout = 0;
   httpServer.headersTimeout = 0;
-  // PTY WebSocket upgrade belongs to the host, never the Electron UI process.
+  detachChordWs =
+    backend.kind === "daemon"
+      ? await attachNodeChordProxy(netServer as never, backend.client.wsUrl, backend.client.token)
+      : await attachNodeChordWebSocket(netServer as never, backend.core.chordHost);
   await attachPtyUpgrade(netServer as never);
   send({ type: "ready", port: gatewayPort });
 }
