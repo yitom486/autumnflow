@@ -30,7 +30,7 @@ export type McpHealthSnapshot = {
  * still expects a discovery monitor, so we keep one stable marker client while
  * tracking per-request health separately.
  */
-class StatelessMcpHealth implements AcpMcpHealthMonitor {
+export class StatelessMcpHealth implements AcpMcpHealthMonitor {
   private readonly discoveriesMonitor = new McpConnectionHealth();
   private readonly discoveryMarker = {};
   private requestCount = 0;

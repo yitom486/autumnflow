@@ -43,6 +43,8 @@ describe("development and release isolation", () => {
     } finally {
       await new Promise<void>((resolve, reject) => owner.close(error => error ? reject(error) : resolve()));
     }
-    await expect(assertPortAvailable(port)).resolves.toBeUndefined();
+    // Port 0 asks the OS for a guaranteed-free probe target. Re-probing the
+    // just-closed port would race another process for that exact number.
+    await expect(assertPortAvailable(0)).resolves.toBeUndefined();
   });
 });

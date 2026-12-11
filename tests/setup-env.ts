@@ -10,6 +10,24 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { TEST_GATEWAY_TOKEN } from "./helpers/gateway-auth";
 
+// Vitest inherits the shell/desktop process environment. Runtime flags from a
+// developer's live AutumnFlow instance must never change test configuration.
+// Tests that need a flag set it explicitly after this setup file has run.
+const inheritedRuntimeEnvKeys = [
+  "PORT",
+  "MCP_PORT",
+  "ACP_RUNTIME_MODE",
+  "AUTUMNFLOW_DAEMON_PORT",
+  "ACP_DEV_VITE_PORT",
+  "HOST",
+  "AUTUMNFLOW_DAEMON",
+  "AUTUMNFLOW_DAEMON_URL",
+  "ELECTRON_DEV",
+  "ELECTRON_RUN_AS_NODE",
+  "AUTUMNFLOW_TELEMETRY",
+] as const;
+for (const key of inheritedRuntimeEnvKeys) delete process.env[key];
+
 process.env.ACP_GATEWAY_TOKEN = TEST_GATEWAY_TOKEN;
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "autumnflow-test-home-"));

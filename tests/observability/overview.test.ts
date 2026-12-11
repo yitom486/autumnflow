@@ -1,6 +1,6 @@
 // @vitest-environment node
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { buildObservabilityOverview } from "../../server/observability/overview";
 import type { ObservabilityService } from "../../server/observability/telemetry";
 import type {
@@ -113,5 +113,268 @@ describe("observability overview", () => {
       turns: 7,
       errors: 0,
     });
+  });
+
+  it("counts cancelled, interrupted and unknown outcomes and derives latency deterministically", async () => {
+    const traces = [
+      trace(0, "ok", "codex"),
+      trace(1, "error", "claude"),
+      trace(2, "cancelled", "codex"),
+      trace(3, "interrupted", "claude"),
+      trace(4, "unknown", "codex"),
+    ];
+    const service = {
+      getTurnTraceWindow: async () => ({ traces, truncated: false }),
+    } as unknown as ObservabilityService;
+
+    const overview = await buildObservabilityOverview({
+      service,
+      windowMs: 24 * 60 * 60 * 1000,
+      work: {
+        activeTurns: 0,
+        queuedPrompts: 0,
+        pendingPermissions: 0,
+        pendingElicitations: 0,
+        connectedAgents: [],
+      },
+      daemon: {
+        mode: "local",
+        healthy: true,
+        pid: null,
+        uptimeMs: 0,
+        activeTurns: 0,
+        connectedAgents: 0,
+        draining: false,
+      },
+      mcp: {
+        mode: "stateless",
+        protocolVersion: "2026-07-28",
+        running: false,
+        url: null,
+        port: null,
+        discoveries: 0,
+        disconnects: 0,
+        requests: 0,
+        failures: 0,
+        activeRequests: 0,
+        lastRequestAt: null,
+        lastDiscoveredAt: null,
+        hasDiscoveredClient: false,
+      },
+      telemetry: {
+        enabled: true,
+        storage: "sqlite",
+        dbPath: null,
+        droppedSpans: 0,
+        droppedMeasurements: 0,
+      },
+    });
+
+    expect(overview.totals).toMatchObject({
+      turns: 5,
+      ok: 1,
+      errors: 2,
+      cancelled: 1,
+      interrupted: 1,
+      successRate: 0.2,
+      latency: { p50Ms: 2000, p95Ms: 2000, maxMs: 2000 },
+    });
+    expect(overview.recentErrors.map((entry) => entry.outcome)).toEqual([
+      "error",
+    ]);
+    expect(overview.agents).toEqual([
+      expect.objectContaining({ agentId: "codex", turns: 3, errors: 0 }),
+      expect.objectContaining({ agentId: "claude", turns: 2, errors: 1 }),
+    ]);
+  });
+
+  it("returns a stable empty overview", async () => {
+    const service = {
+      getTurnTraceWindow: async () => ({ traces: [], truncated: false }),
+    } as unknown as ObservabilityService;
+
+    const overview = await buildObservabilityOverview({
+      service,
+      windowMs: 60 * 60 * 1000,
+      work: {
+        activeTurns: 0,
+        queuedPrompts: 0,
+        pendingPermissions: 0,
+        pendingElicitations: 0,
+        connectedAgents: [],
+      },
+      daemon: {
+        mode: "local",
+        healthy: true,
+        pid: null,
+        uptimeMs: 0,
+        activeTurns: 0,
+        connectedAgents: 0,
+        draining: false,
+      },
+      mcp: {
+        mode: "stateless",
+        protocolVersion: "2026-07-28",
+        running: false,
+        url: null,
+        port: null,
+        discoveries: 0,
+        disconnects: 0,
+        requests: 0,
+        failures: 0,
+        activeRequests: 0,
+        lastRequestAt: null,
+        lastDiscoveredAt: null,
+        hasDiscoveredClient: false,
+      },
+      telemetry: {
+        enabled: true,
+        storage: "sqlite",
+        dbPath: null,
+        droppedSpans: 0,
+        droppedMeasurements: 0,
+      },
+    });
+
+    expect(overview.totals).toMatchObject({
+      turns: 0,
+      ok: 0,
+      errors: 0,
+      cancelled: 0,
+      interrupted: 0,
+      successRate: 0,
+      latency: { p50Ms: 0, p95Ms: 0, maxMs: 0 },
+    });
+    expect(overview.throughput).toHaveLength(12);
+    expect(overview.agents).toEqual([]);
+    expect(overview.recent).toEqual([]);
+    expect(overview.recentErrors).toEqual([]);
+  });
+
+  it("places traces in five-minute buckets and ignores traces outside the window", async () => {
+    const now = Date.now();
+    const traceAt = (
+      traceId: string,
+      offsetMs: number,
+      outcome: ObservabilityOutcome,
+    ): ObservabilityTraceView => ({
+      ...trace(0, outcome, "codex"),
+      traceId,
+      startedMs: now - offsetMs,
+      endedMs: now - offsetMs + 1_000,
+      durationMs: 1_000,
+    });
+    const traces = [
+      traceAt("one-minute", 60_000, "ok"),
+      traceAt("seven-minutes", 7 * 60_000, "error"),
+      traceAt("outside", 61 * 60_000, "ok"),
+    ];
+    const service = {
+      getTurnTraceWindow: async () => ({ traces, truncated: false }),
+    } as unknown as ObservabilityService;
+
+    const overview = await buildObservabilityOverview({
+      service,
+      windowMs: 60 * 60 * 1000,
+      work: {
+        activeTurns: 0,
+        queuedPrompts: 0,
+        pendingPermissions: 0,
+        pendingElicitations: 0,
+        connectedAgents: [],
+      },
+      daemon: {
+        mode: "local",
+        healthy: true,
+        pid: null,
+        uptimeMs: 0,
+        activeTurns: 0,
+        connectedAgents: 0,
+        draining: false,
+      },
+      mcp: {
+        mode: "stateless",
+        protocolVersion: "2026-07-28",
+        running: false,
+        url: null,
+        port: null,
+        discoveries: 0,
+        disconnects: 0,
+        requests: 0,
+        failures: 0,
+        activeRequests: 0,
+        lastRequestAt: null,
+        lastDiscoveredAt: null,
+        hasDiscoveredClient: false,
+      },
+      telemetry: {
+        enabled: true,
+        storage: "sqlite",
+        dbPath: null,
+        droppedSpans: 0,
+        droppedMeasurements: 0,
+      },
+    });
+
+    expect(overview.throughput).toHaveLength(12);
+    expect(overview.throughput[11]).toMatchObject({ total: 1, errors: 0 });
+    expect(overview.throughput[10]).toMatchObject({ total: 1, errors: 1 });
+    expect(overview.throughput.reduce((sum, bucket) => sum + bucket.total, 0)).toBe(2);
+  });
+
+  it("clamps the requested window to one hour through seven days", async () => {
+    const getTurnTraceWindow = vi.fn(async () => ({
+      traces: [] as ObservabilityTraceView[],
+      truncated: false,
+    }));
+    const service = {
+      getTurnTraceWindow,
+    } as unknown as ObservabilityService;
+    const options = {
+      service,
+      work: {
+        activeTurns: 0,
+        queuedPrompts: 0,
+        pendingPermissions: 0,
+        pendingElicitations: 0,
+        connectedAgents: [],
+      },
+      daemon: {
+        mode: "local" as const,
+        healthy: true,
+        pid: null,
+        uptimeMs: 0,
+        activeTurns: 0,
+        connectedAgents: 0,
+        draining: false,
+      },
+      mcp: {
+        mode: "stateless" as const,
+        protocolVersion: "2026-07-28",
+        running: false,
+        url: null,
+        port: null,
+        discoveries: 0,
+        disconnects: 0,
+        requests: 0,
+        failures: 0,
+        activeRequests: 0,
+        lastRequestAt: null,
+        lastDiscoveredAt: null,
+        hasDiscoveredClient: false,
+      },
+      telemetry: {
+        enabled: true,
+        storage: "sqlite" as const,
+        dbPath: null,
+        droppedSpans: 0,
+        droppedMeasurements: 0,
+      },
+    };
+
+    await buildObservabilityOverview({ ...options, windowMs: 1 });
+    expect(getTurnTraceWindow).toHaveBeenLastCalledWith(60 * 60 * 1000);
+    await buildObservabilityOverview({ ...options, windowMs: 8 * 24 * 60 * 60 * 1000 });
+    expect(getTurnTraceWindow).toHaveBeenLastCalledWith(7 * 24 * 60 * 60 * 1000);
   });
 });

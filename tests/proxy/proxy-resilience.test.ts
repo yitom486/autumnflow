@@ -1,24 +1,33 @@
 import { describe, it, expect } from "vitest";
 import type { ConfigEnv } from "vite";
 import viteConfig from "@/../vite.config";
+import { resolveRuntimeConfig } from "../../shared/runtime-config";
+
+function loadConfig() {
+  const env: ConfigEnv = { command: "serve", mode: "development" };
+  return typeof viteConfig === "function"
+    ? (viteConfig as unknown as (environment: ConfigEnv) => typeof viteConfig)(env)
+    : viteConfig;
+}
 
 describe("Vite Proxy Network Resilience Configuration", () => {
   it("configures /api proxy with correct upstream target and options", () => {
-    const env: ConfigEnv = { command: "serve", mode: "development" };
-    const config = typeof viteConfig === "function" ? (viteConfig as unknown as (e: ConfigEnv) => typeof viteConfig)(env) : viteConfig;
+    const config = loadConfig();
+    const expectedTarget = `http://127.0.0.1:${
+      resolveRuntimeConfig(process.env, process.argv, "development").gatewayPort
+    }`;
     const proxy = config.server?.proxy?.["/api"];
     if (!proxy || typeof proxy === "string") throw new Error("expected proxy options");
 
     expect(proxy).toBeDefined();
-    expect(proxy.target).toBe("http://127.0.0.1:25015");
+    expect(proxy.target).toBe(expectedTarget);
     expect(proxy.changeOrigin).toBe(true);
     // ws MUST be false to prevent http-proxy from treating SSE long-polling/streams as WebSocket upgrades
     expect(proxy.ws).toBe(false);
   });
 
   it("includes a proxy error configure hook to suppress benign ECONNRESET", () => {
-    const env: ConfigEnv = { command: "serve", mode: "development" };
-    const config = typeof viteConfig === "function" ? (viteConfig as unknown as (e: ConfigEnv) => typeof viteConfig)(env) : viteConfig;
+    const config = loadConfig();
     const proxy = config.server?.proxy?.["/api"];
     if (!proxy || typeof proxy === "string") throw new Error("expected proxy options");
 

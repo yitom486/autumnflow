@@ -10,8 +10,17 @@ import {
   startMcpUiServer,
   stopMcpUiServer,
 } from "../../server/universal/mcp-ui-server";
+import { getStudioMcpHealthSnapshot } from "../../server/runtime/mcp-health";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function capturingFetch(sessionHeaders: Array<string | null>): typeof fetch {
+  return (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const response = await fetch(input, init);
+    sessionHeaders.push(response.headers.get("mcp-session-id"));
+    return response;
+  }) as typeof fetch;
+}
 
 afterEach(async () => {
   setMcpCapabilityHooks({
@@ -51,13 +60,8 @@ describe("Studio MCP 2026 stateless transport", () => {
   it("connects with the v2 modern client without allocating an MCP session", async () => {
     const { url } = await startMcpUiServer(0);
     const responseSessionHeaders: Array<string | null> = [];
-    const capturedFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-      const response = await fetch(input, init);
-      responseSessionHeaders.push(response.headers.get("mcp-session-id"));
-      return response;
-    }) as typeof fetch;
     const transport = new StreamableHTTPClientTransport(new URL(url), {
-      fetch: capturedFetch,
+      fetch: capturingFetch(responseSessionHeaders),
     });
     const client = new Client(
       { name: "stateless-test", version: "1.0.0" },
@@ -92,22 +96,133 @@ describe("Studio MCP 2026 stateless transport", () => {
     }
   });
 
+  it("serves a legacy 2025 client through the stateless compatibility path", async () => {
+    const info = await startMcpUiServer(0);
+    const responseSessionHeaders: Array<string | null> = [];
+    const transport = new StreamableHTTPClientTransport(new URL(info.url), {
+      fetch: capturingFetch(responseSessionHeaders),
+    });
+    const client = new Client(
+      { name: "legacy-stateless-test", version: "1.0.0" },
+      { versionNegotiation: { mode: "legacy" } },
+    );
+    try {
+      await client.connect(transport);
+      expect(transport.protocolVersion).toBe("2025-11-25");
+
+      const listed = await client.listTools();
+      expect(listed.tools.map((tool) => tool.name)).toContain("prompt_form");
+
+      const result = await client.callTool({
+        name: "prompt_form",
+        arguments: {
+          title: "兼容表单",
+          fields: [{ id: "note", label: "备注", type: "text" }],
+        },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(
+        (result.structuredContent as { title?: string } | undefined)?.title,
+      ).toBe("兼容表单");
+      expect(responseSessionHeaders.length).toBeGreaterThan(0);
+      expect(responseSessionHeaders.every((value) => value === null)).toBe(true);
+    } finally {
+      await client.close();
+    }
+  });
+
+  it("serves modern and legacy clients concurrently without shared session state", async () => {
+    const { url } = await startMcpUiServer(0);
+    const modernSessions: Array<string | null> = [];
+    const legacySessions: Array<string | null> = [];
+    const modern = new Client(
+      { name: "modern-concurrent", version: "1.0.0" },
+      { versionNegotiation: { mode: "auto" } },
+    );
+    const legacy = new Client(
+      { name: "legacy-concurrent", version: "1.0.0" },
+      { versionNegotiation: { mode: "legacy" } },
+    );
+    const modernTransport = new StreamableHTTPClientTransport(new URL(url), {
+      fetch: capturingFetch(modernSessions),
+    });
+    const legacyTransport = new StreamableHTTPClientTransport(new URL(url), {
+      fetch: capturingFetch(legacySessions),
+    });
+    try {
+      await Promise.all([
+        modern.connect(modernTransport),
+        legacy.connect(legacyTransport),
+      ]);
+      expect(modernTransport.protocolVersion).toBe("2026-07-28");
+      expect(legacyTransport.protocolVersion).toBe("2025-11-25");
+
+      const [modernTools, legacyTools, legacyCard] = await Promise.all([
+        modern.listTools(),
+        legacy.listTools(),
+        legacy.callTool({
+          name: "show_interactive_card",
+          arguments: {
+            title: "并发卡片",
+            cardType: "metrics",
+            data: { metrics: [{ label: "延迟", value: "12ms" }] },
+          },
+        }),
+      ]);
+      expect(modernTools.tools.map((tool) => tool.name)).toContain(
+        "render_editorial_diagram",
+      );
+      expect(legacyTools.tools.map((tool) => tool.name)).toContain(
+        "show_interactive_card",
+      );
+      expect(legacyCard.isError).not.toBe(true);
+      expect(
+        (legacyCard.structuredContent as { title?: string } | undefined)?.title,
+      ).toBe("并发卡片");
+      expect(modernSessions.every((value) => value === null)).toBe(true);
+      expect(legacySessions.every((value) => value === null)).toBe(true);
+    } finally {
+      await Promise.all([modern.close(), legacy.close()]);
+    }
+  });
+
   it("applies Durable capability switches on the next stateless request", async () => {
     const { url } = await startMcpUiServer(0);
+    let cardsEnabled = true;
+    let diagramSkillEnabled = true;
     setMcpCapabilityHooks({
-      isToolEnabled: (name) => name !== "show_interactive_card",
-      isSkillEnabled: (name) => name !== "diagram-design",
+      isToolEnabled: (name) =>
+        name !== "show_interactive_card" || cardsEnabled,
+      isSkillEnabled: (name) =>
+        name !== "diagram-design" || diagramSkillEnabled,
     });
 
     const transport = new StreamableHTTPClientTransport(new URL(url));
     const client = new Client({ name: "capability-test", version: "1.0.0" });
     try {
       await client.connect(transport);
-      const listed = await client.listTools();
-      expect(listed.tools.map((tool) => tool.name)).not.toContain(
+      const initial = await client.listTools();
+      expect(initial.tools.map((tool) => tool.name)).toContain(
         "show_interactive_card",
       );
-      expect(listed.tools.map((tool) => tool.name)).toContain(
+      const initialSkills = await client.callTool({
+        name: "list_studio_skills",
+        arguments: {},
+      });
+      const initialContent = initialSkills.content[0];
+      expect(initialContent.type).toBe("text");
+      if (initialContent.type === "text") {
+        expect(initialContent.text).toContain("diagram-design");
+      }
+
+      cardsEnabled = false;
+      diagramSkillEnabled = false;
+
+      const disabled = await client.listTools();
+      expect(disabled.tools.map((tool) => tool.name)).not.toContain(
+        "show_interactive_card",
+      );
+      expect(disabled.tools.map((tool) => tool.name)).toContain(
         "list_studio_skills",
       );
 
@@ -120,6 +235,23 @@ describe("Studio MCP 2026 stateless transport", () => {
       if (content.type === "text") {
         expect(content.text).not.toContain("diagram-design");
       }
+
+      cardsEnabled = true;
+      diagramSkillEnabled = true;
+
+      const restored = await client.listTools();
+      expect(restored.tools.map((tool) => tool.name)).toContain(
+        "show_interactive_card",
+      );
+      const restoredSkills = await client.callTool({
+        name: "list_studio_skills",
+        arguments: {},
+      });
+      const restoredContent = restoredSkills.content[0];
+      expect(restoredContent.type).toBe("text");
+      if (restoredContent.type === "text") {
+        expect(restoredContent.text).toContain("diagram-design");
+      }
     } finally {
       await client.close();
     }
@@ -127,6 +259,7 @@ describe("Studio MCP 2026 stateless transport", () => {
 
   it("answers malformed JSON as a parse error without creating a session", async () => {
     const { url } = await startMcpUiServer(0);
+    const before = getStudioMcpHealthSnapshot();
     const invalid = await fetch(url, {
       method: "POST",
       headers: {
@@ -139,6 +272,10 @@ describe("Studio MCP 2026 stateless transport", () => {
     const payload = (await invalid.json()) as { error?: { code?: number } };
     expect(payload.error?.code).toBe(-32700);
     expect(getMcpUiServerInfo()).not.toBeNull();
+    const after = getStudioMcpHealthSnapshot();
+    expect(after.requests).toBe(before.requests + 1);
+    expect(after.failures).toBe(before.failures + 1);
+    expect(after.activeRequests).toBe(0);
   });
 
   it("serializes starts, stops live streams, and restarts on the same port", async () => {

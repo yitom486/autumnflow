@@ -410,14 +410,35 @@ export class ObservabilityService {
     const limit = Math.min(Math.max(options.limit ?? DEFAULT_TRACE_LIMIT, 1), 100);
     const query = {
       name: "autumnflow.turn",
-      limit,
-      ...(options.errors ? { errors: true as const } : {}),
       ...(options.windowMs
         ? { startMin: Date.now() - Math.max(60_000, options.windowMs) }
         : {}),
     };
-    const { traces } = await this.recorder.findTraces(query);
-    return traces.map(traceSummary);
+    if (!options.errors) {
+      const { traces } = await this.recorder.findTraces({ ...query, limit });
+      return traces.map(traceSummary);
+    }
+
+    // The store's `errors` filter means "root status is error", which also
+    // includes cancelled, interrupted and unknown turns. The operations view
+    // reserves "errors" for genuine failures, so scan pages and filter on the
+    // root outcome without changing the public query contract.
+    const traces: StoredTrace[] = [];
+    let cursor: string | undefined;
+    while (traces.length < limit) {
+      const page = await this.recorder.findTraces({
+        ...query,
+        errors: true,
+        limit: 250,
+        ...(cursor ? { cursor } : {}),
+      });
+      for (const trace of page.traces) {
+        if (traceOutcome(trace) === "error") traces.push(trace);
+      }
+      cursor = page.cursor;
+      if (!cursor || page.traces.length === 0) break;
+    }
+    return traces.slice(0, limit).map(traceSummary);
   }
 
   async getTrace(traceId: string): Promise<ObservabilityTraceView | null> {
