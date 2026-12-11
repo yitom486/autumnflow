@@ -1,0 +1,344 @@
+import { mkdtemp, rm } from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
+import { afterEach, describe, expect, it } from "vitest";
+import { AutumnFlowDurableKernel, TurnEventProjector } from "../../server/durable";
+
+describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () => {
+  const dirs: string[] = [];
+
+  async function makeTempDir(): Promise<string> {
+    const dir = await mkdtemp(path.join(os.tmpdir(), "af-durable-test-"));
+    dirs.push(dir);
+    return dir;
+  }
+
+  afterEach(async () => {
+    for (const dir of dirs.splice(0)) {
+      await rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  it("persists turns, recovers interrupted turns after reopen, and preserves inbox queue", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "autumnflow.sqlite");
+    const toolOutputsDir = path.join(dir, "tool-outputs");
+
+    let clock = 1_700_000_000_000;
+    const kernel1 = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir,
+      now: () => (clock += 100),
+      persistWithinMs: 10,
+    });
+
+    const { conversationId } = await kernel1.createConversation({
+      agentId: "codex",
+      cwd: "/repo",
+      codeMode: true,
+    });
+
+    const turn = await kernel1.beginTurn(conversationId, {
+      requestId: "req-1",
+      text: "Inspect the codebase",
+      blocks: [{ type: "text", text: "Inspect the codebase" }],
+    });
+    expect(turn.duplicate).toBe(false);
+
+    // Duplicate requestId must not append a second user entry.
+    const dup = await kernel1.beginTurn(conversationId, {
+      requestId: "req-1",
+      text: "Inspect the codebase",
+      blocks: [{ type: "text", text: "Inspect the codebase" }],
+    });
+    expect(dup.duplicate).toBe(true);
+    expect(dup.userEntryId).toBe(turn.userEntryId);
+
+    // Stream partial progress + pending permission + queued follow-up prompt.
+    const projector = new TurnEventProjector({
+      kernel: kernel1,
+      conversationId,
+      turnId: turn.turnId,
+      minCommitIntervalMs: 5,
+    });
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "Checking files..." } },
+    });
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Partial answer" } },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-1",
+        title: "run npm test",
+        kind: "execute",
+        status: "running",
+      },
+    });
+    await projector.flush();
+
+    await kernel1.addPermission(conversationId, {
+      permissionId: "perm-1",
+      agentId: "codex",
+      sessionId: "ext-1",
+      kind: "permission",
+      nonAutoApprovable: false,
+      securityWarning: null,
+      toolCall: { toolCallId: "tc-1", title: "run npm test" },
+      options: [{ optionId: "allow", name: "Allow" }],
+      createdAt: clock,
+    });
+
+    const queued = await kernel1.enqueueSubmission(conversationId, {
+      requestId: "req-queued-1",
+      text: "Follow-up task",
+      blocks: [{ type: "text", text: "Follow-up task" }],
+    });
+    expect(queued.duplicate).toBe(false);
+
+    // Duplicate queued requestId is idempotent.
+    const queuedDup = await kernel1.enqueueSubmission(conversationId, {
+      requestId: "req-queued-1",
+      text: "Follow-up task",
+      blocks: [{ type: "text", text: "Follow-up task" }],
+    });
+    expect(queuedDup.duplicate).toBe(true);
+
+    // Simulate process close/restart without settling the turn.
+    await kernel1.close();
+
+    const kernel2 = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir,
+      now: () => (clock += 100),
+    });
+    const recovery = await kernel2.recoverAfterRestart();
+    expect(recovery.recoveredConversations).toEqual([conversationId]);
+    expect(recovery.preservedInboxItems).toBe(1);
+
+    const live = await kernel2.snapshotLive(conversationId);
+    expect(live?.active).toBe(false);
+    expect(live?.status).toBe("idle");
+
+    const interactions = await kernel2.snapshotInteractions(conversationId);
+    expect(interactions?.permissions).toHaveLength(0);
+
+    const inbox = await kernel2.snapshotInbox(conversationId);
+    expect(inbox?.items).toHaveLength(1);
+    expect(inbox?.items[0].text).toBe("Follow-up task");
+
+    const { entries } = await kernel2.readEntriesWindow(conversationId, { limit: 20 });
+    expect(entries).toHaveLength(2);
+    expect(entries[0].kind).toBe("af.user");
+    expect(entries[1].kind).toBe("af.turn");
+    if (entries[1].kind === "af.turn") {
+      expect(entries[1].data.status).toBe("interrupted");
+      expect(entries[1].data.text).toBe("Partial answer");
+      expect(entries[1].data.thought).toBe("Checking files...");
+      expect(entries[1].data.toolCalls[0].status).toBe("cancelled");
+    }
+
+    await kernel2.close();
+  });
+
+  it("supports fork-aware transcript history, asOf metadata, and bounded tool output overflow spilling", async () => {
+    const dir = await makeTempDir();
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(dir, "fork.sqlite"),
+      toolOutputsDir: path.join(dir, "spools"),
+    });
+
+    const { conversationId: parentId } = await kernel.createConversation({
+      agentId: "claude",
+      cwd: "/workspace",
+      title: "Root thread",
+    });
+
+    // Turn 1 with massive tool output (> 16 KiB) + dialect events.
+    const t1 = await kernel.beginTurn(parentId, {
+      text: "Run big command",
+      blocks: [{ type: "text", text: "Run big command" }],
+    });
+    const projector = new TurnEventProjector({
+      kernel,
+      conversationId: parentId,
+      turnId: t1.turnId,
+      minCommitIntervalMs: 5,
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "big-bash",
+        title: "bash",
+        kind: "execute",
+        status: "running",
+      },
+    });
+    const line = "0123456789abcdef-log-output-line\n";
+    for (let i = 0; i < 800; i++) {
+      projector.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call_content_chunk",
+          toolCallId: "big-bash",
+          content: `[${String(i).padStart(4, "0")}] ${line}`,
+        },
+      });
+    }
+    projector.handleSessionEvent({
+      type: "context_usage",
+      sessionId: "ext-1",
+      raw: {},
+      usedTokens: 12_000,
+      maxTokens: 200_000,
+      cachedReadTokens: 8_000,
+      costUsd: 0.042,
+    });
+    projector.handleSessionEvent({
+      type: "thread_goal",
+      sessionId: "ext-1",
+      raw: {},
+      state: "set",
+      goal: { objective: "Ship Durable v2" },
+    });
+    projector.handleSessionEvent({
+      type: "plan_proposed",
+      sessionId: "ext-1",
+      raw: {},
+      text: "1. Migrate DB\n2. Wire Chord",
+    });
+    projector.handleSessionEvent({
+      type: "provider_notice",
+      sessionId: "ext-1",
+      raw: {},
+      kind: "quota",
+      message: "Approaching 5h quota limit",
+      resetsAt: 1_700_005_000_000,
+    });
+    await projector.flush();
+    const settled = await kernel.settleTurn(parentId, {
+      turnId: t1.turnId,
+      status: "done",
+      stopReason: "end_turn",
+    });
+    expect(settled.turnEntryId).not.toBeNull();
+
+    // Verify bounded tool output and readable spill file.
+    const parentWindow = await kernel.readEntriesWindow(parentId, { limit: 20 });
+    const turnEntry = parentWindow.entries.find((e) => e.kind === "af.turn");
+    expect(turnEntry?.kind).toBe("af.turn");
+    if (turnEntry?.kind === "af.turn") {
+      const tc = turnEntry.data.toolCalls[0];
+      expect(typeof tc.rawOutput).toBe("string");
+      expect((tc.rawOutput as string).length).toBeLessThanOrEqual(16 * 1024 + 512);
+      expect(tc.outputOverflow).not.toBeNull();
+      const slice = await kernel.spool.readSlice(tc.outputOverflow!.path, 0, 256);
+      expect(slice.text).toContain("[0000]");
+      expect(slice.totalBytes).toBeGreaterThan(20_000);
+      expect(turnEntry.data.usage?.cachedReadTokens).toBe(8_000);
+      expect(turnEntry.data.usage?.costUsd).toBe(0.042);
+    }
+
+    const parentMeta = await kernel.snapshotMeta(parentId);
+    expect(parentMeta?.goal).toEqual({ objective: "Ship Durable v2" });
+    expect(parentMeta?.planProposed).toBe("1. Migrate DB\n2. Wire Chord");
+
+    // Fork at Turn 1, then advance parent with Turn 2 -> fork must NOT see Turn 2.
+    const forked = await kernel.forkConversation(parentId, {
+      atEntryId: settled.turnEntryId!,
+      title: "Branch A",
+    });
+
+    const t2 = await kernel.beginTurn(parentId, {
+      text: "Parent-only follow up",
+      blocks: [{ type: "text", text: "Parent-only follow up" }],
+    });
+    await kernel.settleTurn(parentId, { turnId: t2.turnId, status: "done" });
+
+    const forkWindow = await kernel.readEntriesWindow(forked.conversationId, { limit: 20 });
+    const parentAfter = await kernel.readEntriesWindow(parentId, { limit: 20 });
+
+    expect(parentAfter.entries.some((e) => e.kind === "af.user" && e.data.text === "Parent-only follow up")).toBe(true);
+    expect(forkWindow.entries.some((e) => e.kind === "af.user" && e.data.text === "Parent-only follow up")).toBe(false);
+    expect(forkWindow.entries.some((e) => e.kind === "af.user" && e.data.text === "Run big command")).toBe(true);
+
+    await kernel.close();
+  });
+
+  it("finalizes non-terminal tool calls on settleTurn for cancelled, interrupted, error, and done turns", async () => {
+    const dir = await makeTempDir();
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(dir, "settle-tools.sqlite"),
+      toolOutputsDir: path.join(dir, "spools"),
+    });
+
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/repo",
+    });
+
+    const cases: Array<{
+      turnStatus: "cancelled" | "interrupted" | "error" | "done";
+      expectedToolStatus: "cancelled" | "failed" | "completed";
+    }> = [
+      { turnStatus: "cancelled", expectedToolStatus: "cancelled" },
+      { turnStatus: "interrupted", expectedToolStatus: "cancelled" },
+      { turnStatus: "error", expectedToolStatus: "failed" },
+      { turnStatus: "done", expectedToolStatus: "completed" },
+    ];
+
+    for (const [idx, c] of cases.entries()) {
+      const begun = await kernel.beginTurn(conversationId, {
+        text: `case-${idx}`,
+        blocks: [{ type: "text", text: `case-${idx}` }],
+      });
+      const projector = new TurnEventProjector({
+        kernel,
+        conversationId,
+        turnId: begun.turnId,
+        minCommitIntervalMs: 5,
+      });
+      projector.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: `tc-done-${idx}`,
+          title: "already finished",
+          kind: "read",
+          status: "completed",
+        },
+      });
+      projector.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: `tc-inflight-${idx}`,
+          title: "still running",
+          kind: "execute",
+          status: "in_progress",
+        },
+      });
+      await projector.flush();
+      projector.dispose();
+
+      await kernel.settleTurn(conversationId, {
+        turnId: begun.turnId,
+        status: c.turnStatus,
+      });
+    }
+
+    const { entries } = await kernel.readEntriesWindow(conversationId, { limit: 20 });
+    const turns = entries.filter((e) => e.kind === "af.turn");
+    expect(turns).toHaveLength(cases.length);
+    for (const [idx, c] of cases.entries()) {
+      const t = turns[idx];
+      expect(t.kind).toBe("af.turn");
+      if (t.kind === "af.turn") {
+        expect(t.data.status).toBe(c.turnStatus);
+        expect(t.data.toolCalls[0].status).toBe("completed");
+        expect(t.data.toolCalls[1].status).toBe(c.expectedToolStatus);
+        expect(t.data.toolCalls[1].completedAt).not.toBeNull();
+      }
+    }
+
+    await kernel.close();
+  });
+});

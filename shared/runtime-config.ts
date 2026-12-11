@@ -28,8 +28,11 @@ export function resolveRuntimeConfig(
     // 任何程序的出站连接都会随机占用里面的端口，监听端口落在那里会被系统
     // 拒绝（EACCES，表现为"permission denied"）。这一段在动态范围之外。
     gatewayPort: port(env.PORT ?? argument("--port"), development ? 25015 : 25005, "PORT"),
+    daemonPort: port(env.AUTUMNFLOW_DAEMON_PORT ?? argument("--daemon-port"), development ? 25025 : 25006, "AUTUMNFLOW_DAEMON_PORT"),
     mcpPort: port(env.MCP_PORT, development ? 25930 : 25920, "MCP_PORT"),
     vitePort: port(env.ACP_DEV_VITE_PORT, 25188, "ACP_DEV_VITE_PORT"),
     host: env.HOST || argument("--host") || "127.0.0.1",
+    daemonEnabled: env.AUTUMNFLOW_DAEMON === "1" || args.includes("--daemon"),
+    daemonUrl: env.AUTUMNFLOW_DAEMON_URL?.trim() || argument("--daemon-url") || undefined,
   };
 }

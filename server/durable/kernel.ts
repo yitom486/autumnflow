@@ -1,0 +1,1350 @@
+/**
+ * AutumnFlow Durable Kernel.
+ *
+ * Single source of truth built on `@earendil-works/chord`'s SQLite WAL `Store`
+ * and `@earendil-works/pi-durable`'s `Session` + `StoreStorage`.
+ *
+ * Replaces `TurnRegistry` (in-memory 20k buffer), `SessionJournal` (50ms async
+ * JSONL), `SessionIndex` (synchronous full-file JSON), `InteractionManager`
+ * (in-memory maps), and frontend `localStorage` thread snapshots.
+ */
+import * as path from "node:path";
+import { randomUUID } from "node:crypto";
+import { openStore, sqliteBackend, type Store } from "@earendil-works/chord";
+import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { copyJson } from "@earendil-works/chord/json";
+import { openNodeSqliteDatabase, type NodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
+import {
+  createSession,
+  type CommitObservation,
+  type CommitObserver,
+  type ConversationId,
+  type EntryId,
+  type Observation,
+  type Observer,
+  type Session,
+  type SubmissionId,
+  type SubmissionRecord,
+} from "@earendil-works/pi-durable";
+import { StoreStorage } from "@earendil-works/pi-durable/storage/store";
+import { resolveAppHome } from "../universal/app-paths";
+import {
+  emptyLiveTurnState,
+  mergeDurableUsage,
+  toStrictJson,
+  type CapabilitiesState,
+  type CompactionEntryData,
+  type ConversationCatalogRow,
+  type ConversationCatalogState,
+  type ConversationMetaState,
+  type ConversationOrigin,
+  type CustomAgentRecord,
+  type CustomAgentsState,
+  type DurableImage,
+  type DurablePromptBlock,
+  type InboxItemState,
+  type InboxState,
+  type LiveTurnState,
+  type NoticeEntryData,
+  type PendingElicitationState,
+  type PendingInteractionsState,
+  type PendingPermissionState,
+  type RewindEntryData,
+  type SystemEntryData,
+  type TranscriptEntryView,
+  type TurnEntryData,
+  type TurnTerminalStatus,
+  type UserEntryData,
+  type WorkspacesState,
+} from "../../shared/durable-types";
+import {
+  CapabilitiesDoc,
+  ConversationCatalogDoc,
+  ConversationMetaDoc,
+  CustomAgentsDoc,
+  InboxDoc,
+  LiveTurnDoc,
+  PendingInteractionsDoc,
+  WorkspacesDoc,
+} from "./documents";
+import {
+  AfCompactionEntry,
+  AfNoticeEntry,
+  AfRewindEntry,
+  AfSystemEntry,
+  AfTurnEntry,
+  AfUserEntry,
+  toTranscriptEntryView,
+} from "./entries";
+import { ToolOutputSpool } from "./output-spool";
+
+export interface OpenDurableKernelOptions {
+  /** SQLite file path or `":memory:"` for tests. Defaults to `<appHome>/autumnflow.sqlite`. */
+  dbPath?: string;
+  /** Directory for spilled tool outputs. Defaults to `<appHome>/tool-outputs`. */
+  toolOutputsDir?: string;
+  /** Wall clock injection for deterministic tests. */
+  now?: () => number;
+  /** Deferred commit persistence window for streaming progress (default 250ms). */
+  persistWithinMs?: number;
+  context?: Context;
+}
+
+export interface CreateConversationInput {
+  agentId: string;
+  externalSessionId?: string | null;
+  cwd?: string | null;
+  additionalDirectories?: string[];
+  title?: string | null;
+  origin?: ConversationOrigin;
+  parentConversationId?: number | null;
+  parentExternalSessionId?: string | null;
+  codeMode?: boolean;
+  mcpServers?: unknown[];
+}
+
+export interface EnqueueSubmissionInput {
+  requestId?: string;
+  text: string;
+  displayText?: string;
+  blocks: DurablePromptBlock[];
+  images?: DurableImage[];
+}
+
+export interface BeginTurnInput {
+  turnId?: string;
+  requestId?: string;
+  text: string;
+  displayText?: string;
+  blocks: DurablePromptBlock[];
+  images?: DurableImage[];
+  /** Existing queued submission to promote into this turn (if popping from inbox). */
+  fromSubmissionId?: number;
+  statusHint?: string | null;
+}
+
+export interface SettleTurnInput {
+  turnId: string;
+  status: TurnTerminalStatus;
+  stopReason?: string | null;
+  errorMessage?: string | null;
+  errorKind?: string | null;
+  errorNextAction?: string | null;
+  externalTurnId?: string | null;
+  finalUsage?: Partial<NonNullable<TurnEntryData["usage"]>> | null;
+}
+
+export interface RestartRecoveryReport {
+  recoveredConversations: number[];
+  preservedInboxItems: number;
+}
+
+export function asConversationId(id: number): ConversationId {
+  return id as ConversationId;
+}
+
+export function asEntryId(id: number): EntryId {
+  return id as EntryId;
+}
+
+export function asSubmissionId(id: number): SubmissionId {
+  return id as SubmissionId;
+}
+
+function deriveTitleFromText(raw: string): string | null {
+  const cleaned = raw
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/`([^`]*)`/g, "$1")
+    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[*_]{1,3}/g, "")
+    .replace(/^[ \t]*#{1,6}[ \t]+/gm, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return null;
+  const chars = Array.from(cleaned);
+  return chars.slice(0, 48).join("") + (chars.length > 48 ? "…" : "");
+}
+
+function finalizeSettledToolCalls(
+  toolCalls: readonly LiveTurnState["toolCalls"][number][],
+  status: TurnTerminalStatus,
+  ts: number,
+): LiveTurnState["toolCalls"] {
+  let fallbackStatus: "completed" | "failed" | "cancelled";
+  switch (status) {
+    case "done":
+      fallbackStatus = "completed";
+      break;
+    case "error":
+      fallbackStatus = "failed";
+      break;
+    case "cancelled":
+    case "interrupted":
+      fallbackStatus = "cancelled";
+      break;
+    default: {
+      const _exhaustive: never = status;
+      fallbackStatus = _exhaustive;
+    }
+  }
+
+  return toolCalls.map((tc) => ({
+    ...tc,
+    status:
+      tc.status === "pending" || tc.status === "in_progress" || tc.status === "running"
+        ? fallbackStatus
+        : tc.status,
+    completedAt: tc.completedAt ?? ts,
+  }));
+}
+
+function catalogRowFromMeta(
+  conversationId: number,
+  meta: Readonly<ConversationMetaState>,
+  flags: { running: boolean; awaitingInteraction: boolean; queuedCount: number },
+): ConversationCatalogRow {
+  return {
+    conversationId,
+    agentId: meta.agentId,
+    externalSessionId: meta.externalSessionId,
+    cwd: meta.cwd,
+    title: meta.title,
+    origin: meta.origin,
+    parentConversationId: meta.parentConversationId,
+    running: flags.running,
+    awaitingInteraction: flags.awaitingInteraction,
+    queuedCount: flags.queuedCount,
+    createdAt: meta.createdAt,
+    updatedAt: meta.updatedAt,
+  };
+}
+
+export class AutumnFlowDurableKernel {
+  readonly db: NodeSqliteDatabase;
+  readonly store: Store;
+  readonly storage: StoreStorage;
+  readonly session: Session;
+  readonly spool: ToolOutputSpool;
+  readonly now: () => number;
+  private closed = false;
+
+  private constructor(
+    db: NodeSqliteDatabase,
+    store: Store,
+    storage: StoreStorage,
+    session: Session,
+    spool: ToolOutputSpool,
+    now: () => number,
+  ) {
+    this.db = db;
+    this.store = store;
+    this.storage = storage;
+    this.session = session;
+    this.spool = spool;
+    this.now = now;
+  }
+
+  static async open(options: OpenDurableKernelOptions = {}): Promise<AutumnFlowDurableKernel> {
+    const ctx = options.context ?? BACKGROUND_CONTEXT;
+    const appHome = resolveAppHome();
+    const dbPath = options.dbPath ?? process.env.AUTUMNFLOW_DB_PATH ?? path.join(appHome, "autumnflow.sqlite");
+    const toolOutputsDir = options.toolOutputsDir ?? path.join(appHome, "tool-outputs");
+    const now = options.now ?? (() => Date.now());
+
+    const db = await openNodeSqliteDatabase(dbPath);
+    let store: Store | undefined;
+    let storage: StoreStorage | undefined;
+    try {
+      store = await openStore(sqliteBackend(db), ctx);
+      storage = await StoreStorage.open(store, "autumnflow", ctx);
+      const session = createSession(storage, {
+        now,
+        persistWithinMs: options.persistWithinMs ?? 250,
+      });
+      const spool = new ToolOutputSpool(toolOutputsDir);
+      const kernel = new AutumnFlowDurableKernel(db, store, storage, session, spool, now);
+      await kernel.ensureBaseDocs(ctx);
+      return kernel;
+    } catch (err) {
+      await storage?.close(ctx).catch(() => {});
+      await store?.close(ctx).catch(() => {});
+      await db.close().catch(() => {});
+      throw err;
+    }
+  }
+
+  /** Materialize session-scoped singleton documents so observers always attach on fresh DBs. */
+  private async ensureBaseDocs(ctx: Context): Promise<void> {
+    const existing = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    const caps = await this.session.snapshot(CapabilitiesDoc, ctx);
+    const workspaces = await this.session.snapshot(WorkspacesDoc, ctx);
+    const customAgents = await this.session.snapshot(CustomAgentsDoc, ctx);
+    if (existing && caps && workspaces && customAgents) return;
+    await this.session.commit(async (tx) => {
+      await tx.doc(ConversationCatalogDoc);
+      await tx.doc(CapabilitiesDoc);
+      await tx.doc(WorkspacesDoc);
+      await tx.doc(CustomAgentsDoc);
+    }, ctx);
+  }
+
+  /**
+   * Reconcile interrupted work after a host restart or crash.
+   *
+   * Any conversation whose `LiveTurnDoc.active` is still true gets its already
+   * committed partial text/thought/tool calls sealed into an immutable
+   * `af.turn (status: "interrupted")` entry, stale interaction requests cleared,
+   * and queued prompts in `InboxDoc` preserved.
+   */
+  async recoverAfterRestart(ctx: Context = BACKGROUND_CONTEXT): Promise<RestartRecoveryReport> {
+    const recoveredConversations: number[] = [];
+    let preservedInboxItems = 0;
+
+    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    if (!catalog) {
+      return { recoveredConversations, preservedInboxItems };
+    }
+
+    for (const row of Object.values(catalog.byId)) {
+      const convId = asConversationId(row.conversationId);
+      const live = await this.session.snapshot(LiveTurnDoc, convId, ctx);
+      const inbox = await this.session.snapshot(InboxDoc, convId, ctx);
+      const interactions = await this.session.snapshot(PendingInteractionsDoc, convId, ctx);
+      preservedInboxItems += inbox?.items.length ?? 0;
+
+      const needsLiveRecovery = Boolean(live?.active);
+      const needsInteractionClear =
+        (interactions?.permissions.length ?? 0) > 0 || (interactions?.elicitations.length ?? 0) > 0;
+      const needsCatalogFix = row.running || row.awaitingInteraction;
+
+      if (!needsLiveRecovery && !needsInteractionClear && !needsCatalogFix) continue;
+
+      await this.session.commit(async (tx) => {
+        const ts = this.now();
+        const liveDraft = await tx.doc(LiveTurnDoc, convId);
+        const interDraft = await tx.doc(PendingInteractionsDoc, convId);
+        const metaDraft = await tx.doc(ConversationMetaDoc, convId);
+        const inboxDraft = await tx.doc(InboxDoc, convId);
+        const catDraft = await tx.doc(ConversationCatalogDoc);
+
+        if (liveDraft.active && liveDraft.turnId) {
+          const turnData: TurnEntryData = {
+            turnId: liveDraft.turnId,
+            externalTurnId: liveDraft.externalTurnId,
+            userEntryId: liveDraft.userEntryId,
+            status: "interrupted",
+            stopReason: "interrupted",
+            errorMessage: "宿主进程在本轮完成前重启；已保留重启前的全部进度，不会自动重发 prompt。",
+            errorKind: "interrupted",
+            errorNextAction: "retry",
+            text: liveDraft.text,
+            progressText: liveDraft.progressText || null,
+            thought: liveDraft.thought || null,
+            thoughtTiming: liveDraft.thoughtTiming
+              ? {
+                  startedAt: liveDraft.thoughtTiming.startedAt,
+                  completedAt: liveDraft.thoughtTiming.completedAt ?? ts,
+                }
+              : null,
+            toolCalls: finalizeSettledToolCalls(liveDraft.toolCalls, "interrupted", ts),
+            plan: [...liveDraft.plan],
+            contentBlocks: [...liveDraft.contentBlocks],
+            artifacts: [...liveDraft.artifacts],
+            images: [...liveDraft.images],
+            usage: liveDraft.usage,
+            model: liveDraft.model,
+            mode: liveDraft.mode,
+            startedAt: liveDraft.startedAt ?? ts,
+            completedAt: ts,
+          };
+          await tx.appendEntry(AfTurnEntry, convId, { data: turnData });
+          if (liveDraft.submissionId !== null) {
+            tx.settleSubmission(asSubmissionId(liveDraft.submissionId), {
+              status: "unanswered",
+              reason: "host_restarted",
+            });
+          }
+          if (liveDraft.usage) {
+            metaDraft.usage = mergeDurableUsage(metaDraft.usage, liveDraft.usage);
+          }
+          metaDraft.updatedAt = ts;
+          Object.assign(liveDraft, emptyLiveTurnState());
+          recoveredConversations.push(row.conversationId);
+        }
+
+        interDraft.permissions = [];
+        interDraft.elicitations = [];
+
+        const key = String(row.conversationId);
+        if (catDraft.byId[key]) {
+          catDraft.byId[key].running = false;
+          catDraft.byId[key].awaitingInteraction = false;
+          catDraft.byId[key].queuedCount = inboxDraft.items.length;
+          catDraft.byId[key].updatedAt = metaDraft.updatedAt || ts;
+        }
+      }, ctx);
+    }
+
+    return { recoveredConversations, preservedInboxItems };
+  }
+
+  // ── Conversations & Catalog ──
+
+  async createConversation(
+    input: CreateConversationInput,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ conversationId: number; meta: ConversationMetaState }> {
+    return this.session.commit(async (tx) => {
+      const ts = this.now();
+      const created = await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const convId = created.id;
+      const numId = Number(convId);
+
+      const metaDraft = await tx.doc(ConversationMetaDoc, convId);
+      metaDraft.agentId = input.agentId;
+      metaDraft.externalSessionId = input.externalSessionId ?? null;
+      metaDraft.cwd = input.cwd ?? null;
+      metaDraft.additionalDirectories = [...(input.additionalDirectories ?? [])];
+      metaDraft.title = input.title ?? null;
+      metaDraft.origin = input.origin ?? "created";
+      metaDraft.parentConversationId = input.parentConversationId ?? null;
+      metaDraft.parentExternalSessionId = input.parentExternalSessionId ?? null;
+      metaDraft.codeMode = Boolean(input.codeMode);
+      metaDraft.mcpServers = (input.mcpServers ?? []).map((s) => toStrictJson(s));
+      metaDraft.createdAt = ts;
+      metaDraft.updatedAt = ts;
+
+      // Materialize conversation live/inbox/interactions documents immediately
+      // so observers can attach synchronously without `undefined` races.
+      await tx.doc(LiveTurnDoc, convId);
+      await tx.doc(InboxDoc, convId);
+      await tx.doc(PendingInteractionsDoc, convId);
+
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      catDraft.byId[String(numId)] = catalogRowFromMeta(numId, metaDraft, {
+        running: false,
+        awaitingInteraction: false,
+        queuedCount: 0,
+      });
+
+      return { conversationId: numId, meta: copyJson(metaDraft) as ConversationMetaState };
+    }, ctx);
+  }
+
+  async forkConversation(
+    parentConversationId: number,
+    options: {
+      atEntryId?: number;
+      externalSessionId?: string | null;
+      title?: string | null;
+      cwd?: string | null;
+    } = {},
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ conversationId: number; atEntryId: number | null; meta: ConversationMetaState }> {
+    const parentId = asConversationId(parentConversationId);
+    return this.session.commit(async (tx) => {
+      const ts = this.now();
+      const parentMeta = await tx.doc(ConversationMetaDoc, parentId);
+      const resolvedAt = options.atEntryId
+        ? asEntryId(options.atEntryId)
+        : await tx.latestEntryId(parentId);
+
+      const created = resolvedAt
+        ? await tx.forkConversation(parentId, resolvedAt, { ownership: { kind: "ownerless" } })
+        : await tx.createConversation({ ownership: { kind: "ownerless" } });
+      const convId = created.id;
+      const numId = Number(convId);
+
+      const metaDraft = await tx.doc(ConversationMetaDoc, convId);
+      if (!resolvedAt) {
+        // Empty parent: copy metadata explicitly.
+        Object.assign(metaDraft, copyJson(parentMeta));
+      }
+      metaDraft.agentId = parentMeta.agentId;
+      metaDraft.externalSessionId = options.externalSessionId ?? null;
+      metaDraft.origin = "forked";
+      metaDraft.parentConversationId = parentConversationId;
+      metaDraft.parentExternalSessionId = parentMeta.externalSessionId;
+      if (options.cwd !== undefined) metaDraft.cwd = options.cwd;
+      if (options.title !== undefined) {
+        metaDraft.title = options.title;
+      } else if (parentMeta.title) {
+        metaDraft.title = `${parentMeta.title} (分支)`;
+      }
+      metaDraft.staleReason = null;
+      metaDraft.createdAt = ts;
+      metaDraft.updatedAt = ts;
+
+      await tx.doc(LiveTurnDoc, convId);
+      await tx.doc(InboxDoc, convId);
+      await tx.doc(PendingInteractionsDoc, convId);
+
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      catDraft.byId[String(numId)] = catalogRowFromMeta(numId, metaDraft, {
+        running: false,
+        awaitingInteraction: false,
+        queuedCount: 0,
+      });
+
+      return {
+        conversationId: numId,
+        atEntryId: resolvedAt ? Number(resolvedAt) : null,
+        meta: copyJson(metaDraft) as ConversationMetaState,
+      };
+    }, ctx);
+  }
+
+  async deleteConversation(conversationId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(async (tx) => {
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      const toDelete = new Set<number>([conversationId]);
+      // Cascade remove subagent children owned by this conversation.
+      let changed = true;
+      while (changed) {
+        changed = false;
+        for (const row of Object.values(catDraft.byId)) {
+          if (
+            row.parentConversationId !== null &&
+            toDelete.has(row.parentConversationId) &&
+            !toDelete.has(row.conversationId)
+          ) {
+            toDelete.add(row.conversationId);
+            changed = true;
+          }
+        }
+      }
+      for (const id of toDelete) {
+        delete catDraft.byId[String(id)];
+      }
+      await tx.retireDoc(LiveTurnDoc, convId).catch(() => {});
+      await tx.retireDoc(InboxDoc, convId).catch(() => {});
+      await tx.retireDoc(PendingInteractionsDoc, convId).catch(() => {});
+    }, ctx);
+  }
+
+  async updateMeta(
+    conversationId: number,
+    updater: (meta: ConversationMetaState) => void,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<ConversationMetaState> {
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const metaDraft = await tx.doc(ConversationMetaDoc, convId);
+      updater(metaDraft);
+      metaDraft.updatedAt = this.now();
+
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      const existing = catDraft.byId[String(conversationId)];
+      if (existing) {
+        existing.agentId = metaDraft.agentId;
+        existing.externalSessionId = metaDraft.externalSessionId;
+        existing.cwd = metaDraft.cwd;
+        existing.title = metaDraft.title;
+        existing.origin = metaDraft.origin;
+        existing.parentConversationId = metaDraft.parentConversationId;
+        existing.updatedAt = metaDraft.updatedAt;
+      }
+      return copyJson(metaDraft) as ConversationMetaState;
+    }, ctx);
+  }
+
+  async listCatalog(ctx: Context = BACKGROUND_CONTEXT): Promise<ConversationCatalogRow[]> {
+    const snap = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    if (!snap) return [];
+    return Object.values(snap.byId).sort((a, b) => b.updatedAt - a.updatedAt);
+  }
+
+  async findByExternalSession(
+    agentId: string,
+    externalSessionId: string,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<ConversationCatalogRow | null> {
+    if (!externalSessionId) return null;
+    const snap = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    if (!snap) return null;
+    for (const row of Object.values(snap.byId)) {
+      if (row.agentId === agentId && row.externalSessionId === externalSessionId) {
+        return row;
+      }
+    }
+    return null;
+  }
+
+  // ── Durable Submissions & Inbox Queue ──
+
+  async enqueueSubmission(
+    conversationId: number,
+    input: EnqueueSubmissionInput,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ duplicate: boolean; submission: SubmissionRecord; item: InboxItemState }> {
+    const convId = asConversationId(conversationId);
+    const requestId = input.requestId?.trim() || `req-${randomUUID()}`;
+    return this.session.commit(async (tx) => {
+      const existing = await tx.submissionByRequest(convId, requestId);
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      if (existing) {
+        const found = inboxDraft.items.find((i) => i.submissionId === Number(existing.id));
+        return {
+          duplicate: true,
+          submission: existing,
+          item:
+            found ?? {
+              submissionId: Number(existing.id),
+              requestId,
+              text: input.text,
+              displayText: input.displayText ?? input.text,
+              blocks: input.blocks,
+              images: input.images ?? [],
+              createdAt: this.now(),
+            },
+        };
+      }
+
+      const submission = await tx.createSubmission({
+        type: "input",
+        status: "queued",
+        conversationId: convId,
+        requestId,
+      });
+      const item: InboxItemState = {
+        submissionId: Number(submission.id),
+        requestId,
+        text: input.text,
+        displayText: input.displayText ?? input.text,
+        blocks: input.blocks,
+        images: input.images ?? [],
+        createdAt: this.now(),
+      };
+      inboxDraft.items.push(item);
+
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      const catRow = catDraft.byId[String(conversationId)];
+      if (catRow) {
+        catRow.queuedCount = inboxDraft.items.length;
+        catRow.updatedAt = this.now();
+      }
+      return { duplicate: false, submission, item };
+    }, ctx);
+  }
+
+  async withdrawSubmission(
+    conversationId: number,
+    submissionId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<boolean> {
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
+      if (idx < 0) return false;
+      inboxDraft.items.splice(idx, 1);
+      tx.settleSubmission(asSubmissionId(submissionId), {
+        status: "unanswered",
+        reason: "withdrawn",
+      });
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      const catRow = catDraft.byId[String(conversationId)];
+      if (catRow) catRow.queuedCount = inboxDraft.items.length;
+      return true;
+    }, ctx);
+  }
+
+  async popNextInboxItem(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<InboxItemState | null> {
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      const next = inboxDraft.items.shift() ?? null;
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      const catRow = catDraft.byId[String(conversationId)];
+      if (catRow) catRow.queuedCount = inboxDraft.items.length;
+      return next ? (copyJson(next) as InboxItemState) : null;
+    }, ctx);
+  }
+
+  async clearInbox(conversationId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      const removed = inboxDraft.items.length;
+      for (const item of inboxDraft.items) {
+        tx.settleSubmission(asSubmissionId(item.submissionId), {
+          status: "unanswered",
+          reason: "cleared",
+        });
+      }
+      inboxDraft.items = [];
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      const catRow = catDraft.byId[String(conversationId)];
+      if (catRow) catRow.queuedCount = 0;
+      return removed;
+    }, ctx);
+  }
+
+  // ── Turn Lifecycle (Commit-before-Emit) ──
+
+  async beginTurn(
+    conversationId: number,
+    input: BeginTurnInput,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<{
+    turnId: string;
+    userEntryId: number;
+    submissionId: number;
+    duplicate: boolean;
+  }> {
+    const convId = asConversationId(conversationId);
+    const turnId = input.turnId?.trim() || `turn-${randomUUID()}`;
+    const requestId = input.requestId?.trim() || `req-${turnId}`;
+
+    return this.session.commit(async (tx) => {
+      const ts = this.now();
+      const liveDraft = await tx.doc(LiveTurnDoc, convId);
+      const metaDraft = await tx.doc(ConversationMetaDoc, convId);
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+
+      // Idempotency guard: if this exact requestId already placed a turn, do not double-append.
+      if (!input.fromSubmissionId) {
+        const dup = await tx.submissionByRequest(convId, requestId);
+        if (dup && (dup.status === "placed" || dup.status === "done")) {
+          return {
+            turnId: liveDraft.turnId ?? turnId,
+            userEntryId: dup.entry ? Number(dup.entry) : 0,
+            submissionId: Number(dup.id),
+            duplicate: true,
+          };
+        }
+      }
+
+      let submissionId: SubmissionId;
+      if (input.fromSubmissionId) {
+        submissionId = asSubmissionId(input.fromSubmissionId);
+        const idx = inboxDraft.items.findIndex((i) => i.submissionId === input.fromSubmissionId);
+        if (idx >= 0) inboxDraft.items.splice(idx, 1);
+      } else {
+        const sub = await tx.createSubmission({
+          type: "input",
+          status: "queued",
+          conversationId: convId,
+          requestId,
+        });
+        submissionId = sub.id;
+      }
+
+      const userData: UserEntryData = {
+        requestId,
+        text: input.text,
+        displayText: input.displayText ?? input.text,
+        blocks: input.blocks,
+        images: input.images ?? [],
+        externalMessageId: null,
+        createdAt: ts,
+      };
+      const userEntry = await tx.appendEntry(AfUserEntry, convId, { data: userData });
+      tx.placeSubmission(submissionId, userEntry.id);
+
+      if (!metaDraft.title) {
+        const derived = deriveTitleFromText(input.text);
+        if (derived) metaDraft.title = derived;
+      }
+      metaDraft.updatedAt = ts;
+
+      const freshLive = emptyLiveTurnState();
+      freshLive.active = true;
+      freshLive.turnId = turnId;
+      freshLive.submissionId = Number(submissionId);
+      freshLive.userEntryId = Number(userEntry.id);
+      freshLive.status = "starting";
+      freshLive.startedAt = ts;
+      freshLive.statusHint = input.statusHint ?? "等待响应…";
+      freshLive.mode = metaDraft.modeId;
+      Object.assign(liveDraft, freshLive);
+
+      const catRow = catDraft.byId[String(conversationId)];
+      if (catRow) {
+        catRow.title = metaDraft.title;
+        catRow.running = true;
+        catRow.queuedCount = inboxDraft.items.length;
+        catRow.updatedAt = ts;
+      }
+
+      return {
+        turnId,
+        userEntryId: Number(userEntry.id),
+        submissionId: Number(submissionId),
+        duplicate: false,
+      };
+    }, ctx);
+  }
+
+  /**
+   * Mutate `LiveTurnDoc` with either `immediate` (structural transitions) or
+   * `deferred` (token-rate group commit) persistence.
+   */
+  async patchLiveTurn(
+    conversationId: number,
+    patcher: (live: LiveTurnState) => void,
+    persistence: "immediate" | "deferred" = "immediate",
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(
+      async (tx) => {
+        const liveDraft = await tx.doc(LiveTurnDoc, convId);
+        patcher(liveDraft);
+      },
+      ctx,
+      {
+        persistence:
+          persistence === "deferred" ? { kind: "deferred", withinMs: 250 } : { kind: "immediate" },
+      },
+    );
+  }
+
+  async settleTurn(
+    conversationId: number,
+    input: SettleTurnInput,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<{ turnEntryId: number | null; nextQueued: InboxItemState | null }> {
+    const convId = asConversationId(conversationId);
+    await this.spool.finishTurn(input.turnId);
+
+    return this.session.commit(async (tx) => {
+      const ts = this.now();
+      const liveDraft = await tx.doc(LiveTurnDoc, convId);
+      const metaDraft = await tx.doc(ConversationMetaDoc, convId);
+      const interDraft = await tx.doc(PendingInteractionsDoc, convId);
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+
+      if (!liveDraft.active || (liveDraft.turnId && liveDraft.turnId !== input.turnId)) {
+        return { turnEntryId: null, nextQueued: inboxDraft.items[0] ?? null };
+      }
+
+      const finalUsage = mergeDurableUsage(liveDraft.usage, input.finalUsage);
+      const resolvedText =
+        liveDraft.text.trim().length > 0 ? liveDraft.text : liveDraft.progressText || "";
+      const resolvedProgress =
+        liveDraft.text.trim().length > 0 && liveDraft.progressText.trim().length > 0
+          ? liveDraft.progressText
+          : null;
+
+      const turnData: TurnEntryData = {
+        turnId: input.turnId,
+        externalTurnId: input.externalTurnId ?? liveDraft.externalTurnId,
+        userEntryId: liveDraft.userEntryId,
+        status: input.status,
+        stopReason: input.stopReason ?? (input.status === "done" ? "end_turn" : input.status),
+        errorMessage: input.errorMessage ?? null,
+        errorKind: input.errorKind ?? null,
+        errorNextAction: input.errorNextAction ?? null,
+        text: resolvedText,
+        progressText: resolvedProgress,
+        thought: liveDraft.thought || null,
+        thoughtTiming: liveDraft.thoughtTiming
+          ? {
+              startedAt: liveDraft.thoughtTiming.startedAt,
+              completedAt: liveDraft.thoughtTiming.completedAt ?? ts,
+            }
+          : null,
+        toolCalls: finalizeSettledToolCalls(liveDraft.toolCalls, input.status, ts),
+        plan: [...liveDraft.plan],
+        contentBlocks: [...liveDraft.contentBlocks],
+        artifacts: [...liveDraft.artifacts],
+        images: [...liveDraft.images],
+        usage: finalUsage,
+        model: liveDraft.model,
+        mode: liveDraft.mode,
+        startedAt: liveDraft.startedAt ?? ts,
+        completedAt: ts,
+      };
+
+      const entry = await tx.appendEntry(AfTurnEntry, convId, { data: turnData });
+      if (liveDraft.submissionId !== null) {
+        if (input.status === "done") {
+          tx.settleSubmission(asSubmissionId(liveDraft.submissionId), {
+            status: "done",
+            answer: entry.id,
+          });
+        } else {
+          tx.settleSubmission(asSubmissionId(liveDraft.submissionId), {
+            status: "unanswered",
+            reason: input.status,
+            ...(input.errorMessage ? { detail: input.errorMessage } : {}),
+          });
+        }
+      }
+
+      if (finalUsage) {
+        metaDraft.usage = mergeDurableUsage(metaDraft.usage, finalUsage);
+      }
+      metaDraft.updatedAt = ts;
+
+      Object.assign(liveDraft, emptyLiveTurnState());
+      interDraft.permissions = [];
+      interDraft.elicitations = [];
+
+      const catRow = catDraft.byId[String(conversationId)];
+      if (catRow) {
+        catRow.running = false;
+        catRow.awaitingInteraction = false;
+        catRow.queuedCount = inboxDraft.items.length;
+        catRow.updatedAt = ts;
+      }
+
+      return {
+        turnEntryId: Number(entry.id),
+        nextQueued: inboxDraft.items[0] ? (copyJson(inboxDraft.items[0]) as InboxItemState) : null,
+      };
+    }, ctx);
+  }
+
+  // ── Non-Turn Immutable Entries ──
+
+  async appendNotice(
+    conversationId: number,
+    data: Omit<NoticeEntryData, "createdAt">,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<number> {
+    const convId = asConversationId(conversationId);
+    const entry = await this.session.commit(
+      (tx) => tx.appendEntry(AfNoticeEntry, convId, { data: { ...data, createdAt: this.now() } }),
+      ctx,
+    );
+    return Number(entry.id);
+  }
+
+  async appendCompaction(
+    conversationId: number,
+    data: Omit<CompactionEntryData, "createdAt">,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<number> {
+    const convId = asConversationId(conversationId);
+    const entry = await this.session.commit(
+      (tx) =>
+        tx.appendEntry(AfCompactionEntry, convId, {
+          head: "self",
+          data: { ...data, createdAt: this.now() },
+        }),
+      ctx,
+    );
+    return Number(entry.id);
+  }
+
+  async appendRewind(
+    conversationId: number,
+    data: Omit<RewindEntryData, "createdAt">,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<number> {
+    const convId = asConversationId(conversationId);
+    const entry = await this.session.commit(
+      (tx) => tx.appendEntry(AfRewindEntry, convId, { data: { ...data, createdAt: this.now() } }),
+      ctx,
+    );
+    return Number(entry.id);
+  }
+
+  async appendSystem(
+    conversationId: number,
+    data: Omit<SystemEntryData, "createdAt">,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<number> {
+    const convId = asConversationId(conversationId);
+    const entry = await this.session.commit(
+      (tx) => tx.appendEntry(AfSystemEntry, convId, { data: { ...data, createdAt: this.now() } }),
+      ctx,
+    );
+    return Number(entry.id);
+  }
+
+  /** Batch-append imported transcript entries from an agent's native history replay. */
+  async appendImportedEntries(
+    conversationId: number,
+    entries: Array<
+      | { kind: "af.user"; data: UserEntryData }
+      | { kind: "af.turn"; data: TurnEntryData }
+      | { kind: "af.system"; data: SystemEntryData }
+    >,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<number[]> {
+    if (entries.length === 0) return [];
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const ids: number[] = [];
+      for (const item of entries) {
+        if (item.kind === "af.user") {
+          const e = await tx.appendEntry(AfUserEntry, convId, { data: item.data });
+          ids.push(Number(e.id));
+        } else if (item.kind === "af.turn") {
+          const e = await tx.appendEntry(AfTurnEntry, convId, { data: item.data });
+          ids.push(Number(e.id));
+        } else {
+          const e = await tx.appendEntry(AfSystemEntry, convId, { data: item.data });
+          ids.push(Number(e.id));
+        }
+      }
+      const metaDraft = await tx.doc(ConversationMetaDoc, convId);
+      metaDraft.updatedAt = this.now();
+      const catDraft = await tx.doc(ConversationCatalogDoc);
+      const catRow = catDraft.byId[String(conversationId)];
+      if (catRow) catRow.updatedAt = metaDraft.updatedAt;
+      return ids;
+    }, ctx);
+  }
+
+  // ── Durable Pending Interactions (Permissions & Elicitations) ──
+
+  async addPermission(
+    conversationId: number,
+    permission: PendingPermissionState,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(async (tx) => {
+      const inter = await tx.doc(PendingInteractionsDoc, convId);
+      if (!inter.permissions.some((p) => p.permissionId === permission.permissionId)) {
+        inter.permissions.push(permission);
+      }
+      const live = await tx.doc(LiveTurnDoc, convId);
+      if (live.active) {
+        live.status = "awaiting_interaction";
+        live.statusHint = permission.kind === "question" ? "等待用户回答问题…" : "等待用户确认授权…";
+      }
+      const cat = await tx.doc(ConversationCatalogDoc);
+      const row = cat.byId[String(conversationId)];
+      if (row) row.awaitingInteraction = true;
+    }, ctx);
+  }
+
+  async removePermission(
+    conversationId: number,
+    permissionId: string,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(async (tx) => {
+      const inter = await tx.doc(PendingInteractionsDoc, convId);
+      inter.permissions = inter.permissions.filter((p) => p.permissionId !== permissionId);
+      const hasAny = inter.permissions.length > 0 || inter.elicitations.length > 0;
+      const live = await tx.doc(LiveTurnDoc, convId);
+      if (live.active && !hasAny && live.status === "awaiting_interaction") {
+        live.status = "running";
+        live.statusHint = null;
+      }
+      const cat = await tx.doc(ConversationCatalogDoc);
+      const row = cat.byId[String(conversationId)];
+      if (row) row.awaitingInteraction = hasAny;
+    }, ctx);
+  }
+
+  async addElicitation(
+    conversationId: number,
+    elicitation: PendingElicitationState,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(async (tx) => {
+      const inter = await tx.doc(PendingInteractionsDoc, convId);
+      if (!inter.elicitations.some((e) => e.elicitationId === elicitation.elicitationId)) {
+        inter.elicitations.push(elicitation);
+      }
+      const live = await tx.doc(LiveTurnDoc, convId);
+      if (live.active) {
+        live.status = "awaiting_interaction";
+        live.statusHint = "等待用户回应提问…";
+      }
+      const cat = await tx.doc(ConversationCatalogDoc);
+      const row = cat.byId[String(conversationId)];
+      if (row) row.awaitingInteraction = true;
+    }, ctx);
+  }
+
+  async updateElicitationStatus(
+    conversationId: number,
+    elicitationId: string,
+    status: "pending" | "accepted",
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(async (tx) => {
+      const inter = await tx.doc(PendingInteractionsDoc, convId);
+      const target = inter.elicitations.find((e) => e.elicitationId === elicitationId);
+      if (target) target.status = status;
+    }, ctx);
+  }
+
+  async removeElicitation(
+    conversationId: number,
+    elicitationId: string,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(async (tx) => {
+      const inter = await tx.doc(PendingInteractionsDoc, convId);
+      inter.elicitations = inter.elicitations.filter((e) => e.elicitationId !== elicitationId);
+      const hasAny = inter.permissions.length > 0 || inter.elicitations.length > 0;
+      const live = await tx.doc(LiveTurnDoc, convId);
+      if (live.active && !hasAny && live.status === "awaiting_interaction") {
+        live.status = "running";
+        live.statusHint = null;
+      }
+      const cat = await tx.doc(ConversationCatalogDoc);
+      const row = cat.byId[String(conversationId)];
+      if (row) row.awaitingInteraction = hasAny;
+    }, ctx);
+  }
+
+  async clearInteractions(conversationId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(async (tx) => {
+      const inter = await tx.doc(PendingInteractionsDoc, convId);
+      inter.permissions = [];
+      inter.elicitations = [];
+      const cat = await tx.doc(ConversationCatalogDoc);
+      const row = cat.byId[String(conversationId)];
+      if (row) row.awaitingInteraction = false;
+    }, ctx);
+  }
+
+  // ── Session-Scoped Config Docs (Capabilities, Workspaces, Custom Agents) ──
+
+  async getCapabilities(ctx: Context = BACKGROUND_CONTEXT): Promise<CapabilitiesState> {
+    const snap = await this.session.snapshot(CapabilitiesDoc, ctx);
+    return snap ? (copyJson(snap) as CapabilitiesState) : { tools: {}, skills: {} };
+  }
+
+  async setCapabilityEnabled(
+    kind: "tools" | "skills",
+    name: string,
+    enabled: boolean,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<CapabilitiesState> {
+    return this.session.commit(async (tx) => {
+      const doc = await tx.doc(CapabilitiesDoc);
+      doc[kind][name] = enabled;
+      return copyJson(doc) as CapabilitiesState;
+    }, ctx);
+  }
+
+  async recordWorkspace(
+    workspacePath: string,
+    label?: string | null,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<WorkspacesState> {
+    return this.session.commit(async (tx) => {
+      const doc = await tx.doc(WorkspacesDoc);
+      const next = doc.recent.filter((w) => w.path !== workspacePath);
+      next.unshift({ path: workspacePath, label: label ?? null, lastOpenedAt: this.now() });
+      doc.recent = next.slice(0, 20);
+      return copyJson(doc) as WorkspacesState;
+    }, ctx);
+  }
+
+  async listCustomAgents(ctx: Context = BACKGROUND_CONTEXT): Promise<CustomAgentRecord[]> {
+    const snap = await this.session.snapshot(CustomAgentsDoc, ctx);
+    return snap ? Object.values(snap.byId) : [];
+  }
+
+  async upsertCustomAgent(
+    agent: CustomAgentRecord,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<CustomAgentRecord> {
+    return this.session.commit(async (tx) => {
+      const doc = await tx.doc(CustomAgentsDoc);
+      doc.byId[agent.id] = agent;
+      return copyJson(agent) as CustomAgentRecord;
+    }, ctx);
+  }
+
+  async removeCustomAgent(id: string, ctx: Context = BACKGROUND_CONTEXT): Promise<boolean> {
+    return this.session.commit(async (tx) => {
+      const doc = await tx.doc(CustomAgentsDoc);
+      if (!(id in doc.byId)) return false;
+      delete doc.byId[id];
+      return true;
+    }, ctx);
+  }
+
+  // ── Transcript Window Reads (Fork-Aware) ──
+
+  /**
+   * Read an ordered ascending window of committed transcript entries for
+   * `conversationId`, automatically inheriting ancestor entries across forks.
+   */
+  async readEntriesWindow(
+    conversationId: number,
+    options: { limit?: number; beforeEntryId?: number } = {},
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<{
+    entries: TranscriptEntryView[];
+    hasEarlier: boolean;
+    oldestEntryId: number | null;
+  }> {
+    const convId = asConversationId(conversationId);
+    const limit = Math.max(1, Math.min(options.limit ?? 60, 500));
+
+    return this.session.commit(async (tx) => {
+      const page = await tx.scanEntries(
+        {
+          conversationId: convId,
+          order: "descending",
+          ...(options.beforeEntryId !== undefined
+            ? { maxEntryId: asEntryId(options.beforeEntryId - 1) }
+            : {}),
+        },
+        limit + 1,
+      );
+      const hasEarlier = page.items.length > limit;
+      const slice = page.items.slice(0, limit).reverse();
+      const entries: TranscriptEntryView[] = [];
+      for (const rec of slice) {
+        const view = toTranscriptEntryView(rec);
+        if (view) entries.push(view);
+      }
+      return {
+        entries,
+        hasEarlier,
+        oldestEntryId: entries.length > 0 ? entries[0].id : null,
+      };
+    }, ctx);
+  }
+
+  // ── Snapshots & Live Observers (Bridge into Chord Host Facets) ──
+
+  snapshotCatalog(ctx: Context = BACKGROUND_CONTEXT): Promise<Readonly<ConversationCatalogState> | undefined> {
+    return this.session.snapshot(ConversationCatalogDoc, ctx);
+  }
+
+  snapshotMeta(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Readonly<ConversationMetaState> | undefined> {
+    return this.session.snapshot(ConversationMetaDoc, asConversationId(conversationId), ctx);
+  }
+
+  snapshotMetaAsOf(
+    conversationId: number,
+    atEntryId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Readonly<ConversationMetaState> | undefined> {
+    return this.session.snapshotAsOf(
+      ConversationMetaDoc,
+      asConversationId(conversationId),
+      asEntryId(atEntryId),
+      ctx,
+    );
+  }
+
+  snapshotLive(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Readonly<LiveTurnState> | undefined> {
+    return this.session.snapshot(LiveTurnDoc, asConversationId(conversationId), ctx);
+  }
+
+  snapshotInbox(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Readonly<InboxState> | undefined> {
+    return this.session.snapshot(InboxDoc, asConversationId(conversationId), ctx);
+  }
+
+  snapshotInteractions(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Readonly<PendingInteractionsState> | undefined> {
+    return this.session.snapshot(PendingInteractionsDoc, asConversationId(conversationId), ctx);
+  }
+
+  observeCatalog(
+    observer: Observer<Readonly<ConversationCatalogState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<ConversationCatalogState>> | undefined> {
+    return this.session.observeDoc(ConversationCatalogDoc, observer, ctx);
+  }
+
+  observeCapabilities(
+    observer: Observer<Readonly<CapabilitiesState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<CapabilitiesState>> | undefined> {
+    return this.session.observeDoc(CapabilitiesDoc, observer, ctx);
+  }
+
+  observeWorkspaces(
+    observer: Observer<Readonly<WorkspacesState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<WorkspacesState>> | undefined> {
+    return this.session.observeDoc(WorkspacesDoc, observer, ctx);
+  }
+
+  snapshotWorkspaces(ctx: Context = BACKGROUND_CONTEXT): Promise<Readonly<WorkspacesState> | undefined> {
+    return this.session.snapshot(WorkspacesDoc, ctx);
+  }
+
+  observeCustomAgents(
+    observer: Observer<Readonly<CustomAgentsState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<CustomAgentsState>> | undefined> {
+    return this.session.observeDoc(CustomAgentsDoc, observer, ctx);
+  }
+
+  observeMeta(
+    conversationId: number,
+    observer: Observer<Readonly<ConversationMetaState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<ConversationMetaState>> | undefined> {
+    return this.session.observeDoc(ConversationMetaDoc, asConversationId(conversationId), observer, ctx);
+  }
+
+  observeLive(
+    conversationId: number,
+    observer: Observer<Readonly<LiveTurnState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<LiveTurnState>> | undefined> {
+    return this.session.observeDoc(LiveTurnDoc, asConversationId(conversationId), observer, ctx);
+  }
+
+  observeInbox(
+    conversationId: number,
+    observer: Observer<Readonly<InboxState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<InboxState>> | undefined> {
+    return this.session.observeDoc(InboxDoc, asConversationId(conversationId), observer, ctx);
+  }
+
+  observeInteractions(
+    conversationId: number,
+    observer: Observer<Readonly<PendingInteractionsState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<PendingInteractionsState>> | undefined> {
+    return this.session.observeDoc(
+      PendingInteractionsDoc,
+      asConversationId(conversationId),
+      observer,
+      ctx,
+    );
+  }
+
+  observeCommits(observer: CommitObserver): CommitObservation {
+    return this.session.observeCommits(observer);
+  }
+
+  async close(ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      await this.session.close(ctx);
+    } finally {
+      try {
+        await this.store.close(ctx);
+      } finally {
+        await this.db.close();
+      }
+    }
+  }
+}

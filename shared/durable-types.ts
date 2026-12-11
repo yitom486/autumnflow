@@ -1,0 +1,447 @@
+/**
+ * Pure JSON-strict domain types shared by the Durable kernel, Chord contracts,
+ * and React renderer.
+ *
+ * Chord's delta tracker and Durable's storage enforce strict JSON: no
+ * `undefined`, `NaN`, `Infinity`, `BigInt`, functions, or symbols may exist
+ * inside committed document values. Use `null` for absent nullable fields and
+ * pass untrusted external payloads through `toStrictJson()` at boundaries.
+ */
+import type { JsonValue } from "@earendil-works/chord/json";
+import type { PermissionOpsRisk } from "./ops-risk";
+
+export type { JsonValue, PermissionOpsRisk };
+
+export type JsonRecord = { [key: string]: JsonValue };
+
+export type ToolCallStatus =
+  | "pending"
+  | "in_progress"
+  | "running"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export type ToolOutputOverflow = {
+  path: string;
+  totalBytes: number;
+  droppedBytes: number;
+  droppedLines: number;
+};
+
+export type DurableToolLocation = {
+  path: string;
+  line: number | null;
+};
+
+export type DurableToolCall = {
+  id: string;
+  title: string;
+  kind: string | null;
+  name: string | null;
+  status: ToolCallStatus;
+  startedAt: number | null;
+  completedAt: number | null;
+  rawInput: JsonValue;
+  locations: DurableToolLocation[];
+  rawOutput: JsonValue;
+  rawError: JsonValue;
+  content: JsonValue[];
+  outputOverflow: ToolOutputOverflow | null;
+  exitCode: number | null;
+  subagentId: string | null;
+  subagentLabel: string | null;
+};
+
+export type DurablePlanEntry = {
+  content: string;
+  priority: string | null;
+  status: string | null;
+};
+
+export type DurableUsage = {
+  usedTokens: number | null;
+  maxTokens: number | null;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cachedReadTokens: number | null;
+  cachedWriteTokens: number | null;
+  costUsd: number | null;
+  currency: string | null;
+};
+
+export type DurableThoughtTiming = {
+  startedAt: number;
+  completedAt: number | null;
+};
+
+export type DurableImage = {
+  src: string;
+  mimeType: string;
+  name: string | null;
+};
+
+export type DurablePromptBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string; name: string | null }
+  | { type: "audio"; data: string; mimeType: string }
+  | { type: "resource"; uri: string; text: string | null; blob: string | null; mimeType: string | null }
+  | { type: "resource_link"; uri: string; name: string | null; mimeType: string | null };
+
+export type TrustedMcpRule = {
+  serverName: string;
+  toolName: string | null;
+};
+
+export type SubagentLiveState = {
+  id: string;
+  label: string | null;
+  state: string | null;
+  summary: string | null;
+  error: string | null;
+  tokens: number | null;
+  parentId: string | null;
+  childConversationId: number | null;
+};
+
+// ── Immutable Transcript Entries ──
+
+export type UserEntryData = {
+  requestId: string | null;
+  text: string;
+  displayText: string;
+  blocks: DurablePromptBlock[];
+  images: DurableImage[];
+  externalMessageId: string | null;
+  createdAt: number;
+};
+
+export type TurnTerminalStatus = "done" | "error" | "cancelled" | "interrupted";
+
+export type TurnEntryData = {
+  turnId: string;
+  externalTurnId: string | null;
+  userEntryId: number | null;
+  status: TurnTerminalStatus;
+  stopReason: string | null;
+  errorMessage: string | null;
+  errorKind: string | null;
+  errorNextAction: string | null;
+  text: string;
+  progressText: string | null;
+  thought: string | null;
+  thoughtTiming: DurableThoughtTiming | null;
+  toolCalls: DurableToolCall[];
+  plan: DurablePlanEntry[];
+  contentBlocks: JsonValue[];
+  artifacts: JsonValue[];
+  images: DurableImage[];
+  usage: DurableUsage | null;
+  model: string | null;
+  mode: string | null;
+  startedAt: number;
+  completedAt: number;
+};
+
+export type CompactionEntryData = {
+  summary: string | null;
+  instructions: string | null;
+  createdAt: number;
+};
+
+export type RewindEntryData = {
+  targetEntryId: number;
+  externalMessageId: string | null;
+  filesRewound: boolean;
+  note: string | null;
+  createdAt: number;
+};
+
+export type NoticeEntryData = {
+  kind: "quota" | "retry" | "error" | "info";
+  message: string;
+  detail: string | null;
+  resetsAt: number | null;
+  createdAt: number;
+};
+
+export type SystemEntryData = {
+  text: string;
+  kind: string | null;
+  createdAt: number;
+};
+
+export type TranscriptEntryView =
+  | { id: number; conversationId: number; kind: "af.user"; data: UserEntryData }
+  | { id: number; conversationId: number; kind: "af.turn"; data: TurnEntryData }
+  | { id: number; conversationId: number; kind: "af.compaction"; data: CompactionEntryData }
+  | { id: number; conversationId: number; kind: "af.rewind"; data: RewindEntryData }
+  | { id: number; conversationId: number; kind: "af.notice"; data: NoticeEntryData }
+  | { id: number; conversationId: number; kind: "af.system"; data: SystemEntryData };
+
+// ── Durable Document States (Strict JsonObject) ──
+
+export type ConversationOrigin = "created" | "imported" | "forked" | "subagent";
+
+export type ConversationMetaState = {
+  agentId: string;
+  externalSessionId: string | null;
+  cwd: string | null;
+  additionalDirectories: string[];
+  title: string | null;
+  origin: ConversationOrigin;
+  parentConversationId: number | null;
+  parentExternalSessionId: string | null;
+  codeMode: boolean;
+  modeId: string | null;
+  modes: JsonValue;
+  configOptions: JsonValue[];
+  availableCommands: JsonValue[];
+  trustedMcpTools: TrustedMcpRule[];
+  mcpServers: JsonValue[];
+  goal: JsonValue;
+  planProposed: string | null;
+  usage: DurableUsage | null;
+  staleReason: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type LiveTurnStatus =
+  | "idle"
+  | "starting"
+  | "running"
+  | "steering"
+  | "awaiting_interaction"
+  | "cancelling";
+
+export type LiveTurnState = {
+  active: boolean;
+  turnId: string | null;
+  externalTurnId: string | null;
+  submissionId: number | null;
+  userEntryId: number | null;
+  status: LiveTurnStatus;
+  startedAt: number | null;
+  text: string;
+  progressText: string;
+  thought: string;
+  thoughtTiming: DurableThoughtTiming | null;
+  statusHint: string | null;
+  toolCalls: DurableToolCall[];
+  plan: DurablePlanEntry[];
+  contentBlocks: JsonValue[];
+  artifacts: JsonValue[];
+  images: DurableImage[];
+  usage: DurableUsage | null;
+  model: string | null;
+  mode: string | null;
+  subagents: Record<string, SubagentLiveState>;
+};
+
+export type InboxItemState = {
+  submissionId: number;
+  requestId: string;
+  text: string;
+  displayText: string;
+  blocks: DurablePromptBlock[];
+  images: DurableImage[];
+  createdAt: number;
+};
+
+export type InboxState = {
+  items: InboxItemState[];
+};
+
+export type PendingPermissionSecurityWarning = {
+  title: string | null;
+  message: string | null;
+};
+
+export type PendingPermissionState = {
+  permissionId: string;
+  agentId: string;
+  sessionId: string;
+  kind: "permission" | "question";
+  nonAutoApprovable: boolean;
+  securityWarning: PendingPermissionSecurityWarning | null;
+  opsRisk?: PermissionOpsRisk | null;
+  toolCall: JsonValue;
+  options: JsonValue[];
+  createdAt: number;
+};
+
+export type PendingElicitationState = {
+  elicitationId: string;
+  agentId: string;
+  sessionId: string | null;
+  mode: "form" | "url";
+  message: string;
+  schema: JsonValue;
+  status: "pending" | "accepted";
+  createdAt: number;
+};
+
+export type PendingInteractionsState = {
+  permissions: PendingPermissionState[];
+  elicitations: PendingElicitationState[];
+};
+
+export type ConversationCatalogRow = {
+  conversationId: number;
+  agentId: string;
+  externalSessionId: string | null;
+  cwd: string | null;
+  title: string | null;
+  origin: ConversationOrigin;
+  parentConversationId: number | null;
+  running: boolean;
+  awaitingInteraction: boolean;
+  queuedCount: number;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type ConversationCatalogState = {
+  byId: Record<string, ConversationCatalogRow>;
+};
+
+export type CapabilitiesState = {
+  tools: Record<string, boolean>;
+  skills: Record<string, boolean>;
+};
+
+export type WorkspaceEntryState = {
+  path: string;
+  label: string | null;
+  lastOpenedAt: number;
+};
+
+export type WorkspacesState = {
+  recent: WorkspaceEntryState[];
+};
+
+export type CustomAgentRecord = {
+  id: string;
+  name: string;
+  title: string;
+  description: string | null;
+  homepage: string | null;
+  runtimeId: string | null;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  defaultCwd: string | null;
+  authHint: string | null;
+  installHint: string | null;
+};
+
+export type CustomAgentsState = {
+  byId: Record<string, CustomAgentRecord>;
+};
+
+// ── Strict JSON Boundary Sanitizer ──
+
+/**
+ * Recursively normalize any external/unknown payload into strict JSON accepted
+ * by Chord's delta tracker and Durable's storage.
+ * - Drops `undefined` object keys and replaces `undefined` array slots with `null`
+ * - Replaces non-finite numbers (`NaN`, `Infinity`) with `null`
+ * - Converts `BigInt` to string and `Date` to ISO string
+ * - Guards against circular references and deep nesting
+ */
+export function toStrictJson(value: unknown, depth = 0, seen?: Set<object>): JsonValue {
+  if (value === null || value === undefined) return null;
+  if (typeof value === "boolean" || typeof value === "string") return value;
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value !== "object") return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (depth > 24) return "[max-depth]";
+
+  const visited = seen ?? new Set<object>();
+  if (visited.has(value)) return "[circular]";
+  visited.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return value.map((item) => toStrictJson(item, depth + 1, visited));
+    }
+    const out: JsonRecord = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (entry === undefined || typeof entry === "function" || typeof entry === "symbol") continue;
+      out[key] = toStrictJson(entry, depth + 1, visited);
+    }
+    return out;
+  } finally {
+    visited.delete(value);
+  }
+}
+
+export function emptyLiveTurnState(): LiveTurnState {
+  return {
+    active: false,
+    turnId: null,
+    externalTurnId: null,
+    submissionId: null,
+    userEntryId: null,
+    status: "idle",
+    startedAt: null,
+    text: "",
+    progressText: "",
+    thought: "",
+    thoughtTiming: null,
+    statusHint: null,
+    toolCalls: [],
+    plan: [],
+    contentBlocks: [],
+    artifacts: [],
+    images: [],
+    usage: null,
+    model: null,
+    mode: null,
+    subagents: {},
+  };
+}
+
+export function mergeDurableUsage(
+  prev: DurableUsage | null,
+  next: Partial<DurableUsage> | null | undefined,
+): DurableUsage | null {
+  if (!next) return prev;
+  const merged: DurableUsage = {
+    usedTokens: next.usedTokens ?? prev?.usedTokens ?? null,
+    maxTokens: next.maxTokens ?? prev?.maxTokens ?? null,
+    inputTokens: next.inputTokens ?? prev?.inputTokens ?? null,
+    outputTokens: next.outputTokens ?? prev?.outputTokens ?? null,
+    cachedReadTokens: next.cachedReadTokens ?? prev?.cachedReadTokens ?? null,
+    cachedWriteTokens: next.cachedWriteTokens ?? prev?.cachedWriteTokens ?? null,
+    costUsd: next.costUsd ?? prev?.costUsd ?? null,
+    currency: next.currency ?? prev?.currency ?? null,
+  };
+  if (
+    merged.usedTokens === null &&
+    merged.maxTokens === null &&
+    merged.inputTokens === null &&
+    merged.outputTokens === null &&
+    merged.cachedReadTokens === null &&
+    merged.cachedWriteTokens === null &&
+    merged.costUsd === null
+  ) {
+    return prev;
+  }
+  return merged;
+}
+
+export function mapRawToolStatus(raw: unknown): ToolCallStatus {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "completed" || s === "complete" || s === "done" || s === "success") return "completed";
+  if (s === "failed" || s === "error") return "failed";
+  if (s === "cancelled" || s === "canceled" || s === "aborted") return "cancelled";
+  if (s === "in_progress") return "in_progress";
+  if (s === "running" || s === "started" || s === "executing") return "running";
+  return "pending";
+}
+
+export function isTerminalToolStatus(status: ToolCallStatus): boolean {
+  return status === "completed" || status === "failed" || status === "cancelled";
+}
