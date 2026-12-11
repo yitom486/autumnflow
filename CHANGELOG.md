@@ -11,6 +11,10 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.2.2] - 2026-12-11
+
+### Added
 - **默认后台自动下载更新与 Linux `.deb` 原地更新**：开启自动更新后，在支持原地安装的平台（Windows NSIS / Linux AppImage / Linux `.deb`·`.rpm`·`.pacman` / 已签名 macOS）发现新版即默认后台自动下载并弹出「重启并更新」（支持新窗口状态同步与可关闭进度提示）；新增通过 `resources/package-type` 识别 Linux `.deb`/`.rpm`/`.pacman` 并启用 `electron-updater` 原生原地安装重启，不再强制跳转浏览器手动下载。
 
 ## [0.2.1] - 2026-12-11
@@ -470,7 +474,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.1...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.2...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -493,3 +497,4 @@
 [0.1.19]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.19
 [0.2.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.0
 [0.2.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.1
+[0.2.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.2
