@@ -75,21 +75,43 @@ function getInitialTheme(): ThemeId {
   return "dark";
 }
 
+let titleBarOverlayRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
 function syncTitleBarOverlay(color: string, symbolColor: string) {
   if (typeof window === "undefined") return;
-  const apply = () => {
-    if (window.autumnflow?.setTitleBarOverlay) {
-      window.autumnflow.setTitleBarOverlay({
+  const apply = (): boolean => {
+    if (typeof window === "undefined") return false;
+    const setOverlay = window.autumnflow?.setTitleBarOverlay;
+    if (typeof setOverlay === "function") {
+      setOverlay({
         color,
         symbolColor,
         height: 32,
       }).catch(() => {});
+      return true;
     }
+    return false;
   };
-  apply();
-  // Retry on next tick in case bridge exposes just after script execution
+  if (titleBarOverlayRetryTimer !== null) {
+    clearTimeout(titleBarOverlayRetryTimer);
+    titleBarOverlayRetryTimer = null;
+  }
+  if (apply()) return;
+  // Retry once on a later tick in case the Electron preload bridge attaches just after script execution.
   if (typeof setTimeout !== "undefined") {
-    setTimeout(apply, 100);
+    const timer = setTimeout(() => {
+      titleBarOverlayRetryTimer = null;
+      apply();
+    }, 100);
+    if (
+      typeof timer === "object" &&
+      timer !== null &&
+      "unref" in timer &&
+      typeof timer.unref === "function"
+    ) {
+      timer.unref();
+    }
+    titleBarOverlayRetryTimer = timer;
   }
 }
 
