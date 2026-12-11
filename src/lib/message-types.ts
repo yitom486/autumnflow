@@ -2,6 +2,18 @@
 export interface Message {
   id: string;
   role: "user" | "assistant" | "system";
+  /** Durable SQLite entry ID (for checkpoint fork/rewind). */
+  entryId?: number;
+  /** Structured notice kind (`af.notice`) for quota/retry/error banners. */
+  noticeKind?: "quota" | "retry" | "error" | "info";
+  /** Optional epoch ms when a rate-limit / quota notice resets. */
+  resetsAt?: number | null;
+  /** System entry kind (`compaction` / `rewind` / custom). */
+  systemKind?: string | null;
+  stopReason?: string | null;
+  /** Durable terminal status of a settled assistant turn (`af.turn`). */
+  turnStatus?: "done" | "cancelled" | "error" | "interrupted";
+  errorMessage?: string | null;
   /** Idempotent server turn id (assistant attempts); used for reconnect. */
   turnId?: string;
   content: string;
@@ -45,6 +57,16 @@ export interface Message {
     locations?: Array<{ path: string; line?: number }>;
     rawOutput?: unknown;
     rawError?: unknown;
+    /** Overflow spool metadata when tool output exceeded the live tail window. */
+    outputOverflow?: {
+      path: string;
+      totalBytes: number;
+      droppedBytes: number;
+      droppedLines: number;
+    } | null;
+    exitCode?: number | null;
+    subagentId?: string | null;
+    subagentLabel?: string | null;
   }>;
   isStreaming?: boolean;
   /**

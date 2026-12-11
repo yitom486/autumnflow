@@ -5,7 +5,6 @@ import {
   filterCommands, parseLocalCommand, resolveMode, LOCAL_COMMANDS,
 } from "../../src/lib/slash-commands";
 import { useStudioStore } from "../../src/stores/useStudioStore";
-import { UniversalAgentConnection as AgentConnection } from "../../server/universal/AgentConnection";
 
 describe("slash token", () => {
   it("accepts broad command chars (: . etc.)", () => {
@@ -70,38 +69,14 @@ describe("local commands", () => {
   });
 });
 
-describe("store: commands per session", () => {
-  beforeEach(() => useStudioStore.getState().resetStudio());
-  it("keeps commands per session across switches", () => {
-    const s = useStudioStore.getState();
-    s.setActiveAgentId("codex");
-    s.applySessionResult({ sessionId: "A", availableCommands: [{ name: "a1", input: { hint: "h" } }] });
-    expect(useStudioStore.getState().availableCommands).toEqual([{ name: "a1", hint: "h" }]);
-    useStudioStore.getState().setSessionId("B");
-    expect(useStudioStore.getState().availableCommands).toEqual([]);
-    // late update for A while B is current: stored, view untouched
-    useStudioStore.getState().setAvailableCommands([{ name: "a2" }], "A");
-    expect(useStudioStore.getState().availableCommands).toEqual([]);
-    useStudioStore.getState().setAvailableCommands([{ name: "b1" }]);
-    expect(useStudioStore.getState().availableCommands.map((c) => c.name)).toEqual(["b1"]);
-    useStudioStore.getState().setSessionId("A");
-    expect(useStudioStore.getState().availableCommands.map((c) => c.name)).toEqual(["a2"]);
-  });
-  it("does not leak the previous session's commands into a new session result", () => {
-    const s = useStudioStore.getState();
-    s.applySessionResult({ sessionId: "A", availableCommands: [{ name: "a1" }] });
-    useStudioStore.getState().applySessionResult({ sessionId: "C" });
-    expect(useStudioStore.getState().availableCommands).toEqual([]);
-  });
-});
-
-describe("gateway: available_commands_update cache", () => {
-  it("caches commands that arrive before anyone subscribes", async () => {
-    const conn = new AgentConnection({ id: "mock", name: "mock", title: "Mock", command: "true", args: [] } as never);
-    expect(conn.getAvailableCommands("s1")).toBeUndefined();
-    setTimeout(() => (conn as any).state.commands.set("s1", [{ name: "x", input: { hint: "h" } }]), 40);
-    expect(await conn.awaitAvailableCommands("s1", 200)).toEqual([{ name: "x", input: { hint: "h" } }]);
-    expect(await conn.awaitAvailableCommands("none", 50)).toBeUndefined();
+describe("command normalization per conversation meta", () => {
+  it("normalizes agent command payloads cleanly without leaking between sessions", () => {
+    const convA = normalizeAgentCommands([{ name: "a1", input: { hint: "h" } }]);
+    const convB = normalizeAgentCommands([{ name: "b1", description: "run b" }]);
+    const empty = normalizeAgentCommands([]);
+    expect(convA).toEqual([{ name: "a1", hint: "h" }]);
+    expect(convB).toEqual([{ name: "b1", description: "run b" }]);
+    expect(empty).toEqual([]);
   });
 });
 

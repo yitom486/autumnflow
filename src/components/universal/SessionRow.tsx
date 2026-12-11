@@ -20,19 +20,29 @@ import {
 } from "@/components/motion/ContextMenu";
 
 export interface SessionItem {
+  /** Canonical Durable conversation ID (integer). */
+  conversationId?: number;
   sessionId: string;
+  /** External ACP / provider session ID (for display / import dedupe). */
+  externalSessionId?: string;
   title?: string | null;
   cwd?: string;
   updatedAt?: string | null;
-  origin?: "created" | "imported" | "subagent";
+  origin?: "created" | "imported" | "forked" | "subagent";
   kind?: "main" | "subagent";
   parentSessionId?: string;
+  parentConversationId?: number | null;
   /** 这个会话绑定的智能体（会话与运行时绑定，左侧列表跨运行时展示）。 */
   agentId?: string;
   /** 绑定运行时的显示名（列表里标出来）。 */
+  agentTitle?: string;
   agentLabel?: string;
   /** 这一轮正在跑。 */
   running?: boolean;
+  /** 正在等待权限或提问确认。 */
+  awaitingInteraction?: boolean;
+  /** 队列中等待发送的提示数量。 */
+  queuedCount?: number;
   _meta?: Record<string, unknown> | null;
 }
 

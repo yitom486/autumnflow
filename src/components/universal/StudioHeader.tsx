@@ -20,16 +20,19 @@ import {
   ChevronDown,
   Terminal,
   KeyRound,
+  Minimize2,
+  RotateCcw,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import type { AcpAgentQuota } from "@yitom/acp-client";
 import { agentQuota, type AgentSummary } from "@/lib/universal-api";
 import { supportsCodeMode } from "../../../shared/acp-code-mode";
 import { DeepSeekCredentialsDialog } from "./DeepSeekCredentialsDialog";
 import { CapabilityPanel } from "./CapabilityPanel";
 import { WorkspaceDropdown } from "./WorkspaceDropdown";
 import { GatewayDot } from "./GatewayDot";
-import { useStudioStore, type RecentWorkspace } from "@/stores/useStudioStore";
+import type { RecentWorkspace } from "@/stores/useStudioStore";
 import { QuotaCard, QuotaRing } from "./QuotaCard";
 import { SubagentMenu } from "./SessionHistoryTools";
 
@@ -45,9 +48,10 @@ export interface StudioHeaderProps {
   onLogout: () => void;
   authOk?: boolean | null;
 
+  conversationId?: number | null;
   sessionId: string | null;
   sessionTitle?: string;
-  usage?: { used: number; size: number; cost?: { amount: number; currency: string } } | null;
+  usage?: { used: number; size: number; cost?: { amount: number; currency: string }; cacheHitRate?: number } | null;
 
   currentWorkspace: string | null;
   recentWorkspaces: RecentWorkspace[];
@@ -58,12 +62,19 @@ export interface StudioHeaderProps {
 
   hasChangesCwd: boolean;
   supportsFork: boolean;
+  supportsCompaction?: boolean;
+  supportsCompactionInstructions?: boolean;
+  supportsRewind?: boolean;
   supportsProviders: boolean;
+  codeModeOn?: boolean;
+  onToggleCodeMode?: (enabled: boolean) => void;
   busy: boolean;
   isStreaming: boolean;
 
   onNewSession: () => void;
   onForkSession: () => void;
+  onCompactSession?: (instructions?: string | null) => void | Promise<void>;
+  onRewindSession?: (dryRun?: boolean) => void | Promise<void>;
   onOpenProviders: () => void;
   onOpenChanges: () => void;
   onCloseSession: () => void;
@@ -93,17 +104,16 @@ export const AgentStatusChip: React.FC<{
   onLogout: () => void;
   authOk?: boolean | null;
   sessionId?: string | null;
-}> = ({ agents, activeAgentId, onSelectAgent, onConnect, connecting, onOpenAuth, onLogout, authOk, sessionId }) => {
+  codeModeOn?: boolean;
+  onToggleCodeMode?: (enabled: boolean) => void;
+}> = ({ agents, activeAgentId, onSelectAgent, onConnect, connecting, onOpenAuth, onLogout, authOk, codeModeOn = false, onToggleCodeMode }) => {
   const [open, setOpen] = useState(false);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
   const [deepseekCredOpen, setDeepseekCredOpen] = useState(false);
   const [capabilityOpen, setCapabilityOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
 
-  const storeQuota = useStudioStore((s) => s.quota);
-  const setQuota = useStudioStore((s) => s.setQuota);
-  const codeModeOn = useStudioStore((s) => (s.activeThreadId ? s.threads[s.activeThreadId]?.codeMode === true : false));
-  const setThreadCodeMode = useStudioStore((s) => s.setThreadCodeMode);
+  const [refreshedQuota, setRefreshedQuota] = useState<AcpAgentQuota | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -119,14 +129,11 @@ export const AgentStatusChip: React.FC<{
 
   const active = agents.find((a) => a.id === activeAgentId);
 
-  const isMatchingStoreQuota =
-    storeQuota &&
-    (storeQuota.runtimeId === activeAgentId ||
-      ((activeAgentId === "antigravity-stdio" || activeAgentId === "agy") &&
-        (storeQuota.runtimeId === "agy" || storeQuota.runtimeId === "antigravity-stdio")) ||
-      (activeAgentId === "codex" &&
-        (storeQuota.runtimeId === "codex" || storeQuota.runtimeId === "codex-acp")));
-  const quota = isMatchingStoreQuota ? storeQuota : (active?.status?.quota ?? null);
+  const isMatchingRefreshedQuota =
+    refreshedQuota &&
+    (refreshedQuota.runtimeId === activeAgentId ||
+      (active?.runtimeId && refreshedQuota.runtimeId === active.runtimeId));
+  const quota = active?.status?.quota ?? (isMatchingRefreshedQuota ? refreshedQuota : null);
   const connected = Boolean(active?.status?.connected);
   const caps = active?.status?.agentCapabilities as any;
   const proto = active?.status?.protocolVersion;
@@ -140,15 +147,15 @@ export const AgentStatusChip: React.FC<{
     setRefreshingQuota(true);
     try {
       const res = await agentQuota(activeAgentId);
-      if (res?.ok && res.quota) {
-        setQuota(res.quota);
+      if (res?.ok && res.quota && typeof res.quota === "object" && !Array.isArray(res.quota)) {
+        setRefreshedQuota(res.quota as unknown as AcpAgentQuota);
       }
     } catch (e) {
       console.warn("探测配额失败:", e);
     } finally {
       setRefreshingQuota(false);
     }
-  }, [activeAgentId, setQuota]);
+  }, [activeAgentId]);
 
   // 切换智能体或展开卡片时，自动静默触发最新配额探测
   useEffect(() => {
@@ -180,14 +187,14 @@ export const AgentStatusChip: React.FC<{
           </div>
         ) : quota?.credits && quota.credits.unlimited !== true && quota.credits.balance !== undefined && Number.isFinite(Number(quota.credits.balance)) ? (
           <span
-            className="px-1.5 py-0.2 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-500 font-semibold shrink-0"
+            className="px-1.5 py-0.2 rounded text-[10px] font-mono bg-success/15 text-success font-semibold shrink-0"
             title={`账户余额${quota.credits.currency ? ` (${quota.credits.currency})` : ""}`}
           >
             {quota.credits.currency === "CNY" ? "¥" : quota.credits.currency === "USD" ? "$" : ""}
             {Number(quota.credits.balance).toFixed(2)}
           </span>
         ) : quota?.account?.plan && !quota.account.plan.includes("(") && quota.account.plan.length <= 8 ? (
-          <span className="px-1.5 py-0.2 rounded text-[10px] font-mono bg-emerald-500/15 text-emerald-500 font-semibold shrink-0" title={`订阅计划: ${quota.account.plan}`}>
+          <span className="px-1.5 py-0.2 rounded text-[10px] font-mono bg-success/15 text-success font-semibold shrink-0" title={`订阅计划: ${quota.account.plan}`}>
             {quota.account.plan}
           </span>
         ) : null}
@@ -208,7 +215,10 @@ export const AgentStatusChip: React.FC<{
               <button
                 key={a.id}
                 type="button"
-                onClick={() => { onSelectAgent(a.id); }}
+                onClick={() => {
+                  onSelectAgent(a.id);
+                  setOpen(false);
+                }}
                 className={cn("w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left hover:bg-accent", a.id === activeAgentId ? "text-foreground font-medium bg-accent/60" : "text-muted-foreground")}
               >
                 <span className={cn("w-1.5 h-1.5 rounded-full shrink-0", a.status?.connected ? "bg-success" : "bg-muted-foreground/30")} />
@@ -268,7 +278,7 @@ export const AgentStatusChip: React.FC<{
               onRefresh={handleRefreshQuota}
             />
             <div className="pt-2 flex items-center gap-1.5 flex-wrap">
-              {codeModeSupported && (
+              {codeModeSupported && onToggleCodeMode && (
                 <label
                   className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none"
                   title="会话级：新建或恢复会话后生效；模型改为写代码调用工具（含 MCP 工具）"
@@ -276,7 +286,7 @@ export const AgentStatusChip: React.FC<{
                   <input
                     type="checkbox"
                     checked={codeModeOn}
-                    onChange={(e) => setThreadCodeMode(e.target.checked)}
+                    onChange={(e) => onToggleCodeMode(e.target.checked)}
                     className="rounded border-border text-primary focus:ring-primary/20"
                   />
                   Code mode
@@ -343,6 +353,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   onOpenAuth,
   onLogout,
   authOk,
+  conversationId = null,
   sessionId,
   sessionTitle,
   usage,
@@ -353,11 +364,18 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   onToggleTerminal,
   hasChangesCwd,
   supportsFork,
+  supportsCompaction = false,
+  supportsCompactionInstructions = false,
+  supportsRewind = false,
   supportsProviders,
+  codeModeOn = false,
+  onToggleCodeMode,
   busy,
   isStreaming,
   onNewSession,
   onForkSession,
+  onCompactSession,
+  onRewindSession,
   onOpenProviders,
   onOpenChanges,
   onCloseSession,
@@ -366,14 +384,12 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   compact,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [compactInputOpen, setCompactInputOpen] = useState(false);
+  const [compactInstructions, setCompactInstructions] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
 
   const active = agents.find((a) => a.id === activeAgentId);
   const connected = Boolean(active?.status?.connected);
-  const caps = active?.status?.agentCapabilities as any;
-  const proto = active?.status?.protocolVersion;
-  const agentInfo = active?.status?.agentInfo as any;
-  const pid = active?.status?.pid;
 
   // Close more menu on outside click
   useEffect(() => {
@@ -405,6 +421,8 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           onLogout={onLogout}
           authOk={authOk}
           sessionId={sessionId}
+          codeModeOn={codeModeOn}
+          onToggleCodeMode={onToggleCodeMode}
         />
         <GatewayDot />
         <div className="min-w-0 hidden @lg:block">
@@ -441,7 +459,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
 
       {/* RIGHT: Actions (Changes, Terminal, Providers, + New Session, More Menu) */}
       <div className="flex items-center gap-1.5 shrink-0">
-        <SubagentMenu key={`${activeAgentId}:${sessionId}`} agentId={activeAgentId} sessionId={sessionId} />
+        <SubagentMenu key={`${activeAgentId}:${conversationId ?? "none"}`} conversationId={conversationId} />
         {/* Code Changes / Diff */}
         <Button
           size="sm"
@@ -530,12 +548,96 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
                     setMenuOpen(false);
                     onForkSession();
                   }}
-                  disabled={busy || !sessionId}
+                  disabled={busy || !conversationId}
                   className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition-colors"
                 >
                   <GitFork className="w-3.5 h-3.5" />
                   <span>Fork 会话</span>
                 </button>
+              )}
+
+              {supportsCompaction && onCompactSession && (
+                <div className="space-y-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (supportsCompactionInstructions && !compactInputOpen) {
+                        setCompactInputOpen(true);
+                        return;
+                      }
+                      setMenuOpen(false);
+                      setCompactInputOpen(false);
+                      void onCompactSession(compactInstructions.trim() || null);
+                      setCompactInstructions("");
+                    }}
+                    disabled={busy || isStreaming || !conversationId}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition-colors"
+                  >
+                    <Minimize2 className="w-3.5 h-3.5" />
+                    <span>压缩上下文</span>
+                  </button>
+                  {compactInputOpen && (
+                    <div className="px-2 pb-1 space-y-1">
+                      <input
+                        type="text"
+                        value={compactInstructions}
+                        onChange={(e) => setCompactInstructions(e.target.value)}
+                        placeholder="保留重点（可选）"
+                        className="w-full h-7 rounded-md border border-input bg-background px-2 text-[11px] text-foreground outline-none focus:border-ring"
+                      />
+                      <div className="flex justify-end gap-1">
+                        <button
+                          type="button"
+                          onClick={() => setCompactInputOpen(false)}
+                          className="px-2 py-0.5 rounded text-[10px] text-muted-foreground hover:text-foreground"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMenuOpen(false);
+                            setCompactInputOpen(false);
+                            void onCompactSession(compactInstructions.trim() || null);
+                            setCompactInstructions("");
+                          }}
+                          className="px-2 py-0.5 rounded bg-primary text-primary-foreground text-[10px]"
+                        >
+                          执行压缩
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {supportsRewind && onRewindSession && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void onRewindSession(true);
+                    }}
+                    disabled={busy || isStreaming || !conversationId}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>预演回滚 (Dry-Run)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      void onRewindSession(false);
+                    }}
+                    disabled={busy || isStreaming || !conversationId}
+                    className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent disabled:opacity-40 transition-colors"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>回滚上一轮</span>
+                  </button>
+                </>
               )}
 
               <button

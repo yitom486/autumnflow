@@ -2,9 +2,8 @@ import React, { useEffect, useState } from "react";
 import { X, ShieldCheck, LogOut, RefreshCw, HardDriveDownload } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
-import type { AgentSummary } from "@/lib/universal-api";
+import type { AgentSummary, PendingElicitation } from "@/lib/universal-api";
 import { authenticateAgent, refreshAgentLogin } from "@/lib/universal-api";
-import { useStudioStore } from "@/stores/useStudioStore";
 import { AcpAuthTerminal } from "./AcpAuthTerminal";
 import { ElicitationCard, type ElicitationCardProps } from "./ElicitationCard";
 
@@ -14,16 +13,26 @@ export interface UniversalAuthModalProps {
   agent: AgentSummary | undefined;
   onAuthenticated: () => void;
   onLogout: () => void;
-  /** Local-auth probe result from App (session/list without authenticate). */
+  /** Local-auth probe result from App. */
   authOk?: boolean | null;
+  pendingElicitations?: PendingElicitation[];
+  respondingId?: string | null;
   onElicitationRespond?: ElicitationCardProps["onRespond"];
 }
 
-export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({ isOpen, onClose, agent, onAuthenticated, onLogout, authOk, onElicitationRespond }) => {
+export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({
+  isOpen,
+  onClose,
+  agent,
+  onAuthenticated,
+  onLogout,
+  authOk,
+  pendingElicitations = [],
+  respondingId = null,
+  onElicitationRespond,
+}) => {
   const [methodId, setMethodId] = useState("");
   const [terminal, setTerminal] = useState<{ ptyId: string; cwd: string } | null>(null);
-  const pending = useStudioStore(state => state.pendingElic);
-  const respondingId = useStudioStore(state => state.respondingId);
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
@@ -134,12 +143,12 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({ isOpen, 
         {terminal && agent && <AcpAuthTerminal key={terminal.ptyId} agentId={agent.id} {...terminal}
           onComplete={() => { setTerminal(null); setMsg("认证完成，已重新连接智能体。"); onAuthenticated(); }}
           onError={message => { setTerminal(null); setMsg(message); }} />}
-        {onElicitationRespond && pending.filter(item => item.agentId === agent?.id).map(item => <ElicitationCard key={item.elicitationId} e={item} onRespond={onElicitationRespond} busy={respondingId === item.elicitationId} />)}
+        {onElicitationRespond && pendingElicitations.filter(item => item.agentId === agent?.id).map(item => <ElicitationCard key={item.elicitationId} e={item} onRespond={onElicitationRespond} busy={respondingId === item.elicitationId} />)}
 
         {msg && <div className="text-xs p-2.5 rounded-xl bg-background border border-border text-muted-foreground">{msg}</div>}
 
         <div className="flex justify-between pt-2 border-t border-border">
-          <Button size="sm" variant="outline" onClick={onLogout} disabled={!agent?.status.agentCapabilities?.auth?.logout || busy || !!terminal} className="text-xs gap-1.5">
+          <Button size="sm" variant="outline" onClick={onLogout} disabled={!Boolean((agent?.status.agentCapabilities as any)?.auth?.logout) || busy || !!terminal} className="text-xs gap-1.5">
             <LogOut className="w-3.5 h-3.5" /> logout
           </Button>
           <div className="flex gap-2">

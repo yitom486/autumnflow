@@ -6,15 +6,18 @@ import { registerCommands, runCommand, matchesKey, listCommands, type Command } 
 import { useWorkbenchStore, isDirty } from "@/stores/useWorkbenchStore";
 import { useUpdateStore } from "@/stores/useUpdateStore";
 import { useThemeStore } from "@/stores/useThemeStore";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { useStudioStore, setGatewayPlatform } from "@/stores/useStudioStore";
 import { saveTab } from "@/lib/workbench-actions";
 import { validateWorkspace } from "@/lib/universal-api";
 
 const CHANGELOG_URL = "https://github.com/yitom486/autumnflow/blob/master/CHANGELOG.md";
 const ISSUES_URL = "https://github.com/yitom486/autumnflow/issues";
 
-export function useWorkbenchCommands(opts: { onNewSession: (targetCwd?: string) => void }) {
-  const { onNewSession } = opts;
+export function useWorkbenchCommands(opts: {
+  onNewSession: (targetCwd?: string) => void;
+  onSelectWorkspace?: (path: string, name?: string) => void;
+}) {
+  const { onNewSession, onSelectWorkspace } = opts;
   const recents = useStudioStore((s) => s.recentWorkspaces);
 
   useEffect(() => {
@@ -25,8 +28,13 @@ export function useWorkbenchCommands(opts: { onNewSession: (targetCwd?: string) 
     const copy = (t: string) => (desktop ? desktop.copyText(t) : navigator.clipboard.writeText(t));
     const openWorkspace = async (p: string) => {
       const r = await validateWorkspace(p);
-      if (r.ok && r.path) studio().setWorkspace(r.path, r.name);
-      else window.alert(r.error || "无法打开该文件夹");
+      if (r.platform) setGatewayPlatform(r.platform);
+      if (r.ok && r.path) {
+        if (onSelectWorkspace) onSelectWorkspace(r.path, r.name);
+        else studio().setWorkspace(r.path, r.name);
+      } else {
+        window.alert(r.error || "无法打开该文件夹");
+      }
     };
     const exec = (c: string) => () => void document.execCommand(c);
 
@@ -108,5 +116,5 @@ export function useWorkbenchCommands(opts: { onNewSession: (targetCwd?: string) 
       offMenu?.();
       window.removeEventListener("keydown", onKey);
     };
-  }, [onNewSession, recents]);
+  }, [onNewSession, onSelectWorkspace, recents]);
 }

@@ -2,6 +2,54 @@ import { toEnvironmentNativeCwd } from "@/lib/threads";
 import type { RecentWorkspace } from "./types";
 
 export const WINDOW_WORKSPACE_KEY = "acp_window_workspace";
+const GATEWAY_PLATFORM_KEY = "acp_gateway_platform";
+
+let cachedGatewayPlatform: string | null = null;
+
+/**
+ * Record the OS platform reported by the live gateway (`/workspace/default` or
+ * `/workspace/validate`), e.g. `"linux"`, `"darwin"`, `"win32"`.
+ * Stored in memory + sessionStorage so browser tabs know the exact host OS
+ * even before the next API response arrives.
+ */
+export function setGatewayPlatform(platform?: string | null): void {
+  const normalized = typeof platform === "string" && platform.trim() ? platform.trim().toLowerCase() : null;
+  cachedGatewayPlatform = normalized;
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      if (normalized) sessionStorage.setItem(GATEWAY_PLATFORM_KEY, normalized);
+      else sessionStorage.removeItem(GATEWAY_PLATFORM_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+function readGatewayPlatform(): string | null {
+  if (cachedGatewayPlatform) return cachedGatewayPlatform;
+  try {
+    if (typeof sessionStorage !== "undefined") {
+      const saved = sessionStorage.getItem(GATEWAY_PLATFORM_KEY);
+      if (saved && saved.trim()) {
+        cachedGatewayPlatform = saved.trim().toLowerCase();
+        return cachedGatewayPlatform;
+      }
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return null;
+}
+
+function detectBrowserPosix(): boolean | null {
+  if (typeof navigator === "undefined") return null;
+  const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+  const hint = nav.userAgentData?.platform || nav.platform || nav.userAgent || "";
+  if (!hint) return null;
+  if (/win/i.test(hint)) return false;
+  if (/linux|mac|x11|cros|freebsd|openbsd|netbsd|unix/i.test(hint)) return true;
+  return null;
+}
 
 /**
  * 当前所处环境（local / wsl_<distro> / remote_<host>），用于彻底隔离不同系统的工作区与会话
@@ -28,12 +76,26 @@ export function getWorkspaceEnv(): string {
 /**
  * 判断当前目标运行环境是否属于 POSIX 体系（Linux / WSL / SSH 远程 Linux / macOS 等）：
  * 在 POSIX 体系下，所有路径必须为纯正的 POSIX 原生绝对路径，绝不包含 Windows 盘符或 UNC 包装。
+ *
+ * 优先级：
+ * 1. 显式 WSL / 远端网关标记 → POSIX
+ * 2. 网关上报的真实宿主 platform（linux / darwin / win32）
+ * 3. Node / Electron / 测试环境的 process.platform
+ * 4. 浏览器环境的 navigator.userAgentData.platform / navigator.platform / userAgent
  */
 export function isPosixEnvironment(): boolean {
   const env = getWorkspaceEnv();
   if (env.startsWith("wsl_") || env.startsWith("remote_")) return true;
-  if (typeof process !== "undefined" && process.platform && process.platform !== "win32") {
-    return true;
+  const gatewayPlatform = readGatewayPlatform();
+  if (gatewayPlatform) {
+    return gatewayPlatform !== "win32";
+  }
+  if (typeof process !== "undefined" && typeof process.platform === "string" && process.platform) {
+    return process.platform !== "win32";
+  }
+  const browserPosix = detectBrowserPosix();
+  if (browserPosix !== null) {
+    return browserPosix;
   }
   return false;
 }

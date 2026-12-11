@@ -1,7 +1,6 @@
 import type { AcpAgentQuota } from "@yitom/acp-client";
-import type { Message } from "@/lib/message-types";
 import type { Attachment } from "@/lib/universal-api";
-import type { ActiveTurn, QueuedPrompt } from "@/lib/threads";
+import type { QueuedPrompt } from "@/lib/threads";
 import type { AgentSlice } from "./agentSlice";
 import type { PrefsSlice } from "./prefsSlice";
 import type { SessionSlice } from "./sessionSlice";
@@ -52,7 +51,7 @@ export interface AgentPrefs {
   updatedAt: number;
 }
 
-/** 会话里那些"看的人"的状态：展开了哪张卡、打字机打到哪、滚到哪。 */
+/** 会话里纯客户端本地视图状态：展开了哪张卡、打字机打到哪、滚到哪、翻了几页。 */
 export interface SessionUi {
   /** 卡片 / 折叠区的展开状态，按 `${messageId}:${区块}` 记。 */
   open: Record<string, boolean>;
@@ -65,40 +64,24 @@ export interface SessionUi {
 }
 
 /**
- * 一个会话的全部状态。
+ * 纯客户端会话 UI 槽位（每个 conversationId 一格，未落盘的草稿视图用 `""`）。
  *
- * 切会话只是把 `activeThreadId` 指过去，这里的东西一样不动：后台那一轮照样往
- * 自己的格子里写，组件卸载/重挂也不影响它。`threads` 只是它的持久化快照。
+ * 所有服务端权威事实（消息、流式 turn、队列、审批、用量、模式、配置项、命令目录）
+ * 统一由 SQLite Durable Kernel + Chord 托管，禁止在此镜像复制。
  */
 export interface SessionState {
-  messages: Message[];
-  /** Durable pointer used by refresh/window recovery to follow a live turn. */
-  activeTurn: ActiveTurn | null;
-  /**
-   * Prompts typed while the agent is still working. They are shown to the
-   * user (and can be withdrawn) and are sent one by one once the current turn
-   * ends. A prompt is never dropped silently.
-   */
-  queuedPrompts: QueuedPrompt[];
   /** 输入框草稿。 */
   draft: string;
+  /** 本地待发送附件与 @ 引用。 */
   attachments: Attachment[];
-  /** 这个会话有一轮正在跑。 */
-  running: boolean;
-  usage: UsageState | null;
-  sessionInfo: SessionInfo | null;
-  modes: ModeState | null;
-  /** Last ensureSession failure (non-auth), surfaced in the welcome banner. */
-  sessionError: string | null;
-  /** session/new in flight (drives the composer's loading shimmer). */
-  sessionLoading: boolean;
+  /** 折叠状态、揭示进度、滚动锚点、本地分页窗口。 */
   ui: SessionUi;
 }
 
-/** 会话的键：线程 id（从建线程起就稳定；ACP sessionId 要等 session/new 之后才有）。 */
+/** 会话 UI 键：Durable conversationId 字符串；未建会话的草稿视图用 `""`。 */
 export type SessionKey = string;
 
-/** Session metadata the agent reports (session_info_update) or the app derives. */
+/** Session metadata the agent reports (`session_info_update`) or the app derives. */
 export interface SessionInfo {
   title?: string | null;
   /** Agent-specific goal text (`_meta.goal`), shown as-is. */
@@ -110,9 +93,8 @@ export interface SessionInfo {
 export type QuotaState = AcpAgentQuota;
 
 /**
- * The whole studio store. Each slice owns one concern; actions may still read
- * and write across slices (an agent switch moves the session pointer, a
- * workspace switch picks that workspace's session).
+ * The slim studio store — strictly client-local UI state.
+ * Each slice owns one local concern; server state comes from Chord hooks.
  */
 export type StudioState = AgentSlice &
   SessionSlice &

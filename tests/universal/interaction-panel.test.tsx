@@ -105,4 +105,96 @@ describe("interaction panel", () => {
       view.host.remove();
     }
   });
+
+  it("renders high-risk ops banner with target host and enforces double confirmation before approving", async () => {
+    const highRiskPerm = permission({
+      permissionId: "perm-high",
+      toolCall: {
+        title: "执行远端服务重启",
+        kind: "execute",
+        name: "mcp__ops__run_ssh",
+        rawInput: { command: "ssh prod-hk 'systemctl restart api.service'" },
+      },
+      options: [
+        { optionId: "allow_once", name: "仅允许本次", kind: "allow_once" },
+        { optionId: "reject_once", name: "拒绝执行", kind: "reject_once" },
+      ],
+    });
+    const onTrustMcpTool = vi.fn();
+    const view = await render({ permissions: [highRiskPerm], onTrustMcpTool });
+    try {
+      const banner = document.querySelector('[data-ops-risk="high"]');
+      expect(banner).toBeTruthy();
+      expect(banner?.textContent).toContain("高危运维操作");
+      expect(banner?.textContent).toContain("prod-hk");
+      expect(banner?.textContent).toContain("api.service");
+      // High-risk commands must NOT expose one-click MCP session trust bypass
+      expect(document.body.textContent).not.toContain("本会话信任并批准");
+
+      // First approval click opens inline double-confirm bar without immediately executing
+      const allowOption = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("仅允许本次"),
+      );
+      expect(allowOption).toBeTruthy();
+      await act(async () => (allowOption as HTMLButtonElement).click());
+      const submit = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "批准执行",
+      );
+      expect(submit).toBeTruthy();
+      await act(async () => (submit as HTMLButtonElement).click());
+      expect(view.onRespondPermission).not.toHaveBeenCalled();
+
+      const confirmBar = document.querySelector('[data-testid="high-risk-confirm-bar"]');
+      expect(confirmBar).toBeTruthy();
+      expect(confirmBar?.textContent).toContain("prod-hk");
+
+      // Second explicit confirmation executes the approval
+      const confirmBtn = Array.from(confirmBar!.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("确认执行高危操作"),
+      );
+      expect(confirmBtn).toBeTruthy();
+      await act(async () => (confirmBtn as HTMLButtonElement).click());
+      expect(view.onRespondPermission).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionId: "perm-high" }),
+        "allow_once",
+      );
+    } finally {
+      await act(async () => view.root.unmount());
+      view.host.remove();
+    }
+  });
+
+  it("allows immediate rejection of high-risk requests without double confirmation", async () => {
+    const highRiskPerm = permission({
+      permissionId: "perm-high-reject",
+      toolCall: {
+        title: "破坏性清理",
+        kind: "execute",
+        rawInput: { command: "rm -rf /tmp/prod-data" },
+      },
+      options: [
+        { optionId: "allow_once", name: "仅允许本次", kind: "allow_once" },
+        { optionId: "reject_once", name: "拒绝执行", kind: "reject_once" },
+      ],
+    });
+    const view = await render({ permissions: [highRiskPerm] });
+    try {
+      const rejectOption = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("拒绝执行"),
+      );
+      await act(async () => (rejectOption as HTMLButtonElement).click());
+      const submit = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "批准执行",
+      );
+      await act(async () => (submit as HTMLButtonElement).click());
+      expect(view.onRespondPermission).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionId: "perm-high-reject" }),
+        "reject_once",
+      );
+      expect(document.querySelector('[data-testid="high-risk-confirm-bar"]')).toBeNull();
+    } finally {
+      await act(async () => view.root.unmount());
+      view.host.remove();
+    }
+  });
 });

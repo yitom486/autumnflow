@@ -1,8 +1,9 @@
 import React, { useState, useEffect } from "react";
-import { X, FolderGit2, Network, Boxes, FolderOpen, AlertTriangle, Terminal } from "lucide-react";
+import { X, FolderGit2, Network, Boxes, FolderOpen, AlertTriangle, Terminal, Bot } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { isAppInstallPath } from "@/stores/useStudioStore";
+import type { AgentSummary } from "@/lib/universal-api";
 
 export interface SessionSettings {
   cwd: string;
@@ -18,6 +19,9 @@ export interface SessionSettingsModalProps {
   defaultCwdHint?: string;
   supportsAdditionalDirs: boolean;
   supportsMcpHttp: boolean;
+  agents?: AgentSummary[];
+  activeAgentId?: string;
+  onSelectAgent?: (agentId: string) => void;
 }
 
 const MCP_EXAMPLE = `[
@@ -99,6 +103,27 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
           </button>
         </div>
 
+        {p.agents && p.agents.length > 0 && p.onSelectAgent && (
+          <label className="block space-y-1.5">
+            <span className="flex items-center gap-1.5 font-semibold text-muted-foreground">
+              <Bot className="w-3.5 h-3.5" /> 智能体运行时
+            </span>
+            <select
+              aria-label="智能体运行时"
+              value={p.activeAgentId || p.agents[0]?.id || ""}
+              onChange={(e) => p.onSelectAgent?.(e.target.value)}
+              className="w-full rounded-lg bg-background border border-border px-3 py-1.5 text-xs text-foreground outline-none focus:border-primary"
+            >
+              {p.agents.map((ag) => (
+                <option key={ag.id} value={ag.id} className="bg-card text-foreground">
+                  {ag.title.replace(/\s*\([^)]*\)/g, "").trim()}
+                  {ag.status?.connected ? " · 已连接" : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
         <div className="space-y-1.5">
           <span className="flex items-center gap-1.5 font-semibold text-muted-foreground">
             <FolderGit2 className="w-3.5 h-3.5" /> 工作目录 cwd（绝对路径，留空用工作区默认）
@@ -128,7 +153,7 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
           {isWslNative && (
             <div className="flex items-center gap-1.5 pt-0.5 text-[10px] text-muted-foreground">
               <span className="flex items-center gap-1">
-                <Terminal className="w-3 h-3 text-emerald-500" />
+                <Terminal className="w-3 h-3 text-success" />
                 <span>WSL 原生:</span>
               </span>
               <button
@@ -144,7 +169,7 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
 
           {/* 检测到 Windows 跨界挂载盘 (/mnt/...) 时的性能警示与一键指引 */}
           {isMntPath && (
-            <div className="flex items-center justify-between gap-2 rounded-lg bg-amber-500/10 border border-amber-500/25 px-2.5 py-1.5 text-[11px] text-amber-500">
+            <div className="flex items-center justify-between gap-2 rounded-lg bg-warning/10 border border-warning/25 px-2.5 py-1.5 text-[11px] text-warning">
               <div className="flex items-center gap-1.5 min-w-0">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
                 <span className="truncate">当前路径在 Windows 挂载盘 (/mnt/...)，跨界 9P I/O 开销较大</span>
@@ -152,7 +177,7 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
               <button
                 type="button"
                 onClick={handleBrowseCwd}
-                className="underline hover:text-amber-400 font-medium shrink-0 ml-1 text-xs"
+                className="underline hover:text-warning/80 font-medium shrink-0 ml-1 text-xs"
               >
                 选择 WSL 原生目录
               </button>

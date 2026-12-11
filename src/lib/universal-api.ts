@@ -1,17 +1,20 @@
 /**
- * Universal ACP frontend API + SSE consumer (v1 complete).
- * Talks to server/universal gateway (/api/universal/*).
- * Every request goes through apiFetch (adds the gateway Bearer token).
+ * Universal ACP frontend helpers & HTTP workspace/git/terminal API.
+ * Live agent/session/turn/interaction traffic flows over Chord WebSocket (/api/chord);
+ * stateless workspace, git, search, credentials and PTY endpoints remain on /api/universal/*.
  */
 import { apiFetch } from "@/lib/gateway-auth";
-import { normalizeAppEvent } from "@/lib/app-events";
+import { withChordRef } from "@/lib/chord-client";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  AgentRuntime,
+  StudioCatalog,
+  type AgentCapabilitiesView,
+  type McpHealthView,
+} from "../../shared/contracts";
+import { toStrictJson } from "../../shared/durable-types";
 import type * as acp from "@agentclientprotocol/sdk";
 import type { AcpAgentQuota } from "@yitom/acp-client";
-import { applyArtifactUpdate, isArtifactUpdate, artifactKey, updateKey, type ArtifactUpdate, type SessionArtifact } from "../../shared/acp-session-state";
-import {
-  isGenerativeTool,
-  appendGenerativeToolPlaceholder,
-} from "@/components/assistant/toolkit";
 
 /** Context snapshots and prompt totals remain separate; absent context uses size=0. */
 export interface UsageUpdate {
@@ -170,27 +173,32 @@ export function mergePromptUsage(previous: UsageUpdate | null | undefined, respo
 
 export interface AgentSummary {
   id: string;
-  runtimeId?: "codex-native" | "claude-sdk";
+  runtimeId?: string;
   name: string;
   title: string;
   description?: string;
+  homepage?: string;
   command: string;
   args?: string[];
   builtin?: boolean;
   authHint?: string;
   installHint?: string;
+  capabilities?: AgentCapabilitiesView;
+  mcpHealth?: McpHealthView;
+  supportsModelVariantFamilies?: boolean;
   status: {
     connected: boolean;
     pid?: number | null;
     protocolVersion?: number | null;
-    agentInfo?: acp.Implementation | null;
-    agentCapabilities?: acp.AgentCapabilities | null;
-    authMethods?: acp.AuthMethod[] | null;
+    agentInfo?: acp.Implementation | Record<string, unknown> | null;
+    agentCapabilities?: acp.AgentCapabilities | Record<string, unknown> | null;
+    authMethods?: Array<{ id: string; name?: string; description?: string; type?: string }> | null;
     /** initialize._meta.authStatus passthrough (e.g. codex), null when unknown */
     authStatus?: unknown;
     meta?: Record<string, any> | null;
     quota?: any;
     lastError?: string | null;
+    startedAt?: string | null;
   };
 }
 
@@ -216,61 +224,6 @@ export interface ToolCallItem {
 /** Longest tool text we keep client-side (terminal/file outputs can be huge). */
 export const MAX_TOOL_TEXT = 8000;
 
-function capToolText(v: unknown): unknown {
-  if (typeof v === "string") {
-    return v.length > MAX_TOOL_TEXT ? v.slice(0, MAX_TOOL_TEXT) + "\n…[truncated]" : v;
-  }
-  return v;
-}
-
-/** Pick rich tool payloads off a tool_call(_update) (unknown fields never pass). */
-function pickToolExtras(u: any): Partial<ToolCallItem> {
-  const out: Partial<ToolCallItem> = {};
-  const nameCandidate =
-    (typeof u?.name === "string" && u.name) ||
-    (typeof u?.toolName === "string" && u.toolName) ||
-    (typeof u?.tool === "string" && u.tool) ||
-    (typeof u?.function?.name === "string" && u.function.name) ||
-    undefined;
-  if (nameCandidate) out.name = nameCandidate;
-
-  const inputCandidate =
-    u?.rawInput ?? u?.input ?? u?.args ?? u?.arguments ?? u?.parameters ?? u?.params;
-  if (inputCandidate !== undefined) out.rawInput = inputCandidate;
-
-  if (Array.isArray(u?.locations)) {
-    out.locations = u.locations
-      .filter((l: any) => l && typeof l.path === "string")
-      .slice(0, 10)
-      .map((l: any) => ({ path: l.path, ...(typeof l.line === "number" ? { line: l.line } : {}) }));
-  }
-
-  const outputCandidate = u?.rawOutput ?? u?.output ?? u?.result ?? u?.data;
-  if (outputCandidate !== undefined) out.rawOutput = capToolText(outputCandidate);
-
-  const errorCandidate = u?.rawError ?? u?.error;
-  if (errorCandidate !== undefined) out.rawError = capToolText(errorCandidate);
-
-  return out;
-}
-
-/** Strips opaque toolCallIds and synthesizes a readable initial title if needed. */
-function cleanToolTitle(rawTitle: unknown, toolCallId?: string, fallbackName?: string, rawInput?: any): string | undefined {
-  if (typeof rawTitle === "string" && rawTitle.trim()) {
-    const s = rawTitle.trim();
-    if (s !== toolCallId && !/^call_[a-zA-Z0-9_-]+$/i.test(s) && !/^tc-\d+-[a-z0-9]+$/i.test(s) && s !== "Tool call") {
-      return s;
-    }
-  }
-  if (typeof rawInput?.command === "string" && rawInput.command.trim()) {
-    return String(rawInput.command.trim());
-  }
-  if (typeof fallbackName === "string" && fallbackName.trim()) {
-    return fallbackName.trim();
-  }
-  return undefined;
-}
-
 export interface PlanEntry {
   content: string;
   priority?: string;
@@ -281,8 +234,13 @@ export interface PendingPermission {
   permissionId: string;
   agentId: string;
   sessionId: string;
+  kind?: "permission" | "question";
+  nonAutoApprovable?: boolean;
+  securityWarning?: { title: string | null; message: string | null } | null;
+  opsRisk?: import("../../shared/ops-risk").PermissionOpsRisk | null;
   toolCall: any;
   options: Array<{ optionId: string; name: string; kind?: string }>;
+  createdAt?: number;
 }
 
 export type PendingElicitation = import("../../shared/elicitation").ElicitationItem;
@@ -296,6 +254,7 @@ export interface FlattenedOption {
 
 export interface ConfigOptionLike {
   id: string;
+  configId?: string;
   name: string;
   description?: string | null;
   category?: string | null;
@@ -344,13 +303,14 @@ export function configCurrentValue(opt: ConfigOptionLike): string {
 /** Map a session config option to a composer role (model / thinking / permission). */
 export function findConfigOption(options: ConfigOptionLike[] | null | undefined, role: "model" | "thinking" | "permission"): ConfigOptionLike | undefined {
   if (!options) return undefined;
+  const optionId = (o: ConfigOptionLike) => o.id || o.configId || "";
   const category = role === "thinking" ? "thought_level" : role === "permission" ? "mode" : "model";
-  const standard = options.find(option => option.category === category);
+  const standard = options.find((option) => option.category === category);
   if (standard) return standard;
-  const hit = (o: ConfigOptionLike, re: RegExp) => re.test(o.id || "") || re.test(o.name || "") || re.test(o.category || "");
-  if (role === "model") return options.find((o) => o.id === "model" || o.category === "model");
-  if (role === "thinking") return options.find((o) => hit(o, /reason|effort|think/i));
-  return options.find((o) => o.id === "mode" || o.category === "mode");
+  const hit = (o: ConfigOptionLike, re: RegExp) => re.test(optionId(o)) || re.test(o.name || "") || re.test(o.category || "");
+  if (role === "model") return options.find((o) => optionId(o) === "model" || o.category === "model");
+  if (role === "thinking") return options.find((o) => hit(o, /reason|effort|think|thought/i));
+  return options.find((o) => optionId(o) === "mode" || o.category === "mode");
 }
 
 /** Split "gpt-5.6-luna[xhigh]" into model + effort (codex model catalog style). */
@@ -604,10 +564,11 @@ export interface WorkspaceValidateResult {
   path?: string;
   name?: string;
   isGit?: boolean;
+  platform?: string;
   error?: string;
 }
 
-export async function getWorkspaceDefault(): Promise<{ path: string; name: string }> {
+export async function getWorkspaceDefault(): Promise<{ path: string; name: string; platform?: string }> {
   const res = await apiFetch("/api/universal/workspace/default");
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || "获取默认工作区失败");
@@ -837,130 +798,11 @@ export function extractText(val: any): string {
   return "";
 }
 
-export interface UniversalHandlers {
-  onConnect?: () => void;
-  onSessionId?: (sid: string) => void;
-  onStateUpdate?: (state: "running" | "idle" | "requires_action" | string) => void;
-  onNotice?: (notice: { message: string; severity?: "info" | "warning" | "error" }) => void;
-  onTextChunk?: (chunk: string, messageId?: string) => void;
-  onThoughtChunk?: (chunk: string) => void;
-  onImageChunk?: (img: ChatImage, messageId?: string) => void;
-  onToolCall?: (call: ToolCallItem) => void;
-  onToolCallUpdate?: (call: Partial<ToolCallItem> & { id: string }) => void;
-  onPlan?: (entries: PlanEntry[]) => void;
-  onAvailableCommands?: (commands: Array<{ name: string; description?: string }>) => void;
-  onModeUpdate?: (modeId: string) => void;
-  onConfigUpdate?: (option: any) => void;
-  onConfigOptions?: (options: acp.SessionConfigOption[]) => void;
-  onArtifactUpdate?: (update: ArtifactUpdate) => void;
-  onContentBlock?: (content: acp.ContentBlock) => void;
-  onSessionInfo?: (info: acp.SessionInfoUpdate) => void;
-  onUsage?: (usage: UsageUpdate) => void;
-  onQuota?: (quota: AcpAgentQuota) => void;
-  /** fs/terminal/compaction and any unrecognized update kinds land here. */
-  onActivity?: (a: ActivityEvent) => void;
-  onPermissionClosed?: (id: string) => void;
-  onPermissionRequest?: (p: PendingPermission) => void;
-  onElicitationRequest?: (e: PendingElicitation) => void;
-  onElicitationClosed?: (id: string) => void;
-  /** Monotonic SSE event id; feed it back as afterSeq when reconnecting. */
-  onSequence?: (seq: number) => void;
-  /** Server lost/trimmed the requested window; events are replayed from firstSeq. */
-  onReset?: (reset: { reason: string; firstSeq: number; lastSeq: number }) => void;
-  onDone?: (stopReason?: string, response?: any) => void;
-  onError?: (err: Error) => void;
-}
-
-/** Standard protocol dispatch. Compatibility aliases below are only the legacy boundary. */
-export function dispatchStandardUpdate(update: acp.SessionUpdate, handlers: UniversalHandlers): boolean {
-  if (isArtifactUpdate(update)) {
-    handlers.onArtifactUpdate?.(update);
-    handlers.onActivity?.({
-      kind: update.sessionUpdate,
-      detail: update,
-    });
-    return true;
-  }
-  switch (update.sessionUpdate) {
-    case "agent_thought_chunk": {
-      if (update.content?.type !== "text") return false;
-      handlers.onThoughtChunk?.(update.content.text); return true;
-    }
-    case "agent_message_chunk": {
-      const content = update.content;
-      if (!content || !["text", "image", "audio", "resource", "resource_link"].includes(content.type)) return false;
-      if (content.type === "text") handlers.onTextChunk?.(content.text, update.messageId ?? undefined);
-      else if (content.type === "image") {
-        const image = toChatImage(content); if (image) handlers.onImageChunk?.(image, update.messageId ?? undefined);
-      } else handlers.onContentBlock?.(content);
-      return true;
-    }
-    case "user_message_chunk":
-      // A server replay/echo of the user's input must not be appended to the assistant answer.
-      handlers.onActivity?.({ kind: "user_message_chunk", detail: update }); return true;
-    case "config_option_update":
-      if (!Array.isArray(update.configOptions)) return false;
-      handlers.onConfigOptions?.(update.configOptions); return true;
-    case "tool_call": {
-      handlers.onToolCall?.({ id: update.toolCallId, title: cleanToolTitle(update.title, update.toolCallId, undefined, update.rawInput) || "Tool call", kind: update.kind ?? undefined, status: mapToolStatus(update.status), content: update.content,
-        ...(update.rawInput !== undefined ? { rawInput: update.rawInput } : {}), ...(update.rawOutput !== undefined ? { rawOutput: capToolText(update.rawOutput) } : {}), ...(update.locations ? { locations: update.locations.map(location => ({ path: location.path, ...(location.line != null ? { line: location.line } : {}) })) } : {}) });
-      return true;
-    }
-    case "tool_call_update": {
-      handlers.onToolCallUpdate?.({ id: update.toolCallId,
-        ...(update.title != null ? { title: update.title } : {}), ...(update.kind != null ? { kind: update.kind } : {}),
-        ...(update.status != null ? { status: mapToolStatus(update.status) } : {}), ...(update.content != null ? { content: update.content } : {}),
-        ...(update.rawInput !== undefined ? { rawInput: update.rawInput } : {}), ...(update.rawOutput !== undefined ? { rawOutput: capToolText(update.rawOutput) } : {}), ...(update.locations != null ? { locations: update.locations.map(location => ({ path: location.path, ...(location.line != null ? { line: location.line } : {}) })) } : {}) });
-      return true;
-    }
-    case "notice":
-      if (typeof update.title !== "string") return false;
-      handlers.onNotice?.({ message: [update.title, update.description].filter(Boolean).join("\n"), severity: update.severity === "error" ? "error" : update.severity === "warning" ? "warning" : "info" });
-      return true;
-    case "plan": handlers.onPlan?.(update.entries); return true;
-    case "available_commands_update": handlers.onAvailableCommands?.(update.availableCommands); return true;
-    case "current_mode_update": handlers.onModeUpdate?.(update.currentModeId); return true;
-    case "session_info_update": handlers.onSessionInfo?.(update); return true;
-    case "usage_update": handlers.onUsage?.({ used: update.used, size: update.size, ...(update.cost ? { cost: update.cost, costScope: "session" as const } : {}), ...pickUsageExtras(update) }); return true;
-    default: return false; // Tool adapters below also retain optional vendor display metadata.
-  }
-}
-
-export async function fetchAgents(): Promise<AgentSummary[]> {
-  const res = await apiFetch("/api/universal/agents");
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.error || "fetch agents failed");
-  return data.agents;
-}
-
-const inFlightConnect = new Map<string, Promise<any>>();
-
-export async function connectAgent(agentId: string) {
-  if (inFlightConnect.has(agentId)) {
-    return inFlightConnect.get(agentId)!;
-  }
-  const promise = (async () => {
-    try {
-      const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/connect`, { method: "POST" });
-      const data = await res.json();
-      if (!data.ok) throwGatewayError(data, "connect failed", res.status);
-      return data;
-    } finally {
-      inFlightConnect.delete(agentId);
-    }
-  })();
-  inFlightConnect.set(agentId, promise);
-  return promise;
-}
-
-export async function agentStatus(agentId: string) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/status`);
-  return res.json();
-}
-
-export async function agentQuota(agentId: string) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/quota`);
-  return res.json();
+export async function agentQuota(agentId: string, sessionId?: string | null) {
+  const quota = await withChordRef(AgentRuntime, { agentId }, (ref) =>
+    ref.refreshQuota({ sessionId: sessionId ?? null, force: true }, BACKGROUND_CONTEXT),
+  );
+  return { ok: true, quota };
 }
 
 export interface AgentCredentialState {
@@ -992,58 +834,23 @@ export async function saveAgentApiKey(agentId: string, apiKey: string): Promise<
   return data;
 }
 
-/** 断开并重连，让新的环境变量生效；有运行中的轮次时服务端返回 409。 */
+/** 断开并重连，让新的环境变量或凭据生效（走 Chord AgentRuntime）。 */
 export async function reconnectAgent(agentId: string) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/reconnect`, { method: "POST" });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, "reconnect failed", res.status);
-  return data.status;
-}
-
-/**
- * Re-copy the machine's own login into the app-owned home and reconnect.
- * Codex runs against an app-owned CODEX_HOME, so a login the user refreshed in
- * their own Codex CLI has to be pulled in before the agent can use it.
- */
-export async function refreshAgentLogin(agentId: string): Promise<{ refreshed: { auth: boolean; config: boolean } }> {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/refresh-login`, { method: "POST" });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, "refresh login failed", res.status);
-  return { refreshed: data.refreshed ?? { auth: false, config: false } };
-}
-
-export interface EmptyCleanupResult {
-  deleted: string[];
-  kept: number;
-  errors: Array<{ sessionId: string; error: string }>;
-}
-
-/** One-click cleanup of abandoned empty sessions (server reports counts). */
-export async function cleanupEmptySessions(
-  agentId: string,
-  exceptIds: string[] = [],
-  maxAgeMs?: number,
-): Promise<EmptyCleanupResult> {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/sessions/empty`, {
-    method: "DELETE",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ exceptIds, ...(maxAgeMs !== undefined ? { maxAgeMs } : {}) }),
+  return withChordRef(AgentRuntime, { agentId }, async (ref) => {
+    await ref.disconnect(BACKGROUND_CONTEXT).catch(() => {});
+    return ref.connect({}, BACKGROUND_CONTEXT);
   });
-  const data = await res.json();
-  if (!data.ok && (!data || data.deleted === undefined)) {
-    throw new Error(data.error || "清理空会话失败");
-  }
-  if (!data.ok) {
-    throw new Error(
-      `清理部分失败：已删 ${data.deleted?.length ?? 0} 个，${data.errors?.length ?? 0} 个失败：` +
-        (data.errors || []).map((e: any) => `${e.sessionId.slice(0, 8)}…(${e.error})`).join("；"),
-    );
-  }
-  return data;
+}
+
+/** 重新连接以同步本机最新 CLI 登录态。 */
+export async function refreshAgentLogin(agentId: string): Promise<{ refreshed: { auth: boolean; config: boolean } }> {
+  await reconnectAgent(agentId);
+  return { refreshed: { auth: true, config: true } };
 }
 
 export interface CustomAgentInput {
   id: string;
+  runtimeId?: string;
   name?: string;
   title?: string;
   description?: string;
@@ -1057,49 +864,43 @@ export interface CustomAgentInput {
 }
 
 export async function upsertAgentProfile(input: CustomAgentInput) {
-  const res = await apiFetch("/api/universal/agents", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(input),
-  });
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.error || "upsert agent failed");
-  return data.agent;
+  return withChordRef(StudioCatalog, {}, (ref) =>
+    ref.upsertCustomAgent(
+      {
+        id: input.id.trim(),
+        name: input.name?.trim() || input.id.trim(),
+        title: input.title?.trim() || input.name?.trim() || input.id.trim(),
+        description: input.description ?? null,
+        homepage: input.homepage ?? null,
+        runtimeId: input.runtimeId ?? null,
+        command: input.command.trim(),
+        args: input.args ?? [],
+        env: input.env ?? {},
+        defaultCwd: input.defaultCwd ?? null,
+        authHint: input.authHint ?? null,
+        installHint: input.installHint ?? null,
+      },
+      BACKGROUND_CONTEXT,
+    ),
+  );
 }
 
 export async function deleteAgentProfile(agentId: string) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}`, { method: "DELETE" });
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.error || "delete agent failed");
+  await withChordRef(StudioCatalog, {}, (ref) =>
+    ref.removeCustomAgent({ agentId }, BACKGROUND_CONTEXT),
+  );
 }
 
-export async function authenticateAgent(agentId: string, methodId: string, meta?: acp.AuthenticateRequest["_meta"]) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/authenticate`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ methodId, ...(meta ? { _meta: meta } : {}) }),
-  });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, "authenticate failed", res.status);
-  return data.result;
+export async function authenticateAgent(agentId: string, methodId: string) {
+  const res = await withChordRef(AgentRuntime, { agentId }, (ref) =>
+    ref.authenticate({ methodId }, BACKGROUND_CONTEXT),
+  );
+  if (!res.ok) throw new Error(res.error || "authenticate failed");
+  return res;
 }
 
 export async function logoutAgent(agentId: string) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/logout`, { method: "POST" });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, "logout failed", res.status);
-  return data.result;
-}
-
-export async function sessionNew(agentId: string, args: Record<string, unknown> = {}) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/session/new`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ cwd: undefined, mcpServers: [], ...args }),
-  });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, "session/new failed", res.status);
-  return data.result;
+  return withChordRef(AgentRuntime, { agentId }, (ref) => ref.logout(BACKGROUND_CONTEXT));
 }
 
 export async function getMcpInfo(): Promise<{ port: number; url: string; name: string } | null> {
@@ -1112,120 +913,21 @@ export async function getMcpInfo(): Promise<{ port: number; url: string; name: s
   }
 }
 
-export async function sessionRpc(agentId: string, action: string, body: Record<string, unknown> = {}) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/session/${action}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
+/** UNSTABLE providers/* (list | set | disable) routed through Chord AgentRuntime.requestAgent. */
+export async function providersRpc(
+  agentId: string,
+  action: "list" | "set" | "disable",
+  body: Record<string, unknown> = {},
+) {
+  return withChordRef(AgentRuntime, { agentId }, async (ref) => {
+    if (!ref.status.value?.connected) {
+      await ref.connect({}, BACKGROUND_CONTEXT).catch(() => {});
+    }
+    return ref.requestAgent(
+      { method: `providers/${action}`, params: toStrictJson(body) },
+      BACKGROUND_CONTEXT,
+    );
   });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, `${action} failed`, res.status);
-  return data.result;
-}
-
-/** session/load with replayed history (result + replayed session/update list). */
-export async function loadSession(agentId: string, body: Record<string, unknown> = {}): Promise<{ result: any; replayed: any[] }> {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/session/load`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, "session/load failed", res.status);
-  return { result: data.result, replayed: data.replayed || [] };
-}
-
-/** UNSTABLE session/fork. */
-export async function forkSession(agentId: string, body: Record<string, unknown> = {}) {
-  return sessionRpc(agentId, "fork", body);
-}
-
-/** UNSTABLE providers/* (list | set | disable). */
-export async function providersRpc(agentId: string, action: "list" | "set" | "disable", body: Record<string, unknown> = {}) {
-  const res = await apiFetch(`/api/universal/agents/${encodeURIComponent(agentId)}/providers/${action}`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-  });
-  const data = await res.json();
-  if (!data.ok) throwGatewayError(data, `providers/${action} failed`, res.status);
-  return data.result;
-}
-
-export async function fetchPendingPermissions(agentId: string, signal?: AbortSignal): Promise<PendingPermission[]> {
-  const res = await apiFetch(`/api/universal/permission/pending?agentId=${encodeURIComponent(agentId)}`, { signal });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw new Error(data.error || "无法读取待处理授权");
-  return data.pending;
-}
-
-export async function respondPermission(agentId: string, permissionId: string, outcome: unknown) {
-  const res = await apiFetch("/api/universal/permission/respond", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ agentId, permissionId, outcome }),
-  });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw Object.assign(new Error(data.error || "permission respond failed"), { status: res.status });
-}
-
-export async function fetchPendingElicitations(agentId: string, signal?: AbortSignal): Promise<PendingElicitation[]> {
-  const res = await apiFetch(`/api/universal/elicitation/pending?agentId=${encodeURIComponent(agentId)}`, { signal });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw new Error(data.error || "无法读取待处理的提问");
-  return data.pending;
-}
-
-export interface CapabilityTool {
-  name: string;
-  title: string;
-  summary: string;
-  enabled: boolean;
-}
-
-export interface CapabilitySkill {
-  name: string;
-  title: string;
-  description: string;
-  enabled: boolean;
-}
-
-export interface CapabilitiesSnapshot {
-  mcp: {
-    server: { name: string; url: string; port: number; running: boolean } | null;
-    agentSupports: { http: boolean; stdio: boolean };
-    tools: CapabilityTool[];
-  };
-  skills: CapabilitySkill[];
-}
-
-/** What the agent can reach right now: MCP server, its tools and the skills. */
-export async function fetchCapabilities(agentId?: string, signal?: AbortSignal): Promise<CapabilitiesSnapshot> {
-  const query = agentId ? `?agentId=${encodeURIComponent(agentId)}` : "";
-  const res = await apiFetch(`/api/universal/capabilities${query}`, { signal });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw new Error(data.error || "无法读取 MCP 与技能状态");
-  return { mcp: data.mcp, skills: data.skills ?? [] };
-}
-
-export async function setCapabilityTool(name: string, enabled: boolean): Promise<void> {
-  const res = await apiFetch("/api/universal/capabilities/tool", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, enabled }),
-  });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw new Error(data.error || "切换工具失败");
-}
-
-export async function setCapabilitySkill(name: string, enabled: boolean): Promise<void> {
-  const res = await apiFetch("/api/universal/capabilities/skill", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ name, enabled }),
-  });
-  const data = await res.json();
-  if (!res.ok || !data.ok) throw new Error(data.error || "切换技能失败");
 }
 
 export async function fetchTerminalOutput(agentId: string, request: acp.TerminalOutputRequest): Promise<acp.TerminalOutputResponse> {
@@ -1233,517 +935,4 @@ export async function fetchTerminalOutput(agentId: string, request: acp.Terminal
   const data = await res.json();
   if (!res.ok || !data.ok) throw new Error(data.error || "终端暂不可用");
   return data.result;
-}
-
-export async function respondElicitation(agentId: string, elicitationId: string, result: import("@agentclientprotocol/sdk").CreateElicitationResponse) {
-  const res = await apiFetch("/api/universal/elicitation/respond", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ agentId, elicitationId, result }),
-  });
-  const data = await res.json();
-  if (!data.ok) throw new Error(data.error || "elicitation respond failed");
-}
-
-/** Consume POST /api/universal/chat SSE stream with full v1 update coverage. */
-export async function consumeUniversalChat(
-  body: Record<string, unknown>,
-  handlers: UniversalHandlers = {},
-  signal?: AbortSignal,
-  options: { follow?: boolean } = {}
-): Promise<{ stopReason?: string; sessionId?: string; lastEventId?: number }> {
-  if (options.follow && typeof body.turnId === "string" && body.turnId) {
-    return followUniversalTurn(body.turnId, Number(body.afterSeq) || 0, handlers, signal);
-  }
-  const res = await apiFetch("/api/universal/chat", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(body),
-    signal,
-  });
-  if (!res.ok) {
-    const errJson = await res.json().catch(() => null);
-    throwGatewayError(errJson, `Server ${res.status}: ${res.statusText}`, res.status);
-  }
-  handlers.onConnect?.();
-  return consumeSseResponse(res, handlers, signal);
-}
-
-/** Reconnect without re-sending a prompt: GET /chat/:turnId/follow. */
-export async function followUniversalTurn(
-  turnId: string,
-  afterSeq: number,
-  handlers: UniversalHandlers = {},
-  signal?: AbortSignal
-): Promise<{ stopReason?: string; sessionId?: string; lastEventId?: number }> {
-  const res = await apiFetch(
-    `/api/universal/chat/${encodeURIComponent(turnId)}/follow?after=${Math.max(0, Math.floor(afterSeq || 0))}`,
-    { signal }
-  );
-  if (!res.ok) {
-    const errJson = await res.json().catch(() => null);
-    throwGatewayError(errJson, `Server ${res.status}: ${res.statusText}`, res.status);
-  }
-  handlers.onConnect?.();
-  return consumeSseResponse(res, handlers, signal);
-}
-
-async function consumeSseResponse(
-  res: Response,
-  handlers: UniversalHandlers,
-  signal?: AbortSignal
-): Promise<{ stopReason?: string; sessionId?: string; lastEventId?: number }> {
-  if (!res.body) throw new Error("No response stream body");
-
-  const reader = res.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let sessionId: string | undefined;
-  let stopReason: string | undefined;
-  let done = false;
-  let lastEventId = 0;
-
-  try {
-    while (true) {
-      const { done: rDone, value } = await reader.read();
-      if (rDone) break;
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split("\n");
-      buffer = lines.pop() || "";
-      for (const line of lines) {
-        const trimmed = line.trim();
-        if (trimmed.startsWith("id:")) {
-          const seq = Number(trimmed.slice(3).trim());
-          if (Number.isFinite(seq) && seq > 0) {
-            lastEventId = Math.floor(seq);
-            handlers.onSequence?.(lastEventId);
-          }
-          continue;
-        }
-        if (!trimmed.startsWith("data: ")) continue;
-        let payload: any;
-        try {
-          payload = JSON.parse(trimmed.slice(6));
-        } catch {
-          continue;
-        }
-        if (payload.quota) {
-          handlers.onQuota?.(payload.quota);
-        }
-        const event = normalizeAppEvent(payload);
-        if (event.type === "unknown") {
-          // Preserve forward compatibility without inventing a handler: the
-          // raw frame stays visible in debug logs, never silently executed.
-          console.debug("[Universal] unknown SSE event:", event.rawType);
-          continue;
-        }
-        if (event.type === "reset") {
-          handlers.onReset?.(event);
-          continue;
-        }
-        if (event.type === "start") {
-          sessionId = event.sessionId;
-          handlers.onSessionId?.(event.sessionId);
-        } else if (event.type === "update") {
-          const u = event.update as any;
-          const kind = u.sessionUpdate as string;
-          if (dispatchStandardUpdate(u, handlers)) continue;
-          const isThoughtChunk = isThoughtUpdate(u);
-
-          if (isThoughtChunk) {
-            const thoughtText = extractText(u.content || u.text || u.thought || u);
-            if (thoughtText) handlers.onThoughtChunk?.(thoughtText);
-          } else if (
-            kind === "agent_message_chunk" ||
-            kind === "agent_message" ||
-            kind === "session_message_chunk" ||
-            kind === "session_message"
-          ) {
-            const text = extractText(u.content ?? u.text ?? u.delta);
-            if (text) {
-              handlers.onTextChunk?.(text, u.messageId);
-            }
-            const images = findChatImages(u.content);
-            for (const img of images) {
-              handlers.onImageChunk?.(img, u.messageId);
-            }
-          } else if (kind === "user_message_chunk" || kind === "user_message") {
-            const text = extractText(u.content ?? u.text);
-            if (text) handlers.onTextChunk?.(text, u.messageId);
-            const images = findChatImages(u.content);
-            for (const img of images) {
-              handlers.onImageChunk?.(img, u.messageId);
-            }
-          } else if (kind === "tool_call") {
-            const resolvedTitle = cleanToolTitle(u.title, u.toolCallId, u.name, u.rawInput) || "Tool call";
-            handlers.onToolCall?.({
-              id: u.toolCallId,
-              title: resolvedTitle,
-              kind: u.kind,
-              status: mapToolStatus(u.status),
-              content: u.content,
-              ...pickToolExtras(u),
-            });
-          } else if (kind === "tool_call_update") {
-            const resolvedTitle = cleanToolTitle(u.title, u.toolCallId, u.name, u.rawInput);
-            handlers.onToolCallUpdate?.({
-              id: u.toolCallId,
-              title: resolvedTitle || "",
-              kind: u.kind,
-              status: mapToolStatus(u.status),
-              content: u.content,
-              ...pickToolExtras(u),
-            });
-          } else if (kind === "tool_call_content_chunk") {
-            const chunkText = extractText(u.content ?? u.text ?? u.delta ?? u);
-            handlers.onToolCallUpdate?.({
-              id: u.toolCallId,
-              title: "",
-              status: "running",
-              content: u.content,
-              _deltaChunk: chunkText,
-            } as any);
-          } else if (kind === "state_update") {
-            const st = typeof u.state === "string" ? u.state : "";
-            if (st) handlers.onStateUpdate?.(st);
-            handlers.onActivity?.({ kind: "state_update", detail: u });
-          } else if (kind === "notice") {
-            const message = typeof u.message === "string" ? u.message : extractText(u.content || u);
-            const severity = (u.severity as "info" | "warning" | "error") || "info";
-            if (message) handlers.onNotice?.({ message, severity });
-            handlers.onActivity?.({ kind: "notice", detail: u });
-          } else if (kind === "plan") {
-            handlers.onPlan?.((u.entries || []) as PlanEntry[]);
-          } else if (kind === "available_commands_update") {
-            handlers.onAvailableCommands?.(u.availableCommands || []);
-          } else if (kind === "current_mode_update") {
-            if (u.currentModeId) handlers.onModeUpdate?.(u.currentModeId);
-          } else if (kind === "config_option_update") {
-            handlers.onConfigUpdate?.(u.configOption || u);
-          } else if (kind === "config_options_update") {
-            if (Array.isArray(u.configOptions)) {
-              for (const opt of u.configOptions) {
-                handlers.onConfigUpdate?.(opt);
-              }
-            }
-          } else if (kind === "session_info_update") {
-            handlers.onSessionInfo?.(u.sessionInfo || u);
-          } else if (kind === "plan_update") {
-            // UNSTABLE: plan content patch — entries array when present.
-            if (Array.isArray(u.plan?.entries)) handlers.onPlan?.(u.plan.entries as PlanEntry[]);
-            else handlers.onActivity?.({ kind: "plan_update", detail: u.plan ?? u });
-          } else if (kind === "plan_removed") {
-            handlers.onActivity?.({ kind: "plan_removed", detail: u });
-          } else if (kind === "compaction_update" || kind === "compaction_summary_chunk") {
-            handlers.onActivity?.({ kind, detail: u });
-          } else {
-            // Forward-compatible: never silently drop unknown update kinds.
-            handlers.onActivity?.({ kind: kind || "unknown_update", detail: u });
-          }
-        } else if (event.type === "activity") {
-          handlers.onActivity?.({ kind: event.kind, detail: event.detail });
-        } else if (event.type === "permission_request") {
-          handlers.onPermissionRequest?.({
-            permissionId: event.permissionId,
-            agentId: event.agentId,
-            sessionId: event.sessionId,
-            toolCall: event.toolCall as any,
-            options: event.options as any,
-          });
-        } else if (event.type === "permission_closed") {
-          handlers.onPermissionClosed?.(event.permissionId);
-        } else if (event.type === "elicitation_request") {
-          handlers.onElicitationRequest?.({
-            elicitationId: event.elicitationId,
-            agentId: event.agentId,
-            sessionId: event.sessionId,
-            message: event.message,
-            schema: event.schema as any,
-            status: event.status,
-          });
-        } else if (event.type === "elicitation_closed") {
-          handlers.onElicitationClosed?.(event.elicitationId);
-        } else if (event.type === "done") {
-          done = true;
-          stopReason = event.stopReason;
-          // Keep prompt totals on onDone. Synthesizing usage_update here would
-          // overwrite context `used` with the sum of all model calls in the turn.
-          handlers.onDone?.(event.stopReason, event.response);
-          try {
-            await reader.cancel();
-          } catch {
-            // ignore
-          }
-          break;
-        } else if (event.type === "error") {
-          done = true;
-          // A server-sent error is terminal for this turn. Reconnecting with
-          // the same turnId would only replay the same terminal state, so do
-          // not let the transport auto-retry re-prompt it.
-          const terminal = new Error(event.message || "prompt failed") as Error & {
-            terminal?: boolean;
-            code?: number;
-          };
-          terminal.terminal = true;
-          if (typeof event.code === "number") terminal.code = event.code;
-          handlers.onError?.(terminal);
-          try {
-            await reader.cancel();
-          } catch {
-            // ignore
-          }
-          break;
-        }
-      }
-      if (done) break;
-    }
-  } catch (err: any) {
-    if (err?.name === "AbortError") return { stopReason: "cancelled", sessionId, lastEventId };
-    if (!done) handlers.onError?.(err instanceof Error ? err : new Error(String(err)));
-  }
-  if (!done) {
-    if (signal?.aborted) return { stopReason: "cancelled", sessionId, lastEventId };
-    const eof = new Error("unexpected eof: SSE stream ended before done");
-    handlers.onError?.(eof);
-    throw eof;
-  }
-  return { stopReason, sessionId, lastEventId };
-}
-
-function mapToolStatus(s: unknown): ToolCallItem["status"] {
-  if (s === "in_progress") return "running";
-  if (s === "completed") return "completed";
-  if (s === "failed") return "failed";
-  if (s === "cancelled") return "cancelled";
-  if (s === "pending") return "pending";
-  return "running";
-}
-
-/** Reasoning is one semantic channel, independent of chunk cadence or newlines. */
-export function isThoughtUpdate(u: any): boolean {
-  return ["agent_thought_chunk", "agent_thought", "thought_chunk", "reasoning_chunk", "thought", "reasoning"].includes(u?.sessionUpdate)
-    || (u?.sessionUpdate === "agent_message_chunk" && ["thought", "reasoning"].includes(u?.content?.type));
-}
-
-export interface RebuiltTranscript {
-  messages: Array<{
-    id?: string;
-    role: "user" | "assistant";
-    content: string;
-    thought?: string;
-    toolCalls?: ToolCallItem[];
-    images?: ChatImage[];
-    contentBlocks?: acp.ContentBlock[];
-    artifacts?: SessionArtifact[];
-    messageId?: string;
-  }>;
-  plan: PlanEntry[];
-  usage: UsageUpdate | null;
-  availableCommands: Array<{ name: string; description?: string }>;
-  currentModeId: string | null;
-  sessionTitle?: string;
-  sessionGoal?: string | null;
-  configOptions?: acp.SessionConfigOption[];
-  activities: ActivityEvent[];
-}
-
-/**
- * Rebuild a readable transcript from session/load replayed updates.
- * Groups message chunks by messageId or conversational turn; aggregates
- * tool calls into the active assistant turn; folds plan/usage/commands/session_info
- * into metadata instead of cluttering chat history.
- */
-export function buildTranscriptFromReplay(replayed: any[]): RebuiltTranscript {
-  const out: RebuiltTranscript = {
-    messages: [],
-    plan: [],
-    usage: null,
-    availableCommands: [],
-    currentModeId: null,
-    activities: [],
-  };
-
-  const byId = new Map<string, {
-    role: "user" | "assistant";
-    content: string;
-    thought?: string;
-    toolCalls?: ToolCallItem[];
-    images?: ChatImage[];
-    contentBlocks?: acp.ContentBlock[];
-    artifacts?: SessionArtifact[];
-    messageId?: string;
-  }>();
-  const order: string[] = [];
-  let seq = 0;
-  let lastUserKey: string | null = null;
-  let lastAssistantKey: string | null = null;
-  let lastAssistantStepId: string | null = null;
-  let lastThoughtStepId: string | null = null;
-
-  const ensureMessage = (role: "user" | "assistant", mid?: string) => {
-    if (mid && byId.has(mid)) {
-      const existing = byId.get(mid)!;
-      existing.role = role;
-      return mid;
-    }
-    const k = mid || `${role}-replay-${seq++}`;
-    if (!byId.has(k)) {
-      byId.set(k, { role, content: "", messageId: mid, toolCalls: [], images: [] });
-      order.push(k);
-    }
-    return k;
-  };
-
-  for (const u of replayed || []) {
-    const kind = u?.sessionUpdate as string;
-    if (isArtifactUpdate(u)) {
-      const owner = [...byId.values()].find(message => message.artifacts?.some(entry => artifactKey(entry) === updateKey(u)));
-      const k = lastAssistantKey || ensureMessage("assistant");
-      lastAssistantKey = k;
-      const target = owner ?? byId.get(k)!;
-      target.artifacts = applyArtifactUpdate(target.artifacts ?? [], u);
-      if (kind !== "session_message" && kind !== "session_message_chunk") {
-        continue;
-      }
-    }
-    if (kind === "config_option_update" && Array.isArray(u.configOptions)) { out.configOptions = u.configOptions; continue; }
-
-    if (kind === "user_message_chunk" || kind === "user_message") {
-      const k = u.messageId ? ensureMessage("user", u.messageId) : (lastUserKey || ensureMessage("user"));
-      lastUserKey = k;
-      lastAssistantKey = null; // Reset assistant turn
-      lastAssistantStepId = null;
-      lastThoughtStepId = null;
-      const m = byId.get(k)!;
-      m.role = "user";
-      m.content += extractText(u.content ?? u.text ?? u);
-      // 回放里用户发过的图片（ACP image 块或数组）
-      const uimgs = findChatImages(u.content);
-      if (uimgs.length) m.images = [...(m.images || []), ...uimgs].slice(-8);
-    } else if (!isThoughtUpdate(u) && (
-      kind === "agent_message_chunk" ||
-      kind === "agent_message" ||
-      kind === "session_message_chunk" ||
-      kind === "session_message"
-    )) {
-      // Aggregate into current assistant turn so intermediate step messageIds don't fragment the bubble
-      const k = lastAssistantKey || ensureMessage("assistant", u.messageId);
-      lastAssistantKey = k;
-      lastUserKey = null;
-      const m = byId.get(k)!;
-      const newText = extractText(u.content ?? u.text ?? u.delta ?? u);
-      if (newText) {
-        // If this text chunk belongs to a new step (different messageId) and follows previous text,
-        // separate cleanly with double newline if previous text did not end with newline.
-        const isNewStep = Boolean(u.messageId && lastAssistantStepId && u.messageId !== lastAssistantStepId);
-        if (isNewStep && m.content && !m.content.endsWith("\n") && !newText.startsWith("\n")) {
-          m.content += "\n\n" + newText;
-        } else {
-          m.content += newText;
-        }
-        if (u.messageId) {
-          lastAssistantStepId = u.messageId;
-        }
-      }
-      const imgs = findChatImages(u.content);
-      if (imgs.length) m.images = [...(m.images || []), ...imgs].slice(-8);
-      if (u.content && ["audio", "resource", "resource_link"].includes(u.content.type)) m.contentBlocks = [...(m.contentBlocks ?? []), u.content];
-    } else if (isThoughtUpdate(u)) {
-      // Aggregate thoughts into current assistant turn
-      const k = lastAssistantKey || ensureMessage("assistant", u.messageId);
-      lastAssistantKey = k;
-      lastUserKey = null;
-      const m = byId.get(k)!;
-      const thoughtText = extractText(u.content ?? u.text ?? u.thought ?? u);
-      if (thoughtText) {
-        const isNewStep = Boolean(u.messageId && lastThoughtStepId && u.messageId !== lastThoughtStepId);
-        if (isNewStep && m.thought && !m.thought.endsWith("\n") && !thoughtText.startsWith("\n")) {
-          m.thought += "\n\n" + thoughtText;
-        } else {
-          m.thought = (m.thought || "") + thoughtText;
-        }
-        if (u.messageId) {
-          lastThoughtStepId = u.messageId;
-        }
-      }
-    } else if (kind === "tool_call") {
-      // Aggregate tool calls into current assistant turn
-      const k = lastAssistantKey || ensureMessage("assistant", u.messageId);
-      lastAssistantKey = k;
-      lastUserKey = null;
-      const m = byId.get(k)!;
-      const newTool: ToolCallItem = {
-        id: u.toolCallId || `tc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        title: cleanToolTitle(u.title, u.toolCallId, u.name, u.rawInput) || "Tool call",
-        kind: u.kind,
-        status: mapToolStatus(u.status),
-        content: u.content,
-        ...pickToolExtras(u),
-      };
-      const existing = m.toolCalls?.find((x) => x.id === newTool.id);
-      if (existing) {
-        Object.assign(existing, newTool);
-      } else {
-        m.toolCalls = [...(m.toolCalls || []), newTool];
-      }
-      if (isGenerativeTool(existing || newTool)) {
-        m.content = appendGenerativeToolPlaceholder(m.content, newTool.id);
-      }
-    } else if (kind === "tool_call_update") {
-      for (const m of byId.values()) {
-        const t = m.toolCalls?.find((x) => x.id === u.toolCallId);
-        if (t) {
-          const updTitle = cleanToolTitle(u.title, u.toolCallId, u.name, u.rawInput);
-          Object.assign(t, {
-            title: updTitle || t.title,
-            kind: u.kind ?? t.kind,
-            status: u.status != null ? mapToolStatus(u.status) : t.status,
-            content: u.content != null ? u.content : t.content,
-            ...pickToolExtras(u),
-          });
-          if (isGenerativeTool(t)) {
-            m.content = appendGenerativeToolPlaceholder(m.content, t.id);
-          }
-          break;
-        }
-      }
-    } else if (kind === "tool_call_content_chunk") {
-      for (const m of byId.values()) {
-        const t = m.toolCalls?.find((x) => x.id === u.toolCallId);
-        if (t) {
-          const chunkText = extractText(u.content ?? u.text ?? u.delta ?? u);
-          if (chunkText) {
-            const prevOutput = typeof t.rawOutput === "string" ? t.rawOutput : "";
-            t.rawOutput = prevOutput + chunkText;
-          }
-          break;
-        }
-      }
-    } else if (kind === "session_info_update") {
-      // Extract session title / goal without polluting the chat stream with raw JSON
-      if (u.title && typeof u.title === "string") {
-        out.sessionTitle = u.title;
-      }
-      if (u._meta?.goal !== undefined) {
-        out.sessionGoal = u._meta.goal;
-      }
-    } else if (kind === "plan") {
-      out.plan = (u.entries || []) as PlanEntry[];
-    } else if (kind === "available_commands_update") {
-      out.availableCommands = u.availableCommands || [];
-    } else if (kind === "current_mode_update" && u.currentModeId) {
-      out.currentModeId = u.currentModeId;
-    } else if (kind === "usage_update") {
-      out.usage = { used: u.used, size: u.size, cost: u.cost, ...(u.cost ? { costScope: "session" as const } : {}), ...pickUsageExtras(u) };
-    } else if (kind) {
-      // Only generic unhandled activities
-      out.activities.push({ kind, detail: u });
-    }
-  }
-
-  out.messages = order
-    .map((k) => byId.get(k)!)
-    .filter((m) => m.content || m.thought || m.artifacts?.length || m.contentBlocks?.length || (m.toolCalls && m.toolCalls.length > 0) || (m.images && m.images.length > 0));
-
-  return out;
 }

@@ -1,20 +1,25 @@
 /**
- * 顶栏网关健康点（GatewayDot）：三态颜色、tooltip、点击进网关设置页。
- * QueryClient 现配，fetch 全局 mock。
+ * 顶栏网关连接点（GatewayDot）：实时反映 Chord WebSocket 链路状态，点击进网关设置页。
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { createElement as h } from "react";
 import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { GatewayDot, healthDotClass } from "@/components/universal/GatewayDot";
+import { act } from "react";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import type { ChordLinkStatus } from "@/lib/chord-client";
 
-const realFetch = globalThis.fetch;
+const mockStatus = vi.hoisted(() => ({ current: "connected" as ChordLinkStatus }));
+
+vi.mock("@/hooks/useChordStudio", () => ({
+  useChordLinkStatus: () => mockStatus.current,
+}));
+
+const { GatewayDot, healthDotClass } = await import("@/components/universal/GatewayDot");
 
 afterEach(() => {
-  globalThis.fetch = realFetch;
+  mockStatus.current = "connected";
   useWorkbenchStore.setState({ settingsOpen: false, settingsTab: "general" });
+  document.body.innerHTML = "";
 });
 
 describe("healthDotClass", () => {
@@ -29,27 +34,22 @@ describe("healthDotClass", () => {
 
 describe("GatewayDot", () => {
   async function renderDot() {
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const el = document.createElement("div");
     document.body.appendChild(el);
     const root = createRoot(el);
     await act(async () => {
-      root.render(h(QueryClientProvider, { client: qc }, h(GatewayDot, null)));
-      await new Promise((r) => setTimeout(r, 100));
+      root.render(h(GatewayDot, null));
     });
-    // 第二轮把 query 落盘后的 rerender 刷出来（仓内既定模式）
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    return { el, root, qc };
+    return { el, root };
   }
 
-  it("shows ok state and opens gateway settings on click", async () => {
-    globalThis.fetch = (async () => Response.json({ ok: true })) as typeof fetch;
-    const { el, root, qc } = await renderDot();
+  it("shows connected Chord state and opens gateway settings on click", async () => {
+    mockStatus.current = "connected";
+    const { el, root } = await renderDot();
     const btn = el.querySelector("button");
     expect(btn).toBeTruthy();
-    expect(btn?.getAttribute("title") || "").toContain("网关正常");
+    expect(btn?.getAttribute("title") || "").toContain("Chord 实时同步中");
+    expect(el.innerHTML).toContain("bg-success");
     await act(async () => {
       btn?.click();
     });
@@ -58,17 +58,23 @@ describe("GatewayDot", () => {
     expect(st.settingsTab).toBe("gateway");
     root.unmount();
     el.remove();
-    qc.clear();
   });
 
-  it("shows unreachable when the gateway is down", async () => {
-    globalThis.fetch = (async () => {
-      throw new TypeError("fetch failed");
-    }) as typeof fetch;
-    const { el, root, qc } = await renderDot();
-    expect(el.querySelector("button")?.getAttribute("title") || "").toContain("不可达");
+  it("shows disconnected when the Chord link is down", async () => {
+    mockStatus.current = "disconnected";
+    const { el, root } = await renderDot();
+    expect(el.querySelector("button")?.getAttribute("title") || "").toContain("网关未连接");
+    expect(el.innerHTML).toContain("bg-destructive");
     root.unmount();
     el.remove();
-    qc.clear();
+  });
+
+  it("shows reconnecting with pulse indicator", async () => {
+    mockStatus.current = "reconnecting";
+    const { el, root } = await renderDot();
+    expect(el.querySelector("button")?.getAttribute("title") || "").toContain("网关重连中");
+    expect(el.innerHTML).toContain("bg-warning animate-pulse");
+    root.unmount();
+    el.remove();
   });
 });

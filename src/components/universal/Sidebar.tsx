@@ -37,7 +37,7 @@ export { ProjectSessionsModal, type ProjectSessionsModalProps };
 export interface SidebarProps {
   agents: AgentSummary[];
   activeAgentId: string;
-  onSelectAgent: (id: string) => void;
+  onSelectAgent: (id: string, opts?: { keepDraft?: boolean }) => void;
   onConnectAgent: (id: string) => void;
   connectingId: string | null;
   authOk: Record<string, boolean | null>;
@@ -369,12 +369,12 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                 aria-label="正在运行"
               />
             )}
-            {s.agentLabel && (
+            {(s.agentLabel || s.agentTitle) && (
               <span
-                className="rounded bg-muted px-1 py-px font-mono text-[9px] text-muted-foreground/80"
-                title={`绑定运行时：${s.agentLabel}`}
+                className="rounded bg-muted px-1 py-px font-mono text-[9px] text-muted-foreground/80 max-w-[68px] truncate"
+                title={`绑定运行时：${s.agentLabel || s.agentTitle}`}
               >
-                {s.agentLabel}
+                {s.agentLabel || s.agentTitle}
               </span>
             )}
             <span className="font-mono text-[10px] text-muted-foreground/60">
@@ -616,6 +616,89 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
               return <MessageSquare className="w-3.5 h-3.5 text-muted-foreground shrink-0" />;
             }}
             renderMenu={(item, controls) => {
+              if (item.kind === "project") {
+                const projectPath = typeof item.metadata?.path === "string" ? item.metadata.path : undefined;
+                const startWithAgent = (agentId?: string) => {
+                  controls.close();
+                  if (projectPath && p.onSelectWorkspace) {
+                    p.onSelectWorkspace(projectPath, item.label);
+                  }
+                  p.onNewSession(projectPath);
+                  if (agentId && agentId !== p.activeAgentId) {
+                    p.onSelectAgent(agentId, { keepDraft: true });
+                  }
+                };
+                return (
+                  <div className="flex flex-col py-0.5 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => startWithAgent()}
+                      className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted text-foreground transition-colors text-left cursor-pointer"
+                    >
+                      <Plus className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                      <span>新建会话</span>
+                    </button>
+                    {p.agents.length > 0 && (
+                      <>
+                        <div className="my-1 h-px bg-border/60" />
+                        <div className="px-2 py-1 text-[10px] font-medium text-muted-foreground">
+                          选择运行时新建会话
+                        </div>
+                        <div className="max-h-48 overflow-y-auto space-y-0.5">
+                          {p.agents.map((ag) => (
+                            <button
+                              key={ag.id}
+                              type="button"
+                              onClick={() => startWithAgent(ag.id)}
+                              className="w-full flex items-center gap-2 px-2 py-1 rounded hover:bg-muted text-foreground transition-colors text-left cursor-pointer"
+                            >
+                              <span
+                                className={`size-1.5 rounded-full shrink-0 ${
+                                  ag.status?.connected ? "bg-success" : "bg-muted-foreground/40"
+                                }`}
+                              />
+                              <span className="truncate flex-1">{ag.title.replace(/\s*\([^)]*\)/g, "").trim()}</span>
+                              {ag.id === p.activeAgentId && (
+                                <span className="text-[10px] text-primary shrink-0">当前</span>
+                              )}
+                            </button>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                    {projectPath && (
+                      <>
+                        <div className="my-1 h-px bg-border/60" />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            controls.close();
+                            const st = useStudioStore.getState();
+                            st.setTerminalCwd(projectPath);
+                            st.setTerminalOpen(true);
+                          }}
+                          className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted text-foreground transition-colors text-left cursor-pointer"
+                        >
+                          <Terminal className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                          <span>在终端中打开</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            controls.close();
+                            void navigator.clipboard.writeText(projectPath);
+                          }}
+                          className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted text-foreground transition-colors text-left cursor-pointer"
+                        >
+                          <Copy className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                          <span>复制项目路径</span>
+                        </button>
+                      </>
+                    )}
+                  </div>
+                );
+              }
+
               if (item.kind !== "session") return null;
               const session = item.metadata?.session as SessionItem;
               if (!session) return null;

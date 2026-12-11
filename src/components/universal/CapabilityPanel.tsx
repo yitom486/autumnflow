@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { Loader2, Plug, PlugZap, TriangleAlert, Wrench } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Plug, PlugZap, TriangleAlert, Wrench } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/motion/switch";
 import {
@@ -10,12 +10,8 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import {
-  fetchCapabilities,
-  setCapabilitySkill,
-  setCapabilityTool,
-  type CapabilitiesSnapshot,
-} from "@/lib/universal-api";
+import { useStudioCatalog } from "@/hooks/useChordStudio";
+import { getMcpInfo } from "@/lib/universal-api";
 
 export interface CapabilityPanelProps {
   isOpen: boolean;
@@ -24,82 +20,73 @@ export interface CapabilityPanelProps {
 }
 
 /**
- * MCP 工具与技能面板。
- *
- * 回答两个问题：智能体现在到底能调用什么，以及哪些不该暴露给它。
- * 工具开关立即生效（MCP 服务器把该工具从 tools/list 摘掉）；技能开关对目录
- * 立即生效，但智能体的资源快照在下次连接时重建，所以要提示重连。
+ * MCP 工具与技能面板（直连 Chord StudioCatalog，零轮询、多窗口即时同步）。
+ * 关闭时不挂载 Chord 订阅，避免多余 hold。
  */
 export const CapabilityPanel: React.FC<CapabilityPanelProps> = ({ isOpen, onClose, agentId }) => {
-  const [snapshot, setSnapshot] = useState<CapabilitiesSnapshot | null>(null);
-  const [loading, setLoading] = useState(false);
+  if (!isOpen) return null;
+  return <CapabilityPanelDialog onClose={onClose} agentId={agentId} />;
+};
+
+const CapabilityPanelDialog: React.FC<{ onClose: () => void; agentId: string }> = ({
+  onClose,
+  agentId,
+}) => {
+  const {
+    agents,
+    capabilities,
+    toolDescriptors,
+    skillDescriptors,
+    mcpHealth,
+    setCapability,
+  } = useStudioCatalog();
+
+  const [serverInfo, setServerInfo] = useState<{ port: number; url: string; name: string } | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    try {
-      setSnapshot(await fetchCapabilities(agentId));
-    } catch (e: any) {
-      setError(e?.message || String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [agentId]);
-
   useEffect(() => {
-    if (!isOpen) return;
-    void load();
-  }, [isOpen, load]);
+    void getMcpInfo().then(setServerInfo).catch(() => {});
+  }, []);
 
-  if (!isOpen) return null;
+  const activeAgent = agents.find((a) => a.id === agentId);
+  const httpSupported = Boolean(activeAgent?.capabilities?.mcpHttp);
+  const rawCaps = activeAgent?.agentCapabilities as
+    | { mcpCapabilities?: { http?: boolean; stdio?: boolean } }
+    | null
+    | undefined;
+  const stdioSupported = Boolean(rawCaps?.mcpCapabilities?.stdio);
 
-  const toggle = async (kind: "tool" | "skill", name: string, enabled: boolean) => {
+  const tools = toolDescriptors.map((t) => ({
+    ...t,
+    enabled: capabilities.tools[t.name] !== false,
+  }));
+  const skills = skillDescriptors.map((s) => ({
+    ...s,
+    enabled: capabilities.skills[s.name] !== false,
+  }));
+
+  const toggle = async (kind: "tools" | "skills", name: string, enabled: boolean) => {
     setPending(`${kind}:${name}`);
     setError(null);
-    // Optimistic: the switch must not lag behind the click.
-    setSnapshot((prev) => {
-      if (!prev) return prev;
-      if (kind === "tool") {
-        return {
-          ...prev,
-          mcp: {
-            ...prev.mcp,
-            tools: prev.mcp.tools.map((tool) => (tool.name === name ? { ...tool, enabled } : tool)),
-          },
-        };
-      }
-      return {
-        ...prev,
-        skills: prev.skills.map((skill) => (skill.name === name ? { ...skill, enabled } : skill)),
-      };
-    });
     try {
-      if (kind === "tool") await setCapabilityTool(name, enabled);
-      else await setCapabilitySkill(name, enabled);
-    } catch (e: any) {
-      // Reload first: the reload clears the error, so the real reason has to
-      // be set afterwards or the banner would flash and disappear.
-      await load();
-      setError(e?.message || String(e));
+      await setCapability(kind, name, enabled);
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
     } finally {
       setPending(null);
     }
   };
 
-  const server = snapshot?.mcp.server ?? null;
-  const supports = snapshot?.mcp.agentSupports;
-
   return (
-    <Dialog open={isOpen} onOpenChange={(open) => { if (!open) onClose(); }}>
+    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
       <DialogContent className="max-w-[min(880px,calc(100vw-32px))] max-h-[88vh] overflow-y-auto border-border bg-card p-5">
         <DialogHeader className="text-left">
           <DialogTitle className="flex items-center gap-2 text-base">
             <PlugZap className="w-5 h-5 text-primary" /> MCP 与技能
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
-            智能体当前能调用的工具、可读取的技能，以及它们的开关。
+            智能体当前能调用的内置 MCP 工具、可读取的技能与连接健康度（SQLite Durable 持久化）。
           </DialogDescription>
         </DialogHeader>
 
@@ -110,109 +97,119 @@ export const CapabilityPanel: React.FC<CapabilityPanelProps> = ({ isOpen, onClos
           </div>
         )}
 
-        {loading && !snapshot ? (
-          <div className="flex items-center justify-center gap-2 py-10 text-sm text-muted-foreground">
-            <Loader2 className="w-4 h-4 animate-spin" /> 读取中…
-          </div>
-        ) : !snapshot ? null : (
-          <>
-            <section className="rounded-lg border border-border/60">
-              <header className="flex items-center gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
-                <Plug className="w-3.5 h-3.5 text-muted-foreground" /> MCP 服务
-              </header>
-              <dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-1.5 px-3 py-2.5 text-xs">
-                <dt className="text-muted-foreground">内置服务</dt>
-                <dd className="font-mono break-all">
-                  {server ? (
-                    <>
-                      <span className="text-foreground">{server.name}</span>
-                      <span className="text-muted-foreground"> · 端口 {server.port} · </span>
-                      <span className="text-muted-foreground break-all">{server.url}</span>
-                    </>
-                  ) : (
-                    <span className="text-muted-foreground">未启动</span>
-                  )}
-                </dd>
-                <dt className="text-muted-foreground">Agent 能力</dt>
-                <dd className="flex flex-wrap items-center gap-2">
-                  <span className={supports?.http ? "text-foreground" : "text-muted-foreground"}>HTTP {supports?.http ? "✓" : "✗"}</span>
-                  <span className={supports?.stdio ? "text-foreground" : "text-muted-foreground"}>stdio {supports?.stdio ? "✓" : "✗"}</span>
-                  {!supports?.http && !supports?.stdio && (
-                    <span className="text-muted-foreground">（该 Agent 未声明 MCP 能力，工具可能不会被挂载）</span>
-                  )}
-                </dd>
-              </dl>
-            </section>
-
-            <section className="rounded-lg border border-border/60">
-              <header className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
-                <span className="flex items-center gap-2">
-                  <Plug className="w-3.5 h-3.5 text-muted-foreground" /> 工具
-                </span>
-                <span className="text-muted-foreground">
-                  {snapshot.mcp.tools.filter((tool) => tool.enabled).length}/{snapshot.mcp.tools.length} 已启用
-                </span>
-              </header>
-              <ul className="divide-y divide-border/40">
-                {snapshot.mcp.tools.map((tool) => (
-                  <li key={tool.name} className="flex items-start justify-between gap-4 px-3 py-2">
-                    <div className="min-w-0">
-                      <div className="text-xs font-medium text-foreground">{tool.title}</div>
-                      <div className="text-[11px] text-muted-foreground">{tool.summary}</div>
-                      <div className="truncate text-[11px] font-mono text-muted-foreground/80" title={tool.name}>{tool.name}</div>
-                    </div>
-                    <Switch
-                      checked={tool.enabled}
-                      disabled={pending === `tool:${tool.name}`}
-                      onCheckedChange={(checked) => void toggle("tool", tool.name, checked)}
-                      ariaLabel={`${tool.title} 开关`}
-                    />
-                  </li>
-                ))}
-              </ul>
-            </section>
-
-            <section className="rounded-lg border border-border/60">
-              <header className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
-                <span className="flex items-center gap-2">
-                  <Wrench className="w-3.5 h-3.5 text-muted-foreground" /> 技能
-                </span>
-                <span className="text-muted-foreground">
-                  {snapshot.skills.filter((skill) => skill.enabled).length}/{snapshot.skills.length} 已启用
-                </span>
-              </header>
-              {snapshot.skills.length === 0 ? (
-                <p className="px-3 py-4 text-xs text-muted-foreground">没有找到内置技能。</p>
+        <section className="rounded-lg border border-border/60">
+          <header className="flex items-center gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
+            <Plug className="w-3.5 h-3.5 text-muted-foreground" /> MCP 服务与健康监控
+          </header>
+          <dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-1.5 px-3 py-2.5 text-xs">
+            <dt className="text-muted-foreground">内置服务</dt>
+            <dd className="font-mono break-all">
+              {serverInfo ? (
+                <>
+                  <span className="text-foreground">{serverInfo.name}</span>
+                  <span className="text-muted-foreground"> · 端口 {serverInfo.port} · </span>
+                  <span className="text-muted-foreground break-all">{serverInfo.url}</span>
+                </>
               ) : (
-                <ul className="divide-y divide-border/40">
-                  {snapshot.skills.map((skill) => (
-                    <li key={skill.name} className="flex items-start justify-between gap-4 px-3 py-2">
-                      <div className="min-w-0">
-                        <div className="text-xs font-medium text-foreground">{skill.title || skill.name}</div>
-                        <div className="text-[11px] text-muted-foreground">{skill.description}</div>
-                        <div className="truncate text-[11px] font-mono text-muted-foreground/80" title={skill.name}>{skill.name}</div>
-                      </div>
-                      <Switch
-                        checked={skill.enabled}
-                        disabled={pending === `skill:${skill.name}`}
-                        onCheckedChange={(checked) => void toggle("skill", skill.name, checked)}
-                        ariaLabel={`${skill.title || skill.name} 开关`}
-                      />
-                    </li>
-                  ))}
-                </ul>
+                <span className="text-muted-foreground">未启动</span>
               )}
-            </section>
+            </dd>
+            <dt className="text-muted-foreground">健康状态</dt>
+            <dd className="flex flex-wrap items-center gap-3 text-muted-foreground">
+              <span className={mcpHealth.hasDiscoveredClient ? "text-success" : "text-muted-foreground"}>
+                {mcpHealth.hasDiscoveredClient ? "● 已发现客户端" : "○ 等待发现"}
+              </span>
+              <span className="font-mono">活跃连接 {mcpHealth.activeClients}</span>
+              <span className="font-mono">tools/list {mcpHealth.discoveries} 次</span>
+              {mcpHealth.disconnects > 0 && (
+                <span className="font-mono text-warning">断连 {mcpHealth.disconnects} 次</span>
+              )}
+            </dd>
+            <dt className="text-muted-foreground">Agent 能力</dt>
+            <dd className="flex flex-wrap items-center gap-2">
+              <span className={httpSupported ? "text-foreground" : "text-muted-foreground"}>
+                HTTP {httpSupported ? "✓" : "✗"}
+              </span>
+              <span className={stdioSupported ? "text-foreground" : "text-muted-foreground"}>
+                stdio {stdioSupported ? "✓" : "✗"}
+              </span>
+              {!httpSupported && !stdioSupported && (
+                <span className="text-muted-foreground">（该 Agent 未声明 MCP 能力，工具可能不会被挂载）</span>
+              )}
+            </dd>
+          </dl>
+        </section>
 
-            <p className="text-[11px] text-muted-foreground">
-              工具开关立即生效：被关闭的工具会从 MCP 的工具列表中移除，智能体无法再调用。
-              技能开关对技能目录立即生效，并在智能体下次连接时不再进入它的资源快照。
-            </p>
-            <DialogFooter>
-              <Button size="sm" variant="outline" onClick={onClose}>完成</Button>
-            </DialogFooter>
-          </>
-        )}
+        <section className="rounded-lg border border-border/60">
+          <header className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
+            <span className="flex items-center gap-2">
+              <Plug className="w-3.5 h-3.5 text-muted-foreground" /> 工具
+            </span>
+            <span className="text-muted-foreground">
+              {tools.filter((tool) => tool.enabled).length}/{tools.length} 已启用
+            </span>
+          </header>
+          <ul className="divide-y divide-border/40">
+            {tools.map((tool) => (
+              <li key={tool.name} className="flex items-start justify-between gap-4 px-3 py-2">
+                <div className="min-w-0">
+                  <div className="text-xs font-medium text-foreground">{tool.title}</div>
+                  <div className="text-[11px] text-muted-foreground">{tool.summary}</div>
+                  <div className="truncate text-[11px] font-mono text-muted-foreground/80" title={tool.name}>
+                    {tool.name}
+                  </div>
+                </div>
+                <Switch
+                  checked={tool.enabled}
+                  disabled={pending === `tools:${tool.name}`}
+                  onCheckedChange={(checked) => void toggle("tools", tool.name, checked)}
+                  ariaLabel={`${tool.title} 开关`}
+                />
+              </li>
+            ))}
+          </ul>
+        </section>
+
+        <section className="rounded-lg border border-border/60">
+          <header className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
+            <span className="flex items-center gap-2">
+              <Wrench className="w-3.5 h-3.5 text-muted-foreground" /> 技能
+            </span>
+            <span className="text-muted-foreground">
+              {skills.filter((skill) => skill.enabled).length}/{skills.length} 已启用
+            </span>
+          </header>
+          {skills.length === 0 ? (
+            <p className="px-3 py-4 text-xs text-muted-foreground">没有找到内置技能。</p>
+          ) : (
+            <ul className="divide-y divide-border/40">
+              {skills.map((skill) => (
+                <li key={skill.name} className="flex items-start justify-between gap-4 px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-foreground">{skill.title || skill.name}</div>
+                    <div className="text-[11px] text-muted-foreground">{skill.description}</div>
+                    <div className="truncate text-[11px] font-mono text-muted-foreground/80" title={skill.name}>
+                      {skill.name}
+                    </div>
+                  </div>
+                  <Switch
+                    checked={skill.enabled}
+                    disabled={pending === `skills:${skill.name}`}
+                    onCheckedChange={(checked) => void toggle("skills", skill.name, checked)}
+                    ariaLabel={`${skill.title || skill.name} 开关`}
+                  />
+                </li>
+              ))}
+            </ul>
+          )}
+        </section>
+
+        <p className="text-[11px] text-muted-foreground">
+          工具开关立即生效并经 Chord 同步到所有窗口；被关闭的工具会立刻从 MCP 的 tools/list 中移除。
+        </p>
+        <DialogFooter>
+          <Button size="sm" variant="outline" onClick={onClose}>完成</Button>
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

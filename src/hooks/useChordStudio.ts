@@ -1,0 +1,540 @@
+/**
+ * React hooks for live delta-synced Chord studio state & typed RPC actions.
+ *
+ * Uses `@earendil-works/chord/react`'s `useHold`, `useWatch`, and `useRefState`.
+ * Zero manual SSE loops, zero polling intervals, zero localStorage caches.
+ */
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { useHold, useRefState, useWatch } from "@earendil-works/chord/react";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import {
+  AgentRuntime,
+  ConversationList,
+  ConversationView,
+  StudioCatalog,
+  type AgentRuntimeStatusDto,
+} from "../../shared/contracts";
+import type {
+  CustomAgentRecord,
+  DurableImage,
+  DurablePromptBlock,
+  JsonValue,
+  TrustedMcpRule,
+} from "../../shared/durable-types";
+import {
+  getChordLinkStatus,
+  subscribeChordLinkStatus,
+  type ChordLinkStatus,
+} from "@/lib/chord-client";
+
+export function useChordLinkStatus(): ChordLinkStatus {
+  const [status, setStatus] = useState<ChordLinkStatus>(() => getChordLinkStatus());
+  useEffect(() => {
+    setStatus(getChordLinkStatus());
+    return subscribeChordLinkStatus(setStatus);
+  }, []);
+  return status;
+}
+
+const EMPTY_PARAMS = {} as const;
+
+export function useStudioCatalog() {
+  const ref = useHold(StudioCatalog, EMPTY_PARAMS);
+  const refState = useRefState(ref);
+  const agents = useWatch(ref?.agents);
+  const capabilities = useWatch(ref?.capabilities);
+  const toolDescriptors = useWatch(ref?.toolDescriptors);
+  const skillDescriptors = useWatch(ref?.skillDescriptors);
+  const workspaces = useWatch(ref?.workspaces);
+  const mcpHealth = useWatch(ref?.mcpHealth);
+
+  const upsertCustomAgent = useCallback(
+    async (record: CustomAgentRecord): Promise<AgentRuntimeStatusDto> => {
+      if (!ref) throw new Error("StudioCatalog reference not ready");
+      return ref.upsertCustomAgent(record, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const removeCustomAgent = useCallback(
+    async (agentId: string): Promise<boolean> => {
+      if (!ref) throw new Error("StudioCatalog reference not ready");
+      const res = await ref.removeCustomAgent({ agentId }, BACKGROUND_CONTEXT);
+      return res.removed;
+    },
+    [ref],
+  );
+
+  const setCapability = useCallback(
+    async (kind: "tools" | "skills", name: string, enabled: boolean) => {
+      if (!ref) throw new Error("StudioCatalog reference not ready");
+      return ref.setCapability({ kind, name, enabled }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const recordWorkspace = useCallback(
+    async (path: string, label?: string | null) => {
+      if (!ref) throw new Error("StudioCatalog reference not ready");
+      return ref.recordWorkspace({ path, label: label ?? null }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const discoverLocalRuntimes = useCallback(async () => {
+    if (!ref) throw new Error("StudioCatalog reference not ready");
+    return ref.discoverLocalRuntimes(BACKGROUND_CONTEXT);
+  }, [ref]);
+
+  const fetchOfficialRegistry = useCallback(async () => {
+    if (!ref) throw new Error("StudioCatalog reference not ready");
+    return ref.fetchOfficialRegistry(BACKGROUND_CONTEXT);
+  }, [ref]);
+
+  return {
+    ref,
+    refState,
+    agents: agents ?? [],
+    capabilities: capabilities ?? { tools: {}, skills: {} },
+    toolDescriptors: toolDescriptors ?? [],
+    skillDescriptors: skillDescriptors ?? [],
+    workspaces: workspaces ?? { recent: [] },
+    mcpHealth: mcpHealth ?? {
+      discoveries: 0,
+      disconnects: 0,
+      activeClients: 0,
+      lastDiscoveredAt: null,
+      hasDiscoveredClient: false,
+    },
+    upsertCustomAgent,
+    removeCustomAgent,
+    setCapability,
+    recordWorkspace,
+    discoverLocalRuntimes,
+    fetchOfficialRegistry,
+  };
+}
+
+export function useConversationList() {
+  const ref = useHold(ConversationList, EMPTY_PARAMS);
+  const refState = useRefState(ref);
+  const catalog = useWatch(ref?.catalog);
+
+  const createConversation = useCallback(
+    async (args: {
+      agentId: string;
+      cwd?: string | null;
+      additionalDirectories?: string[];
+      title?: string | null;
+      codeMode?: boolean;
+      modeId?: string | null;
+      openImmediately?: boolean;
+    }) => {
+      if (!ref) throw new Error("ConversationList reference not ready");
+      return ref.create(args, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const deleteConversation = useCallback(
+    async (conversationId: number, deleteRemote = false) => {
+      if (!ref) throw new Error("ConversationList reference not ready");
+      return ref.delete({ conversationId, deleteRemote }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const renameConversation = useCallback(
+    async (conversationId: number, title: string) => {
+      if (!ref) throw new Error("ConversationList reference not ready");
+      return ref.rename({ conversationId, title }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const importRemoteSession = useCallback(
+    async (args: {
+      agentId: string;
+      externalSessionId: string;
+      cwd?: string | null;
+      title?: string | null;
+    }) => {
+      if (!ref) throw new Error("ConversationList reference not ready");
+      return ref.importRemote(args, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const listRemoteSessions = useCallback(
+    async (args: { agentId: string; cwd?: string | null; cursor?: string | null }) => {
+      if (!ref) throw new Error("ConversationList reference not ready");
+      return ref.listRemote(args, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  return {
+    ref,
+    refState,
+    catalog,
+    createConversation,
+    deleteConversation,
+    renameConversation,
+    importRemoteSession,
+    listRemoteSessions,
+  };
+}
+
+/**
+ * Hold & watch one `ConversationView` only when `conversationId` is a valid positive integer.
+ */
+export function useConversationView(conversationId: number | null) {
+  const valid = conversationId !== null && Number.isInteger(conversationId) && conversationId > 0;
+  // useHold is unconditional to obey Rules of Hooks; pass a sentinel only if needed —
+  // better: use a small conditional wrapper component or only hold when valid!
+  // Wait: Chord's `useHold` always holds the params given, so when `valid` is false we
+  // do NOT want to hold a nonexistent conversationId (which would fail activation).
+  // Therefore `useConversationView` uses the host directly when valid, or we use
+  // `useHold` inside a child keyed on `conversationId`!
+  return useActiveConversationHold(valid ? conversationId : null);
+}
+
+import { useHost } from "@earendil-works/chord/react";
+import type { Reference } from "@earendil-works/chord";
+
+function useActiveConversationHold(conversationId: number | null) {
+  const host = useHost();
+  const [ref, setRef] = useState<Reference<typeof ConversationView> | undefined>(undefined);
+
+  useEffect(() => {
+    if (conversationId === null) {
+      setRef(undefined);
+      return;
+    }
+    const nextRef = host.hold(ConversationView, { conversationId }, BACKGROUND_CONTEXT);
+    setRef(nextRef);
+    return () => {
+      nextRef.release();
+    };
+  }, [host, conversationId]);
+
+  const refState = useRefState(ref);
+  const meta = useWatch(ref?.meta);
+  const live = useWatch(ref?.live);
+  const inbox = useWatch(ref?.inbox);
+  const interactions = useWatch(ref?.interactions);
+  const transcript = useWatch(ref?.transcript);
+  const modelVariants = useWatch(ref?.modelVariants);
+
+  const ensureOpen = useCallback(async () => {
+    if (!ref) throw new Error("No active conversation");
+    return ref.ensureOpen(BACKGROUND_CONTEXT);
+  }, [ref]);
+
+  const send = useCallback(
+    async (args: {
+      requestId?: string;
+      text: string;
+      displayText?: string;
+      blocks?: DurablePromptBlock[];
+      images?: DurableImage[];
+      delivery?: "auto" | "queue" | "steer";
+    }) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.send(args, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const cancel = useCallback(async () => {
+    if (!ref) return { ok: true };
+    return ref.cancel(BACKGROUND_CONTEXT);
+  }, [ref]);
+
+  const withdrawQueued = useCallback(
+    async (submissionId: number) => {
+      if (!ref) return { removed: false };
+      return ref.withdrawQueued({ submissionId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const clearInbox = useCallback(async () => {
+    if (!ref) return { removed: 0 };
+    return ref.clearInbox(BACKGROUND_CONTEXT);
+  }, [ref]);
+
+  const loadEarlier = useCallback(
+    async (limit = 60) => {
+      if (!ref) return { loaded: 0, hasEarlier: false };
+      return ref.loadEarlier({ limit }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const fork = useCallback(
+    async (args: {
+      atEntryId?: number;
+      upToMessageId?: string;
+      lastTurnId?: string;
+      beforeTurnId?: string;
+      cwd?: string | null;
+      title?: string | null;
+    } = {}) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.fork(args, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const rewind = useCallback(
+    async (args: {
+      targetEntryId?: number;
+      numTurns?: number;
+      userMessageId?: string;
+      checkpointId?: string;
+      beforeTurnId?: string;
+      dryRun?: boolean;
+    } = {}) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.rewind(args, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const compact = useCallback(
+    async (instructions?: string) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.compact(instructions ? { instructions } : {}, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const setMode = useCallback(
+    async (modeId: string) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.setMode({ modeId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const setConfigOption = useCallback(
+    async (configId: string, value: string | boolean) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.setConfigOption({ configId, value }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const setModelVariant = useCallback(
+    async (family: string, effort?: string | null) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.setModelVariant({ family, effort: effort ?? null }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const setTrustedMcpTools = useCallback(
+    async (rules: TrustedMcpRule[]) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.setTrustedMcpTools({ rules }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const respondPermission = useCallback(
+    async (permissionId: string, outcome: JsonValue) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.respondPermission({ permissionId, outcome }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const respondElicitation = useCallback(
+    async (elicitationId: string, response: JsonValue) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.respondElicitation({ elicitationId, response }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const readToolOutput = useCallback(
+    async (path: string, offset = 0, limit = 64 * 1024) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.readToolOutput({ path, offset, limit }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const terminalDisplayOutput = useCallback(
+    async (terminalId: string) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.terminalDisplayOutput({ terminalId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  return useMemo(
+    () => ({
+      ref,
+      refState,
+      meta,
+      live,
+      inbox,
+      interactions,
+      transcript,
+      modelVariants,
+      ensureOpen,
+      send,
+      cancel,
+      withdrawQueued,
+      clearInbox,
+      loadEarlier,
+      fork,
+      rewind,
+      compact,
+      setMode,
+      setConfigOption,
+      setModelVariant,
+      setTrustedMcpTools,
+      respondPermission,
+      respondElicitation,
+      readToolOutput,
+      terminalDisplayOutput,
+    }),
+    [
+      ref,
+      refState,
+      meta,
+      live,
+      inbox,
+      interactions,
+      transcript,
+      modelVariants,
+      ensureOpen,
+      send,
+      cancel,
+      withdrawQueued,
+      clearInbox,
+      loadEarlier,
+      fork,
+      rewind,
+      compact,
+      setMode,
+      setConfigOption,
+      setModelVariant,
+      setTrustedMcpTools,
+      respondPermission,
+      respondElicitation,
+      readToolOutput,
+      terminalDisplayOutput,
+    ],
+  );
+}
+
+export function useAgentRuntime(agentId: string | null) {
+  const host = useHost();
+  const [ref, setRef] = useState<Reference<typeof AgentRuntime> | undefined>(undefined);
+
+  useEffect(() => {
+    if (!agentId) {
+      setRef(undefined);
+      return;
+    }
+    const nextRef = host.hold(AgentRuntime, { agentId }, BACKGROUND_CONTEXT);
+    setRef(nextRef);
+    return () => {
+      nextRef.release();
+    };
+  }, [host, agentId]);
+
+  const refState = useRefState(ref);
+  const status = useWatch(ref?.status);
+
+  const connect = useCallback(
+    async (cwd?: string | null) => {
+      if (!ref) throw new Error("AgentRuntime reference not ready");
+      return ref.connect({ cwd: cwd ?? null }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const disconnect = useCallback(async () => {
+    if (!ref) throw new Error("AgentRuntime reference not ready");
+    return ref.disconnect(BACKGROUND_CONTEXT);
+  }, [ref]);
+
+  const refreshQuota = useCallback(
+    async (sessionId?: string | null, force = true) => {
+      if (!ref) throw new Error("AgentRuntime reference not ready");
+      return ref.refreshQuota({ sessionId: sessionId ?? null, force }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const authenticate = useCallback(
+    async (methodId: string) => {
+      if (!ref) throw new Error("AgentRuntime reference not ready");
+      return ref.authenticate({ methodId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const finishTerminalAuth = useCallback(
+    async (ptyId: string) => {
+      if (!ref) throw new Error("AgentRuntime reference not ready");
+      return ref.finishTerminalAuth({ ptyId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const cancelTerminalAuth = useCallback(
+    async (ptyId: string) => {
+      if (!ref) throw new Error("AgentRuntime reference not ready");
+      return ref.cancelTerminalAuth({ ptyId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const logout = useCallback(async () => {
+    if (!ref) throw new Error("AgentRuntime reference not ready");
+    return ref.logout(BACKGROUND_CONTEXT);
+  }, [ref]);
+
+  const requestAgent = useCallback(
+    async (method: string, params?: JsonValue) => {
+      if (!ref) throw new Error("AgentRuntime reference not ready");
+      return ref.requestAgent({ method, params }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  return useMemo(
+    () => ({
+      ref,
+      refState,
+      status,
+      connect,
+      disconnect,
+      refreshQuota,
+      authenticate,
+      finishTerminalAuth,
+      cancelTerminalAuth,
+      logout,
+      requestAgent,
+    }),
+    [
+      ref,
+      refState,
+      status,
+      connect,
+      disconnect,
+      refreshQuota,
+      authenticate,
+      finishTerminalAuth,
+      cancelTerminalAuth,
+      logout,
+      requestAgent,
+    ],
+  );
+}

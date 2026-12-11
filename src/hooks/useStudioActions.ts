@@ -1,0 +1,735 @@
+import { useCallback } from "react";
+import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { SessionItem } from "@/components/universal/Sidebar";
+import type { SessionSettings } from "@/components/universal/SessionSettingsModal";
+import { useSlashCommands } from "@/hooks/useSlashCommands";
+import type { StudioSessionView } from "@/hooks/useStudioSessionView";
+import { withChordRef } from "@/lib/chord-client";
+import { reportError } from "@/lib/error-bus";
+import { formatGenerativeActionPrompt, type GenerativeCardAction } from "@/lib/present-result";
+import { isSameCwd } from "@/lib/threads";
+import {
+  findConfigOption,
+  isAuthRequiredError,
+  logoutAgent,
+  type Attachment,
+  type PendingElicitation,
+  type PendingPermission,
+} from "@/lib/universal-api";
+import { useStudioStore } from "@/stores/useStudioStore";
+import { AgentRuntime, ConversationView } from "../../shared/contracts";
+import {
+  toStrictJson,
+  type DurableImage,
+  type DurablePromptBlock,
+  type JsonValue,
+  type TrustedMcpRule,
+} from "../../shared/durable-types";
+
+function makeRequestId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+export interface UseStudioActionsOptions {
+  activeConversationId: number | null;
+  attachments: Attachment[];
+  view: StudioSessionView;
+  draftCodeMode: boolean;
+  setDraftCodeMode: (enabled: boolean) => void;
+  setSessionError: (err: string | null) => void;
+  setSessionLoading: (loading: boolean) => void;
+  setSystemBanner: (msg: string | null) => void;
+}
+
+/**
+ * All Chord RPC mutations & orchestration handlers for Studio conversations,
+ * runtimes, prompts, approvals, modes, and config options.
+ */
+export function useStudioActions({
+  activeConversationId,
+  attachments,
+  view,
+  draftCodeMode,
+  setDraftCodeMode,
+  setSessionError,
+  setSessionLoading,
+  setSystemBanner,
+}: UseStudioActionsOptions) {
+  const {
+    autoSelectedRef,
+    studioCatalog,
+    convList,
+    convView,
+    agents,
+    effectiveCwd,
+    isStreaming,
+    availableCommands,
+    modes,
+    configOptions,
+    supportsCompaction,
+    supportsSteeringInject,
+  } = view;
+
+  const handleSelectWorkspace = useCallback(
+    (path: string, name?: string) => {
+      const before = useStudioStore.getState().currentWorkspace;
+      useStudioStore.getState().setWorkspace(path, name);
+      const after = useStudioStore.getState().currentWorkspace;
+      void studioCatalog.recordWorkspace(after || path, name ?? null).catch(() => {});
+
+      if (after && (!before || !isSameCwd(before, after))) {
+        const activeAgent = useStudioStore.getState().activeAgentId;
+        const rows = Object.values(convList.catalog?.byId ?? {})
+          .filter((r) => r.origin !== "subagent" && r.agentId === activeAgent && isSameCwd(r.cwd, after))
+          .sort((a, b) => b.updatedAt - a.updatedAt);
+        autoSelectedRef.current = true;
+        if (rows[0]) {
+          useStudioStore.getState().setActiveConversationId(rows[0].conversationId, {
+            agentId: rows[0].agentId,
+            sessionId: rows[0].externalSessionId,
+          });
+        } else {
+          useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+        }
+      }
+    },
+    [studioCatalog, convList.catalog, autoSelectedRef],
+  );
+
+  const handleConnect = useCallback(
+    async (agentId?: string) => {
+      const targetId = agentId || useStudioStore.getState().activeAgentId;
+      useStudioStore.getState().setConnectingId(targetId);
+      setSessionError(null);
+      try {
+        await withChordRef(AgentRuntime, { agentId: targetId }, (ref) =>
+          ref.connect({ cwd: effectiveCwd }, BACKGROUND_CONTEXT),
+        );
+      } catch (err) {
+        if (isAuthRequiredError(err)) {
+          useStudioStore.getState().setAuthOk(targetId, false);
+          useStudioStore.getState().setAuthOpen(true);
+        } else {
+          reportError("AgentConnect", err);
+          setSessionError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        useStudioStore.getState().setConnectingId(null);
+      }
+    },
+    [effectiveCwd, setSessionError],
+  );
+
+  const handleSelectAgent = useCallback(
+    (agentId: string, opts?: { keepDraft?: boolean }) => {
+      const st = useStudioStore.getState();
+      const wasDraft = st.activeConversationId === null;
+      const changed = agentId !== st.activeAgentId;
+      autoSelectedRef.current = true;
+      setSessionError(null);
+
+      if (changed) {
+        if (opts?.keepDraft || wasDraft) {
+          st.setActiveAgentId(agentId);
+        } else {
+          const allForAgent = Object.values(convList.catalog?.byId ?? {})
+            .filter((r) => r.origin !== "subagent" && r.agentId === agentId)
+            .sort((a, b) => b.updatedAt - a.updatedAt);
+          const curCwd = st.currentWorkspace;
+          const preferred =
+            (curCwd ? allForAgent.find((r) => isSameCwd(r.cwd, curCwd)) : undefined) ??
+            allForAgent[0];
+          if (preferred) {
+            st.setActiveConversationId(preferred.conversationId, {
+              agentId,
+              sessionId: preferred.externalSessionId,
+            });
+          } else {
+            st.setActiveAgentId(agentId);
+          }
+        }
+      }
+
+      const target = agents.find((a) => a.id === agentId);
+      if (!target?.status?.connected && useStudioStore.getState().connectingId !== agentId) {
+        void handleConnect(agentId);
+      }
+    },
+    [agents, convList.catalog, handleConnect, autoSelectedRef, setSessionError],
+  );
+
+  const handleNewSession = useCallback(
+    (targetCwd?: string) => {
+      autoSelectedRef.current = true;
+      setSessionError(null);
+      if (targetCwd) {
+        handleSelectWorkspace(targetCwd);
+      }
+      useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+    },
+    [handleSelectWorkspace, autoSelectedRef, setSessionError],
+  );
+
+  const handleCreateSession = useCallback(
+    async (settings: SessionSettings) => {
+      const st = useStudioStore.getState();
+      st.setBusy(true);
+      setSessionError(null);
+      try {
+        const cwd = settings.cwd?.trim() || effectiveCwd || null;
+        if (cwd) handleSelectWorkspace(cwd);
+        const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
+        const created = await convList.createConversation({
+          agentId: st.activeAgentId,
+          cwd,
+          additionalDirectories: settings.additionalDirectories,
+          codeMode: draftCodeMode,
+          modeId: preferredModeId,
+          openImmediately: true,
+        });
+        autoSelectedRef.current = true;
+        st.setActiveConversationId(created.conversationId, {
+          agentId: st.activeAgentId,
+          sessionId: created.externalSessionId,
+        });
+        st.setSettingsOpen(false);
+      } catch (err) {
+        if (isAuthRequiredError(err)) {
+          st.setAuthOk(st.activeAgentId, false);
+          st.setAuthOpen(true);
+        } else {
+          reportError("CreateSession", err);
+          setSessionError(err instanceof Error ? err.message : String(err));
+        }
+      } finally {
+        useStudioStore.getState().setBusy(false);
+      }
+    },
+    [convList, draftCodeMode, effectiveCwd, handleSelectWorkspace, autoSelectedRef, setSessionError],
+  );
+
+  const handleEnsureSession = useCallback(async () => {
+    const st = useStudioStore.getState();
+    setSessionLoading(true);
+    setSessionError(null);
+    try {
+      if (st.activeConversationId != null) {
+        await convView.ensureOpen();
+      } else {
+        const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
+        const created = await convList.createConversation({
+          agentId: st.activeAgentId,
+          cwd: effectiveCwd,
+          codeMode: draftCodeMode,
+          modeId: preferredModeId,
+          openImmediately: true,
+        });
+        autoSelectedRef.current = true;
+        st.setActiveConversationId(created.conversationId, {
+          agentId: st.activeAgentId,
+          sessionId: created.externalSessionId,
+        });
+      }
+    } catch (err) {
+      if (isAuthRequiredError(err)) {
+        st.setAuthOk(st.activeAgentId, false);
+        st.setAuthOpen(true);
+      } else {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSessionError(msg);
+        reportError("EnsureSession", err);
+      }
+    } finally {
+      setSessionLoading(false);
+    }
+  }, [convList, convView, draftCodeMode, effectiveCwd, autoSelectedRef, setSessionError, setSessionLoading]);
+
+  const handleOpenSession = useCallback(
+    async (item: SessionItem) => {
+      autoSelectedRef.current = true;
+      setSessionError(null);
+      if (item.conversationId != null) {
+        useStudioStore.getState().setActiveConversationId(item.conversationId, {
+          agentId: item.agentId || useStudioStore.getState().activeAgentId,
+          sessionId: item.externalSessionId ?? null,
+        });
+        return;
+      }
+      if (item.sessionId) {
+        try {
+          const imported = await convList.importRemoteSession({
+            agentId: item.agentId || useStudioStore.getState().activeAgentId,
+            externalSessionId: item.sessionId,
+            cwd: item.cwd ?? effectiveCwd,
+            title: item.title ?? null,
+          });
+          useStudioStore.getState().setActiveConversationId(imported.conversationId, {
+            agentId: item.agentId || useStudioStore.getState().activeAgentId,
+            sessionId: item.sessionId,
+          });
+        } catch (err) {
+          reportError("OpenSession", err);
+        }
+      }
+    },
+    [convList, effectiveCwd, autoSelectedRef, setSessionError],
+  );
+
+  const handleDeleteSession = useCallback(
+    async (item: SessionItem) => {
+      if (item.conversationId == null) return;
+      try {
+        await convList.deleteConversation(item.conversationId, true);
+        if (useStudioStore.getState().activeConversationId === item.conversationId) {
+          useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+        }
+      } catch (err) {
+        reportError("DeleteSession", err);
+      }
+    },
+    [convList],
+  );
+
+  const handleDeleteActiveSession = useCallback(async () => {
+    if (activeConversationId == null) return;
+    if (!window.confirm(`删除会话 #${activeConversationId}？`)) return;
+    try {
+      await convList.deleteConversation(activeConversationId, true);
+      useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+    } catch (err) {
+      reportError("DeleteSession", err);
+    }
+  }, [activeConversationId, convList]);
+
+  const handleForkSession = useCallback(
+    async (atEntryId?: number) => {
+      if (activeConversationId == null) return;
+      useStudioStore.getState().setBusy(true);
+      try {
+        const res = await convView.fork(atEntryId != null ? { atEntryId } : {});
+        autoSelectedRef.current = true;
+        useStudioStore.getState().setActiveConversationId(res.conversationId, {
+          sessionId: res.externalSessionId,
+        });
+      } catch (err) {
+        reportError("ForkSession", err);
+      } finally {
+        useStudioStore.getState().setBusy(false);
+      }
+    },
+    [activeConversationId, convView, autoSelectedRef],
+  );
+
+  const handleForkSessionItem = useCallback(
+    async (item: SessionItem) => {
+      if (item.conversationId == null) return;
+      useStudioStore.getState().setBusy(true);
+      try {
+        const res = await withChordRef(
+          ConversationView,
+          { conversationId: item.conversationId },
+          (ref) => ref.fork({}, BACKGROUND_CONTEXT),
+        );
+        autoSelectedRef.current = true;
+        useStudioStore.getState().setActiveConversationId(res.conversationId, {
+          agentId: item.agentId || useStudioStore.getState().activeAgentId,
+          sessionId: res.externalSessionId,
+        });
+      } catch (err) {
+        reportError("ForkSession", err);
+      } finally {
+        useStudioStore.getState().setBusy(false);
+      }
+    },
+    [autoSelectedRef],
+  );
+
+  const handleCompactSession = useCallback(
+    async (instructions?: string | null) => {
+      if (activeConversationId == null) return;
+      useStudioStore.getState().setBusy(true);
+      try {
+        await convView.compact(instructions || undefined);
+      } catch (err) {
+        reportError("CompactSession", err);
+      } finally {
+        useStudioStore.getState().setBusy(false);
+      }
+    },
+    [activeConversationId, convView],
+  );
+
+  const handleRewindSession = useCallback(
+    async (opts: { targetEntryId?: number; numTurns?: number; dryRun?: boolean }) => {
+      if (activeConversationId == null) return;
+      useStudioStore.getState().setBusy(true);
+      try {
+        const res = await convView.rewind(opts);
+        if (res.dryRun) {
+          const summary =
+            typeof res.result === "string"
+              ? res.result
+              : JSON.stringify(res.result, null, 2);
+          setSystemBanner(`回滚预演结果：\n${summary}`);
+        }
+      } catch (err) {
+        reportError("RewindSession", err);
+      } finally {
+        useStudioStore.getState().setBusy(false);
+      }
+    },
+    [activeConversationId, convView, setSystemBanner],
+  );
+
+  const handleSend = useCallback(
+    async (
+      rawText?: string,
+      opts?: { delivery?: "auto" | "queue" | "steer"; displayText?: string },
+    ) => {
+      const st = useStudioStore.getState();
+      const text = (rawText ?? "").trim();
+      const stagedAttachments = [...attachments];
+      if (!text && stagedAttachments.length === 0) return;
+
+      const blocks: DurablePromptBlock[] = stagedAttachments.map(
+        (att) => toStrictJson(att.block) as DurablePromptBlock,
+      );
+      const images: DurableImage[] = stagedAttachments
+        .filter((att) => String((att.block as Record<string, unknown>).type) === "image")
+        .map((att) => {
+          const b = att.block as Record<string, unknown>;
+          const mimeType = typeof b.mimeType === "string" ? b.mimeType : att.mimeType || "image/png";
+          const data = typeof b.data === "string" ? b.data : "";
+          return {
+            src: data ? `data:${mimeType};base64,${data}` : att.preview || "",
+            mimeType,
+            name: att.name || null,
+          };
+        })
+        .filter((img) => Boolean(img.src));
+
+      st.setAttachments([]);
+      setSessionError(null);
+
+      try {
+        let targetConvId = st.activeConversationId;
+        if (targetConvId == null) {
+          const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
+          const created = await convList.createConversation({
+            agentId: st.activeAgentId,
+            cwd: effectiveCwd,
+            codeMode: draftCodeMode,
+            modeId: preferredModeId,
+            openImmediately: true,
+          });
+          targetConvId = created.conversationId;
+          autoSelectedRef.current = true;
+          st.setActiveConversationId(created.conversationId, {
+            agentId: st.activeAgentId,
+            sessionId: created.externalSessionId,
+          });
+        }
+
+        const payload = {
+          requestId: makeRequestId(),
+          text,
+          ...(opts?.displayText ? { displayText: opts.displayText } : {}),
+          blocks,
+          images,
+          delivery: opts?.delivery ?? "auto",
+        };
+
+        if (targetConvId === activeConversationId && convView.ref) {
+          await convView.send(payload);
+        } else {
+          await withChordRef(
+            ConversationView,
+            { conversationId: targetConvId },
+            (ref) => ref.send(payload, BACKGROUND_CONTEXT),
+          );
+        }
+      } catch (err) {
+        useStudioStore.getState().setAttachments(stagedAttachments);
+        if (isAuthRequiredError(err)) {
+          useStudioStore.getState().setAuthOk(st.activeAgentId, false);
+          useStudioStore.getState().setAuthOpen(true);
+        } else {
+          reportError("SendPrompt", err);
+          setSessionError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    },
+    [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError],
+  );
+
+  const handleStop = useCallback(async () => {
+    try {
+      await convView.cancel();
+    } catch (err) {
+      reportError("CancelTurn", err);
+    }
+  }, [convView]);
+
+  const handleResumeInterrupted = useCallback(
+    async (msg: { turnStatus?: string }) => {
+      if (isStreaming) return;
+      const prompt =
+        msg.turnStatus === "interrupted"
+          ? "上一轮因后台守护进程重启而中断，请基于当前会话已保留的上下文继续完成剩余工作，不要重复已完成的步骤。"
+          : "上一轮中途停止了，请基于当前会话上下文继续完成剩余工作，不要重复已完成的步骤。";
+      await handleSend(prompt, {
+        delivery: "auto",
+        displayText: "继续执行",
+      });
+    },
+    [handleSend, isStreaming],
+  );
+
+  const handleSteer = useCallback(
+    async (text: string) => {
+      if (!text.trim()) return;
+      if (supportsSteeringInject) {
+        await handleSend(text, { delivery: "steer" });
+      } else {
+        await handleStop();
+        await handleSend(text, { delivery: "auto" });
+      }
+    },
+    [handleSend, handleStop, supportsSteeringInject],
+  );
+
+  const handleWithdraw = useCallback(
+    async (id: string) => {
+      const submissionId = Number(id);
+      if (!Number.isInteger(submissionId)) return;
+      try {
+        await convView.withdrawQueued(submissionId);
+      } catch (err) {
+        reportError("WithdrawQueued", err);
+      }
+    },
+    [convView],
+  );
+
+  const handlePermRespond = useCallback(
+    async (perm: PendingPermission, optionId: string | null, cancelled?: boolean) => {
+      useStudioStore.getState().setRespondingId(perm.permissionId);
+      try {
+        const outcome: JsonValue =
+          cancelled || !optionId
+            ? { outcome: "cancelled" }
+            : { outcome: "selected", optionId };
+        await convView.respondPermission(perm.permissionId, outcome);
+      } catch (err) {
+        reportError("RespondPermission", err);
+      } finally {
+        useStudioStore.getState().setRespondingId(null);
+      }
+    },
+    [convView],
+  );
+
+  const handleTrustMcpTool = useCallback(
+    async (perm: PendingPermission, serverName: string, toolName: string) => {
+      const rule: TrustedMcpRule = { serverName, toolName };
+      useStudioStore.getState().setRespondingId(perm.permissionId);
+      try {
+        const existing = convView.meta?.trustedMcpTools ?? [];
+        const deduped = existing.some(
+          (r) => r.serverName === rule.serverName && r.toolName === rule.toolName,
+        )
+          ? existing
+          : [...existing, rule];
+        await convView.setTrustedMcpTools(deduped);
+        const allowOpt =
+          perm.options.find((o) => o.kind === "allow_always") ??
+          perm.options.find((o) => o.kind === "allow_once") ??
+          perm.options[0];
+        if (allowOpt) {
+          await convView.respondPermission(perm.permissionId, {
+            outcome: "selected",
+            optionId: allowOpt.optionId,
+          });
+        }
+      } catch (err) {
+        reportError("TrustMcpTool", err);
+      } finally {
+        useStudioStore.getState().setRespondingId(null);
+      }
+    },
+    [convView],
+  );
+
+  const handleElicRespond = useCallback(
+    async (
+      elic: PendingElicitation,
+      result: import("@agentclientprotocol/sdk").CreateElicitationResponse,
+    ) => {
+      useStudioStore.getState().setRespondingId(elic.elicitationId);
+      try {
+        await convView.respondElicitation(elic.elicitationId, toStrictJson(result));
+      } catch (err) {
+        reportError("RespondElicitation", err);
+      } finally {
+        useStudioStore.getState().setRespondingId(null);
+      }
+    },
+    [convView],
+  );
+
+  const handleSetConfig = useCallback(
+    async (configId: string, value: unknown) => {
+      if (activeConversationId == null) return;
+      try {
+        await convView.setConfigOption(
+          configId,
+          typeof value === "boolean" ? value : String(value ?? ""),
+        );
+      } catch (err) {
+        reportError("SetConfigOption", err);
+      }
+    },
+    [activeConversationId, convView],
+  );
+
+  const handleSelectModelVariant = useCallback(
+    async (family: string, effort?: string | null) => {
+      if (activeConversationId == null) return;
+      try {
+        await convView.setModelVariant(family, effort ?? null);
+      } catch (err) {
+        reportError("SetModelVariant", err);
+      }
+    },
+    [activeConversationId, convView],
+  );
+
+  const handleApplyModel = useCallback(
+    async (modelId: string) => {
+      const modelOpt = findConfigOption(configOptions, "model");
+      const targetConfigId = modelOpt?.id || modelOpt?.configId || "model";
+      await handleSetConfig(targetConfigId, modelId);
+      useStudioStore.getState().setModelsOpen(false);
+    },
+    [configOptions, handleSetConfig],
+  );
+
+  const handleSetMode = useCallback(
+    async (modeId: string) => {
+      const agentId = useStudioStore.getState().activeAgentId;
+      useStudioStore.getState().saveAgentPref(agentId, { modeId });
+      if (activeConversationId == null) return;
+      try {
+        await convView.setMode(modeId);
+      } catch (err) {
+        reportError("SetMode", err);
+      }
+    },
+    [activeConversationId, convView],
+  );
+
+  const { runLocal } = useSlashCommands({
+    availableCommands,
+    modes,
+    isStreaming,
+    onSetMode: handleSetMode,
+    onClearView: () => handleNewSession(),
+    onCompact: supportsCompaction ? handleCompactSession : undefined,
+    onNotify: (msg) => setSystemBanner(msg),
+  });
+
+  const handleSubmitPrompt = useCallback(
+    (text: string) => {
+      if (!runLocal(text)) {
+        void handleSend(text, { delivery: "auto" });
+      }
+    },
+    [runLocal, handleSend],
+  );
+
+  const handleGenerativeAction = useCallback(
+    async (action: GenerativeCardAction) => {
+      const prompt = formatGenerativeActionPrompt(action);
+      if (!prompt) return;
+      if (isStreaming) {
+        throw new Error("智能体正在生成回答中，请稍候再提交。");
+      }
+      if (!runLocal(prompt)) {
+        await handleSend(prompt, { delivery: "auto" });
+      }
+    },
+    [isStreaming, runLocal, handleSend],
+  );
+
+  const handleToggleCodeMode = useCallback(
+    (enabled: boolean) => {
+      setDraftCodeMode(enabled);
+      if (activeConversationId != null) {
+        setSystemBanner(
+          enabled
+            ? "已为后续新会话启用 Code Mode（当前会话保持原配置）。"
+            : "已为后续新会话关闭 Code Mode。",
+        );
+      }
+    },
+    [activeConversationId, setDraftCodeMode, setSystemBanner],
+  );
+
+  const handleAuthenticated = useCallback(async () => {
+    const activeId = useStudioStore.getState().activeAgentId;
+    try {
+      await withChordRef(AgentRuntime, { agentId: activeId }, (ref) =>
+        ref.connect({ cwd: effectiveCwd }, BACKGROUND_CONTEXT),
+      );
+      useStudioStore.getState().setAuthOk(activeId, true);
+    } catch {
+      useStudioStore.getState().setAuthOk(activeId, false);
+    }
+  }, [effectiveCwd]);
+
+  const handleLogout = useCallback(async () => {
+    const activeId = useStudioStore.getState().activeAgentId;
+    try {
+      await logoutAgent(activeId);
+    } catch (e: unknown) {
+      reportError("AgentLogout", e);
+    }
+  }, []);
+
+  return {
+    runLocal,
+    handleSelectWorkspace,
+    handleConnect,
+    handleSelectAgent,
+    handleNewSession,
+    handleCreateSession,
+    handleEnsureSession,
+    handleOpenSession,
+    handleDeleteSession,
+    handleDeleteActiveSession,
+    handleForkSession,
+    handleForkSessionItem,
+    handleCompactSession,
+    handleRewindSession,
+    handleSend,
+    handleStop,
+    handleResumeInterrupted,
+    handleSteer,
+    handleWithdraw,
+    handlePermRespond,
+    handleTrustMcpTool,
+    handleElicRespond,
+    handleSetConfig,
+    handleSelectModelVariant,
+    handleApplyModel,
+    handleSetMode,
+    handleSubmitPrompt,
+    handleGenerativeAction,
+    handleToggleCodeMode,
+    handleAuthenticated,
+    handleLogout,
+  };
+}

@@ -425,18 +425,22 @@ function ResourceRow({
     action();
   };
 
-  const menu = renderMenu?.(row.item, {
-    close: () => onMenuOpenChange(false),
-    rename: () => {
-      onMenuOpenChange(false);
-      onRenameStart();
-    },
-    moves,
-    delete: onDelete ? () => {
-      onMenuOpenChange(false);
-      onDelete();
-    } : undefined,
-  }) ?? (
+  const menu = renderMenu
+    ? renderMenu(row.item, {
+        close: () => onMenuOpenChange(false),
+        rename: () => {
+          onMenuOpenChange(false);
+          onRenameStart();
+        },
+        moves,
+        delete: onDelete
+          ? () => {
+              onMenuOpenChange(false);
+              onDelete();
+            }
+          : undefined,
+      })
+    : (
     <>
       <ResourceMenuAction icon={Pencil} onSelect={runFromMenu(onRenameStart)}>
         重命名
@@ -477,6 +481,7 @@ function ResourceRow({
       )}
     </>
   );
+  const hasMenu = menu !== null && menu !== undefined && menu !== false;
 
   return (
     <motion.div
@@ -508,7 +513,7 @@ function ResourceRow({
         else onSelect();
       }}
       onContextMenu={(event) => {
-        if (row.item.disabled || renaming) return;
+        if (row.item.disabled || renaming || !hasMenu) return;
         event.preventDefault();
         onMenuOpenChange(true);
       }}
@@ -582,7 +587,7 @@ function ResourceRow({
         <span className="shrink-0">{row.item.badge}</span>
       )}
 
-      {!renaming && !row.item.disabled ? (
+      {!renaming && !row.item.disabled && hasMenu ? (
         <div className="relative shrink-0">
           <button
             type="button"
@@ -604,8 +609,9 @@ function ResourceRow({
           {/* Context popover */}
           {menuOpen && (
             <div
+              role="menu"
               onClick={(e) => e.stopPropagation()}
-              className="absolute right-0 top-full mt-1 z-50 w-36 rounded-lg border border-border bg-popover/95 p-1 text-popover-foreground shadow-lg backdrop-blur-md animate-in fade-in-0 zoom-in-95"
+              className="absolute right-0 top-full mt-1 z-50 min-w-44 rounded-lg border border-border bg-popover/95 p-1 text-popover-foreground shadow-lg backdrop-blur-md animate-in fade-in-0 zoom-in-95"
             >
               <div data-sidebar-resource-menu={row.item.id}>{menu}</div>
             </div>

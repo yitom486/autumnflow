@@ -1,0 +1,230 @@
+import { useEffect, useMemo, useRef } from "react";
+import {
+  useAgentRuntime,
+  useConversationList,
+  useConversationView,
+  useStudioCatalog,
+} from "@/hooks/useChordStudio";
+import type { SessionItem } from "@/components/universal/Sidebar";
+import {
+  catalogToSessionItems,
+  durableUsageToUsageState,
+  inboxItemsToQueuedPrompts,
+  interactionsToPending,
+  projectTranscriptAndLiveToMessages,
+  runtimeDtoToAgentSummary,
+} from "@/lib/durable-view-adapter";
+import { normalizeAgentCommands } from "@/lib/slash-commands";
+import { findConfigOption, type ConfigOptionLike } from "@/lib/universal-api";
+import { useStudioStore, type StudioShallow } from "@/stores/useStudioStore";
+import type { JsonValue } from "../../shared/durable-types";
+
+function normalizeConfigOptions(raw: unknown): ConfigOptionLike[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw
+    .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+    .map((item) => {
+      const id =
+        typeof item.id === "string" && item.id
+          ? item.id
+          : typeof item.configId === "string"
+            ? item.configId
+            : "";
+      return {
+        id,
+        configId: typeof item.configId === "string" ? item.configId : id,
+        name: typeof item.name === "string" ? item.name : id,
+        description: typeof item.description === "string" ? item.description : null,
+        category: typeof item.category === "string" ? item.category : null,
+        type: typeof item.type === "string" ? item.type : "select",
+        currentValue: item.currentValue,
+        options: Array.isArray(item.options) ? item.options : undefined,
+      };
+    })
+    .filter((item) => Boolean(item.id));
+}
+
+function extractGoalText(raw: JsonValue | undefined): string | null {
+  if (typeof raw === "string") return raw.trim() || null;
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const candidate = obj.summary ?? obj.title ?? obj.text ?? obj.description;
+    if (typeof candidate === "string" && candidate.trim()) return candidate.trim();
+  }
+  return null;
+}
+
+/**
+ * Live Chord subscriptions and pure Durable-to-UI projections for the Studio shell.
+ * Keeps all server-derived read state out of Zustand and `App.tsx`.
+ */
+export function useStudioSessionView(s: StudioShallow) {
+  const autoSelectedRef = useRef(false);
+  const activeConversationId = s.activeConversationId;
+
+  const studioCatalog = useStudioCatalog();
+  const convList = useConversationList();
+  const convView = useConversationView(activeConversationId);
+  const agentRuntime = useAgentRuntime(s.activeAgentId);
+
+  const agents = useMemo(
+    () => studioCatalog.agents.map(runtimeDtoToAgentSummary),
+    [studioCatalog.agents],
+  );
+  const activeAgent = useMemo(
+    () => agents.find((a) => a.id === s.activeAgentId),
+    [agents, s.activeAgentId],
+  );
+  const connected = Boolean(activeAgent?.status?.connected);
+
+  const authOkMap = useMemo(() => {
+    const map: Record<string, boolean | null> = { ...s.authOk };
+    for (const dto of studioCatalog.agents) {
+      if (dto.connectionStatus === "awaiting_auth") map[dto.id] = false;
+      else if (dto.connected && map[dto.id] !== false) map[dto.id] = true;
+    }
+    return map;
+  }, [studioCatalog.agents, s.authOk]);
+
+  const sessions = useMemo<SessionItem[]>(
+    () =>
+      catalogToSessionItems(
+        convList.catalog,
+        (agentId) => agents.find((a) => a.id === agentId)?.title || agentId,
+      ),
+    [convList.catalog, agents],
+  );
+
+  // Sync externalSessionId into thin UI store so leaf widgets (e.g. AcpToolContents) can read it.
+  useEffect(() => {
+    const extId = convView.meta?.externalSessionId ?? null;
+    if (useStudioStore.getState().sessionId !== extId) {
+      useStudioStore.getState().setSessionId(extId);
+    }
+  }, [convView.meta?.externalSessionId]);
+
+  // Auto-select the most recent conversation on initial catalog hydration (once).
+  useEffect(() => {
+    if (autoSelectedRef.current) return;
+    if (activeConversationId !== null) {
+      autoSelectedRef.current = true;
+      return;
+    }
+    if (!convList.catalog) return;
+    autoSelectedRef.current = true;
+    const rows = Object.values(convList.catalog.byId)
+      .filter((r) => r.origin !== "subagent")
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+    const preferred = rows.find((r) => r.agentId === s.activeAgentId) ?? rows[0];
+    if (preferred) {
+      useStudioStore.getState().setActiveConversationId(preferred.conversationId, {
+        agentId: preferred.agentId,
+        sessionId: preferred.externalSessionId,
+      });
+    }
+  }, [convList.catalog, activeConversationId, s.activeAgentId]);
+
+  const messages = useMemo(
+    () => projectTranscriptAndLiveToMessages(convView.transcript, convView.live),
+    [convView.transcript, convView.live],
+  );
+  const usage = useMemo(
+    () => durableUsageToUsageState(convView.live?.usage ?? convView.meta?.usage),
+    [convView.live?.usage, convView.meta?.usage],
+  );
+  const queuedPrompts = useMemo(
+    () => inboxItemsToQueuedPrompts(convView.inbox?.items),
+    [convView.inbox?.items],
+  );
+  const { permissions, elicitations } = useMemo(
+    () => interactionsToPending(convView.interactions),
+    [convView.interactions],
+  );
+  const isStreaming = Boolean(convView.live?.active);
+  const configOptions = useMemo(
+    () => normalizeConfigOptions(convView.meta?.configOptions),
+    [convView.meta?.configOptions],
+  );
+  const modelOption = useMemo(() => findConfigOption(configOptions, "model") ?? null, [configOptions]);
+  const currentModelId = useMemo(() => {
+    if (convView.modelVariants?.currentRawValue) return convView.modelVariants.currentRawValue;
+    if (modelOption?.currentValue != null) return String(modelOption.currentValue);
+    return undefined;
+  }, [convView.modelVariants?.currentRawValue, modelOption?.currentValue]);
+  const goalText = useMemo(() => extractGoalText(convView.meta?.goal), [convView.meta?.goal]);
+  const availableCommands = useMemo(
+    () => normalizeAgentCommands(convView.meta?.availableCommands ?? []),
+    [convView.meta?.availableCommands],
+  );
+  const modes = useMemo(() => {
+    const raw = convView.meta?.modes;
+    if (!raw || typeof raw !== "object") return null;
+    const obj = raw as Record<string, unknown>;
+    return {
+      currentModeId:
+        typeof convView.meta?.modeId === "string" && convView.meta.modeId
+          ? convView.meta.modeId
+          : typeof obj.currentModeId === "string"
+            ? obj.currentModeId
+            : undefined,
+      availableModes: Array.isArray(obj.availableModes)
+        ? (obj.availableModes as Array<{ id: string; name?: string; description?: string }>)
+        : undefined,
+    };
+  }, [convView.meta?.modes, convView.meta?.modeId]);
+
+  const headerSessionTitle = convView.meta?.title || undefined;
+  const sessionCwd = convView.meta?.cwd || null;
+  const isWsl = Boolean(typeof localStorage !== "undefined" && localStorage.getItem("acp_wsl_native_distro"));
+  const rawEffective = s.currentWorkspace || sessionCwd;
+  const effectiveCwd =
+    isWsl && rawEffective && /^\/mnt\/[a-zA-Z](\/|$)/i.test(rawEffective)
+      ? s.currentWorkspace && !/^\/mnt\//i.test(s.currentWorkspace)
+        ? s.currentWorkspace
+        : null
+      : rawEffective;
+
+  const runtimeCaps = activeAgent?.capabilities ?? null;
+  const rawAgentCaps = (activeAgent?.status?.agentCapabilities || {}) as Record<string, unknown>;
+  const rawSessionCaps = (rawAgentCaps.sessionCapabilities || {}) as Record<string, unknown>;
+
+  return {
+    autoSelectedRef,
+    studioCatalog,
+    convList,
+    convView,
+    agentRuntime,
+    agents,
+    activeAgent,
+    connected,
+    authOkMap,
+    sessions,
+    messages,
+    usage,
+    queuedPrompts,
+    permissions,
+    elicitations,
+    isStreaming,
+    configOptions,
+    modelOption,
+    currentModelId,
+    goalText,
+    availableCommands,
+    modes,
+    headerSessionTitle,
+    effectiveCwd,
+    runtimeCaps,
+    supportsList: Boolean(runtimeCaps?.listSessions || "list" in rawSessionCaps),
+    supportsFork: Boolean(runtimeCaps?.fork || "fork" in rawSessionCaps),
+    supportsCompaction: Boolean(runtimeCaps?.compaction),
+    supportsCompactionInstructions: Boolean(runtimeCaps?.compactionInstructions),
+    supportsRewind: Boolean(runtimeCaps?.rewind),
+    supportsSteeringInject: runtimeCaps?.steering === "inject",
+    supportsProviders: Boolean(rawAgentCaps.providers),
+    supportsAdditionalDirs: "additionalDirectories" in rawSessionCaps,
+    supportsMcpHttp: Boolean(runtimeCaps?.mcpHttp),
+    supportImage: Boolean(runtimeCaps?.imagePrompts),
+  };
+}
+
+export type StudioSessionView = ReturnType<typeof useStudioSessionView>;

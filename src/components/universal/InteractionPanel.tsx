@@ -1,34 +1,39 @@
-import React from "react";
-import { ShieldAlert } from "lucide-react";
-import ApprovalCard, { type ApprovalOptionItem, type ApprovalQuestion } from "@/components/primitives/ApprovalCard";
+import React, { useMemo, useState } from "react";
+import { Server, ShieldAlert, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import ApprovalCard, {
+  type ApprovalOptionItem,
+  type ApprovalQuestion,
+} from "@/components/primitives/ApprovalCard";
 import { ElicitationCard } from "@/components/universal/ElicitationCard";
 import type { PendingElicitation, PendingPermission } from "@/lib/universal-api";
 import type { CreateElicitationResponse } from "@agentclientprotocol/sdk";
+import { analyzePermissionOpsRisk } from "../../../shared/ops-risk";
 
 export interface InteractionPanelProps {
   permissions: PendingPermission[];
   elicitations: PendingElicitation[];
   onRespondPermission: (p: PendingPermission, optionId: string | null) => void;
   onRespondElicitation: (e: PendingElicitation, result: CreateElicitationResponse) => void;
+  /** Optional one-click trusted MCP tool allowlist callback (`setSessionTrustedMcpTools`). */
+  onTrustMcpTool?: (p: PendingPermission, serverName: string, toolName: string) => void;
   respondingId: string | null;
 }
 
 /**
- * 权限与提问的独立弹窗。
+ * 权限与提问的独立弹窗（由 Durable PendingInteractionsDoc + Chord 实时驱动）。
  *
- * 这两类请求会阻塞当前这一轮，所以它们必须从工具列表里独立出来、明确地弹到
- * 台面上，而不是藏在某张卡片里。
- *
- * 浮层是项目自己的（非模态）：输入框仍然可用，用户可以直接输入一条新消息来
- * 结束这次等待（等同于拒绝当前请求并继续）。内嵌的卡片带自己的 `<form>` 与
- * 折叠菜单，放进 Radix 的 Dialog 门户会吞掉交互，因此这里沿用项目既有的浮层
- * 写法（与凭据弹窗一致）。
+ * 支持：
+ * - 方言分类（`permission` / `question`）与 `nonAutoApprovable` 约束
+ * - 高危安全提示横幅（例如 Antigravity `agy.security.warning`）
+ * - 一键信任当前会话指定 MCP 工具（`setSessionTrustedMcpTools`）
  */
 export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   permissions,
   elicitations,
   onRespondPermission,
   onRespondElicitation,
+  onTrustMcpTool,
   respondingId,
 }) => {
   if (permissions.length === 0 && elicitations.length === 0) return null;
@@ -45,7 +50,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
           <div>
             <h2 className="text-sm font-bold">智能体正在等待你的选择</h2>
             <p className="text-xs text-muted-foreground">
-              这一轮在等你：选择一项、拒绝，或者直接在输入框里发一条新消息来继续。
+              多窗口同步生效：批准、拒绝或填写表单后本轮将继续执行。
             </p>
           </div>
         </div>
@@ -56,6 +61,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
             p={p}
             busy={respondingId === p.permissionId}
             onRespond={onRespondPermission}
+            onTrustMcpTool={onTrustMcpTool}
           />
         ))}
         {elicitations.map((e) => (
@@ -86,18 +92,44 @@ function getOptionDescription(kind?: string): string | undefined {
   }
 }
 
+/** Parse structured MCP tool names like `mcp__studio-ui__render_editorial_diagram`. */
+function extractMcpToolParts(tool: Record<string, unknown> | null): { serverName: string; toolName: string } | null {
+  if (!tool) return null;
+  const rawName = typeof tool.name === "string" ? tool.name.trim() : "";
+  if (!rawName) return null;
+  const match = /^mcp__([^_][^/]*?)__(.+)$/.exec(rawName);
+  if (match) return { serverName: match[1], toolName: match[2] };
+  const colonMatch = /^([a-z0-9_-]+)[:/]([a-z0-9_.-]+)$/i.exec(rawName);
+  if (colonMatch) return { serverName: colonMatch[1], toolName: colonMatch[2] };
+  return null;
+}
+
+function isRejectChoice(optionId: string | null, optionKind?: string): boolean {
+  if (!optionId) return true;
+  if (optionKind === "reject_once" || optionKind === "reject_always") return true;
+  return /^(?:reject|deny|cancel|refuse|decline)/i.test(optionId);
+}
+
 function PermissionPrompt({
   p,
   onRespond,
+  onTrustMcpTool,
   busy,
 }: {
   p: PendingPermission;
   onRespond: InteractionPanelProps["onRespondPermission"];
+  onTrustMcpTool?: InteractionPanelProps["onTrustMcpTool"];
   busy: boolean;
 }) {
-  const tool = p.toolCall as any;
+  const [pendingHighRiskChoice, setPendingHighRiskChoice] = useState<{
+    optionId: string;
+    label: string;
+  } | null>(null);
+
+  const tool = (p.toolCall && typeof p.toolCall === "object" ? p.toolCall : null) as Record<string, any> | null;
   const toolTitle = tool?.title || tool?.toolCallId || p.permissionId;
-  const kind = tool?.kind ? `[${tool.kind}] ` : "";
+  const kindPrefix = tool?.kind ? `[${tool.kind}] ` : "";
+  const isQuestion = p.kind === "question";
   const toolDetail =
     tool?.command ||
     (tool?.rawInput?.command ? String(tool.rawInput.command) : "") ||
@@ -106,45 +138,195 @@ function PermissionPrompt({
     tool?.description ||
     "";
 
-  const options: ApprovalOptionItem[] = p.options && p.options.length > 0
-    ? p.options.map((o) => ({
-        label: o.name || o.optionId,
-        description: getOptionDescription(o.kind),
-        value: o.optionId,
-      }))
-    : [
-        { label: "允许执行", description: "仅允许当前操作一次", value: "allow_once" },
-        { label: "拒绝执行", description: "取消此操作", value: "reject_once" },
-      ];
+  const opsRisk = useMemo(
+    () =>
+      p.opsRisk ??
+      analyzePermissionOpsRisk({
+        title: String(toolTitle),
+        kind: typeof tool?.kind === "string" ? tool.kind : null,
+        requestKind: isQuestion ? "question" : "permission",
+        rawInput: tool?.rawInput ?? tool,
+        locations: Array.isArray(tool?.locations) ? tool.locations : null,
+        securityWarning: p.securityWarning ?? null,
+      }),
+    [p.opsRisk, toolTitle, tool, isQuestion, p.securityWarning],
+  );
+
+  const isHighRisk = opsRisk?.level === "high";
+  const mcpParts =
+    !p.nonAutoApprovable && !isHighRisk && !isQuestion ? extractMcpToolParts(tool) : null;
+
+  const options: ApprovalOptionItem[] =
+    p.options && p.options.length > 0
+      ? p.options.map((o) => ({
+          label: o.name || o.optionId,
+          description: getOptionDescription(o.kind),
+          value: o.optionId,
+        }))
+      : [
+          { label: "允许执行", description: "仅允许当前操作一次", value: "allow_once" },
+          { label: "拒绝执行", description: "取消此操作", value: "reject_once" },
+        ];
 
   const question: ApprovalQuestion = {
-    q: `【安全授权】执行 ${kind}${toolTitle}`,
+    q: isQuestion ? `【智能体提问】${toolTitle}` : `【安全授权】执行 ${kindPrefix}${toolTitle}`,
     description: toolDetail ? String(toolDetail).slice(0, 160) : undefined,
     type: "radio",
     options,
   };
 
   return (
-    <fieldset disabled={busy} aria-busy={busy} className="min-w-0">
+    <fieldset disabled={busy} aria-busy={busy} className="min-w-0 space-y-2">
+      {opsRisk && (
+        <div
+          role="alert"
+          data-ops-risk={opsRisk.level}
+          className={
+            isHighRisk
+              ? "space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
+              : "space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2.5 text-xs text-warning"
+          }
+        >
+          <div className="flex flex-wrap items-center gap-1.5">
+            <TriangleAlert className="w-4 h-4 shrink-0" />
+            <span className="font-semibold">
+              {isHighRisk ? "高危运维操作" : "中危运维提醒"}：{opsRisk.actionLabel}
+            </span>
+            {opsRisk.targetHost && (
+              <span className="inline-flex items-center gap-1 rounded border border-border bg-card/80 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
+                <Server className="w-3 h-3 shrink-0 text-muted-foreground" />
+                {opsRisk.targetHost}
+              </span>
+            )}
+          </div>
+          <div className="text-foreground/90 leading-relaxed">
+            <span className="font-medium text-muted-foreground">影响范围：</span>
+            {opsRisk.impactScope}
+          </div>
+          {opsRisk.rollbackHint && (
+            <div className="text-muted-foreground leading-relaxed">
+              <span className="font-medium">回滚建议：</span>
+              {opsRisk.rollbackHint}
+            </div>
+          )}
+        </div>
+      )}
+
+      {p.securityWarning && (p.securityWarning.title || p.securityWarning.message) && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+        >
+          <TriangleAlert className="w-4 h-4 mt-0.5 shrink-0" />
+          <div className="space-y-0.5">
+            {p.securityWarning.title && (
+              <div className="font-semibold">{p.securityWarning.title}</div>
+            )}
+            {p.securityWarning.message && (
+              <div className="leading-relaxed">{p.securityWarning.message}</div>
+            )}
+          </div>
+        </div>
+      )}
+
       <ApprovalCard
         externallyManaged
         questions={[question]}
         labels={{
           skip: "拒绝",
-          continue: "授权执行",
-          send: busy ? "提交中…" : "批准执行",
+          continue: isQuestion ? "确认回答" : "授权执行",
+          send: busy ? "提交中…" : isQuestion ? "提交回答" : "批准执行",
           customPlaceholder: "说明或参数补充（可选）…",
-          sentMessage: "授权请求已处理",
+          sentMessage: "请求已处理",
         }}
         onSubmitted={(answers) => {
           const selectedIdx = answers[0]?.[0] ?? 0;
           const opt = options[selectedIdx];
-          const optionId = typeof opt === "string" ? opt : (opt?.value || p.options?.[selectedIdx]?.optionId || null);
+          const rawOpt = p.options?.[selectedIdx];
+          const optionId =
+            typeof opt === "string"
+              ? opt
+              : opt?.value || rawOpt?.optionId || null;
+          const label =
+            typeof opt === "string"
+              ? opt
+              : opt?.label || rawOpt?.name || optionId || "批准执行";
+
+          if (opsRisk?.requiresConfirmTap && optionId && !isRejectChoice(optionId, rawOpt?.kind)) {
+            setPendingHighRiskChoice({ optionId, label });
+            return;
+          }
+          setPendingHighRiskChoice(null);
           onRespond(p, optionId);
         }}
-        onDismiss={() => onRespond(p, null)}
+        onDismiss={() => {
+          setPendingHighRiskChoice(null);
+          onRespond(p, null);
+        }}
         className="w-full max-w-full"
       />
+
+      {pendingHighRiskChoice && opsRisk?.requiresConfirmTap && (
+        <div
+          role="alert"
+          data-testid="high-risk-confirm-bar"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/50 bg-destructive/15 px-3 py-2 text-xs"
+        >
+          <div className="min-w-0 flex-1 text-foreground">
+            <span className="font-semibold text-destructive">高危二次确认：</span>
+            确认以「{pendingHighRiskChoice.label}」在
+            <span className="mx-1 font-mono font-semibold">
+              {opsRisk.targetHost ?? "当前环境"}
+            </span>
+            执行「{opsRisk.actionLabel}」？
+          </div>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              disabled={busy}
+              onClick={() => setPendingHighRiskChoice(null)}
+              className="h-7 px-2.5 text-xs"
+            >
+              取消
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant="destructive"
+              disabled={busy}
+              onClick={() => {
+                const chosen = pendingHighRiskChoice.optionId;
+                setPendingHighRiskChoice(null);
+                onRespond(p, chosen);
+              }}
+              className="h-7 px-2.5 text-xs"
+            >
+              确认执行高危操作
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {mcpParts && onTrustMcpTool && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-1.5 text-xs">
+          <span className="text-muted-foreground truncate">
+            MCP 工具：<span className="font-mono text-foreground">{mcpParts.serverName}/{mcpParts.toolName}</span>
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => onTrustMcpTool(p, mcpParts.serverName, mcpParts.toolName)}
+            className="h-7 gap-1 text-xs shrink-0"
+          >
+            <ShieldCheck className="w-3.5 h-3.5 text-success" />
+            本会话信任并批准
+          </Button>
+        </div>
+      )}
     </fieldset>
   );
 }

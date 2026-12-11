@@ -1,10 +1,8 @@
-import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
-import { fetchAgents, sessionRpc, getWorkspaceDefault, providersRpc, gitStatus, gitFile, type AgentSummary } from "@/lib/universal-api";
-import type { SessionItem } from "@/components/universal/Sidebar";
+import { useQuery, type QueryClient } from "@tanstack/react-query";
+import { getWorkspaceDefault, providersRpc, gitStatus, gitFile } from "@/lib/universal-api";
+import type { SessionItem } from "@/components/universal/SessionRow";
 
 export const acpKeys = {
-  agents: ["universal", "agents"] as const,
-  sessions: (agentId: string) => ["universal", "sessions", agentId] as const,
   workspaceDefault: ["universal", "workspace", "default"] as const,
   providers: (agentId: string) => ["universal", "providers", agentId] as const,
   gitStatus: (cwd: string) => ["universal", "git", "status", cwd] as const,
@@ -15,6 +13,7 @@ export function normalizeSessions(res: any): SessionItem[] {
   const items = res?.sessions || [];
   return (Array.isArray(items) ? items : []).map((s: any) => ({
     sessionId: s.sessionId || s.id,
+    externalSessionId: s.sessionId || s.id,
     title: s.title,
     cwd: s.cwd,
     updatedAt: s.updatedAt,
@@ -25,28 +24,7 @@ export function normalizeSessions(res: any): SessionItem[] {
   }));
 }
 
-/** Server state: agent profiles + connection status (polls in background). */
-export function useAgentsQuery() {
-  return useQuery<AgentSummary[]>({
-    queryKey: acpKeys.agents,
-    queryFn: fetchAgents,
-    refetchInterval: 15000,
-    staleTime: 5000,
-  });
-}
-
-/** App-managed references remain available even when the native agent is disconnected. */
-export function useSessionsQuery(agentId: string, enabled: boolean) {
-  return useQuery<SessionItem[]>({
-    queryKey: acpKeys.sessions(agentId),
-    queryFn: () => sessionRpc(agentId, "history", {}).then(normalizeSessions),
-    enabled: !!agentId,
-    staleTime: 5000,
-    refetchInterval: 5000,
-  });
-}
-
-/** Gateway default workspace (rarely changes; shared by App + TerminalDrawer). */
+/** Gateway default workspace (shared by App + TerminalDrawer). */
 export function useWorkspaceDefaultQuery(enabled = true) {
   return useQuery({
     queryKey: acpKeys.workspaceDefault,
@@ -87,18 +65,10 @@ export function useGitFileQuery(cwd: string | null, file: string | null, enabled
   });
 }
 
-export function invalidateAgents(qc: QueryClient) {
-  void qc.invalidateQueries({ queryKey: acpKeys.agents });
-}
-
 export function invalidateProviders(qc: QueryClient, agentId: string) {
   void qc.invalidateQueries({ queryKey: acpKeys.providers(agentId) });
 }
 
 export function invalidateGit(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: ["universal", "git"], exact: false });
-}
-
-export function invalidateSessions(qc: QueryClient, agentId: string) {
-  void qc.invalidateQueries({ queryKey: acpKeys.sessions(agentId) });
 }
