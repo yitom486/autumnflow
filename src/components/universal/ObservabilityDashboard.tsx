@@ -25,6 +25,7 @@ import {
   useObservabilityTraces,
 } from "@/lib/acp-queries";
 import { cn } from "@/lib/utils";
+import { buildDiagnosisPrompt } from "@/lib/observability-diagnosis";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
@@ -112,42 +113,6 @@ function outcomeLabel(outcome: string): string {
   if (outcome === "interrupted") return "已中断";
   if (outcome === "error") return "失败";
   return "未知";
-}
-
-function buildDiagnosisPrompt(overview: ObservabilityOverview): string {
-  const payload = {
-    generatedAt: new Date(overview.generatedAt).toISOString(),
-    windowMs: overview.windowMs,
-    truncated: overview.truncated,
-    totals: overview.totals,
-    agents: overview.agents.slice(0, 8),
-    recentErrors: overview.recentErrors.slice(0, 6).map((trace) => ({
-      traceId: trace.traceId,
-      agentId: trace.agentId,
-      durationMs: trace.durationMs,
-      outcome: trace.outcome,
-      errorKind: trace.errorKind,
-    })),
-    slowestRecent: overview.recent
-      .slice()
-      .sort((left, right) => right.durationMs - left.durationMs)
-      .slice(0, 6)
-      .map((trace) => ({
-        traceId: trace.traceId,
-        agentId: trace.agentId,
-        durationMs: trace.durationMs,
-        outcome: trace.outcome,
-      })),
-    services: overview.services,
-  };
-  return [
-    "你是 AutumnFlow 的 SRE 诊断助手。请基于下面的聚合遥测做一次运维诊断。",
-    "数据不含提示词正文、工具输出正文或文件路径；不要臆造未提供的证据。",
-    "请严格按四段输出：结论、关键证据、风险、下一步动作。",
-    "优先判断：失败是否集中、P95 是否异常、MCP stateless 是否健康、是否存在遥测丢弃。",
-    "",
-    JSON.stringify(payload, null, 2),
-  ].join("\n");
 }
 
 const MetricCard: React.FC<{
