@@ -972,6 +972,28 @@ export class RuntimeManager {
     if (active) await active.promise;
   }
 
+  /**
+   * Inject an already-queued inbox submission directly into the active turn via
+   * native mid-turn steering (`delivery: "steer"`), withdrawing it from the inbox
+   * only after the steer succeeds so failed steers never lose the user's prompt.
+   */
+  async steerQueuedSubmission(conversationId: number, submissionId: number): Promise<boolean> {
+    const inbox = await this.kernel.snapshotInbox(conversationId);
+    const item = inbox?.items.find((entry) => entry.submissionId === submissionId);
+    if (!item) return false;
+    const res = await this.sendMessage(conversationId, {
+      requestId: `steer-${item.requestId}`,
+      text: item.text,
+      displayText: item.displayText,
+      blocks: item.blocks,
+      images: item.images,
+      delivery: "steer",
+    });
+    if (res.outcome !== "steered") return false;
+    await this.kernel.withdrawSubmission(conversationId, submissionId);
+    return true;
+  }
+
   async cancelTurn(
     conversationId: number,
     options: { reason?: "cancelled" | "interrupted" } = {},

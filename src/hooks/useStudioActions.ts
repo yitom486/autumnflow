@@ -279,8 +279,10 @@ export function useStudioActions({
   const handleDeleteSession = useCallback(
     async (conversationId: number, deleteRemote: boolean) => {
       await convList.deleteConversation(conversationId, deleteRemote);
-      if (useStudioStore.getState().activeConversationId === conversationId) {
-        useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+      const studio = useStudioStore.getState();
+      studio.clearSessionUi(String(conversationId));
+      if (studio.activeConversationId === conversationId) {
+        studio.setActiveConversationId(null, { sessionId: null });
       }
     },
     [convList],
@@ -502,6 +504,32 @@ export function useStudioActions({
         await convView.withdrawQueued(submissionId);
       } catch (err) {
         reportError("WithdrawQueued", err);
+      }
+    },
+    [convView],
+  );
+
+  const handlePrioritizeQueued = useCallback(
+    async (id: string) => {
+      const submissionId = Number(id);
+      if (!Number.isInteger(submissionId)) return;
+      try {
+        await convView.prioritizeQueued(submissionId);
+      } catch (err) {
+        reportError("PrioritizeQueued", err);
+      }
+    },
+    [convView],
+  );
+
+  const handleSteerQueued = useCallback(
+    async (id: string) => {
+      const submissionId = Number(id);
+      if (!Number.isInteger(submissionId)) return;
+      try {
+        await convView.steerQueued(submissionId);
+      } catch (err) {
+        reportError("SteerQueued", err);
       }
     },
     [convView],
@@ -780,6 +808,8 @@ export function useStudioActions({
     handleResumeInterrupted,
     handleSteer,
     handleWithdraw,
+    handlePrioritizeQueued,
+    handleSteerQueued,
     handlePermRespond,
     handleTrustMcpTool,
     handleElicRespond,

@@ -27,6 +27,7 @@ import {
   toStrictJson,
   type DurableImage,
   type DurablePlanEntry,
+  type DurableRetryNotice,
   type DurableToolCall,
   type DurableToolLocation,
   type DurableUsage,
@@ -61,6 +62,25 @@ function isGenerativeToolName(name?: string | null, title?: string | null): bool
     return GENERATIVE_TOOL_NAMES.has(bare);
   };
   return check(name) || check(title);
+}
+
+function joinTextSegments(base: string, addition: string): string {
+  if (!base) return addition;
+  if (!addition) return base;
+  if (base.endsWith("\n\n")) return `${base}${addition}`;
+  if (base.endsWith("\n")) return `${base}\n${addition}`;
+  return `${base}\n\n${addition}`;
+}
+
+function formatRetryStatusHint(
+  message: string,
+  attempt: number | null,
+  maxAttempts: number | null,
+): string {
+  if (attempt !== null && maxAttempts !== null && /reconnect/i.test(message)) {
+    return `正在重新连接 ${attempt}/${maxAttempts}`;
+  }
+  return message.slice(0, 80);
 }
 
 function appendGenerativePlaceholder(content: string, toolCallId: string): string {
@@ -265,7 +285,19 @@ export class TurnEventProjector {
   private readonly ctx: Context;
   private readonly progress: Progress;
 
-  private pendingText = "";
+  /** Sealed completed message segments & inline generative tool placeholders. */
+  private committedText = "";
+  /** Active `messageId` for the currently streaming `agentMessage` item (if provided by transport). */
+  private currentMessageId: string | null = null;
+  /** Unsealed text accumulated for the currently streaming `agentMessage` item. */
+  private currentMessageText = "";
+  /** True when a non-ID'd message segment was paused by thought/tool and should break before next text. */
+  private sealBeforeNextText = false;
+  /** True whenever composed text changed since the last `LiveTurnDoc` write. */
+  private textDirty = false;
+  /** Active in-turn retry/reconnect notice (cleared once new output or tool activity arrives). */
+  private activeRetryNotice: DurableRetryNotice | null = null;
+  private retryNoticeDirty = false;
   private pendingThought = "";
   private thoughtStartedAt: number | null = null;
   private sawFirstText = false;
@@ -278,6 +310,19 @@ export class TurnEventProjector {
   /** Tracks `toolCallId`s seen in this turn for deduplicating normalized + raw streams. */
   private readonly seenNoticeKeys = new Set<string>();
   private serializedOps: Promise<void> = Promise.resolve();
+
+  private composeText(): string {
+    return joinTextSegments(this.committedText, this.currentMessageText);
+  }
+
+  private sealCurrentMessage(): void {
+    if (this.currentMessageText.length > 0) {
+      this.committedText = joinTextSegments(this.committedText, this.currentMessageText);
+      this.currentMessageText = "";
+    }
+    this.currentMessageId = null;
+    this.sealBeforeNextText = false;
+  }
 
   constructor(options: TurnProjectorOptions) {
     this.kernel = options.kernel;
@@ -313,6 +358,82 @@ export class TurnEventProjector {
 
     switch (event.type) {
       case "provider_notice": {
+        if (event.kind === "retry") {
+          const rawEvent = asRecord((event as { raw?: unknown }).raw);
+          const rawUpdate = asRecord(rawEvent?.update);
+          const ext = event as AcpSessionEvent & {
+            retryAction?: unknown;
+            attempt?: unknown;
+            maxAttempts?: unknown;
+            code?: unknown;
+          };
+          const detail =
+            (typeof event.detail === "string" && event.detail.trim() ? event.detail.trim() : null) ??
+            asString(rawUpdate?.detail) ??
+            asString(rawUpdate?.additionalDetails) ??
+            null;
+          const rawRetryAction = ext.retryAction ?? rawUpdate?.retryAction;
+          const shouldResetPending = rawRetryAction !== "none";
+          const attemptMatch = event.message.match(/(\d+)\s*\/\s*(\d+)/);
+          const attempt =
+            typeof ext.attempt === "number" && Number.isFinite(ext.attempt)
+              ? ext.attempt
+              : typeof rawUpdate?.attempt === "number" && Number.isFinite(rawUpdate.attempt)
+                ? rawUpdate.attempt
+                : attemptMatch
+                  ? Number(attemptMatch[1])
+                  : null;
+          const maxAttempts =
+            typeof ext.maxAttempts === "number" && Number.isFinite(ext.maxAttempts)
+              ? ext.maxAttempts
+              : typeof rawUpdate?.maxAttempts === "number" && Number.isFinite(rawUpdate.maxAttempts)
+                ? rawUpdate.maxAttempts
+                : attemptMatch
+                  ? Number(attemptMatch[2])
+                  : null;
+          const code =
+            (typeof ext.code === "string" && ext.code ? ext.code : null) ??
+            asString(rawUpdate?.code) ??
+            null;
+
+          // Synchronously roll back any unfinished pre-retry draft so subsequent
+          // retried chunks never glue onto a truncated half-sentence.
+          if (shouldResetPending) {
+            this.currentMessageText = "";
+            this.currentMessageId = null;
+            this.sealBeforeNextText = false;
+            this.textDirty = true;
+          }
+          const retryNotice: DurableRetryNotice = {
+            message: event.message,
+            detail,
+            attempt,
+            maxAttempts,
+            code,
+            updatedAt: this.kernel.now(),
+          };
+          this.activeRetryNotice = retryNotice;
+          this.retryNoticeDirty = true;
+          const hint = formatRetryStatusHint(event.message, attempt, maxAttempts);
+
+          this.enqueueStructural(async () => {
+            await this.kernel.patchLiveTurn(
+              this.conversationId,
+              (live) => {
+                if (!live.active) return;
+                live.text = this.composeText();
+                live.retryNotice = this.activeRetryNotice;
+                if (this.activeRetryNotice) {
+                  live.statusHint = hint;
+                }
+              },
+              "immediate",
+              this.ctx,
+            );
+          });
+          return;
+        }
+
         const dedupeKey = `${event.kind}:${event.message}:${event.resetsAt ?? ""}`;
         if (this.seenNoticeKeys.has(dedupeKey)) return;
         this.seenNoticeKeys.add(dedupeKey);
@@ -342,11 +463,23 @@ export class TurnEventProjector {
 
       case "context_usage": {
         const rawRec = asRecord((event as { raw?: unknown }).raw);
+        const rawUpdate = asRecord(rawRec?.update);
         const rawPromptUsage =
           asRecord(rawRec?.usage) ?? asRecord(asRecord(rawRec?._meta)?.usage);
         const isPromptResponseUsage = Boolean(
           rawPromptUsage && event.maxTokens === undefined && rawRec?.sessionUpdate !== "usage_update",
         );
+        const extPromptTokens = (event as AcpSessionEvent & { promptTokens?: unknown }).promptTokens;
+        const promptTokens =
+          typeof extPromptTokens === "number" && Number.isFinite(extPromptTokens)
+            ? extPromptTokens
+            : typeof rawUpdate?.promptTokens === "number" && Number.isFinite(rawUpdate.promptTokens)
+              ? rawUpdate.promptTokens
+              : typeof rawPromptUsage?.promptTokens === "number"
+                ? rawPromptUsage.promptTokens
+                : typeof rawPromptUsage?.prompt_tokens === "number"
+                  ? rawPromptUsage.prompt_tokens
+                  : undefined;
         const totalTokens =
           typeof rawPromptUsage?.totalTokens === "number"
             ? rawPromptUsage.totalTokens
@@ -367,6 +500,7 @@ export class TurnEventProjector {
           // billing totals and must never overwrite the context-window occupancy (`used`).
           ...(isPromptResponseUsage ? {} : { usedTokens: event.usedTokens ?? null }),
           ...(event.maxTokens !== undefined ? { maxTokens: event.maxTokens } : {}),
+          ...(promptTokens !== undefined ? { promptTokens } : {}),
           ...(event.inputTokens !== undefined ? { inputTokens: event.inputTokens } : {}),
           ...(event.outputTokens !== undefined ? { outputTokens: event.outputTokens } : {}),
           ...(totalTokens !== null ? { totalTokens } : {}),
@@ -485,16 +619,66 @@ export class TurnEventProjector {
     const kind = asString(u.sessionUpdate);
     if (!kind) return;
 
+    // 0. Explicit agent message item boundaries (Codex item/started & item/completed)
+    if (kind === "agent_message_item") {
+      const msgId = asString(u.messageId);
+      const phase = asString(u.phase);
+      if (!msgId || (phase !== "started" && phase !== "completed")) return;
+      if (phase === "started") {
+        if (this.currentMessageText.length > 0 && this.currentMessageId !== msgId) {
+          this.sealCurrentMessage();
+        }
+        this.currentMessageId = msgId;
+        this.sealBeforeNextText = false;
+        return;
+      }
+      const finalText = typeof u.text === "string" && u.text.length > 0 ? u.text : null;
+      if (finalText !== null) {
+        if (this.currentMessageId !== null && this.currentMessageId !== msgId && this.currentMessageText.length > 0) {
+          this.sealCurrentMessage();
+        }
+        if (this.currentMessageText !== finalText) {
+          this.currentMessageText = finalText;
+          this.textDirty = true;
+        }
+        if (this.activeRetryNotice !== null) {
+          this.activeRetryNotice = null;
+          this.retryNoticeDirty = true;
+        }
+      }
+      this.sealCurrentMessage();
+      if (this.textDirty || this.retryNoticeDirty) {
+        this.progress.mark();
+      }
+      return;
+    }
+
     // 1. Streaming text chunks (buffered + paced)
     if (kind === "agent_message_chunk") {
       const content = u.content ?? u.text;
       const text = extractTextFromContent(content);
+      const chunkMessageId = asString(u.messageId);
       if (text) {
         if (!this.sawFirstText) {
           this.sawFirstText = true;
           this.onTelemetryEvent?.({ kind: "first_token", at: this.kernel.now() });
         }
-        this.pendingText += text;
+        if (chunkMessageId && this.currentMessageId && chunkMessageId !== this.currentMessageId) {
+          this.sealCurrentMessage();
+          this.currentMessageId = chunkMessageId;
+        } else if (this.sealBeforeNextText && this.currentMessageText.length > 0) {
+          this.sealCurrentMessage();
+          this.currentMessageId = chunkMessageId;
+        } else if (chunkMessageId && !this.currentMessageId) {
+          this.currentMessageId = chunkMessageId;
+        }
+        this.sealBeforeNextText = false;
+        this.currentMessageText += text;
+        this.textDirty = true;
+        if (this.activeRetryNotice !== null) {
+          this.activeRetryNotice = null;
+          this.retryNoticeDirty = true;
+        }
         this.progress.mark();
       }
       const images = extractImagesFromContent(content);
@@ -537,6 +721,9 @@ export class TurnEventProjector {
         if (!this.sawFirstThought) {
           this.sawFirstThought = true;
           this.onTelemetryEvent?.({ kind: "first_thought", at: this.kernel.now() });
+        }
+        if (this.currentMessageText.length > 0 && !this.currentMessageId) {
+          this.sealBeforeNextText = true;
         }
         if (this.thoughtStartedAt === null) this.thoughtStartedAt = this.kernel.now();
         this.pendingThought += text;
@@ -658,6 +845,14 @@ export class TurnEventProjector {
         this.pendingToolOutput.delete(callId);
       }
 
+      if (kind === "tool_call" && this.currentMessageText.length > 0) {
+        this.sealCurrentMessage();
+      }
+      if (this.activeRetryNotice !== null) {
+        this.activeRetryNotice = null;
+        this.retryNoticeDirty = true;
+      }
+
       const prefixedTitle =
         subagentContext && rawTitle
           ? `[${subagentContext.label || "子智能体"}] ${rawTitle}`
@@ -670,6 +865,7 @@ export class TurnEventProjector {
           (live) => {
             if (!live.active) return;
             live.status = live.status === "starting" ? "running" : live.status;
+            live.retryNotice = this.activeRetryNotice;
 
             const idx = live.toolCalls.findIndex((t) => t.id === callId);
             let target: DurableToolCall;
@@ -719,7 +915,9 @@ export class TurnEventProjector {
             }
 
             if (isGenerativeToolName(target.name, target.title)) {
-              live.text = appendGenerativePlaceholder(live.text, target.id);
+              this.sealCurrentMessage();
+              this.committedText = appendGenerativePlaceholder(this.committedText, target.id);
+              live.text = this.composeText();
             }
             live.statusHint = isTerminalToolStatus(target.status)
               ? null
@@ -802,6 +1000,11 @@ export class TurnEventProjector {
       const usage: Partial<DurableUsage> = {
         usedTokens: typeof u.used === "number" ? u.used : null,
         maxTokens: typeof u.size === "number" ? u.size : null,
+        ...(typeof u.promptTokens === "number"
+          ? { promptTokens: u.promptTokens }
+          : typeof metaRec?.promptTokens === "number"
+            ? { promptTokens: metaRec.promptTokens }
+            : {}),
         cachedReadTokens:
           typeof u.cachedReadTokens === "number"
             ? u.cachedReadTokens
@@ -954,18 +1157,22 @@ export class TurnEventProjector {
   }
 
   private async flushBufferedDeltas(mode: "immediate" | "deferred"): Promise<number> {
-    const text = this.pendingText;
+    const textDirty = this.textDirty;
+    const retryNoticeDirty = this.retryNoticeDirty;
+    const composedText = textDirty ? this.composeText() : null;
+    const retryNotice = this.activeRetryNotice;
     const thought = this.pendingThought;
     const thoughtStartedAt = this.thoughtStartedAt;
     const toolDeltas = new Map(this.pendingToolOutput);
 
-    if (!text && !thought && toolDeltas.size === 0) return 0;
+    if (!textDirty && !retryNoticeDirty && !thought && toolDeltas.size === 0) return 0;
 
-    this.pendingText = "";
+    this.textDirty = false;
+    this.retryNoticeDirty = false;
     this.pendingThought = "";
     this.pendingToolOutput.clear();
 
-    let approxBytes = text.length + thought.length;
+    let approxBytes = (composedText ? composedText.length : 0) + thought.length;
     for (const delta of toolDeltas.values()) approxBytes += delta.text.length;
 
     await this.kernel.patchLiveTurn(
@@ -973,14 +1180,23 @@ export class TurnEventProjector {
       (live) => {
         if (!live.active) return;
         if (live.status === "starting") live.status = "running";
-        if (text) {
-          live.text += text;
-          live.statusHint = null;
-          if (live.thoughtTiming && live.thoughtTiming.completedAt === null) {
+        if (composedText !== null) {
+          const hasFreshOutput = composedText.length > 0 && composedText !== live.text;
+          live.text = composedText;
+          if (hasFreshOutput && !retryNotice) {
+            live.statusHint = null;
+          }
+          if (hasFreshOutput && live.thoughtTiming && live.thoughtTiming.completedAt === null) {
             live.thoughtTiming = {
               ...live.thoughtTiming,
               completedAt: this.kernel.now(),
             };
+          }
+        }
+        if (retryNoticeDirty) {
+          live.retryNotice = retryNotice;
+          if (!retryNotice && !thought && composedText && composedText.length > 0) {
+            live.statusHint = null;
           }
         }
         if (thought) {
@@ -991,7 +1207,7 @@ export class TurnEventProjector {
               completedAt: null,
             };
           }
-          if (!text) live.statusHint = "正在思考…";
+          if (!live.text && !retryNotice) live.statusHint = "正在思考…";
         }
         for (const [callId, delta] of toolDeltas) {
           const idx = live.toolCalls.findIndex((t) => t.id === callId);

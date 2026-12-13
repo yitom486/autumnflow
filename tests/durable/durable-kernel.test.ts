@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AutumnFlowDurableKernel, TurnEventProjector } from "../../server/durable";
+import { durableUsageToUsageState } from "../../src/lib/durable-view-adapter";
 
 describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () => {
   const dirs: string[] = [];
@@ -486,6 +487,216 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
 
     const genTc = live?.toolCalls.find((t) => t.id === "call-gen-1");
     expect((genTc?.rawOutput as Record<string, unknown>)?.svg).toBe(diagramPayload.svg);
+
+    await kernel.close();
+  });
+
+  it("rolls back unfinished pre-retry text, surfaces expandable retryNotice without polluting transcript, and isolates multi-item segments", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "retry-isolation.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/codex-retry",
+      title: "Codex Retry",
+    });
+
+    const begun = await kernel.beginTurn(conversationId, {
+      text: "继续修改文章",
+      blocks: [{ type: "text", text: "继续修改文章" }],
+    });
+    const projector = new TurnEventProjector({
+      kernel,
+      conversationId,
+      turnId: begun.turnId,
+      minCommitIntervalMs: 5,
+    });
+
+    // 1. Completed earlier commentary before a tool call must survive a later retry.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-intro",
+        phase: "started",
+        messagePhase: "commentary",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-intro",
+        content: { type: "text", text: "我会保留原题。" },
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-intro",
+        phase: "completed",
+        messagePhase: "commentary",
+        text: "我会保留原题。",
+      },
+    });
+
+    // 2. Unfinished pre-retry fragment gets flushed to LiveTurnDoc before disconnect.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-aborted",
+        phase: "started",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-aborted",
+        content: { type: "text", text: "这个地方" },
+      },
+    });
+    await projector.flush();
+    expect((await kernel.snapshotLive(conversationId))?.text).toBe("我会保留原题。\n\n这个地方");
+
+    // 3. Upstream stream drops with willRetry=true & detailed 502 error.
+    projector.handleSessionEvent({
+      type: "provider_notice",
+      sessionId: "thr-codex",
+      raw: {
+        update: {
+          sessionUpdate: "provider_notice",
+          kind: "retry",
+          message: "Reconnecting... 4/5",
+          detail: "stream disconnected before completion: 502: you can retry your request",
+          willRetry: true,
+          retryAction: "reset_pending_message",
+          attempt: 4,
+          maxAttempts: 5,
+        },
+      },
+      kind: "retry",
+      message: "Reconnecting... 4/5",
+      detail: "stream disconnected before completion: 502: you can retry your request",
+    });
+    await projector.flush();
+
+    const duringRetry = await kernel.snapshotLive(conversationId);
+    expect(duringRetry?.text).toBe("我会保留原题。");
+    expect(duringRetry?.statusHint).toBe("正在重新连接 4/5");
+    expect(duringRetry?.retryNotice).toMatchObject({
+      message: "Reconnecting... 4/5",
+      detail: "stream disconnected before completion: 502: you can retry your request",
+      attempt: 4,
+      maxAttempts: 5,
+    });
+    // Retries stay inside the live bubble and must NOT pollute the committed transcript with af.notice rows.
+    const midWindow = await kernel.readEntriesWindow(conversationId, { limit: 20 });
+    expect(midWindow.entries.some((e) => e.kind === "af.notice")).toBe(false);
+
+    // 4. Retry succeeds with a new messageId; old fragment is never glued onto the new text.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-final",
+        phase: "started",
+        messagePhase: "final_answer",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-final",
+        content: { type: "text", text: "Natural English: Let's continue." },
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-final",
+        phase: "completed",
+        messagePhase: "final_answer",
+        text: "Natural English: Let's continue.",
+      },
+    });
+    await projector.flush();
+
+    const recovered = await kernel.snapshotLive(conversationId);
+    expect(recovered?.text).toBe("我会保留原题。\n\nNatural English: Let's continue.");
+    expect(recovered?.retryNotice).toBeNull();
+    expect(recovered?.statusHint).toBeNull();
+
+    // 5. Verify promptTokens & legacy Codex cache hit rate normalization.
+    const normalizedCodex = durableUsageToUsageState({
+      usedTokens: 191_000,
+      maxTokens: 272_000,
+      promptTokens: 190_000,
+      inputTokens: 3_800,
+      outputTokens: 1_000,
+      cachedReadTokens: 186_200,
+      cachedWriteTokens: null,
+      costUsd: null,
+      currency: null,
+    });
+    expect(normalizedCodex?.promptTokens).toBe(190_000);
+    expect(normalizedCodex?.cacheHitRate).toBeCloseTo(0.98, 4);
+
+    // Historical Codex SQLite row written before `promptTokens` existed:
+    const legacyCodex = durableUsageToUsageState({
+      usedTokens: 191_000,
+      maxTokens: 272_000,
+      inputTokens: 190_000,
+      outputTokens: 1_000,
+      cachedReadTokens: 186_200,
+      cachedWriteTokens: null,
+      costUsd: null,
+      currency: null,
+    });
+    expect(legacyCodex?.promptTokens).toBe(190_000);
+    expect(legacyCodex?.cacheHitRate).toBeCloseTo(0.98, 4);
+
+    // Claude non-cached inputTokens + cachedReadTokens:
+    const claudeUsage = durableUsageToUsageState({
+      usedTokens: 191_000,
+      maxTokens: 200_000,
+      inputTokens: 3_800,
+      outputTokens: 1_000,
+      cachedReadTokens: 186_200,
+      cachedWriteTokens: null,
+      costUsd: 0.12,
+      currency: "USD",
+    });
+    expect(claudeUsage?.promptTokens).toBe(190_000);
+    expect(claudeUsage?.cacheHitRate).toBeCloseTo(0.98, 4);
+
+    await projector.dispose();
+    await kernel.close();
+  });
+
+  it("moves a queued inbox submission to the front via prioritizeSubmission", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "prioritize-inbox.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/codex-queue",
+    });
+
+    const a = await kernel.enqueueSubmission(conversationId, { text: "first", blocks: [{ type: "text", text: "first" }] });
+    const b = await kernel.enqueueSubmission(conversationId, { text: "second", blocks: [{ type: "text", text: "second" }] });
+    const c = await kernel.enqueueSubmission(conversationId, { text: "third", blocks: [{ type: "text", text: "third" }] });
+
+    expect(await kernel.prioritizeSubmission(conversationId, c.item.submissionId)).toBe(true);
+    expect(await kernel.prioritizeSubmission(conversationId, c.item.submissionId)).toBe(false);
+    const inbox = await kernel.snapshotInbox(conversationId);
+    expect(inbox?.items.map((item) => item.submissionId)).toEqual([
+      c.item.submissionId,
+      a.item.submissionId,
+      b.item.submissionId,
+    ]);
 
     await kernel.close();
   });

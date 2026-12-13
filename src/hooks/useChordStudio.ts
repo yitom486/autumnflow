@@ -5,8 +5,9 @@
  * Zero manual SSE loops, zero polling intervals, zero localStorage caches.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useHold, useRefState, useWatch } from "@earendil-works/chord/react";
+import { useHold, useHost, useRefState, useWatch } from "@earendil-works/chord/react";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import type { Reference } from "@earendil-works/chord";
 import {
   AgentRuntime,
   ConversationList,
@@ -195,43 +196,61 @@ export function useConversationList() {
 
 /**
  * Hold & watch one `ConversationView` only when `conversationId` is a valid positive integer.
+ *
+ * Pass `{ watchStream: false }` at shell-level components (like `<App />`) so
+ * 30Hz `LiveTurnDoc` streaming deltas do not cascade re-renders through the
+ * sidebar, header, file tree, editor, and composer; subscribe to `live` and
+ * `transcript` directly inside the chat thread pane via `useConversationStream`.
  */
-export function useConversationView(conversationId: number | null) {
+export function useConversationView(
+  conversationId: number | null,
+  options?: { watchStream?: boolean },
+) {
   const valid = conversationId !== null && Number.isInteger(conversationId) && conversationId > 0;
-  // useHold is unconditional to obey Rules of Hooks; pass a sentinel only if needed —
-  // better: use a small conditional wrapper component or only hold when valid!
-  // Wait: Chord's `useHold` always holds the params given, so when `valid` is false we
-  // do NOT want to hold a nonexistent conversationId (which would fail activation).
-  // Therefore `useConversationView` uses the host directly when valid, or we use
-  // `useHold` inside a child keyed on `conversationId`!
-  return useActiveConversationHold(valid ? conversationId : null);
+  return useActiveConversationHold(valid ? conversationId : null, options?.watchStream ?? true);
 }
 
-import { useHost } from "@earendil-works/chord/react";
-import type { Reference } from "@earendil-works/chord";
+/**
+ * Subscribe only to high-frequency streaming `live` and `transcript` members of
+ * an already-held `ConversationView` reference. Keeps 30Hz text deltas isolated
+ * inside the chat thread subtree.
+ */
+export function useConversationStream(ref: Reference<typeof ConversationView> | undefined) {
+  const live = useWatch(ref?.live);
+  const transcript = useWatch(ref?.transcript);
+  return useMemo(() => ({ live, transcript }), [live, transcript]);
+}
 
-function useActiveConversationHold(conversationId: number | null) {
+function useActiveConversationHold(conversationId: number | null, watchStream: boolean) {
   const host = useHost();
-  const [ref, setRef] = useState<Reference<typeof ConversationView> | undefined>(undefined);
+  const [held, setHeld] = useState<{
+    requested: number | null;
+    ref?: Reference<typeof ConversationView>;
+  }>(() => ({ requested: null }));
 
   useEffect(() => {
     if (conversationId === null) {
-      setRef(undefined);
+      setHeld({ requested: null });
       return;
     }
     const nextRef = host.hold(ConversationView, { conversationId }, BACKGROUND_CONTEXT);
-    setRef(nextRef);
+    setHeld({ requested: conversationId, ref: nextRef });
     return () => {
       nextRef.release();
     };
   }, [host, conversationId]);
 
+  const ref = held.ref;
+  // 切换 conversationId 后，旧 ref 会继续存活到 effect 清理完成；只有
+  // requested 追上当前 id（且非空会话已拿到真实 ref），messages 才属于眼前这个会话。
+  const contentReady =
+    held.requested === conversationId && (conversationId === null || ref !== undefined);
   const refState = useRefState(ref);
   const meta = useWatch(ref?.meta);
-  const live = useWatch(ref?.live);
+  const live = useWatch(watchStream ? ref?.live : undefined);
   const inbox = useWatch(ref?.inbox);
   const interactions = useWatch(ref?.interactions);
-  const transcript = useWatch(ref?.transcript);
+  const transcript = useWatch(watchStream ? ref?.transcript : undefined);
   const modelVariants = useWatch(ref?.modelVariants);
 
   const ensureOpen = useCallback(async () => {
@@ -263,6 +282,22 @@ function useActiveConversationHold(conversationId: number | null) {
     async (submissionId: number) => {
       if (!ref) return { removed: false };
       return ref.withdrawQueued({ submissionId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const prioritizeQueued = useCallback(
+    async (submissionId: number) => {
+      if (!ref) return { moved: false };
+      return ref.prioritizeQueued({ submissionId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const steerQueued = useCallback(
+    async (submissionId: number) => {
+      if (!ref) return { steered: false };
+      return ref.steerQueued({ submissionId }, BACKGROUND_CONTEXT);
     },
     [ref],
   );
@@ -399,6 +434,7 @@ function useActiveConversationHold(conversationId: number | null) {
     () => ({
       ref,
       refState,
+      contentReady,
       meta,
       live,
       inbox,
@@ -409,6 +445,8 @@ function useActiveConversationHold(conversationId: number | null) {
       send,
       cancel,
       withdrawQueued,
+      prioritizeQueued,
+      steerQueued,
       clearInbox,
       loadEarlier,
       fork,
@@ -428,6 +466,7 @@ function useActiveConversationHold(conversationId: number | null) {
     [
       ref,
       refState,
+      contentReady,
       meta,
       live,
       inbox,
@@ -438,6 +477,8 @@ function useActiveConversationHold(conversationId: number | null) {
       send,
       cancel,
       withdrawQueued,
+      prioritizeQueued,
+      steerQueued,
       clearInbox,
       loadEarlier,
       fork,

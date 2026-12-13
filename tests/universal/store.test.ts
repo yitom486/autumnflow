@@ -35,6 +35,33 @@ describe("useStudioStore (slim client-local UI store)", () => {
     s.clearSessionUi("42");
     expect(view().draft).toBe("");
     expect(view().ui.open).toEqual({});
+    expect(Object.prototype.hasOwnProperty.call(useStudioStore.getState().sessions, "42")).toBe(false);
+  });
+
+  it("releases only the cleared conversation's UI bucket", () => {
+    const s = useStudioStore.getState();
+    s.setActiveConversationId(1);
+    s.setDraft("keep A");
+    s.setActiveConversationId(2);
+    s.setDraft("keep B");
+
+    s.clearSessionUi("2");
+    const cur = useStudioStore.getState();
+    expect(sessionOf(cur, "1").draft).toBe("keep A");
+    expect(Object.prototype.hasOwnProperty.call(cur.sessions, "2")).toBe(false);
+    expect(sessionOf(cur, "2").draft).toBe("");
+  });
+
+  it("does not resurrect a cleared session bucket when switching away saves old scroll", () => {
+    const s = useStudioStore.getState();
+    s.setActiveConversationId(10);
+    s.setDraft("to delete");
+    s.clearSessionUi("10");
+    s.setActiveConversationId(null, { sessionId: null });
+
+    // Simulate AssistantChatView's layout effect flushing previousKey="10" scroll after delete.
+    useStudioStore.getState().setScroll("10", { top: 240, pinned: false });
+    expect(Object.prototype.hasOwnProperty.call(useStudioStore.getState().sessions, "10")).toBe(false);
   });
 
   it("enforces an isolation boundary on agent switch without destroying persisted conversation UI buckets", () => {

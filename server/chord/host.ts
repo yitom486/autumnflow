@@ -394,6 +394,16 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
             return { removed };
           },
 
+          prioritizeQueued: async ({ submissionId }) => {
+            const moved = await kernel.prioritizeSubmission(conversationId, submissionId);
+            return { moved };
+          },
+
+          steerQueued: async ({ submissionId }) => {
+            const steered = await runtimeManager.steerQueuedSubmission(conversationId, submissionId);
+            return { steered };
+          },
+
           clearInbox: async () => {
             const removed = await kernel.clearInbox(conversationId);
             return { removed };

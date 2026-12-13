@@ -55,10 +55,19 @@ export function durableUsageToUsageState(usage: DurableUsage | null | undefined)
   const thoughtTokens = usage.thoughtTokens ?? undefined;
   const cachedTokens = usage.cachedReadTokens ?? undefined;
   const cachedWriteTokens = usage.cachedWriteTokens ?? undefined;
+  const explicitPromptTokens = usage.promptTokens ?? undefined;
+  // Normalize prompt token denominator across runtimes:
+  // - Prefer explicit `promptTokens` emitted by `@yitom/acp-client` (Codex, Claude, Pi).
+  // - For historical Codex SQLite rows written before `promptTokens` existed, OpenAI's
+  //   `inputTokens` already included `cachedReadTokens` (so `input + cached > used`).
   const promptTokens =
-    inputTokens !== undefined && cachedTokens !== undefined
-      ? inputTokens + cachedTokens
-      : inputTokens;
+    explicitPromptTokens !== undefined
+      ? explicitPromptTokens
+      : inputTokens !== undefined && cachedTokens !== undefined
+        ? used > 0 && inputTokens >= cachedTokens && inputTokens + cachedTokens > used
+          ? inputTokens
+          : inputTokens + cachedTokens + (cachedWriteTokens ?? 0)
+        : inputTokens;
   const cacheHitRate =
     promptTokens && promptTokens > 0 && cachedTokens !== undefined
       ? Math.min(1, Math.max(0, cachedTokens / promptTokens))
@@ -325,6 +334,7 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
     startedAt: live.startedAt ?? undefined,
     isStreaming: true,
     statusHint,
+    retryNotice: live.retryNotice ?? undefined,
   };
   liveMessageCache.set(live, msg);
   return msg;

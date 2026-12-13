@@ -271,6 +271,7 @@ const ImageSchema = obj({
 const DurableUsageSchema = obj({
   usedTokens: nullableNum,
   maxTokens: nullableNum,
+  promptTokens: opt(nullableNum),
   inputTokens: nullableNum,
   outputTokens: nullableNum,
   totalTokens: opt(nullableNum),
@@ -279,6 +280,15 @@ const DurableUsageSchema = obj({
   cachedWriteTokens: nullableNum,
   costUsd: nullableNum,
   currency: nullableStr,
+});
+
+const DurableRetryNoticeSchema = obj({
+  message: str(),
+  detail: nullableStr,
+  attempt: nullableInt,
+  maxAttempts: nullableInt,
+  code: nullableStr,
+  updatedAt: num(),
 });
 
 const DurableThoughtTimingSchema = obj({
@@ -395,6 +405,7 @@ const LiveTurnSchema = obj({
   thought: str(),
   thoughtTiming: union([DurableThoughtTimingSchema, nul()]),
   statusHint: nullableStr,
+  retryNotice: opt(union([DurableRetryNoticeSchema, nul()])),
   toolCalls: arr(DurableToolCallSchema),
   plan: arr(DurablePlanEntrySchema),
   contentBlocks: arr(jsonSchema),
@@ -702,6 +713,14 @@ export const ConversationView = remote("autumnflow.conversation-view", {
     withdrawQueued: method(
       obj({ submissionId: int() }),
       obj({ removed: bool() }),
+    ),
+    prioritizeQueued: method(
+      obj({ submissionId: int() }),
+      obj({ moved: bool() }),
+    ),
+    steerQueued: method(
+      obj({ submissionId: int() }),
+      obj({ steered: bool() }),
     ),
     clearInbox: method(undefined, obj({ removed: int() })),
     loadEarlier: method(

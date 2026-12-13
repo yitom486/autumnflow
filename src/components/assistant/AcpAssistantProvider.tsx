@@ -1,13 +1,17 @@
-import React, { useMemo } from "react";
+import React, { useCallback, useMemo, useRef } from "react";
 import {
   AssistantRuntimeProvider,
   useExternalStoreRuntime,
   type AppendMessage,
+  type ThreadMessageLike,
 } from "@assistant-ui/react";
 import { activeKey, sessionOf, useActiveSession, useStudioStore } from "@/stores/useStudioStore";
 import { convertAcpMessages, extractAppendText } from "@/lib/acp-assistant";
 import type { Message } from "@/lib/message-types";
 import type { SessionItem } from "@/components/universal/SessionRow";
+
+/** Module-level identity converter so assistant-ui's WeakMap conversion cache never busts on re-render. */
+const identityConvertMessage = (m: ThreadMessageLike) => m;
 
 export interface AcpAssistantProviderProps {
   children: React.ReactNode;
@@ -89,64 +93,110 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
 
   const converted = useMemo(() => convertAcpMessages(visibleMessages), [visibleMessages]);
 
-  const runtime = useExternalStoreRuntime({
-    messages: converted,
-    convertMessage: (m) => m,
-    isRunning,
-    hasEarlier: hasLocalHidden || hasEarlier,
-    onLoadEarlier: async () => {
-      if (hasLocalHidden) {
-        const studio = useStudioStore.getState();
-        const count = sessionOf(studio, viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
-        studio.setVisibleMessageCount(viewKey, count + ACP_THREAD_PAGE_SIZE);
-      } else if (hasEarlier && onLoadEarlier) {
-        await onLoadEarlier();
-        const studio = useStudioStore.getState();
-        const count = sessionOf(studio, viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
-        studio.setVisibleMessageCount(viewKey, count + ACP_THREAD_PAGE_SIZE);
-      }
-    },
-    onNew: async (message: AppendMessage) => {
-      await onSend(extractAppendText(message));
-    },
-    onCancel: async () => {
-      onStop();
-    },
-    onReload: async () => {
-      const lastUser = [...messages].reverse().find((m) => m.role === "user");
-      if (lastUser) await onSend(lastUser.content);
-    },
-    onEdit: async (message: AppendMessage) => {
-      const text = extractAppendText(message);
-      if (onEditPrompt) {
-        await onEditPrompt(text, message.parentId);
-      } else {
-        await onSend(text);
-      }
-    },
-    adapters: {
+  const latestRef = useRef({
+    messages,
+    viewKey,
+    hasLocalHidden,
+    hasEarlier,
+    onLoadEarlier,
+    onSend,
+    onStop,
+    onNewSession,
+    onOpenConversation,
+    onDeleteConversation,
+    onEditPrompt,
+  });
+  latestRef.current = {
+    messages,
+    viewKey,
+    hasLocalHidden,
+    hasEarlier,
+    onLoadEarlier,
+    onSend,
+    onStop,
+    onNewSession,
+    onOpenConversation,
+    onDeleteConversation,
+    onEditPrompt,
+  };
+
+  const handleLoadEarlier = useCallback(async () => {
+    const cur = latestRef.current;
+    if (cur.hasLocalHidden) {
+      const studio = useStudioStore.getState();
+      const count = sessionOf(studio, cur.viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
+      studio.setVisibleMessageCount(cur.viewKey, count + ACP_THREAD_PAGE_SIZE);
+    } else if (cur.hasEarlier && cur.onLoadEarlier) {
+      await cur.onLoadEarlier();
+      const studio = useStudioStore.getState();
+      const count = sessionOf(studio, cur.viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
+      studio.setVisibleMessageCount(cur.viewKey, count + ACP_THREAD_PAGE_SIZE);
+    }
+  }, []);
+
+  const handleNew = useCallback(async (message: AppendMessage) => {
+    await latestRef.current.onSend(extractAppendText(message));
+  }, []);
+
+  const handleCancel = useCallback(async () => {
+    latestRef.current.onStop();
+  }, []);
+
+  const handleReload = useCallback(async () => {
+    const cur = latestRef.current;
+    const lastUser = [...cur.messages].reverse().find((m) => m.role === "user");
+    if (lastUser) await cur.onSend(lastUser.content);
+  }, []);
+
+  const handleEdit = useCallback(async (message: AppendMessage) => {
+    const cur = latestRef.current;
+    const text = extractAppendText(message);
+    if (cur.onEditPrompt) {
+      await cur.onEditPrompt(text, message.parentId);
+    } else {
+      await cur.onSend(text);
+    }
+  }, []);
+
+  const hasDeleteConversation = Boolean(onDeleteConversation);
+  const adapters = useMemo(
+    () => ({
       threadList: {
         threadId: currentThreadId,
         threads: threadListData,
         onSwitchToNewThread: async () => {
-          if (onNewSession) await onNewSession();
+          if (latestRef.current.onNewSession) await latestRef.current.onNewSession();
         },
-        onSwitchToThread: async (targetId) => {
+        onSwitchToThread: async (targetId: string) => {
           const numId = Number(targetId);
-          if (Number.isInteger(numId) && numId > 0 && onOpenConversation) {
-            await onOpenConversation(numId);
+          if (Number.isInteger(numId) && numId > 0 && latestRef.current.onOpenConversation) {
+            await latestRef.current.onOpenConversation(numId);
           }
         },
-        onDelete: onDeleteConversation
-          ? async (id) => {
+        onDelete: hasDeleteConversation
+          ? async (id: string) => {
               const numId = Number(id);
-              if (Number.isInteger(numId) && numId > 0) {
-                await onDeleteConversation(numId);
+              if (Number.isInteger(numId) && numId > 0 && latestRef.current.onDeleteConversation) {
+                await latestRef.current.onDeleteConversation(numId);
               }
             }
           : undefined,
       },
-    },
+    }),
+    [currentThreadId, threadListData, hasDeleteConversation],
+  );
+
+  const runtime = useExternalStoreRuntime({
+    messages: converted,
+    convertMessage: identityConvertMessage,
+    isRunning,
+    hasEarlier: hasLocalHidden || hasEarlier,
+    onLoadEarlier: handleLoadEarlier,
+    onNew: handleNew,
+    onCancel: handleCancel,
+    onReload: handleReload,
+    onEdit: handleEdit,
+    adapters,
   });
 
   return (

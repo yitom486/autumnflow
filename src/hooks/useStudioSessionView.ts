@@ -11,7 +11,6 @@ import {
   durableUsageToUsageState,
   inboxItemsToQueuedPrompts,
   interactionsToPending,
-  projectTranscriptAndLiveToMessages,
   runtimeDtoToAgentSummary,
 } from "@/lib/durable-view-adapter";
 import { normalizeAgentCommands } from "@/lib/slash-commands";
@@ -64,7 +63,9 @@ export function useStudioSessionView(s: StudioShallow) {
 
   const studioCatalog = useStudioCatalog();
   const convList = useConversationList();
-  const convView = useConversationView(activeConversationId);
+  // Shell-level view intentionally opts out of 30Hz `live` / `transcript` deltas;
+  // `<StudioChatPane>` subscribes directly via `useConversationStream(convView.ref)`.
+  const convView = useConversationView(activeConversationId, { watchStream: false });
   const agentRuntime = useAgentRuntime(s.activeAgentId);
 
   const agents = useMemo(
@@ -125,13 +126,9 @@ export function useStudioSessionView(s: StudioShallow) {
     }
   }, [convList.catalog, activeConversationId, s.activeAgentId]);
 
-  const messages = useMemo(
-    () => projectTranscriptAndLiveToMessages(convView.transcript, convView.live),
-    [convView.transcript, convView.live],
-  );
   const usage = useMemo(
-    () => durableUsageToUsageState(convView.live?.usage ?? convView.meta?.usage),
-    [convView.live?.usage, convView.meta?.usage],
+    () => durableUsageToUsageState(convView.meta?.usage),
+    [convView.meta?.usage],
   );
   const queuedPrompts = useMemo(
     () => inboxItemsToQueuedPrompts(convView.inbox?.items),
@@ -141,7 +138,10 @@ export function useStudioSessionView(s: StudioShallow) {
     () => interactionsToPending(convView.interactions),
     [convView.interactions],
   );
-  const isStreaming = Boolean(convView.live?.active);
+  const isStreaming = Boolean(
+    activeConversationId != null &&
+      convList.catalog?.byId[String(activeConversationId)]?.running,
+  );
   const configOptions = useMemo(
     () => normalizeConfigOptions(convView.meta?.configOptions),
     [convView.meta?.configOptions],
@@ -200,7 +200,6 @@ export function useStudioSessionView(s: StudioShallow) {
     connected,
     authOkMap,
     sessions,
-    messages,
     usage,
     queuedPrompts,
     permissions,

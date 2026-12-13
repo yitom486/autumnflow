@@ -31,6 +31,7 @@ import {
   Target,
   FileCode2,
   FolderDown,
+  Wifi,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -66,6 +67,7 @@ import {
   TOOL_ACTIVITY_LABELS,
 } from "@/components/assistant/tool-widget-utils";
 import type { Message } from "@/lib/message-types";
+import type { DurableRetryNotice } from "../../../shared/durable-types";
 import type { AgentSummary, PendingElicitation, PendingPermission } from "@/lib/universal-api";
 import type { AgentCapabilitiesView } from "../../../shared/contracts";
 import { partitionTurnContent } from "@/lib/threads";
@@ -84,6 +86,8 @@ import { sendDropToComposer } from "@/lib/composer-bridge";
 export interface AssistantChatViewProps {
   /** Durable + live messages projected from Chord ConversationView. */
   messages: Message[];
+  /** True once the conversation renderer is bound to the currently selected session. */
+  contentReady?: boolean;
   /** Pending permissions belonging to the currently active conversation. */
   pendingPermissions?: PendingPermission[];
   /** Pending elicitations belonging to the currently active conversation. */
@@ -122,38 +126,228 @@ export interface AssistantChatViewProps {
   onResumeInterrupted?: (message: Message) => void | Promise<void>;
 }
 
+const EMPTY_PERMISSIONS: readonly PendingPermission[] = [];
+const EMPTY_ELICITATIONS: readonly PendingElicitation[] = [];
+
+interface ChatMessageStore {
+  subscribe: (listener: () => void) => () => void;
+  sync: (
+    messages: Message[],
+    pendingPermissions: PendingPermission[],
+    pendingElicitations: PendingElicitation[],
+  ) => void;
+  flushNotify: () => void;
+  getMessage: (id: string) => Message | undefined;
+  isLatest: (id: string) => boolean;
+  getSystemCluster: (id: string) => readonly Message[] | null;
+  getPendingPermissions: () => readonly PendingPermission[];
+  getPendingElicitations: () => readonly PendingElicitation[];
+}
+
+function sameArrayItems<T>(a: readonly T[] | undefined, b: readonly T[]): boolean {
+  if (!a || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    if (!Object.is(a[i], b[i])) return false;
+  }
+  return true;
+}
+
+function createChatMessageStore(): ChatMessageStore {
+  const listeners = new Set<() => void>();
+  let prevMessages: Message[] | null = null;
+  let byId = new Map<string, Message>();
+  let lastId: string | null = null;
+  let systemClustersById = new Map<string, readonly Message[]>();
+  let pendingPermissions: readonly PendingPermission[] = EMPTY_PERMISSIONS;
+  let pendingElicitations: readonly PendingElicitation[] = EMPTY_ELICITATIONS;
+  let dirty = false;
+
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    sync(messages, nextPermissions, nextElicitations) {
+      if (messages !== prevMessages) {
+        prevMessages = messages;
+        const nextById = new Map<string, Message>();
+        for (const m of messages) {
+          nextById.set(m.id, m);
+        }
+        const nextClusters = new Map<string, readonly Message[]>();
+        for (let i = 0; i < messages.length; i += 1) {
+          const msg = messages[i];
+          if (msg.role !== "system") continue;
+          if (i > 0 && messages[i - 1]?.role === "system") continue;
+          const cluster: Message[] = [msg];
+          for (let j = i + 1; j < messages.length && messages[j].role === "system"; j += 1) {
+            cluster.push(messages[j]);
+          }
+          const prevCluster = systemClustersById.get(msg.id);
+          nextClusters.set(msg.id, sameArrayItems(prevCluster, cluster) ? prevCluster! : cluster);
+        }
+        byId = nextById;
+        lastId = messages.length > 0 ? messages[messages.length - 1].id : null;
+        systemClustersById = nextClusters;
+        dirty = true;
+      }
+      if (!sameArrayItems(pendingPermissions, nextPermissions)) {
+        pendingPermissions = nextPermissions.length === 0 ? EMPTY_PERMISSIONS : nextPermissions;
+        dirty = true;
+      }
+      if (!sameArrayItems(pendingElicitations, nextElicitations)) {
+        pendingElicitations = nextElicitations.length === 0 ? EMPTY_ELICITATIONS : nextElicitations;
+        dirty = true;
+      }
+    },
+    flushNotify() {
+      if (!dirty) return;
+      dirty = false;
+      for (const listener of listeners) {
+        listener();
+      }
+    },
+    getMessage: (id) => byId.get(id),
+    isLatest: (id) => lastId === id,
+    getSystemCluster: (id) => systemClustersById.get(id) ?? null,
+    getPendingPermissions: () => pendingPermissions,
+    getPendingElicitations: () => pendingElicitations,
+  };
+}
+
 interface ChatViewContextValue {
-  messages: Message[];
-  messagesById: Map<string, Message>;
-  pendingPermissions: PendingPermission[];
-  pendingElicitations: PendingElicitation[];
+  store: ChatMessageStore;
+  agentName: string;
+  cwd?: string | null;
   capabilities: AgentCapabilitiesView | null;
+  onNewSession?: () => void;
   onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
   onForkAtEntry?: (entryId: number) => void | Promise<void>;
   onRewindToEntry?: (entryId: number, dryRun?: boolean) => void | Promise<void>;
   onResumeInterrupted?: (message: Message) => void | Promise<void>;
 }
 
+const EMPTY_CHAT_MESSAGE_STORE = createChatMessageStore();
+
 const EMPTY_CHAT_VIEW_CONTEXT: ChatViewContextValue = {
-  messages: [],
-  messagesById: new Map(),
-  pendingPermissions: [],
-  pendingElicitations: [],
+  store: EMPTY_CHAT_MESSAGE_STORE,
+  agentName: "Agent",
   capabilities: null,
 };
 
 const ChatViewContext = React.createContext<ChatViewContextValue>(EMPTY_CHAT_VIEW_CONTEXT);
+
+function useChatMessage(messageId: string): Message | undefined {
+  const { store } = React.useContext(ChatViewContext);
+  return React.useSyncExternalStore(
+    store.subscribe,
+    () => store.getMessage(messageId),
+    () => store.getMessage(messageId),
+  );
+}
+
+function useIsLatestChatMessage(messageId: string): boolean {
+  const { store } = React.useContext(ChatViewContext);
+  return React.useSyncExternalStore(
+    store.subscribe,
+    () => store.isLatest(messageId),
+    () => store.isLatest(messageId),
+  );
+}
+
+function useSystemCluster(messageId: string): readonly Message[] | null {
+  const { store } = React.useContext(ChatViewContext);
+  return React.useSyncExternalStore(
+    store.subscribe,
+    () => store.getSystemCluster(messageId),
+    () => store.getSystemCluster(messageId),
+  );
+}
+
+function useActivePendingPermissions(running: boolean): readonly PendingPermission[] {
+  const { store } = React.useContext(ChatViewContext);
+  return React.useSyncExternalStore(
+    store.subscribe,
+    () => (running ? store.getPendingPermissions() : EMPTY_PERMISSIONS),
+    () => (running ? store.getPendingPermissions() : EMPTY_PERMISSIONS),
+  );
+}
+
+function useActivePendingElicitations(active: boolean): readonly PendingElicitation[] {
+  const { store } = React.useContext(ChatViewContext);
+  return React.useSyncExternalStore(
+    store.subscribe,
+    () => (active ? store.getPendingElicitations() : EMPTY_ELICITATIONS),
+    () => (active ? store.getPendingElicitations() : EMPTY_ELICITATIONS),
+  );
+}
+
+function formatRetryHeading(notice: DurableRetryNotice): string {
+  if (notice.attempt != null && notice.maxAttempts != null && /reconnect/i.test(notice.message)) {
+    return `正在重新连接 ${notice.attempt}/${notice.maxAttempts}`;
+  }
+  return notice.message;
+}
+
+/** 轮次内可折叠重连 / 重试状态条（不中断轮次、不向历史流插杂项胶囊，展开即见完整上游断线原因）。 */
+const RetryNoticeBanner: React.FC<{ notice: DurableRetryNotice; className?: string }> = React.memo(
+  ({ notice, className }) => {
+    const [open, setOpen] = React.useState(() => Boolean(notice.detail));
+    const heading = formatRetryHeading(notice);
+    const hasDetail = Boolean(notice.detail && notice.detail.trim().length > 0);
+    return (
+      <div
+        data-slot="retry-notice"
+        className={cn(
+          "rounded-lg border border-warning/35 bg-warning/10 px-3 py-2 text-xs text-foreground",
+          className,
+        )}
+      >
+        {hasDetail ? (
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            aria-expanded={open}
+            className="flex w-full items-center gap-2 text-left text-warning font-medium cursor-pointer select-none"
+          >
+            <Wifi className="w-3.5 h-3.5 shrink-0 animate-pulse" />
+            <span className="truncate">{heading}</span>
+            <ChevronDown
+              className={cn(
+                "w-3.5 h-3.5 shrink-0 text-warning/80 transition-transform duration-200",
+                open && "rotate-180",
+              )}
+            />
+          </button>
+        ) : (
+          <div className="flex items-center gap-2 text-warning font-medium select-none">
+            <Wifi className="w-3.5 h-3.5 shrink-0 animate-pulse" />
+            <span className="truncate">{heading}</span>
+          </div>
+        )}
+        {hasDetail && open && (
+          <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground font-mono break-words whitespace-pre-wrap">
+            {notice.detail}
+          </p>
+        )}
+      </div>
+    );
+  },
+);
 
 const seenMessageIds = new Set<string>();
 
 // ---------- part renderers (Text 由 AcpMarkdownText 直供 primitive) ----------
 
 /** 智能体首 Token 到达前的思考/等待指示器 (beUI ReasoningText 驱动，平滑字符级梯级渐变与状态推进) */
-const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }> = ({ startedAt, statusHint }) => {
+const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }> = React.memo(({ startedAt, statusHint }) => {
   const [elapsed, setElapsed] = React.useState(() =>
     startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 100) / 10) : 0
   );
-  const { pendingPermissions, pendingElicitations } = React.useContext(ChatViewContext);
+  const pendingPermissions = useActivePendingPermissions(true);
+  const pendingElicitations = useActivePendingElicitations(true);
   const hasPendingPermission = pendingPermissions.length > 0;
   const hasPendingElicitation = pendingElicitations.length > 0;
 
@@ -207,7 +401,7 @@ const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }
       </span>
     </div>
   );
-};
+});
 
 /**
  * 上下文用量面板：窗口占用 % + 进度条常显，点击展开本轮运行时明细。
@@ -261,9 +455,11 @@ const UsagePanel: React.FC<{ msg: Message }> = ({ msg }) => {
   // 直接用 totalTokens 做分母在「缓存量 > 本轮输出」时会算出 1338.5% 这种数字。
   const cacheBase =
     u.promptTokens ??
-    (u.inputTokens != null
-      ? u.inputTokens + (u.cachedTokens ?? 0)
-      : (u.totalTokens ?? u.used));
+    (u.inputTokens != null && u.cachedTokens != null
+      ? u.used > 0 && u.inputTokens >= u.cachedTokens && u.inputTokens + u.cachedTokens > u.used
+        ? u.inputTokens
+        : u.inputTokens + u.cachedTokens + (u.cachedWriteTokens ?? 0)
+      : (u.inputTokens ?? u.totalTokens ?? u.used));
   const cacheRate =
     u.cacheHitRate ??
     (u.cachedTokens != null && cacheBase > 0 ? Math.min(1, u.cachedTokens / cacheBase) : null);
@@ -501,10 +697,11 @@ const AssistantWelcome: React.FC<{
   </div>
 );
 
-const AssistantInlineToolPart: React.FC<ToolCallMessagePartProps> = ({ toolCallId }) => {
+const AssistantInlineToolPart: React.FC<ToolCallMessagePartProps> = React.memo(({ toolCallId }) => {
   const messageId = useAuiState((s) => s.message.id);
-  const { messagesById, onGenerativeAction } = React.useContext(ChatViewContext);
-  const tc = messagesById.get(messageId)?.toolCalls?.find((t) => t.id === toolCallId);
+  const { onGenerativeAction } = React.useContext(ChatViewContext);
+  const msg = useChatMessage(messageId);
+  const tc = msg?.toolCalls?.find((t) => t.id === toolCallId);
   if (!tc || !isGenerativeTool(tc)) return null;
   return (
     <AcpGenerativeToolCard
@@ -522,7 +719,7 @@ const AssistantInlineToolPart: React.FC<ToolCallMessagePartProps> = ({ toolCallI
       }
     />
   );
-};
+});
 
 const USER_MESSAGE_PARTS = {
   Text: AcpMarkdownText,
@@ -559,11 +756,10 @@ const handleEnterAnimationEnd = (id: string | undefined) => (event: React.Animat
   if (event.target === event.currentTarget) markMessageSeen(id);
 };
 
-const UserMessageView: React.FC = () => {
+const UserMessageView: React.FC = React.memo(() => {
   const messageId = useAuiState((s) => s.message.id);
   const isEditing = useAuiState((s) => s.message.composer.isEditing);
-  const { messagesById } = React.useContext(ChatViewContext);
-  const acp = messagesById.get(messageId);
+  const acp = useChatMessage(messageId);
   const [copied, setCopied] = React.useState(false);
   const copy = () => {
     const text = acp?.content || "";
@@ -631,7 +827,7 @@ const UserMessageView: React.FC = () => {
       </MessageAvatar>
     </MessagePrimitive.Root>
   );
-};
+});
 
 const EditComposerView: React.FC = () => {
   return (
@@ -684,25 +880,23 @@ const BranchPickerView: React.FC<{ className?: string }> = ({ className }) => {
   );
 };
 
-const AssistantMessageView: React.FC<{
-  agentName: string;
-  cwd?: string | null;
-  onNewSession?: () => void;
-}> = ({ agentName, cwd, onNewSession }) => {
+const AssistantMessageView: React.FC = React.memo(() => {
   const messageId = useAuiState((s) => s.message.id);
   const running = useAuiState((s) => s.message.status?.type === "running");
   const threadRunning = useAuiState((s) => s.thread.isRunning);
   const isCopied = useAuiState((s) => s.message.isCopied);
   const {
-    messages,
-    messagesById,
-    pendingPermissions,
+    agentName,
+    cwd,
+    onNewSession,
     capabilities,
     onForkAtEntry,
     onRewindToEntry,
     onResumeInterrupted,
   } = React.useContext(ChatViewContext);
-  const acp = messagesById.get(messageId);
+  const acp = useChatMessage(messageId);
+  const isLatestMessage = useIsLatestChatMessage(messageId);
+  const pendingPermissions = useActivePendingPermissions(running);
   const isSystem = acp?.role === "system";
   const [turnChangesOpen, setTurnChangesOpen] = React.useState(false);
   const [reasoningOpen, setReasoningOpen] = useOptionalSessionDisclosure(`${messageId}:reasoning`);
@@ -771,7 +965,7 @@ const AssistantMessageView: React.FC<{
   const showToolPanel =
     regularTools.length > 0 ||
     hasProgress ||
-    (running && Boolean(acp?.statusHint) && !isThinkingLive);
+    (running && Boolean(acp?.statusHint) && !isThinkingLive && !acp?.retryNotice);
 
   const citations: CitationItem[] = React.useMemo(() => {
     if (acp?.citations && Array.isArray(acp.citations) && acp.citations.length > 0) {
@@ -857,8 +1051,12 @@ const AssistantMessageView: React.FC<{
         <MessageAvatar>
           <Bot className="w-4 h-4 text-primary" />
         </MessageAvatar>
-        <MessageContent>
-          <ThinkingStateCapsule startedAt={acp?.startedAt} statusHint={acp?.statusHint} />
+        <MessageContent className="space-y-2 max-w-full">
+          {acp?.retryNotice && <RetryNoticeBanner notice={acp.retryNotice} className="max-w-xl" />}
+          <ThinkingStateCapsule
+            startedAt={acp?.startedAt}
+            statusHint={acp?.retryNotice ? undefined : acp?.statusHint}
+          />
         </MessageContent>
       </MessagePrimitive.Root>
     );
@@ -890,7 +1088,6 @@ const AssistantMessageView: React.FC<{
     acp.content === "_已取消本轮响应。_" ||
     (acp.errorMessage != null && acp.content === `**执行失败**：${acp.errorMessage}`);
   const showTurnStatusBanner = hasTerminalNotice && !contentDuplicatesBanner;
-  const isLatestMessage = messages[messages.length - 1]?.id === messageId;
   const canResumeInterrupted =
     !running &&
     isLatestMessage &&
@@ -1071,6 +1268,7 @@ const AssistantMessageView: React.FC<{
             />
           )}
           <AssistantMessageBody />
+          {running && acp.retryNotice && <RetryNoticeBanner notice={acp.retryNotice} />}
           <AcpContentBlocks blocks={acp.contentBlocks} />
           <AcpSessionArtifacts entries={acp.artifacts} />
           {showTurnStatusBanner && (
@@ -1224,7 +1422,7 @@ const AssistantMessageView: React.FC<{
       />
     </MessagePrimitive.Root>
   );
-};
+});
 
 function formatResetsAt(val: string | number | null | undefined): string | null {
   if (val == null) return null;
@@ -1233,29 +1431,13 @@ function formatResetsAt(val: string | number | null | undefined): string | null 
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
-const SystemMessageView: React.FC = () => {
+const SystemMessageView: React.FC = React.memo(() => {
   const messageId = useAuiState((s) => s.message.id);
-  const { messages } = React.useContext(ChatViewContext);
-  const idx = messages.findIndex((m) => m.id === messageId);
+  const cluster = useSystemCluster(messageId);
   const [open, setOpen] = useSessionDisclosure(`${messageId}:system`);
 
-  // 若未找到，或非连续系统消息首条，直接返回 null（由首条聚合渲染整个集群）
-  if (idx < 0) return null;
-  if (idx > 0 && messages[idx - 1]?.role === "system") {
-    return null;
-  }
-
-  // 收集自当前节点开始的所有连续系统消息
-  const cluster: Message[] = [];
-  for (let i = idx; i < messages.length; i++) {
-    if (messages[i].role === "system") {
-      cluster.push(messages[i]);
-    } else {
-      break;
-    }
-  }
-
-  if (cluster.length === 0) return null;
+  // 非连续系统消息首条或未找到时直接返回 null（由首条聚合渲染整个集群）
+  if (!cluster || cluster.length === 0) return null;
 
   // 单条系统消息：按语义类型渲染 notice / compaction / rewind / 普通记录
   if (cluster.length === 1) {
@@ -1341,24 +1523,17 @@ const SystemMessageView: React.FC = () => {
       </div>
     </MessagePrimitive.Root>
   );
-};
+});
 
-const ThreadMessageRouter: React.FC<{
-  agentName: string;
-  cwd?: string | null;
-  onNewSession?: () => void;
-}> = ({ agentName, cwd, onNewSession }) => {
+const ThreadMessageRouter: React.FC = React.memo(() => {
   const role = useAuiState((s) => s.message.role);
   if (role === "user") return <UserMessageView />;
   if (role === "system") return <SystemMessageView />;
-  return (
-    <AssistantMessageView
-      agentName={agentName}
-      cwd={cwd}
-      onNewSession={onNewSession}
-    />
-  );
-};
+  return <AssistantMessageView />;
+});
+
+/** Module-level constant render callback so `ThreadPrimitive.Messages` memoization never breaks. */
+const renderThreadMessage = () => <ThreadMessageRouter />;
 
 const ThreadLoadEarlier: React.FC<{ onWillLoadEarlier?: () => void }> = ({ onWillLoadEarlier }) => {
   const visible = useAuiState((s) => s.thread.hasEarlier || s.thread.isLoadingEarlier);
@@ -1385,6 +1560,7 @@ const ThreadLoadEarlier: React.FC<{ onWillLoadEarlier?: () => void }> = ({ onWil
 
 export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   messages,
+  contentReady = true,
   pendingPermissions = [],
   pendingElicitations = [],
   capabilities = null,
@@ -1421,41 +1597,86 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     restore();
   }, [firstMessageId]);
 
-  const chatViewCtx = React.useMemo<ChatViewContextValue>(() => {
-    const messagesById = new Map<string, Message>();
-    for (const m of messages) {
-      messagesById.set(m.id, m);
-    }
-    return {
-      messages,
-      messagesById,
-      pendingPermissions,
-      pendingElicitations,
-      capabilities,
-      onGenerativeAction,
-      onForkAtEntry,
-      onRewindToEntry,
-      onResumeInterrupted,
-    };
-  }, [
-    messages,
-    pendingPermissions,
-    pendingElicitations,
-    capabilities,
+  const [messageStore] = React.useState(createChatMessageStore);
+  messageStore.sync(messages, pendingPermissions, pendingElicitations);
+  React.useLayoutEffect(() => {
+    messageStore.flushNotify();
+  });
+
+  const callbacksRef = React.useRef({
+    onNewSession,
     onGenerativeAction,
     onForkAtEntry,
     onRewindToEntry,
     onResumeInterrupted,
-  ]);
+  });
+  callbacksRef.current = {
+    onNewSession,
+    onGenerativeAction,
+    onForkAtEntry,
+    onRewindToEntry,
+    onResumeInterrupted,
+  };
+  const hasNewSession = Boolean(onNewSession);
+  const hasGenerativeAction = Boolean(onGenerativeAction);
+  const hasForkAtEntry = Boolean(onForkAtEntry);
+  const hasRewindToEntry = Boolean(onRewindToEntry);
+  const hasResumeInterrupted = Boolean(onResumeInterrupted);
+
+  const chatViewCtx = React.useMemo<ChatViewContextValue>(
+    () => ({
+      store: messageStore,
+      agentName,
+      cwd,
+      capabilities,
+      onNewSession: hasNewSession ? () => callbacksRef.current.onNewSession?.() : undefined,
+      onGenerativeAction: hasGenerativeAction
+        ? (action) => callbacksRef.current.onGenerativeAction?.(action)
+        : undefined,
+      onForkAtEntry: hasForkAtEntry
+        ? (entryId) => callbacksRef.current.onForkAtEntry?.(entryId)
+        : undefined,
+      onRewindToEntry: hasRewindToEntry
+        ? (entryId, dryRun) => callbacksRef.current.onRewindToEntry?.(entryId, dryRun)
+        : undefined,
+      onResumeInterrupted: hasResumeInterrupted
+        ? (msg) => callbacksRef.current.onResumeInterrupted?.(msg)
+        : undefined,
+    }),
+    [
+      messageStore,
+      agentName,
+      cwd,
+      capabilities,
+      hasNewSession,
+      hasGenerativeAction,
+      hasForkAtEntry,
+      hasRewindToEntry,
+      hasResumeInterrupted,
+    ],
+  );
 
   // 滚动位置是会话的：切走时记下，切回来原样放回（新会话的内容晚一两帧才铺上，
   // 放不到位的会等内容长高再放）；没离开过的会话贴底。
   const viewKey = useStudioStore(activeKey);
+  const viewKeyRef = React.useRef(viewKey);
+  const restorePendingRef = React.useRef(true);
   React.useLayoutEffect(() => {
+    const previousKey = viewKeyRef.current;
+    if (previousKey !== viewKey) {
+      useStudioStore.getState().setScroll(previousKey, position());
+      viewKeyRef.current = viewKey;
+      restorePendingRef.current = true;
+    }
+    if (!contentReady || !restorePendingRef.current) return;
     const saved = sessionOf(useStudioStore.getState(), viewKey).ui.scroll;
     restoreTo(saved && !saved.pinned ? saved.top : null);
-    return () => useStudioStore.getState().setScroll(viewKey, position());
-  }, [viewKey, restoreTo, position]);
+    restorePendingRef.current = false;
+  }, [viewKey, contentReady, restoreTo, position]);
+  React.useLayoutEffect(
+    () => () => useStudioStore.getState().setScroll(viewKeyRef.current, position()),
+    [position],
+  );
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -1592,13 +1813,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
               }}
             />
             <ThreadPrimitive.Messages>
-              {() => (
-                <ThreadMessageRouter
-                  agentName={agentName}
-                  cwd={cwd}
-                  onNewSession={onNewSession}
-                />
-              )}
+              {renderThreadMessage}
             </ThreadPrimitive.Messages>
           </div>
           <ThreadPrimitive.ViewportFooter className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto sticky bottom-0 z-10 flex justify-center pointer-events-none h-0 overflow-visible">

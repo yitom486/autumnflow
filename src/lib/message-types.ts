@@ -35,6 +35,8 @@ export interface Message {
     totalTokens?: number;
     thoughtTokens?: number;
     cachedWriteTokens?: number;
+    promptTokens?: number;
+    cacheHitRate?: number;
     sessionInputTokens?: number;
     sessionOutputTokens?: number;
     sessionTotalTokens?: number;
@@ -87,4 +89,6 @@ export interface Message {
   citations?: Array<{ id: string; title: string; domain?: string; url?: string; icon?: import("react").ReactNode }>;
   /** Background subagent or runtime status hint (e.g. "子智能体协同生成中", "深度推理与计算中"). */
   statusHint?: string;
+  /** Active in-turn reconnect / retry status with expandable detail (live turn only). */
+  retryNotice?: import("../../shared/durable-types").DurableRetryNotice | null;
 }

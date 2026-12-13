@@ -62,6 +62,7 @@ export type DurablePlanEntry = {
 export type DurableUsage = {
   usedTokens: number | null;
   maxTokens: number | null;
+  promptTokens?: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
   totalTokens?: number | null;
@@ -70,6 +71,15 @@ export type DurableUsage = {
   cachedWriteTokens: number | null;
   costUsd: number | null;
   currency: string | null;
+};
+
+export type DurableRetryNotice = {
+  message: string;
+  detail: string | null;
+  attempt: number | null;
+  maxAttempts: number | null;
+  code: string | null;
+  updatedAt: number;
 };
 
 export type DurableThoughtTiming = {
@@ -330,6 +340,7 @@ export type LiveTurnState = {
   thought: string;
   thoughtTiming: DurableThoughtTiming | null;
   statusHint: string | null;
+  retryNotice?: DurableRetryNotice | null;
   toolCalls: DurableToolCall[];
   plan: DurablePlanEntry[];
   contentBlocks: JsonValue[];
@@ -496,6 +507,7 @@ export function emptyLiveTurnState(): LiveTurnState {
     thought: "",
     thoughtTiming: null,
     statusHint: null,
+    retryNotice: null,
     toolCalls: [],
     plan: [],
     contentBlocks: [],
@@ -516,6 +528,9 @@ export function mergeDurableUsage(
   const merged: DurableUsage = {
     usedTokens: next.usedTokens ?? prev?.usedTokens ?? null,
     maxTokens: next.maxTokens ?? prev?.maxTokens ?? null,
+    ...(next.promptTokens !== undefined || prev?.promptTokens !== undefined
+      ? { promptTokens: next.promptTokens ?? prev?.promptTokens ?? null }
+      : {}),
     inputTokens: next.inputTokens ?? prev?.inputTokens ?? null,
     outputTokens: next.outputTokens ?? prev?.outputTokens ?? null,
     ...(next.totalTokens !== undefined || prev?.totalTokens !== undefined
@@ -532,6 +547,7 @@ export function mergeDurableUsage(
   if (
     merged.usedTokens === null &&
     merged.maxTokens === null &&
+    (merged.promptTokens ?? null) === null &&
     merged.inputTokens === null &&
     merged.outputTokens === null &&
     (merged.totalTokens ?? null) === null &&

@@ -53,12 +53,23 @@ export const createSessionSlice: StateCreator<StudioState, [], [], SessionSlice>
   setAttachments: (a, key) => set((s) => patchSessionIn(s, key, { attachments: a })),
   setUiOpen: (key, id, open) =>
     set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, open: { ...b.ui.open, [id]: open } } }))),
-  setScroll: (key, scroll) => set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, scroll } }))),
+  setScroll: (key, scroll) =>
+    set((s) => {
+      // Never resurrect a session bucket that was just cleared/deleted when the
+      // active conversation switches away and AssistantChatView flushes its old scroll.
+      if (key !== activeKey(s) && !Object.prototype.hasOwnProperty.call(s.sessions, key)) {
+        return s;
+      }
+      return patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, scroll } }));
+    }),
   setVisibleMessageCount: (key, count) =>
     set((s) => patchSessionIn(s, key, (b) => ({ ui: { ...b.ui, visibleMessageCount: count } }))),
   clearSessionUi: (key) =>
     set((s) => {
       const k = key ?? activeKey(s);
-      return { sessions: { ...s.sessions, [k]: emptySession() } };
+      if (!Object.prototype.hasOwnProperty.call(s.sessions, k)) return s;
+      const sessions = { ...s.sessions };
+      delete sessions[k];
+      return { sessions };
     }),
 });

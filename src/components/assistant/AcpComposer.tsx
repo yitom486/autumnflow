@@ -16,6 +16,7 @@ import {
   X,
   ChevronDown,
   ArrowUp,
+  ArrowUpToLine,
   Laptop,
   FolderOpen,
   FileDiff,
@@ -103,6 +104,10 @@ export interface AcpComposerProps {
   queuedPrompts?: QueuedPrompt[];
   /** Withdraw a queued prompt before it is sent. */
   onWithdraw?: (id: string) => void;
+  /** Move a queued prompt to the front of the queue (index 0). */
+  onPrioritizeQueued?: (id: string) => void;
+  /** Inject a queued prompt directly into the active turn (native steer). */
+  onSteerQueued?: (id: string) => void;
   /** Queue a prompt typed while the agent is working. */
   onQueue?: (text: string) => void;
   /**
@@ -808,20 +813,44 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
 
         {p.queuedPrompts && p.queuedPrompts.length > 0 && (
           <ul data-testid="composer-queue" className="mb-2 flex flex-col gap-1">
-            {p.queuedPrompts.map((item) => (
+            {p.queuedPrompts.map((item, idx) => (
               <li
                 key={item.id}
-                className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[12px] text-foreground"
+                className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[12px] text-foreground"
               >
                 <Clock className="w-3 h-3 shrink-0 text-muted-foreground" />
                 <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
-                <span className="shrink-0 text-[11px] text-muted-foreground">排队中</span>
+                <span className="shrink-0 text-[11px] text-muted-foreground mr-0.5">排队中</span>
+                {p.supportsSteeringInject && p.onSteerQueued && (
+                  <button
+                    type="button"
+                    onClick={() => p.onSteerQueued?.(item.id)}
+                    title="立即注入当前轮（steer）"
+                    aria-label={`立即插话: ${item.text.slice(0, 40)}`}
+                    className="shrink-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-primary/10 transition-colors cursor-pointer"
+                  >
+                    <Zap className="w-3 h-3" />
+                    <span>插话</span>
+                  </button>
+                )}
+                {idx > 0 && p.onPrioritizeQueued && (
+                  <button
+                    type="button"
+                    onClick={() => p.onPrioritizeQueued?.(item.id)}
+                    title="移至队首（插队）"
+                    aria-label={`移至队首: ${item.text.slice(0, 40)}`}
+                    className="shrink-0 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent transition-colors cursor-pointer"
+                  >
+                    <ArrowUpToLine className="w-3 h-3" />
+                    <span>插队</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => p.onWithdraw?.(item.id)}
                   title="撤回这条排队消息"
                   aria-label={`撤回排队消息: ${item.text.slice(0, 40)}`}
-                  className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive hover:bg-accent transition-colors"
+                  className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive hover:bg-accent transition-colors cursor-pointer"
                 >
                   <X className="w-3 h-3" />
                 </button>

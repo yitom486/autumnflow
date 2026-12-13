@@ -687,6 +687,23 @@ export class AutumnFlowDurableKernel {
     }, ctx);
   }
 
+  /** Move a queued inbox item to the front of the FIFO queue (index 0). */
+  async prioritizeSubmission(
+    conversationId: number,
+    submissionId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<boolean> {
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
+      if (idx <= 0) return false;
+      const [item] = inboxDraft.items.splice(idx, 1);
+      inboxDraft.items.unshift(item);
+      return true;
+    }, ctx);
+  }
+
   async popNextInboxItem(
     conversationId: number,
     ctx: Context = BACKGROUND_CONTEXT,
