@@ -700,4 +700,113 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
 
     await kernel.close();
   });
+
+  it("keeps Codex messageId segments strictly idempotent when tool_call precedes completed or completed/chunks replay", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "codex-idempotent.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/codex-idempotent",
+    });
+
+    const begun = await kernel.beginTurn(conversationId, {
+      text: "检查文件并总结",
+      blocks: [{ type: "text", text: "检查文件并总结" }],
+    });
+    // Default dynamic pacing (0ms artificial interval)
+    const projector = new TurnEventProjector({
+      kernel,
+      conversationId,
+      turnId: begun.turnId,
+    });
+
+    // 1. Codex starts message item and streams text.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-1",
+        phase: "started",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-1",
+        content: { type: "text", text: "我先查一下配置文件。" },
+      },
+    });
+
+    // 2. tool_call arrives BEFORE agent_message_item (completed) for msg-1.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-read-1",
+        title: "read config.json",
+        kind: "read",
+        status: "in_progress",
+      },
+    });
+
+    // 3. agent_message_item (completed) arrives for msg-1 (must update in place, NEVER duplicate!).
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-1",
+        phase: "completed",
+        text: "我先查一下配置文件。",
+      },
+    });
+
+    // 4. Duplicate completed & late chunk for already completed msg-1 must be ignored.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-1",
+        phase: "completed",
+        text: "我先查一下配置文件。",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-1",
+        content: { type: "text", text: "我先查一下配置文件。" },
+      },
+    });
+
+    // 5. Second message item arrives after tool call.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-2",
+        phase: "started",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-2",
+        content: { type: "text", text: "检查完毕，一切正常。" },
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-2",
+        phase: "completed",
+        text: "检查完毕，一切正常。",
+      },
+    });
+
+    await projector.flush();
+    const live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("我先查一下配置文件。\n\n检查完毕，一切正常。");
+
+    await projector.dispose();
+    await kernel.close();
+  });
 });

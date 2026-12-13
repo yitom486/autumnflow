@@ -78,7 +78,12 @@ function toToolCallPart(tc: AcpToolCallItem): ConvertedToolCallPart {
     toolName,
     args: stringArgs,
     argsText,
-    result: tc.rawOutput !== undefined ? tc.rawOutput : tc.content ?? tc.status,
+    // Regular tools are rendered by ToolActivityPanel directly from `acp.toolCalls`.
+    // Keep their assistant-ui part result lightweight so long turns never retain duplicate
+    // rawOutput/content payloads inside assistant-ui's external store cache.
+    result: generative
+      ? (tc.rawOutput !== undefined ? tc.rawOutput : tc.content ?? tc.status)
+      : tc.status,
     isError: tc.status === "failed" || tc.status === "cancelled",
     ...(tc.startedAt ? { timing: { startedAt: tc.startedAt, ...(tc.completedAt ? { completedAt: tc.completedAt } : {}) } } : {}),
   };

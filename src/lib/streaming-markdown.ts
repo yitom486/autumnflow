@@ -4,16 +4,14 @@
  * Identifies source `[start, end]` byte/UTF-16 ranges for complex Markdown
  * blocks (fenced code blocks, GFM tables, and display math blocks) so the
  * client-side streaming smoother can advance prose fluidly every frame while
- * releasing complex blocks in calm 32ms batches instead of per-character layout
- * thrashing.
+ * releasing complex blocks cleanly on native rAF / dynamic frame budgets
+ * without per-character table/fence thrashing or fixed artificial delays.
  */
 
 export interface MarkdownBlockRange {
   readonly start: number;
   readonly end: number;
 }
-
-export const COMPLEX_BLOCK_INTERVAL_MS = 32;
 
 const FENCE_OPEN_RE = /^[ \t]*(?:>[ \t]*|(?:[-+*]|\d+[.)])[ \t]+)*(`{3,}|~{3,})([^\n]*)$/;
 const TABLE_SEP_RE = /^[ \t]*(?:>[ \t]*)*(?:\|[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?|:?-+:?[ \t]*\|[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?)[ \t]*$/;
@@ -150,20 +148,23 @@ export function getComplexMarkdownRanges(markdown: string): MarkdownBlockRange[]
 /**
  * Pace reveal cursor across complex Markdown blocks:
  * - Advances prose before a complex block cleanly up to its `start` offset.
- * - While inside a complex block, releases up to `end` in calm 32ms intervals
- *   instead of reparsing tables/code/math on every single character.
+ * - Once inside a complex block, releases up to `end` as soon as `msSincePaint`
+ *   satisfies `minIntervalMs` (default `0`: immediate native rAF release with
+ *   no hardcoded delay, adapting dynamically to whatever frame rate the device
+ *   achieves).
  */
 export function paceComplexMarkdown(
   ranges: readonly MarkdownBlockRange[],
   visibleLength: number,
   nextPosition: number,
-  msSincePaint: number,
+  msSincePaint = 0,
+  minIntervalMs = 0,
 ): number {
   for (const { start, end } of ranges) {
     if (end <= visibleLength) continue;
     if (start > nextPosition) break;
     if (start > visibleLength) return start;
-    return msSincePaint >= COMPLEX_BLOCK_INTERVAL_MS ? end : visibleLength;
+    return msSincePaint >= minIntervalMs ? end : visibleLength;
   }
   return nextPosition;
 }

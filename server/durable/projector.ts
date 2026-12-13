@@ -16,6 +16,7 @@
  */
 import type { AcpSessionEvent } from "@yitom/acp-client";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
+import { appendText, type Draft } from "@earendil-works/chord/delta";
 import { Progress } from "@earendil-works/chord/output";
 import { applyArtifactUpdate, type SessionArtifact } from "../../shared/acp-session-state";
 import {
@@ -43,7 +44,8 @@ const MAX_TOOL_INPUT_FIELD_CHARS = 4 * 1024;
 const MAX_TOOL_ERROR_BYTES = 16 * 1024;
 const MAX_TOOL_CONTENT_TEXT_CHARS = 16 * 1024;
 const MAX_TOOL_DIFF_TEXT_CHARS = 32 * 1024;
-const DEFAULT_PROJECTOR_COMMIT_INTERVAL_MS = 32;
+/** Dynamic backpressure pacing: 0ms artificial floor; coalesces bursts only while a commit is in flight. */
+const DEFAULT_PROJECTOR_COMMIT_INTERVAL_MS = 0;
 
 const GENERATIVE_TOOL_NAMES = new Set([
   "show_interactive_card",
@@ -83,12 +85,14 @@ function formatRetryStatusHint(
   return message.slice(0, 80);
 }
 
-function appendGenerativePlaceholder(content: string, toolCallId: string): string {
-  const token = `::acp-tool[${toolCallId}]::`;
-  if (content.includes(token) || content.includes(`<!--acp-tool:${toolCallId}-->`)) return content;
-  if (!content) return `${token}\n\n`;
-  const sep = content.endsWith("\n\n") ? "" : content.endsWith("\n") ? "\n" : "\n\n";
-  return `${content}${sep}${token}\n\n`;
+function writeLiveText(live: LiveTurnState, nextText: string): boolean {
+  if (nextText === live.text) return false;
+  if (nextText.startsWith(live.text) && nextText.length > live.text.length) {
+    appendText(live as Draft<LiveTurnState>, "text", nextText.slice(live.text.length));
+    return true;
+  }
+  live.text = nextText;
+  return nextText.length > 0;
 }
 
 function asRecord(value: unknown): Record<string, unknown> | null {
@@ -274,6 +278,16 @@ interface PendingToolDelta {
   overflow: DurableToolCall["outputOverflow"];
 }
 
+interface TextSegment {
+  /** Transport-level item id when provided (e.g. Codex `agent_message_item`). */
+  messageId: string | null;
+  text: string;
+  /** True once this segment should no longer receive anonymous/subsequent text. */
+  sealed: boolean;
+  /** True once `agent_message_item (completed)` permanently finalized this `messageId`. */
+  completed: boolean;
+}
+
 /**
  * Stateful per-turn event projector that bridges live ACP + dialect events into
  * Durable `LiveTurnDoc` / `ConversationMetaDoc` / immutable notice entries.
@@ -285,13 +299,17 @@ export class TurnEventProjector {
   private readonly ctx: Context;
   private readonly progress: Progress;
 
-  /** Sealed completed message segments & inline generative tool placeholders. */
-  private committedText = "";
-  /** Active `messageId` for the currently streaming `agentMessage` item (if provided by transport). */
-  private currentMessageId: string | null = null;
-  /** Unsealed text accumulated for the currently streaming `agentMessage` item. */
-  private currentMessageText = "";
-  /** True when a non-ID'd message segment was paused by thought/tool and should break before next text. */
+  /**
+   * Ordered, `messageId`-indexed segments for this turn.
+   * Indexing by `messageId` guarantees idempotency even if `tool_call` seals an
+   * item early before `agent_message_item (completed)` arrives, or if the
+   * transport replays a duplicate `completed` / late `chunk` for an already
+   * completed item.
+   */
+  private readonly segments: TextSegment[] = [];
+  private activeSegmentIndex: number | null = null;
+  private readonly segmentIndexByMessageId = new Map<string, number>();
+  /** True when an anonymous segment was paused by thought and should break before next text. */
   private sealBeforeNextText = false;
   /** True whenever composed text changed since the last `LiveTurnDoc` write. */
   private textDirty = false;
@@ -312,16 +330,58 @@ export class TurnEventProjector {
   private serializedOps: Promise<void> = Promise.resolve();
 
   private composeText(): string {
-    return joinTextSegments(this.committedText, this.currentMessageText);
+    let out = "";
+    for (const seg of this.segments) {
+      if (seg.text.length > 0) {
+        out = joinTextSegments(out, seg.text);
+      }
+    }
+    return out;
   }
 
-  private sealCurrentMessage(): void {
-    if (this.currentMessageText.length > 0) {
-      this.committedText = joinTextSegments(this.committedText, this.currentMessageText);
-      this.currentMessageText = "";
+  private sealActiveSegment(): void {
+    if (this.activeSegmentIndex !== null) {
+      const seg = this.segments[this.activeSegmentIndex];
+      if (seg) seg.sealed = true;
+      this.activeSegmentIndex = null;
     }
-    this.currentMessageId = null;
     this.sealBeforeNextText = false;
+  }
+
+  private resetPendingMessage(): void {
+    if (this.activeSegmentIndex !== null) {
+      const idx = this.activeSegmentIndex;
+      const seg = this.segments[idx];
+      if (seg && !seg.sealed && !seg.completed) {
+        if (seg.messageId !== null) {
+          this.segmentIndexByMessageId.delete(seg.messageId);
+        }
+        if (idx === this.segments.length - 1) {
+          this.segments.pop();
+        } else {
+          seg.text = "";
+          seg.sealed = true;
+        }
+      }
+      this.activeSegmentIndex = null;
+    }
+    this.sealBeforeNextText = false;
+    this.textDirty = true;
+  }
+
+  private appendGenerativePlaceholderSegment(toolCallId: string): void {
+    const token = `::acp-tool[${toolCallId}]::`;
+    const legacy = `<!--acp-tool:${toolCallId}-->`;
+    const current = this.composeText();
+    if (current.includes(token) || current.includes(legacy)) return;
+    this.sealActiveSegment();
+    this.segments.push({
+      messageId: null,
+      text: token,
+      sealed: true,
+      completed: true,
+    });
+    this.textDirty = true;
   }
 
   constructor(options: TurnProjectorOptions) {
@@ -336,9 +396,9 @@ export class TurnEventProjector {
       (err) => {
         options.onError?.(err);
       },
-      // 32ms (~30Hz) paced delta commits: frontend `useSmoothStreamText` interpolates
-      // smoothly at the display's native refresh rate, while 32ms server batching keeps
-      // Chord delta traffic and SQLite/React work bounded on long turns.
+      // Dynamic backpressure pacing: 0ms artificial floor by default so chunks
+      // flush as fast as the local commit completes, while bursts arriving
+      // during an in-flight commit coalesce automatically.
       options.minCommitIntervalMs ?? DEFAULT_PROJECTOR_COMMIT_INTERVAL_MS,
     );
   }
@@ -399,10 +459,7 @@ export class TurnEventProjector {
           // Synchronously roll back any unfinished pre-retry draft so subsequent
           // retried chunks never glue onto a truncated half-sentence.
           if (shouldResetPending) {
-            this.currentMessageText = "";
-            this.currentMessageId = null;
-            this.sealBeforeNextText = false;
-            this.textDirty = true;
+            this.resetPendingMessage();
           }
           const retryNotice: DurableRetryNotice = {
             message: event.message,
@@ -625,35 +682,74 @@ export class TurnEventProjector {
       const phase = asString(u.phase);
       if (!msgId || (phase !== "started" && phase !== "completed")) return;
       if (phase === "started") {
-        if (this.currentMessageText.length > 0 && this.currentMessageId !== msgId) {
-          this.sealCurrentMessage();
+        const existingIdx = this.segmentIndexByMessageId.get(msgId);
+        if (existingIdx !== undefined) {
+          const existing = this.segments[existingIdx];
+          if (existing && !existing.completed && !existing.sealed) {
+            this.activeSegmentIndex = existingIdx;
+            this.sealBeforeNextText = false;
+          }
+          return;
         }
-        this.currentMessageId = msgId;
+        this.sealActiveSegment();
+        const nextIdx = this.segments.length;
+        this.segments.push({ messageId: msgId, text: "", sealed: false, completed: false });
+        this.segmentIndexByMessageId.set(msgId, nextIdx);
+        this.activeSegmentIndex = nextIdx;
         this.sealBeforeNextText = false;
         return;
       }
+
+      // phase === "completed": update the segment for `msgId` idempotently in place.
       const finalText = typeof u.text === "string" && u.text.length > 0 ? u.text : null;
-      if (finalText !== null) {
-        if (this.currentMessageId !== null && this.currentMessageId !== msgId && this.currentMessageText.length > 0) {
-          this.sealCurrentMessage();
+      const existingIdx = this.segmentIndexByMessageId.get(msgId);
+      if (existingIdx !== undefined) {
+        const seg = this.segments[existingIdx];
+        if (seg.completed) {
+          // Already finalized for this messageId; ignore duplicate completion events.
+          return;
         }
-        if (this.currentMessageText !== finalText) {
-          this.currentMessageText = finalText;
+        if (finalText !== null) {
+          if (seg.text !== finalText) {
+            seg.text = finalText;
+            this.textDirty = true;
+          }
+          if (this.activeRetryNotice !== null) {
+            this.activeRetryNotice = null;
+            this.retryNoticeDirty = true;
+          }
+        }
+        seg.sealed = true;
+        seg.completed = true;
+        if (this.activeSegmentIndex === existingIdx) {
+          this.activeSegmentIndex = null;
+        }
+        this.sealBeforeNextText = false;
+      } else {
+        this.sealActiveSegment();
+        const nextIdx = this.segments.length;
+        this.segments.push({
+          messageId: msgId,
+          text: finalText ?? "",
+          sealed: true,
+          completed: true,
+        });
+        this.segmentIndexByMessageId.set(msgId, nextIdx);
+        if (finalText !== null) {
           this.textDirty = true;
-        }
-        if (this.activeRetryNotice !== null) {
-          this.activeRetryNotice = null;
-          this.retryNoticeDirty = true;
+          if (this.activeRetryNotice !== null) {
+            this.activeRetryNotice = null;
+            this.retryNoticeDirty = true;
+          }
         }
       }
-      this.sealCurrentMessage();
       if (this.textDirty || this.retryNoticeDirty) {
         this.progress.mark();
       }
       return;
     }
 
-    // 1. Streaming text chunks (buffered + paced)
+    // 1. Streaming text chunks (buffered + dynamically backpressured)
     if (kind === "agent_message_chunk") {
       const content = u.content ?? u.text;
       const text = extractTextFromContent(content);
@@ -663,23 +759,50 @@ export class TurnEventProjector {
           this.sawFirstText = true;
           this.onTelemetryEvent?.({ kind: "first_token", at: this.kernel.now() });
         }
-        if (chunkMessageId && this.currentMessageId && chunkMessageId !== this.currentMessageId) {
-          this.sealCurrentMessage();
-          this.currentMessageId = chunkMessageId;
-        } else if (this.sealBeforeNextText && this.currentMessageText.length > 0) {
-          this.sealCurrentMessage();
-          this.currentMessageId = chunkMessageId;
-        } else if (chunkMessageId && !this.currentMessageId) {
-          this.currentMessageId = chunkMessageId;
+        let accepted = true;
+        if (chunkMessageId) {
+          const existingIdx = this.segmentIndexByMessageId.get(chunkMessageId);
+          if (existingIdx !== undefined) {
+            const seg = this.segments[existingIdx];
+            if (seg.completed) {
+              // Ignore late or replayed chunks for an already completed messageId.
+              accepted = false;
+            } else {
+              seg.text += text;
+              this.sealBeforeNextText = false;
+            }
+          } else {
+            this.sealActiveSegment();
+            const nextIdx = this.segments.length;
+            this.segments.push({ messageId: chunkMessageId, text, sealed: false, completed: false });
+            this.segmentIndexByMessageId.set(chunkMessageId, nextIdx);
+            this.activeSegmentIndex = nextIdx;
+            this.sealBeforeNextText = false;
+          }
+        } else {
+          if (this.sealBeforeNextText) {
+            this.sealActiveSegment();
+          }
+          const active =
+            this.activeSegmentIndex !== null ? this.segments[this.activeSegmentIndex] : undefined;
+          if (active && !active.sealed && !active.completed && active.messageId === null) {
+            active.text += text;
+          } else {
+            this.sealActiveSegment();
+            const nextIdx = this.segments.length;
+            this.segments.push({ messageId: null, text, sealed: false, completed: false });
+            this.activeSegmentIndex = nextIdx;
+          }
+          this.sealBeforeNextText = false;
         }
-        this.sealBeforeNextText = false;
-        this.currentMessageText += text;
-        this.textDirty = true;
-        if (this.activeRetryNotice !== null) {
-          this.activeRetryNotice = null;
-          this.retryNoticeDirty = true;
+        if (accepted) {
+          this.textDirty = true;
+          if (this.activeRetryNotice !== null) {
+            this.activeRetryNotice = null;
+            this.retryNoticeDirty = true;
+          }
+          this.progress.mark();
         }
-        this.progress.mark();
       }
       const images = extractImagesFromContent(content);
       if (images.length > 0) {
@@ -722,7 +845,9 @@ export class TurnEventProjector {
           this.sawFirstThought = true;
           this.onTelemetryEvent?.({ kind: "first_thought", at: this.kernel.now() });
         }
-        if (this.currentMessageText.length > 0 && !this.currentMessageId) {
+        const activeSeg =
+          this.activeSegmentIndex !== null ? this.segments[this.activeSegmentIndex] : undefined;
+        if (activeSeg && activeSeg.text.length > 0 && activeSeg.messageId === null) {
           this.sealBeforeNextText = true;
         }
         if (this.thoughtStartedAt === null) this.thoughtStartedAt = this.kernel.now();
@@ -845,8 +970,12 @@ export class TurnEventProjector {
         this.pendingToolOutput.delete(callId);
       }
 
-      if (kind === "tool_call" && this.currentMessageText.length > 0) {
-        this.sealCurrentMessage();
+      if (kind === "tool_call") {
+        const activeSeg =
+          this.activeSegmentIndex !== null ? this.segments[this.activeSegmentIndex] : undefined;
+        if (activeSeg && activeSeg.text.length > 0) {
+          this.sealActiveSegment();
+        }
       }
       if (this.activeRetryNotice !== null) {
         this.activeRetryNotice = null;
@@ -915,9 +1044,9 @@ export class TurnEventProjector {
             }
 
             if (isGenerativeToolName(target.name, target.title)) {
-              this.sealCurrentMessage();
-              this.committedText = appendGenerativePlaceholder(this.committedText, target.id);
-              live.text = this.composeText();
+              this.appendGenerativePlaceholderSegment(target.id);
+              writeLiveText(live, this.composeText());
+              this.textDirty = false;
             }
             live.statusHint = isTerminalToolStatus(target.status)
               ? null
@@ -1172,17 +1301,13 @@ export class TurnEventProjector {
     this.pendingThought = "";
     this.pendingToolOutput.clear();
 
-    let approxBytes = (composedText ? composedText.length : 0) + thought.length;
-    for (const delta of toolDeltas.values()) approxBytes += delta.text.length;
-
     await this.kernel.patchLiveTurn(
       this.conversationId,
       (live) => {
         if (!live.active) return;
         if (live.status === "starting") live.status = "running";
         if (composedText !== null) {
-          const hasFreshOutput = composedText.length > 0 && composedText !== live.text;
-          live.text = composedText;
+          const hasFreshOutput = writeLiveText(live, composedText);
           if (hasFreshOutput && !retryNotice) {
             live.statusHint = null;
           }
@@ -1200,7 +1325,7 @@ export class TurnEventProjector {
           }
         }
         if (thought) {
-          live.thought += thought;
+          appendText(live as Draft<LiveTurnState>, "thought", thought);
           if (!live.thoughtTiming) {
             live.thoughtTiming = {
               startedAt: thoughtStartedAt ?? this.kernel.now(),
@@ -1240,6 +1365,8 @@ export class TurnEventProjector {
       this.ctx,
     );
 
-    return approxBytes;
+    // Return 0 so Progress never inserts an artificial byte-rate sleep on top of
+    // real async commit backpressure; bursts arriving mid-commit still coalesce.
+    return 0;
   }
 }

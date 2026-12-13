@@ -337,6 +337,7 @@ const RetryNoticeBanner: React.FC<{ notice: DurableRetryNotice; className?: stri
   },
 );
 
+const MAX_SEEN_MESSAGE_IDS = 500;
 const seenMessageIds = new Set<string>();
 
 // ---------- part renderers (Text 由 AcpMarkdownText 直供 primitive) ----------
@@ -745,9 +746,17 @@ const AssistantMessageBody: React.FC = React.memo(() => (
   </div>
 ));
 
-/** 入场动效播完就记下来：避免同一消息在虚拟滚动/状态刷新后重复弹入。 */
+/** 入场动效播完就记下来：避免同一消息在虚拟滚动/状态刷新后重复弹入（有界 LRU 防止长跑内存堆积）。 */
 function markMessageSeen(id: string | undefined) {
-  if (id) seenMessageIds.add(id);
+  if (!id) return;
+  if (seenMessageIds.has(id)) {
+    seenMessageIds.delete(id);
+  }
+  seenMessageIds.add(id);
+  if (seenMessageIds.size > MAX_SEEN_MESSAGE_IDS) {
+    const oldest = seenMessageIds.values().next().value;
+    if (oldest !== undefined) seenMessageIds.delete(oldest);
+  }
 }
 
 const enterAnimation = (id: string | undefined, seenAt: number | undefined) =>
@@ -1004,7 +1013,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
       }
     }
     return items;
-  }, [acp?.citations, acp?.content]);
+  }, [acp?.citations, acp?.content, running]);
 
   const headerStatusHint = React.useMemo(() => {
     const raw = acp?.statusHint?.trim();
@@ -1601,7 +1610,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   messageStore.sync(messages, pendingPermissions, pendingElicitations);
   React.useLayoutEffect(() => {
     messageStore.flushNotify();
-  });
+  }, [messageStore, messages, pendingPermissions, pendingElicitations]);
 
   const callbacksRef = React.useRef({
     onNewSession,

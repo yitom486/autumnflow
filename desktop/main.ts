@@ -3,7 +3,7 @@
  * Starts the Node gateway in-process, then opens the Studio window on it.
  * Dev: ELECTRON_DEV=1 ELECTRON_START_URL=http://localhost:25188 (external vite+gateway).
  */
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, shell, Tray } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeImage, Notification, powerMonitor, shell, Tray } from "electron";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import { fork, type ChildProcess } from "node:child_process";
@@ -30,6 +30,14 @@ import {
   type CrashReportPhase,
   type CrashReportSource,
 } from "./crash-report";
+import {
+  CrashWindowTracker,
+  buildRendererRecoveryUrl,
+  isRecoverableMainFrameLoadError,
+  mergeDisableFeatures,
+  shouldDisableHardwareAcceleration,
+  writeGpuFallback,
+} from "./window-recovery";
 
 const isDev = !app.isPackaged && process.env.ELECTRON_DEV === "1";
 hydrateProcessPath();
@@ -73,9 +81,42 @@ try {
   console.warn("[Electron] 无法设置独立 userData 路径:", err);
 }
 
+// Windows 11 + titleBarStyle:"hidden" 下，Chromium 的原生遮挡跟踪（CalculateNativeWinOcclusion）
+// 在锁屏、息屏、最小化或被全屏窗口遮挡后极易丢弃 DirectComposition 合成表面，导致切回时整窗停在
+// 原生 backgroundColor 黑屏。必须在 app.whenReady() 之前禁用该特性。
+if (process.platform === "win32") {
+  const existingDisable = app.commandLine.getSwitchValue("disable-features");
+  app.commandLine.appendSwitch(
+    "disable-features",
+    mergeDisableFeatures(existingDisable, ["CalculateNativeWinOcclusion"]),
+  );
+}
+
+if (shouldDisableHardwareAcceleration(app.getPath("userData"), process.env)) {
+  app.disableHardwareAcceleration();
+  console.warn("[Electron] 已禁用 GPU 硬件加速（兼容渲染模式）");
+}
+
 /** 所有窗口；每个窗口一个工作区（渲染端按窗口用 sessionStorage 隔离“当前工作区”）。 */
 const windows = new Set<BrowserWindow>();
 let win: BrowserWindow | null = null; // 最近聚焦的窗口
+
+const gpuCrashTracker = new CrashWindowTracker({ windowMs: 60_000, autoRecoverLimit: 2 });
+let gpuFallbackDialogOpen = false;
+
+/** 触发 Chromium 重新合成当前帧，缓解 Windows 唤醒/解锁/GPU 重启后的黑屏表面残留。 */
+function repaintWindow(targetWin: BrowserWindow): void {
+  if (targetWin.isDestroyed() || !targetWin.isVisible()) return;
+  try {
+    targetWin.webContents.invalidate();
+  } catch {
+    // ignore
+  }
+}
+
+function repaintAllWindows(): void {
+  for (const w of windows) repaintWindow(w);
+}
 
 const rendererConsole = new RendererConsoleTail();
 const crashReportDir = () => path.join(app.getPath("userData"), "logs", "crashes");
@@ -731,61 +772,154 @@ async function createWindow(cwd?: string) {
     const severe = typeof level === "number" ? level >= 3 : level === "error" || level === "warning";
     if (severe) rendererConsole.push(`[${new Date().toISOString()}] ${message}`);
   }) as never);
-  let rendererCrashTimes: number[] = [];
-  w.webContents.on("render-process-gone", (_event, details) => {
-    const error = new Error(`Renderer process gone: ${details.reason} (exitCode=${details.exitCode})`);
-    recordCrash("renderer", "running", error);
-    if (details.reason === "clean-exit" || quitting || w.isDestroyed()) return;
+  const rendererCrashTracker = new CrashWindowTracker({ windowMs: 60_000, autoRecoverLimit: 2 });
+  let crashDialogOpen = false;
+  let unresponsiveTimer: ReturnType<typeof setTimeout> | null = null;
+  let unresponsiveDialogOpen = false;
+  let mainFrameLoadRetries = 0;
 
-    const now = Date.now();
-    rendererCrashTimes = rendererCrashTimes.filter((ts) => now - ts < 60_000);
-    rendererCrashTimes.push(now);
-
-    const recoveryUrl = (() => {
-      const current = w.webContents.getURL();
-      return current && /^https?:\/\//.test(current) ? current : windowUrl(cwd);
-    })();
-
-    if (rendererCrashTimes.length <= 2) {
-      console.warn(
-        `[Electron] 渲染进程异常退出 (${details.reason}, exitCode=${details.exitCode})，正在自动恢复页面 (第 ${rendererCrashTimes.length} 次)`,
-      );
-      setTimeout(() => {
-        if (w.isDestroyed() || quitting) return;
-        void loadURLWithRetry(w, recoveryUrl).catch((err) => {
-          console.error("[Electron] 渲染进程自动恢复失败:", err);
-        });
-      }, 400);
-      return;
+  const clearUnresponsiveTimer = () => {
+    if (unresponsiveTimer) {
+      clearTimeout(unresponsiveTimer);
+      unresponsiveTimer = null;
     }
+  };
 
-    const reasonLabel = details.reason === "oom" ? "内存耗尽 (OOM)" : details.reason;
+  const showRendererCrashDialog = (
+    reason: string,
+    exitCode: number,
+    recoveryUrl: string,
+    extraDetail?: string,
+  ) => {
+    if (crashDialogOpen || w.isDestroyed() || quitting) return;
+    crashDialogOpen = true;
+    const reasonLabel = reason === "oom" ? "内存耗尽 (OOM)" : reason;
+    const safeUrl = buildRendererRecoveryUrl(w.webContents.getURL(), windowUrl(cwd), {
+      reason,
+      crashCount: 2,
+      forceSafe: true,
+    });
+    const detailLines = [
+      `退出码: ${exitCode}`,
+      ...(extraDetail ? [extraDetail] : []),
+      `诊断日志已写入: ${crashReportDir()}`,
+      "",
+      "后台服务和正在运行的任务不受影响，可点击「安全重新加载」或「重新加载」恢复界面。",
+    ];
     void dialog
       .showMessageBox(w, {
         type: "error",
         title: "AutumnFlow 界面进程意外退出",
-        message: `渲染进程连续异常退出（${reasonLabel}）`,
-        detail: `退出码: ${details.exitCode}\n诊断日志已写入: ${crashReportDir()}\n\n后台服务和正在运行的任务不受影响，可点击「重新加载」恢复界面。`,
-        buttons: ["重新加载", "关闭窗口"],
+        message: `渲染进程异常退出（${reasonLabel}）`,
+        detail: detailLines.join("\n"),
+        buttons: ["安全重新加载", "重新加载", "关闭窗口"],
         defaultId: 0,
-        cancelId: 1,
+        cancelId: 2,
         noLink: true,
       })
       .then(({ response }) => {
+        crashDialogOpen = false;
         if (w.isDestroyed() || quitting) return;
-        if (response === 0) {
-          rendererCrashTimes = [];
-          void loadURLWithRetry(w, recoveryUrl).catch((err) => {
+        if (response === 0 || response === 1) {
+          rendererCrashTracker.reset();
+          const targetUrl = response === 0 ? safeUrl : recoveryUrl;
+          void loadURLWithRetry(w, targetUrl).catch((err) => {
             console.error("[Electron] 渲染进程手动恢复失败:", err);
+            showRendererCrashDialog(reason, exitCode, recoveryUrl, `重新加载失败: ${err instanceof Error ? err.message : String(err)}`);
           });
         } else {
           w.destroy();
         }
       })
       .catch((err) => {
+        crashDialogOpen = false;
         console.error("[Electron] 无法显示渲染进程崩溃对话框:", err);
       });
+  };
+
+  w.webContents.on("render-process-gone", (_event, details) => {
+    clearUnresponsiveTimer();
+    const error = new Error(`Renderer process gone: ${details.reason} (exitCode=${details.exitCode})`);
+    recordCrash("renderer", "running", error);
+    if (details.reason === "clean-exit" || quitting || w.isDestroyed()) return;
+
+    const decision = rendererCrashTracker.record();
+    const recoveryUrl = buildRendererRecoveryUrl(w.webContents.getURL(), windowUrl(cwd), {
+      reason: details.reason,
+      crashCount: decision.count,
+    });
+
+    if (decision.shouldAutoRecover) {
+      console.warn(
+        `[Electron] 渲染进程异常退出 (${details.reason}, exitCode=${details.exitCode})，正在自动恢复页面 (第 ${decision.count} 次)`,
+      );
+      setTimeout(() => {
+        if (w.isDestroyed() || quitting) return;
+        void loadURLWithRetry(w, recoveryUrl).catch((err) => {
+          console.error("[Electron] 渲染进程自动恢复失败:", err);
+          showRendererCrashDialog(
+            details.reason,
+            details.exitCode,
+            recoveryUrl,
+            `自动恢复失败: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        });
+      }, 400);
+      return;
+    }
+
+    showRendererCrashDialog(details.reason, details.exitCode, recoveryUrl);
   });
+
+  w.webContents.on("unresponsive", () => {
+    if (unresponsiveTimer || unresponsiveDialogOpen || quitting || w.isDestroyed()) return;
+    unresponsiveTimer = setTimeout(() => {
+      unresponsiveTimer = null;
+      if (w.isDestroyed() || quitting || unresponsiveDialogOpen) return;
+      unresponsiveDialogOpen = true;
+      void dialog
+        .showMessageBox(w, {
+          type: "warning",
+          title: "AutumnFlow 窗口暂时无响应",
+          message: "界面主线程长时间未响应",
+          detail: "后台服务和正在运行的任务不受影响。您可以选择重新加载窗口或继续等待。",
+          buttons: ["重新加载", "继续等待"],
+          defaultId: 0,
+          cancelId: 1,
+          noLink: true,
+        })
+        .then(({ response }) => {
+          unresponsiveDialogOpen = false;
+          if (response === 0 && !w.isDestroyed() && !quitting) {
+            w.webContents.reloadIgnoringCache();
+          }
+        })
+        .catch(() => {
+          unresponsiveDialogOpen = false;
+        });
+    }, 12_000);
+  });
+  w.webContents.on("responsive", () => {
+    clearUnresponsiveTimer();
+  });
+  w.webContents.on("did-finish-load", () => {
+    mainFrameLoadRetries = 0;
+  });
+  w.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL, isMainFrame) => {
+    if (!isMainFrame || !isRecoverableMainFrameLoadError(errorCode) || quitting || w.isDestroyed()) return;
+    console.warn(`[Electron] 主页面加载失败 (code=${errorCode}): ${errorDescription} (${validatedURL})`);
+    if (mainFrameLoadRetries >= 2) return;
+    mainFrameLoadRetries += 1;
+    const retryUrl = validatedURL && /^https?:\/\//i.test(validatedURL) ? validatedURL : windowUrl(cwd);
+    setTimeout(() => {
+      if (w.isDestroyed() || quitting) return;
+      void loadURLWithRetry(w, retryUrl, 6, 500).catch((err) => {
+        console.error("[Electron] 主页面自动重连失败:", err);
+      });
+    }, 800 * mainFrameLoadRetries);
+  });
+  w.on("restore", () => repaintWindow(w));
+  w.on("show", () => repaintWindow(w));
   console.log(`[Electron] 桌面窗口已创建 (${isDev ? "开发版" : "正式版"})`);
   w.once("ready-to-show", () => {
     if (!w.isDestroyed()) { w.show(); w.focus(); }
@@ -813,6 +947,7 @@ async function createWindow(cwd?: string) {
       });
   });
   w.on("closed", () => {
+    clearUnresponsiveTimer();
     windows.delete(w);
     if (win === w) win = [...windows][0] || null;
   });
@@ -825,19 +960,27 @@ async function createWindow(cwd?: string) {
     }
   }
 
+  // 主进程级快捷键：正式版保留 Ctrl/Cmd+Shift+R 强制重载逃生入口；开发版额外开放 F12 / F5 / Ctrl+R
+  w.webContents.on("before-input-event", (event, input) => {
+    if (input.type !== "keyDown") return;
+    const key = input.key.toLowerCase();
+    if ((input.control || input.meta) && input.shift && key === "r") {
+      w.webContents.reloadIgnoringCache();
+      event.preventDefault();
+      return;
+    }
+    if (!isDev) return;
+    if (input.key === "F12" || (input.control && input.shift && key === "i")) {
+      w.webContents.toggleDevTools();
+      event.preventDefault();
+    } else if (input.key === "F5" || (input.control && key === "r")) {
+      w.webContents.reload();
+      event.preventDefault();
+    }
+  });
+
   try {
     if (isDev) {
-      // 开发模式快捷键：F12 开启开发者工具，F5 刷新
-      w.webContents.on("before-input-event", (event, input) => {
-        if (input.key === "F12" || (input.control && input.shift && input.key.toLowerCase() === "i")) {
-          w.webContents.toggleDevTools();
-          event.preventDefault();
-        }
-        if (input.key === "F5" || (input.control && input.key.toLowerCase() === "r")) {
-          w.webContents.reload();
-          event.preventDefault();
-        }
-      });
       await loadURLWithRetry(w, windowUrl(cwd));
     } else {
       await w.loadURL(windowUrl(cwd));
@@ -1034,6 +1177,61 @@ app.on("child-process-gone", (_event, details) => {
         `service=${details.serviceName || "n/a"} name=${details.name || "n/a"}`
     )
   );
+  if (details.type !== "GPU" || quitting) return;
+
+  const decision = gpuCrashTracker.record();
+  console.warn(
+    `[Electron] GPU 进程异常退出 (${details.reason}, exitCode=${details.exitCode})，正在重绘窗口 (第 ${decision.count} 次)`,
+  );
+  setTimeout(() => repaintAllWindows(), 150);
+  setTimeout(() => repaintAllWindows(), 800);
+
+  if (decision.shouldAutoRecover || gpuFallbackDialogOpen) return;
+  gpuFallbackDialogOpen = true;
+  writeGpuFallback(app.getPath("userData"), {
+    disableHardwareAcceleration: true,
+    reason: `${details.reason} (exitCode=${details.exitCode})`,
+    updatedAt: Date.now(),
+  });
+  const target = BrowserWindow.getFocusedWindow() || win || [...windows][0];
+  const prompt = target && !target.isDestroyed()
+    ? dialog.showMessageBox(target, {
+        type: "warning",
+        title: "图形渲染进程多次异常退出",
+        message: "已自动记录兼容模式（关闭 GPU 硬件加速）",
+        detail: "检测到显卡渲染进程短时间内多次崩溃，可能导致窗口黑屏。建议重启应用以兼容模式运行，或先尝试重绘窗口。",
+        buttons: ["以兼容模式重启", "重绘窗口", "稍后"],
+        defaultId: 0,
+        cancelId: 2,
+        noLink: true,
+      })
+    : dialog.showMessageBox({
+        type: "warning",
+        title: "图形渲染进程多次异常退出",
+        message: "已自动记录兼容模式（关闭 GPU 硬件加速）",
+        detail: "检测到显卡渲染进程短时间内多次崩溃，建议重启应用以兼容模式运行。",
+        buttons: ["以兼容模式重启", "稍后"],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      });
+  void prompt
+    .then(({ response }) => {
+      gpuFallbackDialogOpen = false;
+      if (quitting) return;
+      if (response === 0) {
+        app.relaunch();
+        quitApp();
+      } else if (response === 1 && target && !target.isDestroyed()) {
+        gpuCrashTracker.reset();
+        for (const w of windows) {
+          if (!w.isDestroyed()) w.webContents.reloadIgnoringCache();
+        }
+      }
+    })
+    .catch(() => {
+      gpuFallbackDialogOpen = false;
+    });
 });
 
 if (!app.requestSingleInstanceLock()) {
@@ -1056,6 +1254,12 @@ if (!app.requestSingleInstanceLock()) {
 
   app.whenReady().then(async () => {
     void pruneCrashReports(crashReportDir());
+    powerMonitor.on("resume", () => {
+      setTimeout(() => repaintAllWindows(), 150);
+    });
+    powerMonitor.on("unlock-screen", () => {
+      setTimeout(() => repaintAllWindows(), 150);
+    });
     if (!isDev) await startGateway();
     buildAppMenu(menuActions, { isDev });
     await createWindow();

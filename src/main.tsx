@@ -33,18 +33,20 @@ async function renderApp() {
   const chordHost = await initChordClient();
   root.render(
     <React.StrictMode>
-      <HostProvider host={chordHost}>
-        <QueryClientProvider client={queryClient}>
-          <ErrorBoundary>
-            <App />
-          </ErrorBoundary>
-          <ErrorToast />
-          <UpdateNotice />
-          <SettingsModal />
-          <CommandPalette />
-          <WorkspacePickerModal />
-        </QueryClientProvider>
-      </HostProvider>
+      <ErrorBoundary>
+        <HostProvider host={chordHost}>
+          <QueryClientProvider client={queryClient}>
+            <ErrorBoundary>
+              <App />
+            </ErrorBoundary>
+            <ErrorToast />
+            <UpdateNotice />
+            <SettingsModal />
+            <CommandPalette />
+            <WorkspacePickerModal />
+          </QueryClientProvider>
+        </HostProvider>
+      </ErrorBoundary>
     </React.StrictMode>,
   );
 }

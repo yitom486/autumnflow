@@ -907,7 +907,7 @@ const AcpMarkdownContent = memo(() => {
   /**
    * 单一权威流式渲染管线：
    * - `useSmoothStreamText` 是唯一揭示引擎：挂载时直接以全量存量起步（零重播），
-   *   仅对后续新增增量做 τ=60ms 刷新率无关平滑推进 + 复杂块 32ms 批处理；
+   *   仅对后续新增增量做 τ=60ms 刷新率无关动态帧率平滑推进（原生 rAF，无固定 16/32ms 上限）；
    * - `Streamdown` 负责块级冻结缓存（前序闭合块零重解析）+ 原生 `parseIncompleteMarkdown`
    *   + `@streamdown/cjk` 中文标点零抖动；关闭其内置词级 `animated`（`opacity: 0` 延迟队列），
    *   杜绝重切会话时的整段隐形重播，并保证尾部光标与最后一个可见字符严格同帧贴合；

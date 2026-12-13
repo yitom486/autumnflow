@@ -2,7 +2,6 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
-  COMPLEX_BLOCK_INTERVAL_MS,
   extractOpenMermaidTail,
   getComplexMarkdownRanges,
   paceComplexMarkdown,
@@ -70,18 +69,19 @@ describe("streaming-markdown scanner and pacing", () => {
     expect(md.slice(ranges[2].start, ranges[2].end)).toBe("$$\nE = mc^2\n$$\n");
   });
 
-  it("paces complex blocks to 32ms batches while advancing prose normally", () => {
+  it("releases complex blocks dynamically on native rAF without fixed 32ms caps and respects optional budgets", () => {
     const md = "Hello\n\n```ts\nconst a = 1;\nconst b = 2;\n```";
     const ranges = getComplexMarkdownRanges(md);
     expect(ranges).toHaveLength(1);
     const { start, end } = ranges[0];
 
     // Before entering the fence, snap cleanly to fence start
-    expect(paceComplexMarkdown(ranges, 2, start + 5, 16)).toBe(start);
-    // Inside fence with < 32ms elapsed -> hold visibleLength
-    expect(paceComplexMarkdown(ranges, start, start + 8, COMPLEX_BLOCK_INTERVAL_MS - 1)).toBe(start);
-    // Once >= 32ms elapsed -> release full received block
-    expect(paceComplexMarkdown(ranges, start, start + 8, COMPLEX_BLOCK_INTERVAL_MS)).toBe(end);
+    expect(paceComplexMarkdown(ranges, 2, start + 5, 4)).toBe(start);
+    // Default dynamic pacing (0ms floor) releases immediately on the next rAF frame (e.g. 240Hz = 4ms)
+    expect(paceComplexMarkdown(ranges, start, start + 8, 4)).toBe(end);
+    // Optional caller-provided dynamic budget still works if backpressure is supplied
+    expect(paceComplexMarkdown(ranges, start, start + 8, 5, 10)).toBe(start);
+    expect(paceComplexMarkdown(ranges, start, start + 8, 10, 10)).toBe(end);
   });
 
   it("detects unclosed trailing mermaid fences without affecting already-closed diagrams", () => {
@@ -158,13 +158,23 @@ describe("smooth stream math and surrogate safety", () => {
     expect(rendered).toBe("Existing prefix");
     expect(rafQueue.length).toBeGreaterThan(0);
 
-    // Tick 16ms frame -> partial catch-up
+    // Tick 4ms frame (240Hz display) -> commits immediately without an artificial 16ms cap
     await act(async () => {
-      now += 16;
+      now += 4;
       const cb = rafQueue.shift()!;
       cb(now);
     });
-    expect(rendered.length).toBeGreaterThan("Existing prefix".length);
+    const afterFirst4ms = rendered.length;
+    expect(afterFirst4ms).toBeGreaterThan("Existing prefix".length);
+    expect(afterFirst4ms).toBeLessThan(grown.length);
+
+    // Next 4ms frame -> advances again immediately at native 240Hz cadence
+    await act(async () => {
+      now += 4;
+      const cb = rafQueue.shift()!;
+      cb(now);
+    });
+    expect(rendered.length).toBeGreaterThan(afterFirst4ms);
     expect(rendered.length).toBeLessThan(grown.length);
 
     // Turn finishes -> immediately snaps to full text synchronously

@@ -108,6 +108,21 @@ export function useStudioSessionView(s: StudioShallow) {
   // Auto-select the most recent conversation on initial catalog hydration (once).
   useEffect(() => {
     if (autoSelectedRef.current) return;
+    if (typeof window !== "undefined") {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        if (params.get("recover") === "oom") {
+          autoSelectedRef.current = true;
+          params.delete("recover");
+          const qs = params.toString();
+          const cleaned = `${window.location.pathname}${qs ? `?${qs}` : ""}${window.location.hash}`;
+          window.history.replaceState(null, "", cleaned);
+          return;
+        }
+      } catch {
+        // ignore URL parse issues
+      }
+    }
     if (activeConversationId !== null) {
       autoSelectedRef.current = true;
       return;
