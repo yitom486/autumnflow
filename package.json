@@ -16,6 +16,10 @@
   },
   "type": "module",
   "main": "electron-dist/main.cjs",
+  "trustedDependencies": [
+    "electron",
+    "node-pty"
+  ],
   "build": {
     "appId": "com.autumnflow.app",
     "productName": "AutumnFlow",
