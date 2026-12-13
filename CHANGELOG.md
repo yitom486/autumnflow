@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.2.6] - 2026-12-13
+
+### Added
+- **排队消息插队与立即引导（Steer / Prioritize）**：支持对排队中的提示词一键「置顶优先」或直接「立即引导（steer）」注入当前进行中的轮次，仅在引导成功后移出队列，失败不丢提示词。
+### Changed
+- **升级底层 SDK 至 `@yitom/acp-client@0.4.8` 与 `@agentclientprotocol/sdk@^2.15.0`**：完整接入 Codex `agent_message_item` / `messageId`、结构化重连通知以及 Codex / Claude / Pi 统一单步 `promptTokens` 与缓存明细。
+- **流式输出全面改为动态背压与原生高刷**：移除后端 `32ms` 与前端 `16ms`/`32ms` 固定限速硬编码，修复 `Progress` 按累计全文长度计算休眠导致长回复降速的问题，改为 Chord `appendText` 增量写入与原生 `requestAnimationFrame` 动态帧率推进。
+### Fixed
+- **Codex 重试回滚、多段隔离与 `messageId` 幂等去重**：`TurnEventProjector` 改为按 `messageId` 索引的有序段表，自动回滚重连前截断草稿并在气泡内可折叠展示重试详情（不污染历史流）；即使 `tool_call` 先于 `completed` 到达或终态重复回放也严格原地更新，杜绝正文重复渲染。
+- **桌面端黑屏全链路加固**：Windows 启动禁用 `CalculateNativeWinOcclusion` 防止锁屏/息屏/切屏丢失 DirectComposition 合成表面；新增 GPU 进程崩溃自动重绘与连续崩溃兼容模式降级、`powerMonitor` 唤醒/解锁重绘、窗口无响应检测、`did-fail-load` 主帧重连、连续 OOM 安全恢复（`?recover=oom`）、正式版 `Ctrl/Cmd+Shift+R` 强制重载入口与全根 `<ErrorBoundary>` 兜底。
+- **消除流式重渲染风暴并修正缓存命中率与内存细节**：拆分 `StudioChatPane` 隔离高频流式订阅，移除普通工具在 `assistant-ui` 中的冗余大输出引用，修复 `citations` 流式结束漏更新与 `seenMessageIds` 无界增长，归一化 Codex / Claude 单步缓存命中率口径；在 `package.json` 声明 `trustedDependencies` 确保 Linux 打包稳定构建 `node-pty`。
+
 ## [0.2.5] - 2026-12-12
 
 ### Added
@@ -509,7 +521,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.6...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -536,3 +548,4 @@
 [0.2.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.3
 [0.2.4]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.4
 [0.2.5]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.5
+[0.2.6]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.6
