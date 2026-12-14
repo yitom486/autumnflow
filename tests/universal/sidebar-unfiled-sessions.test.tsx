@@ -3,6 +3,9 @@ import React, { createElement as h } from "react";
 import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { Sidebar, type SessionItem } from "@/components/universal/Sidebar";
+import { isPosixEnvironment } from "@/stores/useStudioStore";
+
+(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
 describe("Sidebar workspace grouping", () => {
   beforeAll(() => {
@@ -34,11 +37,15 @@ describe("Sidebar workspace grouping", () => {
     document.body.appendChild(container);
     const root = createRoot(container);
 
+    const projectPath = isPosixEnvironment()
+      ? "/work/new-project"
+      : "C:\\work\\new-project";
+
     const sessions: SessionItem[] = [
       {
         sessionId: "ses-current",
         title: "正常会话",
-        cwd: "/work/new-project",
+        cwd: projectPath,
         updatedAt: new Date().toISOString(),
       },
       {
@@ -71,7 +78,7 @@ describe("Sidebar workspace grouping", () => {
           onOpenProviders: vi.fn(),
           supportsProviders: false,
           onManageCustom: vi.fn(),
-          currentWorkspace: "/work/new-project",
+          currentWorkspace: projectPath,
         }),
       );
     });
