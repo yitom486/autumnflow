@@ -1,4 +1,5 @@
 export {
+  BackgroundTasksDoc,
   CapabilitiesDoc,
   ConversationCatalogDoc,
   ConversationMetaDoc,

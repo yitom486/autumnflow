@@ -341,4 +341,128 @@ describe("Background tasks tracking, idle fixes, and auto-wakeup", () => {
       ),
     ).toBe(true);
   }, 20000);
+
+  it("persists running background tasks to SQLite, marks them interrupted on restart, and auto-resumes on reboot", async () => {
+    const crashDir = await fsp.mkdtemp(path.join(os.tmpdir(), "af-bg-crash-test-"));
+    const dbPath = path.join(crashDir, "crash-recovery.sqlite");
+    const spoolDir = path.join(crashDir, "spools");
+    const mockConfig = {
+      id: "mock-acp",
+      name: "mock-acp",
+      title: "Mock ACP Agent",
+      description: "Crash recovery test agent",
+      homepage: null,
+      runtimeId: "mock-acp",
+      command: BUN_BIN,
+      args: ["run", FIXTURE_AGENT],
+      env: {},
+      defaultCwd: workspace,
+      authHint: null,
+      installHint: null,
+    };
+
+    let kernel1: AutumnFlowDurableKernel | null = null;
+    let manager1: RuntimeManager | null = null;
+    let kernel2: AutumnFlowDurableKernel | null = null;
+    let manager2: RuntimeManager | null = null;
+    try {
+      // Boot #1: start a real background terminal + running subagent, persist to SQLite, then shut down.
+      kernel1 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+      manager1 = new RuntimeManager(kernel1);
+      await manager1.init();
+      await manager1.upsertCustomAgent(mockConfig);
+
+      const { conversationId, externalSessionId } = await manager1.createConversation({
+        agentId: "mock-acp",
+        cwd: workspace,
+        openImmediately: true,
+      });
+      await manager1.sendMessage(conversationId, { text: "初始任务：请监控 CI 构建" });
+      await manager1.waitForTurn(conversationId);
+
+      const rt1 = manager1.getRuntime("mock-acp");
+      await rt1.hostGuard.createTerminal({
+        sessionId: externalSessionId!,
+        command: BUN_BIN,
+        args: ["-e", "setTimeout(() => {}, 30000);"],
+        cwd: workspace,
+      });
+      (manager1 as unknown as RuntimeManagerInternals).handleSessionEvent("mock-acp", {
+        type: "subagent_update",
+        sessionId: externalSessionId,
+        agentId: "ci-watcher",
+        label: "CI 监控子代理",
+        state: "running",
+        summary: "正在等待 Windows E2E",
+      });
+
+      await manager1.flushBackgroundTaskWrites();
+      const persistedBeforeCrash = await kernel1.snapshotBackgroundTasks(conversationId);
+      expect(persistedBeforeCrash?.items.filter((t) => t.status === "running")).toHaveLength(2);
+
+      // Simulate restart/shutdown while both background tasks are still running.
+      await manager1.shutdown();
+      await kernel1.close();
+      manager1 = null;
+      kernel1 = null;
+
+      // Boot #2: recover SQLite -> marks running tasks interrupted + hydrates UI + auto-resumes conversation!
+      kernel2 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+      const recovery = await kernel2.recoverAfterRestart();
+      expect(recovery.recoveredBackgroundTaskConversations).toContain(conversationId);
+
+      const recoveredDoc = await kernel2.snapshotBackgroundTasks(conversationId);
+      expect(recoveredDoc?.items.filter((t) => t.status === "interrupted")).toHaveLength(2);
+      expect(recoveredDoc?.items.every((t) => t.canStop === false)).toBe(true);
+
+      const winBeforeResume = await kernel2.readEntriesWindow(conversationId, { limit: 20 });
+      expect(
+        winBeforeResume.entries.some(
+          (e) =>
+            e.kind === "af.system" &&
+            e.data.kind === "background_task" &&
+            e.data.text.includes("CI 监控子代理"),
+        ),
+      ).toBe(true);
+
+      manager2 = new RuntimeManager(kernel2);
+      await manager2.init();
+      // Hydrated immediately on boot so UI displays the interrupted tasks before any new event arrives.
+      expect(
+        manager2.getBackgroundTasks(conversationId).items.filter((t) => t.status === "interrupted"),
+      ).toHaveLength(2);
+
+      const resumed = await manager2.resumePersistedWork({
+        recoveredConversations: recovery.recoveredConversations,
+        recoveredBackgroundTaskConversations: recovery.recoveredBackgroundTaskConversations,
+        autoResumeInterrupted: true,
+      });
+      expect(resumed.resumedConversations).toContain(conversationId);
+      await manager2.waitForTurn(conversationId);
+
+      const winAfterResume = await kernel2.readEntriesWindow(conversationId, { limit: 20 });
+      const resumeUser = winAfterResume.entries.find(
+        (e) =>
+          e.kind === "af.user" &&
+          e.data.displayText.includes("后台任务崩溃中断后自动恢复") &&
+          e.data.text.includes("CI 监控子代理") &&
+          e.data.text.includes("初始任务：请监控 CI 构建"),
+      );
+      expect(resumeUser).toBeDefined();
+      const lastTurn = [...winAfterResume.entries].reverse().find((e) => e.kind === "af.turn");
+      expect(lastTurn?.kind === "af.turn" && lastTurn.data.status).toBe("done");
+
+      // Idempotency check: re-running resumePersistedWork does not duplicate the recovery turn.
+      const resumedAgain = await manager2.resumePersistedWork({
+        autoResumeInterrupted: true,
+      });
+      expect(resumedAgain.resumedConversations).not.toContain(conversationId);
+    } finally {
+      await manager1?.shutdown().catch(() => {});
+      await kernel1?.close().catch(() => {});
+      await manager2?.shutdown().catch(() => {});
+      await kernel2?.close().catch(() => {});
+      await fsp.rm(crashDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 25000);
 });

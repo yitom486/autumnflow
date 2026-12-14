@@ -57,6 +57,9 @@ function TaskStatusIndicator({ status }: { status: BackgroundTaskItem["status"] 
   if (status === "failed") {
     return <AlertCircle className="size-3 shrink-0 text-destructive" />;
   }
+  if (status === "interrupted") {
+    return <AlertCircle className="size-3 shrink-0 text-warning" />;
+  }
   return <Square className="size-2.5 shrink-0 text-muted-foreground" />;
 }
 
@@ -78,6 +81,10 @@ export const BackgroundTasksBar: React.FC<BackgroundTasksBarProps> = ({
 
   const runningTasks = useMemo(
     () => tasks.filter((item) => item.status === "running"),
+    [tasks],
+  );
+  const interruptedCount = useMemo(
+    () => tasks.filter((item) => item.status === "interrupted").length,
     [tasks],
   );
   const finishedCount = tasks.length - runningTasks.length;
@@ -174,6 +181,8 @@ export const BackgroundTasksBar: React.FC<BackgroundTasksBarProps> = ({
                 <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary/60 opacity-75" />
                 <span className="relative inline-flex size-2 rounded-full bg-primary" />
               </span>
+            ) : interruptedCount > 0 ? (
+              <AlertCircle className="size-3.5 shrink-0 text-warning" />
             ) : (
               <CheckCircle2 className="size-3.5 shrink-0 text-success" />
             )}
@@ -181,6 +190,8 @@ export const BackgroundTasksBar: React.FC<BackgroundTasksBarProps> = ({
             <span className="shrink-0 font-medium text-foreground tabular-nums">
               {hasRunning
                 ? `${runningTasks.length} 个后台任务运行中`
+                : interruptedCount > 0
+                ? `${interruptedCount} 个后台任务因重启中断`
                 : `${finishedCount} 个后台任务已完成`}
             </span>
 
@@ -253,6 +264,12 @@ export const BackgroundTasksBar: React.FC<BackgroundTasksBarProps> = ({
                     <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
                       {formatDuration(elapsedMs)}
                     </span>
+
+                    {task.status === "interrupted" && (
+                      <span className="shrink-0 rounded-full border border-warning/30 bg-warning/10 px-1.5 py-0.5 text-[10px] font-medium text-warning">
+                        已中断
+                      </span>
+                    )}
 
                     {task.exitCode !== null && (
                       <span
@@ -339,11 +356,15 @@ export const BackgroundTasksBar: React.FC<BackgroundTasksBarProps> = ({
                           onClick={() =>
                             void withBusy(task.id, () => onSendResultToAgent(task))
                           }
-                          title="将该后台任务结果发送给 Agent 继续处理"
+                          title={
+                            task.status === "interrupted"
+                              ? "通知 Agent 检查并继续执行这个被中断的后台任务"
+                              : "将该后台任务结果发送给 Agent 继续处理"
+                          }
                           className="inline-flex items-center gap-1 rounded-md border border-border/70 bg-background/70 px-1.5 py-0.5 text-[11px] text-foreground transition-colors hover:bg-accent cursor-pointer disabled:opacity-50"
                         >
                           <Send className="size-2.5" />
-                          <span>汇报给 Agent</span>
+                          <span>{task.status === "interrupted" ? "继续执行" : "汇报给 Agent"}</span>
                         </button>
                       )}
 

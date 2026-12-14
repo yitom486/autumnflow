@@ -8,6 +8,7 @@
 import { defineDoc } from "@earendil-works/pi-durable";
 import {
   emptyLiveTurnState,
+  type BackgroundTasksState,
   type CapabilitiesState,
   type ConversationCatalogState,
   type ConversationMetaState,
@@ -135,5 +136,16 @@ export const PendingInteractionsDoc = defineDoc<PendingInteractionsState>({
   history: "latest",
   fork: "initial",
   initial: () => ({ permissions: [], elicitations: [] }),
+  checkpointWhen: checkpointEvery16,
+});
+
+/** Persisted per-conversation background task states for crash/reboot recovery. */
+export const BackgroundTasksDoc = defineDoc<BackgroundTasksState>({
+  kind: "af.background_tasks",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({ items: [] }),
   checkpointWhen: checkpointEvery16,
 });

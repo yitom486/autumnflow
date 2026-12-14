@@ -55,12 +55,19 @@ export async function startStudioCore(
         { "autumnflow.recovery.phase": "restart" },
         () => kernel.recoverAfterRestart(),
       );
-      if (recovery.recoveredConversations.length > 0) {
+      if (
+        recovery.recoveredConversations.length > 0 ||
+        recovery.recoveredBackgroundTaskConversations.length > 0
+      ) {
         observability.recordRecovery("restart");
       }
-      if (recovery.recoveredConversations.length > 0 || recovery.preservedInboxItems > 0) {
+      if (
+        recovery.recoveredConversations.length > 0 ||
+        recovery.recoveredBackgroundTaskConversations.length > 0 ||
+        recovery.preservedInboxItems > 0
+      ) {
         console.log(
-          `[StudioCore] Restart recovery: settled ${recovery.recoveredConversations.length} interrupted turn(s), preserved ${recovery.preservedInboxItems} queued inbox item(s).`,
+          `[StudioCore] Restart recovery: settled ${recovery.recoveredConversations.length} interrupted turn(s), reconciled ${recovery.recoveredBackgroundTaskConversations.length} conversation(s) with interrupted background task(s), preserved ${recovery.preservedInboxItems} queued inbox item(s).`,
         );
       }
 
@@ -77,6 +84,7 @@ export async function startStudioCore(
       const resumePromise = runtimeManager
         .resumePersistedWork({
           recoveredConversations: recovery.recoveredConversations,
+          recoveredBackgroundTaskConversations: recovery.recoveredBackgroundTaskConversations,
           autoDrainInbox: options?.autoDrainInbox ?? true,
           autoResumeInterrupted: options?.autoResumeInterrupted,
         })

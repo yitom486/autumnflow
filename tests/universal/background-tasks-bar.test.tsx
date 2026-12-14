@@ -163,4 +163,32 @@ describe("BackgroundTasksBar", () => {
       view.host.remove();
     }
   });
+
+  it("displays interrupted background tasks after reboot with a one-click resume action", async () => {
+    const interruptedTask = makeTask({
+      id: "terminal:term_crash",
+      status: "interrupted",
+      completedAt: Date.now(),
+      canStop: false,
+      summary: "因宿主进程重启或关机中断",
+    });
+    const view = await renderBar({ tasks: [interruptedTask] });
+    try {
+      expect(view.host.textContent).toContain("1 个后台任务因重启中断");
+
+      const toggleBtn = view.host.querySelector('button[aria-expanded="false"]') as HTMLButtonElement;
+      await act(async () => toggleBtn.click());
+
+      expect(view.host.textContent).toContain("已中断");
+      const resumeBtn = Array.from(view.host.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "继续执行",
+      );
+      expect(resumeBtn).toBeTruthy();
+      await act(async () => resumeBtn!.click());
+      expect(view.onSendResultToAgent).toHaveBeenCalledWith(interruptedTask);
+    } finally {
+      await act(async () => view.root.unmount());
+      view.host.remove();
+    }
+  });
 });

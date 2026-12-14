@@ -864,13 +864,15 @@ export function useStudioActions({
           ? task.exitCode !== null
             ? `exit ${task.exitCode}`
             : "已完成"
+          : task.status === "interrupted"
+          ? "因进程重启/关机中断"
           : task.status === "failed"
           ? task.exitCode !== null
             ? `失败 (exit ${task.exitCode})`
             : "失败"
           : "已取消";
       const lines = [
-        `[后台任务结果回报]`,
+        task.status === "interrupted" ? `[后台任务中断恢复]` : `[后台任务结果回报]`,
         `任务: ${task.title}`,
         `状态: ${statusText}`,
       ];
@@ -880,10 +882,17 @@ export function useStudioActions({
         const tail = fullOutput.length > 3000 ? `…\n${fullOutput.slice(-3000)}` : fullOutput;
         lines.push(`输出:\n\`\`\`\n${tail}\n\`\`\``);
       }
-      lines.push("请基于上述结果继续处理。");
+      lines.push(
+        task.status === "interrupted"
+          ? "该后台任务在重启时被中断，请先核对外部状态并继续完成或按需重新启动。"
+          : "请基于上述结果继续处理。",
+      );
       await handleSend(lines.join("\n"), {
         delivery: "auto",
-        displayText: `[汇报后台任务] ${task.title} (${statusText})`,
+        displayText:
+          task.status === "interrupted"
+            ? `[继续中断后台任务] ${task.title}`
+            : `[汇报后台任务] ${task.title} (${statusText})`,
       });
     },
     [convView, handleSend],

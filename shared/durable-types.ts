@@ -403,7 +403,7 @@ export type PendingInteractionsState = {
 };
 
 export type BackgroundTaskKind = "terminal" | "subagent" | "background_stream";
-export type BackgroundTaskStatus = "running" | "completed" | "failed" | "cancelled";
+export type BackgroundTaskStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted";
 
 export type BackgroundTaskItem = {
   id: string;

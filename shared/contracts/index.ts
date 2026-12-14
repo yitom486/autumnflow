@@ -477,7 +477,7 @@ const BackgroundTaskItemSchema = obj({
   kind: oneOf("terminal", "subagent", "background_stream"),
   title: str(),
   command: nullableStr,
-  status: oneOf("running", "completed", "failed", "cancelled"),
+  status: oneOf("running", "completed", "failed", "cancelled", "interrupted"),
   startedAt: num(),
   updatedAt: num(),
   completedAt: nullableNum,

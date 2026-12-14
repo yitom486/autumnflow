@@ -72,6 +72,7 @@ import {
 import {
   BackgroundTaskRegistry,
   buildBackgroundWakeupPrompt,
+  buildInterruptedBackgroundResumePrompt,
   formatTerminalTitle,
   truncateTaskPreview,
   type BackgroundTasksListener,
@@ -194,7 +195,8 @@ export class RuntimeManager {
   private readonly activeTurns = new Map<number, ActiveTurnHandle>();
   private readonly idleBuffers = new Map<number, IdleUpdateBuffer>();
   private readonly completedIdleMessages = new Map<number, Set<string>>();
-  private readonly backgroundTasks = new BackgroundTaskRegistry();
+  private readonly backgroundTasks: BackgroundTaskRegistry;
+  private readonly backgroundTaskSaveChains = new Map<number, Promise<void>>();
   private readonly idleChildConversations = new Map<string, Promise<number>>();
   private readonly idleChildParentTasks = new Map<number, { parentConversationId: number; taskId: string }>();
   private readonly deletingConversations = new Set<number>();
@@ -205,10 +207,16 @@ export class RuntimeManager {
   private capabilitiesObs: Observation<Readonly<CapabilitiesState>> | null = null;
   private initialized = false;
   private draining = false;
+  private shuttingDown = false;
   private readonly drainWaiters = new Set<() => void>();
 
   constructor(kernel: AutumnFlowDurableKernel) {
     this.kernel = kernel;
+    this.backgroundTasks = new BackgroundTaskRegistry({
+      onPersist: (conversationId, state, persistence) => {
+        this.enqueueBackgroundTasksPersist(conversationId, state, persistence);
+      },
+    });
     this.interactions = new InteractionBroker({
       kernel,
       resolveConversationId: (agentId, sessionId) =>
@@ -273,6 +281,52 @@ export class RuntimeManager {
     for (const rec of customRecords) {
       this.registerRuntime(customRecordToProfile(rec));
     }
+
+    // 4. Hydrate persisted BackgroundTasksDoc snapshots (including crash-interrupted tasks).
+    await this.hydratePersistedBackgroundTasks();
+  }
+
+  private async hydratePersistedBackgroundTasks(): Promise<void> {
+    const catalog = await this.kernel.snapshotCatalog();
+    if (!catalog) return;
+    for (const row of Object.values(catalog.byId)) {
+      const snap = await this.kernel.snapshotBackgroundTasks(row.conversationId);
+      if (snap && snap.items.length > 0) {
+        this.backgroundTasks.hydrate(row.conversationId, snap.items);
+      }
+    }
+  }
+
+  private enqueueBackgroundTasksPersist(
+    conversationId: number,
+    state: BackgroundTasksState,
+    persistence: "immediate" | "deferred",
+  ): void {
+    if (this.shuttingDown || this.deletingConversations.has(conversationId)) return;
+    const prev = this.backgroundTaskSaveChains.get(conversationId) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        if (this.shuttingDown || this.deletingConversations.has(conversationId)) return;
+        await this.kernel.saveBackgroundTasks(conversationId, state, persistence);
+      })
+      .catch((err) => {
+        console.error(
+          `[RuntimeManager] Failed to persist BackgroundTasksDoc for conv ${conversationId}:`,
+          err,
+        );
+      })
+      .finally(() => {
+        if (this.backgroundTaskSaveChains.get(conversationId) === next) {
+          this.backgroundTaskSaveChains.delete(conversationId);
+        }
+      });
+    this.backgroundTaskSaveChains.set(conversationId, next);
+  }
+
+  /** Wait for all in-flight BackgroundTasksDoc SQLite writes to settle. */
+  async flushBackgroundTaskWrites(): Promise<void> {
+    await Promise.allSettled([...this.backgroundTaskSaveChains.values()]);
   }
 
   private registerRuntime(profile: RuntimeAgentProfile): ManagedAgentRuntime {
@@ -353,6 +407,7 @@ export class RuntimeManager {
         this.sessionToConversation.delete(key);
         this.openedSessions.delete(convId);
         this.openedSessionAgents.delete(convId);
+        if (this.shuttingDown) continue;
         for (const task of this.backgroundTasks.getState(convId).items) {
           if (task.status === "running") {
             this.backgroundTasks.update(convId, task.id, (prev) => ({
@@ -1705,24 +1760,28 @@ export class RuntimeManager {
       latestTool && !buffer.text.trim()
         ? `后台执行：${latestTool.title}`
         : "正在接收后台消息";
-    this.backgroundTasks.upsert(conversationId, {
-      id: "idle-stream",
-      kind: "background_stream",
-      title,
-      command: null,
-      status: "running",
-      startedAt: buffer.startedAt,
-      updatedAt: buffer.lastAt,
-      completedAt: null,
-      exitCode: null,
-      signal: null,
-      summary: toolList.length > 0 ? `${toolList.length} 个后台工具调用` : null,
-      preview,
-      notifyOnExit: false,
-      canStop: false,
-      terminalId: null,
-      childConversationId: null,
-    });
+    this.backgroundTasks.upsert(
+      conversationId,
+      {
+        id: "idle-stream",
+        kind: "background_stream",
+        title,
+        command: null,
+        status: "running",
+        startedAt: buffer.startedAt,
+        updatedAt: buffer.lastAt,
+        completedAt: null,
+        exitCode: null,
+        signal: null,
+        summary: toolList.length > 0 ? `${toolList.length} 个后台工具调用` : null,
+        preview,
+        notifyOnExit: false,
+        canStop: false,
+        terminalId: null,
+        childConversationId: null,
+      },
+      "deferred",
+    );
   }
 
   private trackSubagentBackgroundTask(
@@ -2059,6 +2118,7 @@ export class RuntimeManager {
     const maxAutoResumeAttempts = parseMaxAutoResumeAttempts(options.maxAutoResumeAttempts);
     const maxInterruptedAgeMs = options.maxInterruptedAgeMs ?? DEFAULT_MAX_INTERRUPTED_AGE_MS;
     const recoveredSet = new Set(options.recoveredConversations ?? []);
+    const recoveredBgSet = new Set(options.recoveredBackgroundTaskConversations ?? []);
     const now = this.kernel.now();
 
     const catalog = await this.kernel.snapshotCatalog();
@@ -2072,11 +2132,18 @@ export class RuntimeManager {
 
       const inbox = await this.kernel.snapshotInbox(convId);
       const nextQueued = inbox?.items[0] ?? null;
+      const bgItems = this.backgroundTasks.getState(convId).items;
+      const interruptedBgTasks = bgItems.filter(
+        (item) =>
+          item.status === "interrupted" &&
+          (item.kind === "terminal" || item.kind === "subagent" || Boolean(item.preview)),
+      );
+      const hasInterruptedBg = interruptedBgTasks.length > 0;
 
       let latestTurn: TurnEntryData | null = null;
       let latestTurnInterrupted = recoveredSet.has(convId);
       let recentEntries: Awaited<ReturnType<AutumnFlowDurableKernel["readEntriesWindow"]>>["entries"] = [];
-      if (latestTurnInterrupted || nextQueued || autoResumeInterrupted) {
+      if (latestTurnInterrupted || hasInterruptedBg || nextQueued || autoResumeInterrupted) {
         const tail = await this.kernel.readEntriesWindow(convId, { limit: 12 });
         recentEntries = tail.entries;
         for (let i = tail.entries.length - 1; i >= 0; i -= 1) {
@@ -2109,9 +2176,20 @@ export class RuntimeManager {
             continue;
           }
 
-          const resumePrompt = latestTurn
+          let resumePrompt = latestTurn
             ? buildAutoResumePrompt(recentEntries, latestTurn)
             : "上一轮因后台进程异常中断，系统已在进程重启后自动恢复执行。请基于当前会话上下文继续完成剩余任务。";
+          if (hasInterruptedBg) {
+            resumePrompt = `${resumePrompt}\n\n${buildInterruptedBackgroundResumePrompt(interruptedBgTasks)}`;
+            for (const task of interruptedBgTasks) {
+              this.backgroundTasks.update(convId, task.id, (prev) => ({
+                ...prev,
+                notifyOnExit: false,
+                summary: "因重启中断，已随主轮次自动唤醒续跑",
+                updatedAt: now,
+              }));
+            }
+          }
           try {
             const prompt: BeginTurnInput = {
               requestId: `auto-resume-${convId}-${latestTurn?.turnId ?? "latest"}`,
@@ -2131,6 +2209,72 @@ export class RuntimeManager {
           report.deferredInboxConversations.push(convId);
         }
         continue;
+      }
+
+      if (hasInterruptedBg) {
+        const latestBgInterruptedAt = Math.max(
+          ...interruptedBgTasks.map((t) => t.completedAt ?? t.updatedAt ?? t.startedAt),
+        );
+        const withinRecencyWindow =
+          recoveredBgSet.has(convId) ||
+          (Number.isFinite(latestBgInterruptedAt) && now - latestBgInterruptedAt <= maxInterruptedAgeMs);
+
+        if (autoResumeInterrupted && withinRecencyWindow) {
+          const consecutiveAutoResumes = countConsecutiveInterruptedAutoResumes(recentEntries);
+          if (consecutiveAutoResumes >= maxAutoResumeAttempts) {
+            console.warn(
+              `[RuntimeManager] Background auto-resume circuit breaker tripped for conv ${convId} after ${consecutiveAutoResumes} consecutive interrupted recoveries; awaiting manual resume.`,
+            );
+            report.circuitBrokenConversations.push(convId);
+            if (nextQueued) report.deferredInboxConversations.push(convId);
+            continue;
+          }
+
+          let originalGoal = "";
+          for (let i = recentEntries.length - 1; i >= 0; i -= 1) {
+            const entry = recentEntries[i];
+            if (entry.kind === "af.user" && !entry.data.requestId?.startsWith("auto-resume-")) {
+              originalGoal = entry.data.text.trim();
+              break;
+            }
+          }
+          const resumeKey = interruptedBgTasks
+            .map((t) => `${t.id}@${t.completedAt ?? t.updatedAt}`)
+            .sort()
+            .join(",");
+          const resumePrompt = buildInterruptedBackgroundResumePrompt(
+            interruptedBgTasks,
+            originalGoal,
+          );
+          try {
+            const prompt: BeginTurnInput = {
+              requestId: `auto-resume-bg-${convId}-${resumeKey}`,
+              text: resumePrompt,
+              displayText: "继续执行（后台任务崩溃中断后自动恢复）",
+              blocks: [{ type: "text", text: resumePrompt }],
+            };
+            const turn = await this.kernel.beginTurn(convId, prompt);
+            if (!turn.duplicate) {
+              for (const task of interruptedBgTasks) {
+                this.backgroundTasks.update(convId, task.id, (prev) => ({
+                  ...prev,
+                  notifyOnExit: false,
+                  summary: "因重启中断，已自动唤醒续跑",
+                  updatedAt: now,
+                }));
+              }
+              this.launchTurn(convId, row.agentId, turn.turnId, prompt);
+              report.resumedConversations.push(convId);
+              continue;
+            }
+          } catch (err) {
+            console.warn(
+              `[RuntimeManager] Background task auto-resume failed for conv ${convId}:`,
+              err,
+            );
+            continue;
+          }
+        }
       }
 
       if (autoDrainInbox && nextQueued) {
@@ -2163,7 +2307,9 @@ export class RuntimeManager {
   }
 
   async shutdown(): Promise<void> {
+    this.shuttingDown = true;
     await this.flushAllIdleBuffers();
+    await this.flushBackgroundTaskWrites();
     this.capabilitiesObs?.detach();
     this.capabilitiesObs = null;
 

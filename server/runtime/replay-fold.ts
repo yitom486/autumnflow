@@ -59,6 +59,8 @@ export interface ActiveWorkSummary {
 export interface ResumePersistedWorkOptions {
   /** Conversations whose in-flight turns were just recovered as `interrupted` during boot. */
   recoveredConversations?: readonly number[];
+  /** Conversations whose running background tasks were just recovered as `interrupted` during boot. */
+  recoveredBackgroundTaskConversations?: readonly number[];
   /** Automatically drain queued `InboxDoc` prompts on non-interrupted conversations (default: true). */
   autoDrainInbox?: boolean;
   /** Automatically resume turns interrupted by crash/restart (default: true unless AUTUMNFLOW_AUTO_RESUME_INTERRUPTED=0). */

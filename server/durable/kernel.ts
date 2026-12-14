@@ -34,6 +34,7 @@ import {
   emptyLiveTurnState,
   mergeDurableUsage,
   toStrictJson,
+  type BackgroundTasksState,
   type CapabilitiesState,
   type CompactionEntryData,
   type ConversationCatalogRow,
@@ -61,6 +62,7 @@ import {
   type WorkspacesState,
 } from "../../shared/durable-types";
 import {
+  BackgroundTasksDoc,
   CapabilitiesDoc,
   ConversationCatalogDoc,
   ConversationMetaDoc,
@@ -153,6 +155,7 @@ export interface SettleTurnInput {
 export interface RestartRecoveryReport {
   recoveredConversations: number[];
   preservedInboxItems: number;
+  recoveredBackgroundTaskConversations: number[];
 }
 
 export function asConversationId(id: number): ConversationId {
@@ -321,11 +324,12 @@ export class AutumnFlowDurableKernel {
    */
   async recoverAfterRestart(ctx: Context = BACKGROUND_CONTEXT): Promise<RestartRecoveryReport> {
     const recoveredConversations: number[] = [];
+    const recoveredBackgroundTaskConversations: number[] = [];
     let preservedInboxItems = 0;
 
     const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
     if (!catalog) {
-      return { recoveredConversations, preservedInboxItems };
+      return { recoveredConversations, preservedInboxItems, recoveredBackgroundTaskConversations };
     }
 
     for (const row of Object.values(catalog.byId)) {
@@ -333,19 +337,26 @@ export class AutumnFlowDurableKernel {
       const live = await this.session.snapshot(LiveTurnDoc, convId, ctx);
       const inbox = await this.session.snapshot(InboxDoc, convId, ctx);
       const interactions = await this.session.snapshot(PendingInteractionsDoc, convId, ctx);
+      const bgTasks = await this.session.snapshot(BackgroundTasksDoc, convId, ctx);
       preservedInboxItems += inbox?.items.length ?? 0;
 
       const needsLiveRecovery = Boolean(live?.active);
       const needsInteractionClear =
         (interactions?.permissions.length ?? 0) > 0 || (interactions?.elicitations.length ?? 0) > 0;
+      const needsBgRecovery = Boolean(
+        bgTasks?.items.some((item) => item.status === "running"),
+      );
       const needsCatalogFix = row.running || row.awaitingInteraction;
 
-      if (!needsLiveRecovery && !needsInteractionClear && !needsCatalogFix) continue;
+      if (!needsLiveRecovery && !needsInteractionClear && !needsBgRecovery && !needsCatalogFix) {
+        continue;
+      }
 
       await this.session.commit(async (tx) => {
         const ts = this.now();
         const liveDraft = await tx.doc(LiveTurnDoc, convId);
         const interDraft = await tx.doc(PendingInteractionsDoc, convId);
+        const bgDraft = await tx.doc(BackgroundTasksDoc, convId);
         const metaDraft = await tx.doc(ConversationMetaDoc, convId);
         const inboxDraft = await tx.doc(InboxDoc, convId);
         const catDraft = await tx.doc(ConversationCatalogDoc);
@@ -395,6 +406,35 @@ export class AutumnFlowDurableKernel {
           recoveredConversations.push(row.conversationId);
         }
 
+        if (needsBgRecovery) {
+          const interruptedTitles: string[] = [];
+          bgDraft.items = bgDraft.items.map((item) => {
+            if (item.status !== "running") return item;
+            interruptedTitles.push(item.title);
+            return {
+              ...item,
+              status: "interrupted",
+              updatedAt: ts,
+              completedAt: ts,
+              canStop: false,
+              summary: item.summary
+                ? `${item.summary}（因进程重启或关机中断）`
+                : "因宿主进程重启或关机中断",
+            };
+          });
+          if (interruptedTitles.length > 0) {
+            recoveredBackgroundTaskConversations.push(row.conversationId);
+            await tx.appendEntry(AfSystemEntry, convId, {
+              data: {
+                kind: "background_task",
+                text: `以下后台任务因进程重启或关机中断：${interruptedTitles.join("、")}。重启后将自动接续或可手动「继续执行」。`,
+                createdAt: ts,
+              },
+            });
+            metaDraft.updatedAt = ts;
+          }
+        }
+
         interDraft.permissions = [];
         interDraft.elicitations = [];
 
@@ -411,7 +451,11 @@ export class AutumnFlowDurableKernel {
       }, ctx);
     }
 
-    return { recoveredConversations, preservedInboxItems };
+    return {
+      recoveredConversations,
+      preservedInboxItems,
+      recoveredBackgroundTaskConversations,
+    };
   }
 
   // ── Conversations & Catalog ──
@@ -446,6 +490,7 @@ export class AutumnFlowDurableKernel {
       await tx.doc(LiveTurnDoc, convId);
       await tx.doc(InboxDoc, convId);
       await tx.doc(PendingInteractionsDoc, convId);
+      await tx.doc(BackgroundTasksDoc, convId);
 
       const catDraft = await tx.doc(ConversationCatalogDoc);
       catDraft.byId[String(numId)] = catalogRowFromMeta(numId, metaDraft, {
@@ -505,6 +550,7 @@ export class AutumnFlowDurableKernel {
       await tx.doc(LiveTurnDoc, convId);
       await tx.doc(InboxDoc, convId);
       await tx.doc(PendingInteractionsDoc, convId);
+      await tx.doc(BackgroundTasksDoc, convId);
 
       const catDraft = await tx.doc(ConversationCatalogDoc);
       catDraft.byId[String(numId)] = catalogRowFromMeta(numId, metaDraft, {
@@ -547,6 +593,7 @@ export class AutumnFlowDurableKernel {
       await tx.retireDoc(LiveTurnDoc, convId).catch(() => {});
       await tx.retireDoc(InboxDoc, convId).catch(() => {});
       await tx.retireDoc(PendingInteractionsDoc, convId).catch(() => {});
+      await tx.retireDoc(BackgroundTasksDoc, convId).catch(() => {});
     }, ctx);
   }
 
@@ -1411,6 +1458,35 @@ export class AutumnFlowDurableKernel {
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<Readonly<PendingInteractionsState> | undefined> {
     return this.session.snapshot(PendingInteractionsDoc, asConversationId(conversationId), ctx);
+  }
+
+  snapshotBackgroundTasks(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Readonly<BackgroundTasksState> | undefined> {
+    return this.session.snapshot(BackgroundTasksDoc, asConversationId(conversationId), ctx);
+  }
+
+  async saveBackgroundTasks(
+    conversationId: number,
+    state: BackgroundTasksState,
+    persistence: "immediate" | "deferred" = "immediate",
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(
+      async (tx) => {
+        const cat = await tx.doc(ConversationCatalogDoc);
+        if (!cat.byId[String(conversationId)]) return;
+        const doc = await tx.doc(BackgroundTasksDoc, convId);
+        doc.items = state.items.map((item) => ({ ...item }));
+      },
+      ctx,
+      {
+        persistence:
+          persistence === "deferred" ? { kind: "deferred", withinMs: 250 } : { kind: "immediate" },
+      },
+    );
   }
 
   observeCatalog(
