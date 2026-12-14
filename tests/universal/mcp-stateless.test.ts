@@ -11,6 +11,10 @@ import {
   stopMcpUiServer,
 } from "../../server/universal/mcp-ui-server";
 import { getStudioMcpHealthSnapshot } from "../../server/runtime/mcp-health";
+import {
+  isAutoApprovableMcpElicitation,
+  isBuiltInStudioUiToolCall,
+} from "../../server/runtime/interaction-broker";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -403,5 +407,95 @@ describe("Studio MCP 2026 stateless transport", () => {
     };
     expect(healthClosed.activeRequests).toBe(0);
     expect(healthClosed.activeStreams).toBe(0);
+  });
+
+  it("annotates all built-in studio-ui tools as read-only & closed-world and auto-approves safe MCP approval elicitations", async () => {
+    const { url } = await startMcpUiServer(0);
+    const transport = new StreamableHTTPClientTransport(new URL(url));
+    const client = new Client({ name: "annotations-test", version: "1.0.0" });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools.length).toBeGreaterThanOrEqual(6);
+      for (const tool of listed.tools) {
+        expect(tool.annotations?.readOnlyHint).toBe(true);
+        expect(tool.annotations?.destructiveHint).toBe(false);
+        expect(tool.annotations?.openWorldHint).toBe(false);
+      }
+    } finally {
+      await client.close();
+    }
+
+    // InteractionBroker auto-approval guards
+    expect(
+      isBuiltInStudioUiToolCall({
+        kind: "mcp",
+        title: "show_interactive_card",
+        rawInput: { server: "studio-ui", tool: "show_interactive_card" },
+      }),
+    ).toBe(true);
+    expect(
+      isBuiltInStudioUiToolCall({
+        kind: "mcp",
+        title: "drop_table",
+        rawInput: { server: "prod-db", tool: "drop_table" },
+      }),
+    ).toBe(false);
+
+    // Zero-input studio-ui MCP approval elicitation auto-approves even in `ask` mode
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "studio-ui",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call" },
+        },
+        "form",
+        "ask",
+      ),
+    ).toBe(true);
+
+    // External MCP tool-call approval only auto-approves in `auto_all` when schema has no user inputs
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "external-mcp",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call" },
+        },
+        "form",
+        "ask",
+      ),
+    ).toBe(false);
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "external-mcp",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call" },
+        },
+        "form",
+        "auto_all",
+      ),
+    ).toBe(true);
+
+    // Real user-input forms and URL consent prompts are NEVER auto-approved
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "studio-ui",
+          requestedSchema: { type: "object", properties: { env: { type: "string" } } },
+        },
+        "form",
+        "auto_all",
+      ),
+    ).toBe(false);
+    expect(
+      isAutoApprovableMcpElicitation(
+        { serverName: "studio-ui", url: "https://example.com" },
+        "url",
+        "auto_all",
+      ),
+    ).toBe(false);
   });
 });

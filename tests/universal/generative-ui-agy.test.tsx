@@ -59,11 +59,15 @@ describe("agy MCP generative UI compatibility", () => {
     });
   });
 
-  it("does not render a success card for failed or still-pending calls", () => {
-    renderTool({ ...tool, status: "failed" }, element => {
-      expect(element.textContent).toContain("工具调用未成功");
-      expect(element.querySelector("svg")).toBeNull();
-    });
+  it("does not render a success card for failed or still-pending calls and surfaces structured rawError messages", () => {
+    renderTool(
+      { ...tool, status: "failed", rawError: { message: "user cancelled MCP tool call" } },
+      element => {
+        expect(element.textContent).toContain("工具调用未成功");
+        expect(element.textContent).toContain("user cancelled MCP tool call");
+        expect(element.querySelector("svg")).toBeNull();
+      },
+    );
     renderTool({ ...tool, status: "in_progress", rawInput: { ...tool.rawInput, Arguments: {} } }, element => {
       expect(element.textContent).toContain("正在生成");
       expect(element.querySelector("svg:not(.lucide)")).toBeNull();

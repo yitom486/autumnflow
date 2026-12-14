@@ -594,6 +594,23 @@ function hasDiagramContent(type: DiagramType, data: JsonRecord): boolean {
   });
 }
 
+function extractToolErrorDetail(tool: AcpGenerativeTool): string {
+  const pick = (val: unknown): string => {
+    if (typeof val === "string") return val.trim();
+    if (val && typeof val === "object" && !Array.isArray(val)) {
+      const rec = val as Record<string, unknown>;
+      if (typeof rec.message === "string" && rec.message.trim()) return rec.message.trim();
+      if (typeof rec.error === "string" && rec.error.trim()) return rec.error.trim();
+      if (rec.error && typeof rec.error === "object" && !Array.isArray(rec.error)) {
+        const nested = (rec.error as Record<string, unknown>).message;
+        if (typeof nested === "string" && nested.trim()) return nested.trim();
+      }
+    }
+    return "";
+  };
+  return pick(tool.rawError) || pick(tool.rawOutput);
+}
+
 /**
  * 独立直接渲染组件：脱离 assistant-ui 内部深层 tool context 依赖，
  * 直接从 ACP 消息的 toolCalls 渲染富交互卡片。
@@ -609,11 +626,29 @@ export const AcpGenerativeToolCard: React.FC<{
   const isPending = status === "pending" || status === "running" || status === "in_progress";
 
   if (normName && (status === "failed" || status === "cancelled")) {
-    const detail = typeof tool.rawError === "string" ? tool.rawError : typeof tool.rawOutput === "string" ? tool.rawOutput : "";
-    return <div role="status" className="my-3 rounded-lg border border-line p-4 text-sm text-ink-3">
-      <p>工具调用未成功，未生成可展示的内容。</p>
-      {detail && <p className="mt-2 whitespace-pre-wrap break-words">{detail.slice(0, 2000)}</p>}
-    </div>;
+    const detail = extractToolErrorDetail(tool);
+    const titleHint = readFirstText(args.title);
+    return (
+      <div
+        role="status"
+        className="my-3 rounded-lg border border-border/70 bg-muted/25 px-3.5 py-2.5 text-xs text-muted-foreground"
+      >
+        <p className="font-medium text-foreground/85">
+          {status === "cancelled"
+            ? `工具调用已取消${titleHint ? `（${titleHint}）` : ""}，未生成可展示的内容。`
+            : `工具调用未成功${titleHint ? `（${titleHint}）` : ""}，未生成可展示的内容。`}
+        </p>
+        {detail ? (
+          <p className="mt-1.5 whitespace-pre-wrap break-words font-mono text-[11px] text-muted-foreground">
+            {detail.slice(0, 2000)}
+          </p>
+        ) : (
+          <p className="mt-1 text-[11px] text-muted-foreground/80">
+            可能是等待 MCP 审批超时或本轮被中断导致。
+          </p>
+        )}
+      </div>
+    );
   }
 
   if (normName === "show_interactive_card") {

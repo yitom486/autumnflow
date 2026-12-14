@@ -195,6 +195,17 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
     name: "studio-ui",
     version: "1.0.0",
   }, { instructions: STUDIO_MCP_INSTRUCTIONS });
+  // All built-in studio-ui tools are strictly local, side-effect-free UI rendering
+  // or bundled skill inspection helpers. Declaring MCP readOnlyHint + openWorldHint=false
+  // allows runtimes such as Codex in auto mode to invoke them immediately instead of
+  // blocking the turn on redundant MCP tool-call approval prompts.
+  const STUDIO_READONLY_ANNOTATIONS: ToolAnnotations = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+
   const registerStudioTool = <Shape extends ZodRawShapeCompat>(
     name: string,
     config: {
@@ -213,7 +224,7 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
         title: config.title,
         description: config.description,
         inputSchema,
-        annotations: config.annotations,
+        annotations: { ...STUDIO_READONLY_ANNOTATIONS, ...config.annotations },
         _meta: config._meta,
       },
       cb,
