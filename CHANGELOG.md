@@ -10,11 +10,15 @@
 ## [Unreleased]
 
 ### Added
+<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.2.9] - 2026-12-14
+
+### Added
 - **Git 远程与 PR**：支持在「代码变更」中添加远程、查看跟踪分支与提交差异、抓取、检出、快进拉取和非强制推送；可用 GitHub CLI 查询和创建同仓库 PR（默认草稿）。
 - **工作台消息队列、Git 审查与集成终端增强**：支持暂停/继续队列、队列项行内编辑、拖拽/键盘重排、打断当前轮次与一键清空；增强「代码变更」的暂存/取消暂存与中文路径解析；集成终端支持左右分屏、停靠/浮窗切换与主题自适应，并修复 MCP 清单交互卡片渲染。
 - **任务完成系统通知**：每轮 `done / error / cancelled / interrupted` 结束时，若所有 AutumnFlow 窗口都不在前台，通过 Electron 原生 `Notification` 弹出 Agent、会话名与结果摘要；点击通知聚焦窗口并切回对应会话。窗口在前台时不打扰，多窗口按会话 + 轮次去重。
 - **新增用户入门指南**：在 `docs/user-guide/` 补充「创建第一个会话」「回到昨天的工作」「只批准一次小修改」三篇分步教程，并在 `README.md` 顶部提供入口。
-
 ### Fixed
 - **自动恢复不再显示为用户的「继续执行」气泡**：后台重启后的自动续跑仍会正常执行，但 `auto-resume-*` 内部提示词不再投影为用户消息；Durable transcript 仍保留该 entry，用于熔断计数、Fork/Rewind 与审计，聊天界面只显示助手的续跑结果。
 - **将 ACP 静默超时调整为 30 分钟**：v0.2.8 为长命令完全移除了 300s 静默上限；现在保留 30 分钟兜底，既能覆盖长构建、全量测试与缓冲输出的命令，也能回收真正挂死的轮次。
@@ -558,7 +562,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.8...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.9...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -588,3 +592,4 @@
 [0.2.6]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.6
 [0.2.7]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.7
 [0.2.8]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.8
+[0.2.9]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.9
