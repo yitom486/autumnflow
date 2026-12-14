@@ -71,6 +71,9 @@ import {
 } from "./host-fs";
 import { getStudioMcpHealthSnapshot, studioMcpHealth, type McpHealthSnapshot } from "./mcp-health";
 
+/** Last-resort idle ceiling for a prompt; long builds/tests may be silent for minutes. */
+const PROMPT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+
 export const CLIENT_GENERATIVE_UI_HINT = [
   "【客户端交互能力与体验建议 / Client Interactive Capabilities】",
   "当前客户端支持专用的富交互式 UI 与出版级矢量图表服务（MCP 服务：studio-ui）。请先通过本次会话的直接工具列表或运行时工具目录发现这些工具；若工具通过 execute/search 延迟暴露，请先检索目录并确认实际签名。仅在确认可用后按场景调用；发现或调用失败时说明具体限制，切勿承诺未验证的能力：",
@@ -418,10 +421,9 @@ export class ManagedAgentRuntime {
         clientInfo: { name: "autumnflow", version: "0.2.0" },
         // Long builds/tests can be silent for minutes, especially when a
         // pipeline such as `cmd | tail` buffers output. The SDK's default
-        // 5-minute idle ceiling used to abort those still-running turns as
-        // ACP_PROTOCOL_ERROR; rely on explicit cancellation and transport
-        // failure instead of treating silence as a dead prompt.
-        promptIdleTimeoutMs: 0,
+        // 5-minute idle ceiling aborted those still-running turns as
+        // ACP_PROTOCOL_ERROR; keep a 30-minute last-resort ceiling instead.
+        promptIdleTimeoutMs: PROMPT_IDLE_TIMEOUT_MS,
         hostCapabilities: {
           readTextFile: true,
           writeTextFile: true,
