@@ -1,3 +1,4 @@
+import JSON5 from "json5";
 import { lazy, Suspense } from "react";
 import type { ToolCallMessagePartComponent } from "@assistant-ui/react";
 import {
@@ -105,6 +106,7 @@ export function normalizeDecisionOptions(raw: unknown[]): NormalizedOption[] {
 }
 
 export interface NormalizedChecklistItem {
+  description?: string;
   id: string;
   label: string;
   checked?: boolean;
@@ -124,10 +126,8 @@ export function normalizeChecklistItems(raw: unknown[]): NormalizedChecklistItem
     items.push({
       id,
       label: String(rec.title ?? rec.label ?? rec.name ?? rec.text ?? id),
-      checked:
-        readBoolean(rec.checked) ||
-        readBoolean(rec.completed) ||
-        readBoolean(rec.done),
+      description: readFirstText(rec.description, rec.detail),
+      checked: readBoolean(rec.checked) || readBoolean(rec.completed) || readBoolean(rec.done),
     });
   });
   return items;
@@ -237,16 +237,28 @@ export const studioGenerativeUIComponents = {
  * @see https://www.assistant-ui.com/docs/migrations/toolkit-tools
  */
 export const studioToolRenderers: Record<string, ToolCallMessagePartComponent<Record<string, unknown>, unknown>> = {
-  show_interactive_card: ({ args, addResult }) => {
+  show_interactive_card: ({ args: incoming, addResult }) => {
+    const args = unwrapInput(incoming);
     const title = readFirstText(args.title) ?? "交互卡片";
     const description = readText(args.description);
-    const cardType = readFirstText(args.cardType, args.kind) ?? "decision";
+    const cardType = cardKind(args);
     const rawData = args.data;
     const data = asRecord(rawData);
 
     if (cardType === "decision") {
       const options = normalizeDecisionOptions(
-        pickArray(rawData, data?.options, data?.choices, data?.items, data?.solutions, data?.plans, data?.candidates, args.options, args.choices, args.items),
+        pickArray(
+          rawData,
+          data?.options,
+          data?.choices,
+          data?.items,
+          data?.solutions,
+          data?.plans,
+          data?.candidates,
+          args.options,
+          args.choices,
+          args.items,
+        ),
       );
       return (
         <DecisionCard
@@ -264,26 +276,12 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent<Re
       const items = normalizeChecklistItems(
         pickArray(rawData, data?.items, data?.tasks, data?.steps, data?.checklist, args.items),
       );
-      return (
-        <ChecklistCard
-          title={title}
-          description={description}
-          items={items}
-        />
-      );
+      return <ChecklistCard title={title} description={description} items={items} />;
     }
 
     if (cardType === "metrics") {
-      const metrics = normalizeMetrics(
-        pickArray(rawData, data?.metrics, data?.stats, data?.items, args.metrics),
-      );
-      return (
-        <MetricsCard
-          title={title}
-          description={description}
-          metrics={metrics}
-        />
-      );
+      const metrics = normalizeMetrics(pickArray(rawData, data?.metrics, data?.stats, data?.items, args.metrics));
+      return <MetricsCard title={title} description={description} metrics={metrics} />;
     }
 
     if (cardType === "form") {
@@ -305,7 +303,8 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent<Re
     return null;
   },
 
-  render_react_sandbox: ({ args }) => {
+  render_react_sandbox: ({ args: incoming }) => {
+    const args = unwrapInput(incoming);
     const code = readText(args.code);
     if (!code) return null;
     return (
@@ -318,14 +317,13 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent<Re
     );
   },
 
-  prompt_form: ({ args, addResult }) => {
+  prompt_form: ({ args: incoming, addResult }) => {
+    const args = unwrapInput(incoming);
     const title = readFirstText(args.title) ?? "输入表单";
     const description = readText(args.description);
     const submitLabel = readText(args.submitLabel);
     const data = asRecord(args.data);
-    const fields = normalizeFields(
-      pickArray(args.fields, data?.fields, data?.inputs, data?.items, args.data),
-    );
+    const fields = normalizeFields(pickArray(args.fields, data?.fields, data?.inputs, data?.items, args.data));
     return (
       <PromptFormCard
         title={title}
@@ -339,7 +337,8 @@ export const studioToolRenderers: Record<string, ToolCallMessagePartComponent<Re
     );
   },
 
-  render_editorial_diagram: ({ args }) => {
+  render_editorial_diagram: ({ args: incoming }) => {
+    const args = unwrapInput(incoming);
     const title = readText(args.title);
     if (!title) return null;
     return (
@@ -401,26 +400,27 @@ export function safeEvalObject(str: unknown): JsonRecord | null {
   const trimmed = str.trim();
   if (!trimmed) return null;
 
-  // 1. 尝试直接 JSON.parse
   try {
-    const parsed: unknown = JSON.parse(trimmed);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return parsed as JsonRecord;
-    }
-  } catch {}
-
-  // 2. 尝试解析 JS 对象字面量 (如无引号 key 的 { title: "..." })
-  if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
-    try {
-      const fn = new Function(`"use strict"; return (${trimmed});`) as () => unknown;
-      const evaluated = fn();
-      if (evaluated && typeof evaluated === "object" && !Array.isArray(evaluated)) {
-        return evaluated as JsonRecord;
-      }
-    } catch {}
+    return asRecord(JSON5.parse(trimmed)) ?? null;
+  } catch {
+    return null;
   }
+}
 
-  return null;
+function cardKind(args: JsonRecord) {
+  const explicit = readFirstText(args.cardType, args.kind)?.trim().toLowerCase();
+  if (explicit && ["decision", "checklist", "metrics", "form"].includes(explicit)) return explicit;
+  const data = safeEvalObject(args.data) ?? args;
+  if (data.fields) return "form";
+  if (data.metrics) return "metrics";
+  if (data.options || data.choices || Array.isArray(args.data)) return "decision";
+  if (data.items || data.tasks || data.checklist) return "checklist";
+  return undefined;
+}
+
+/** Codex wraps MCP inputs under arguments and outputs under result. */
+function unwrapInput(input: JsonRecord) {
+  return safeEvalObject(input.arguments ?? input.Arguments) ?? input;
 }
 
 /**
@@ -431,7 +431,7 @@ export function extractToolArgs(tool: unknown): JsonRecord {
   const root = asRecord(tool);
   if (!root) return {};
 
-  const result: JsonRecord = {};
+  const result: JsonRecord = Object.create(null);
 
   // 1. 扫描 OpenCode / MCP output metadata（OpenCode 执行 sandbox 返回的标准结构）
   const rawOutput = asRecord(root.rawOutput);
@@ -456,7 +456,7 @@ export function extractToolArgs(tool: unknown): JsonRecord {
     if (parsed) {
       // agy exposes MCP calls through call_mcp_tool({ServerName, ToolName, Arguments}).
       // Arguments contains the presentation payload, not the outer routing object.
-      const args = typeof parsed.ToolName === "string" ? (safeEvalObject(parsed.Arguments) ?? parsed) : parsed;
+      const args = unwrapInput(parsed);
       for (const [k, v] of Object.entries(args)) {
         if (result[k] === undefined) result[k] = v;
       }
@@ -467,26 +467,17 @@ export function extractToolArgs(tool: unknown): JsonRecord {
   // 3. 扫描出参字段（MCP Server 返回的 data: { title, diagramType, data... }）
   const candidateOutputs = [root.rawOutput, root.output, root.result, root.data];
   for (const o of candidateOutputs) {
-    const rec = asRecord(o);
+    const envelope = safeEvalObject(o);
+    const rec = safeEvalObject(envelope?.result) ?? envelope;
     if (rec) {
-      const structured = asRecord(rec.structuredContent);
+      const structured = safeEvalObject(rec.structuredContent ?? rec.structured_content);
       const recData = asRecord(rec.data);
       if (structured) {
         Object.assign(result, structured);
-      } else if (recData) {
+      } else if (recData && !rec.cardType && !rec.diagramType && !rec.kind) {
         Object.assign(result, recData);
-      } else if (!rec.metadata) {
+      } else if (!rec.metadata && rec.type !== "mcpToolCall") {
         Object.assign(result, rec);
-      }
-      break;
-    }
-    const parsed = safeEvalObject(o);
-    if (parsed) {
-      const parsedData = asRecord(parsed.data);
-      if (parsedData) {
-        Object.assign(result, parsedData);
-      } else if (!parsed.metadata) {
-        Object.assign(result, parsed);
       }
       break;
     }
@@ -617,8 +608,9 @@ function extractToolErrorDetail(tool: AcpGenerativeTool): string {
  */
 export const AcpGenerativeToolCard: React.FC<{
   tool: AcpGenerativeTool;
+  storageKey?:string;
   onAction?: (action: GenerativeCardAction) => void | Promise<void>;
-}> = ({ tool, onAction }) => {
+}> = ({ tool, onAction, storageKey }) => {
   const normName = resolveGenerativeToolName(tool);
   const args = extractToolArgs(tool);
   const status = typeof tool.status === "string" ? tool.status : "";
@@ -652,14 +644,22 @@ export const AcpGenerativeToolCard: React.FC<{
   }
 
   if (normName === "show_interactive_card") {
-    const title = readFirstText(args.title) ?? "方案对比与决策";
-    const cardType = readFirstText(args.cardType, args.kind) ?? "decision";
+    const title = readFirstText(args.title) ?? "交互卡片";
+    const cardType = cardKind(args);
     const description = readText(args.description);
 
+    if (!cardType)
+      return isPending ? (
+        <GenerativeSkeleton title={title} hint="正在接收卡片数据…" />
+      ) : (
+        <p role="status" className="my-2 text-xs text-muted-foreground">
+          {title} · 未收到完整卡片数据
+        </p>
+      );
     // 健壮拆包：支持 data 为对象、数组、或嵌套 JSON 字符串
     let rawData: unknown = args.data !== undefined ? args.data : args;
     if (typeof rawData === "string") {
-      rawData = safeEvalObject(rawData) ?? rawData;
+      try { rawData = JSON5.parse(rawData); } catch { /* invalid payload, show the typed fallback */ }
     }
     const data = asRecord(rawData) ?? {};
 
@@ -729,7 +729,13 @@ export const AcpGenerativeToolCard: React.FC<{
       }
       return (
         <div className="my-2.5">
-          <ChecklistCard title={title} description={description} items={items} />
+          <ChecklistCard
+            key={storageKey}
+            storageKey={storageKey}
+            title={title}
+            description={description}
+            items={items}
+          />
         </div>
       );
     }

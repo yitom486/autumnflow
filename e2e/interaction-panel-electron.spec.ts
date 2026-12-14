@@ -75,8 +75,14 @@ test.describe("interaction panel", () => {
 
       await queue.getByRole("button", { name: /撤回排队消息/ }).click();
       await expect(queue).toHaveCount(0, { timeout: 5000 });
-      // The prompt never reached the agent.
-      await expect(page.getByText("这条要撤回", { exact: true })).toHaveCount(0, { timeout: 8000 });
+      // Withdraw returns the text to the composer. It must never become a sent message.
+      await expect(input).toHaveValue("这条要撤回");
+      await expect(page.locator('[data-from="assistant"]').last()).toContainText("FIRST_TOKEN_WAIT_FINISHED", {
+        timeout: 15000,
+      });
+      await expect(page.locator('[data-from="user"]')).toHaveCount(1);
+      await expect(page.locator('[data-from="user"]')).toHaveText(/E2E_WAIT_FOR_FIRST_TOKEN/);
+      await expect(input).toHaveValue("这条要撤回");
     } finally {
       await launched.cleanup();
     }

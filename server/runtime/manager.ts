@@ -741,7 +741,7 @@ export class RuntimeManager {
 
   // ── Turn Execution, Steering & Durable Inbox Auto-Drain ──
 
-  async sendMessage(conversationId: number, input: SendMessageInput): Promise<SendMessageResult> {
+  async sendMessage(conversationId: number, input: SendMessageInput, expectedTurn?: string): Promise<SendMessageResult> {
     await this.flushIdleBuffer(conversationId);
     const meta = await this.kernel.snapshotMeta(conversationId);
     if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
@@ -753,7 +753,11 @@ export class RuntimeManager {
     const images = input.images ?? [];
     const active = this.activeTurns.get(conversationId);
 
+    if (expectedTurn && (!active || active.cancelled || active.turnId !== expectedTurn)) {
+      throw new Error("原轮次已结束，消息保留在队列中");
+    }
     if (active && input.delivery === "steer") {
+      if (active.cancelled) throw new Error("正在停止，无法插话");
       const runtime = this.getRuntime(meta.agentId);
       if (runtime.capabilities.steering !== "inject") {
         throw new Error(`Runtime "${meta.agentId}" does not support mid-turn steering`);
@@ -798,6 +802,7 @@ export class RuntimeManager {
     }
 
     const admitted = await this.kernel.admitPrompt(conversationId, {
+      interrupt: input.delivery === "interrupt",
       requestId: input.requestId,
       text: input.text,
       displayText: input.displayText,
@@ -805,19 +810,34 @@ export class RuntimeManager {
       images,
     }, () => this.draining);
     if (admitted.outcome === "queued") {
+      if (admitted.interruptFor) {
+        if (this.activeTurns.get(conversationId)?.turnId === admitted.interruptFor)
+          await this.cancelTurn(conversationId);
+        return admitted;
+      }
       // Typing a new message while the active turn is blocked on an approval/form
       // cancels that pending interaction so the blocked turn can settle and drain the queue.
       // Yield briefly so Chord delivers the queued InboxDoc frame before the blocked turn drains.
       if (
+        input.delivery !== "queue" &&
         !admitted.duplicate &&
         !this.draining &&
         active &&
         this.interactions.hasPendingForConversation(conversationId)
       ) {
         const timer = setTimeout(() => {
-          if (this.activeTurns.get(conversationId) === active) {
-            this.cancelPendingForConversation(conversationId);
-          }
+          void this.kernel
+            .snapshotInbox(conversationId)
+            .then((inbox) => {
+              if (
+                this.activeTurns.get(conversationId) === active &&
+                !inbox?.paused &&
+                inbox?.items.some((item) => item.submissionId === admitted.submissionId)
+              ) {
+                this.cancelPendingForConversation(conversationId);
+              }
+            })
+            .catch((err) => console.warn("[RuntimeManager] queue check failed", err));
         }, 200);
         timer.unref?.();
       }
@@ -1079,26 +1099,45 @@ export class RuntimeManager {
     if (active) await active.promise;
   }
 
-  /**
-   * Inject an already-queued inbox submission directly into the active turn via
-   * native mid-turn steering (`delivery: "steer"`), withdrawing it from the inbox
-   * only after the steer succeeds so failed steers never lose the user's prompt.
-   */
-  async steerQueuedSubmission(conversationId: number, submissionId: number): Promise<boolean> {
-    const inbox = await this.kernel.snapshotInbox(conversationId);
-    const item = inbox?.items.find((entry) => entry.submissionId === submissionId);
-    if (!item) return false;
-    const res = await this.sendMessage(conversationId, {
-      requestId: `steer-${item.requestId}`,
-      text: item.text,
-      displayText: item.displayText,
-      blocks: item.blocks,
-      images: item.images,
-      delivery: "steer",
-    });
-    if (res.outcome !== "steered") return false;
-    await this.kernel.withdrawSubmission(conversationId, submissionId);
+  private async resumeQueue(conversationId: number) {
+    const meta = await this.kernel.snapshotMeta(conversationId);
+    if (!meta || this.deletingConversations.has(conversationId)) return;
+    const next = await this.kernel.beginNextQueuedTurn(conversationId, () => !this.draining);
+    if (next) this.launchTurn(conversationId, meta.agentId, next.turn.turnId, next.prompt);
+  }
+
+  async changeQueue(conversationId: number, change: Parameters<AutumnFlowDurableKernel["updateQueue"]>[1]) {
+    const result = await this.kernel.updateQueue(conversationId, change);
+    if (!result) return false;
+    if (result.interruptFor) {
+      if (this.activeTurns.get(conversationId)?.turnId === result.interruptFor) await this.cancelTurn(conversationId);
+    } else if (change.action === "resume" || change.action === "interrupt") {
+      await this.resumeQueue(conversationId);
+    }
     return true;
+  }
+
+  async steerQueuedSubmission(conversationId: number, submissionId: number): Promise<boolean> {
+    const active = this.activeTurns.get(conversationId);
+    if (!active || active.cancelled) return false;
+    const item = await this.kernel.claimSteer(conversationId, submissionId, active.turnId);
+    if (!item) return false;
+    let sent = false;
+    try {
+      const res = await this.sendMessage(
+        conversationId,
+        {
+          ...item,
+          requestId: "steer-" + item.requestId,
+          delivery: "steer",
+        },
+        active.turnId,
+      );
+      sent = res.outcome === "steered";
+      return sent;
+    } finally {
+      if (await this.kernel.finishSteer(conversationId, submissionId, sent)) await this.resumeQueue(conversationId);
+    }
   }
 
   async cancelTurn(
@@ -2131,6 +2170,9 @@ export class RuntimeManager {
       if (!this.runtimes.has(row.agentId)) continue;
 
       const inbox = await this.kernel.snapshotInbox(convId);
+      // A crash between dispatch and acknowledgement has ambiguous delivery.
+      // Keep the item visible and require an explicit decision before replay.
+      if (inbox?.steeringId) await this.kernel.finishSteer(convId, inbox.steeringId, false);
       const nextQueued = inbox?.items[0] ?? null;
       const bgItems = this.backgroundTasks.getState(convId).items;
       const interruptedBgTasks = bgItems.filter(
@@ -2162,8 +2204,7 @@ export class RuntimeManager {
       if (latestTurnInterrupted) {
         const interruptedAt = latestTurn?.completedAt ?? latestTurn?.startedAt ?? row.updatedAt;
         const withinRecencyWindow =
-          recoveredSet.has(convId) ||
-          (Number.isFinite(interruptedAt) && now - interruptedAt <= maxInterruptedAgeMs);
+          recoveredSet.has(convId) || (Number.isFinite(interruptedAt) && now - interruptedAt <= maxInterruptedAgeMs);
 
         if (autoResumeInterrupted && withinRecencyWindow) {
           const consecutiveAutoResumes = countConsecutiveInterruptedAutoResumes(recentEntries);
@@ -2242,10 +2283,7 @@ export class RuntimeManager {
             .map((t) => `${t.id}@${t.completedAt ?? t.updatedAt}`)
             .sort()
             .join(",");
-          const resumePrompt = buildInterruptedBackgroundResumePrompt(
-            interruptedBgTasks,
-            originalGoal,
-          );
+          const resumePrompt = buildInterruptedBackgroundResumePrompt(interruptedBgTasks, originalGoal);
           try {
             const prompt: BeginTurnInput = {
               requestId: `auto-resume-bg-${convId}-${resumeKey}`,
@@ -2268,10 +2306,7 @@ export class RuntimeManager {
               continue;
             }
           } catch (err) {
-            console.warn(
-              `[RuntimeManager] Background task auto-resume failed for conv ${convId}:`,
-              err,
-            );
+            console.warn(`[RuntimeManager] Background task auto-resume failed for conv ${convId}:`, err);
             continue;
           }
         }

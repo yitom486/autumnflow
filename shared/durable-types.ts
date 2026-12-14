@@ -363,6 +363,9 @@ export type InboxItemState = {
 };
 
 export type InboxState = {
+  paused?: boolean;
+  steeringId?: number;
+  interruptFor?: string;
   items: InboxItemState[];
 };
 

@@ -68,10 +68,10 @@ export function useGitStatusQuery(cwd: string | null, enabled: boolean) {
 }
 
 /** Diff detail of one file. Disabled until a file is selected. */
-export function useGitFileQuery(cwd: string | null, file: string | null, enabled: boolean) {
+export function useGitFileQuery(cwd: string | null, file: string | null, enabled: boolean, scope = "all") {
   return useQuery({
-    queryKey: acpKeys.gitFile(cwd ?? "", file ?? ""),
-    queryFn: () => gitFile(cwd as string, file as string),
+    queryKey: [...acpKeys.gitFile(cwd ?? "", file ?? ""), scope],
+    queryFn: () => gitFile(cwd as string, file as string, scope),
     enabled: enabled && !!cwd && !!file,
     staleTime: 5000,
   });

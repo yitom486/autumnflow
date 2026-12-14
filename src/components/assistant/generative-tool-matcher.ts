@@ -249,9 +249,9 @@ export function resolveGenerativeToolName(tcOrName: unknown): string {
   }
 
   // 3. Antigravity / generic MCP router: `{ ToolName, ServerName, Arguments }`.
-  const routedToolName = readTrimmed(parsedInput?.ToolName);
+  const routedToolName = readTrimmed(parsedInput?.ToolName ?? parsedInput?.tool);
   if (routedToolName) {
-    const serverName = readTrimmed(parsedInput?.ServerName)?.toLowerCase();
+    const serverName = readTrimmed(parsedInput?.ServerName ?? parsedInput?.server)?.toLowerCase();
     if (!serverName || serverName === "studio-ui" || serverName === "studio_ui") {
       const routed = matchExactGenerativeIdentifier(routedToolName);
       if (routed) return routed;

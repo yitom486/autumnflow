@@ -272,6 +272,7 @@ filesRouter.post("/write", jsonBody(writeBody), handle((c) => {
   const exists = fs.existsSync(abs);
   if (exists && !fs.statSync(abs).isFile()) throw new FsError(400, "目标不是文件");
   if (!b.force) {
+    if (!exists && b.baseMtimeMs != null) return json({ ok: false, conflict: true, error: "文件已被删除" }, 409);
     if (exists && b.baseMtimeMs != null) {
       const cur = statOf(abs);
       if (cur.mtimeMs !== b.baseMtimeMs) {

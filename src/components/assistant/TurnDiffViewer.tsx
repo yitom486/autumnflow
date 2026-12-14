@@ -4,11 +4,13 @@ import React, { useState, useCallback } from "react";
 import { FileCode2, ChevronDown, LoaderCircle, Sparkles, History, Check } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { FileDiff, createLinesFromText, parseUnifiedDiff, type FileDiffLine } from "@/components/primitives/FileDiff";
+import { previewTurnEdit, type turnEdits } from "@/lib/turn-edits";
 import { gitFile } from "@/lib/universal-api";
 import { SPRING_PRESS, SPRING_SWAP } from "@/lib/motion-primitives";
 import { cn } from "@/lib/utils";
 
 export interface TurnDiffViewerProps {
+  edits?: ReturnType<typeof turnEdits>;
   files: string[];
   cwd?: string | null;
   className?: string;
@@ -60,6 +62,7 @@ function getExtColor(ext: string): string {
 
 export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
   files,
+  edits,
   cwd,
   className,
   onOpenChangesModal,
@@ -82,7 +85,8 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
         if (!cwd) {
           throw new Error("无可用工作区路径");
         }
-        const res = await gitFile(cwd, file);
+        const steps = edits?.get(file);
+        const res = steps ? await previewTurnEdit(cwd, file, steps) : await gitFile(cwd, file);
         let parsedLines: FileDiffLine[] = [];
 
         if (res.unified) {
@@ -107,7 +111,7 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
         }));
       }
     },
-    [cache, cwd],
+    [cache, cwd,edits],
   );
 
   const [showAllFiles, setShowAllFiles] = useState(false);

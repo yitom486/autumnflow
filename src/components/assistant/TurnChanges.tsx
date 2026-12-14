@@ -10,7 +10,8 @@ import {
   ExternalLink,
   LoaderCircle,
 } from "lucide-react";
-import { gitRestore, gitFile } from "@/lib/universal-api";
+import { previewTurnEdit, undoTurnEdit, type turnEdits } from "@/lib/turn-edits";
+import { gitFile } from "@/lib/universal-api";
 import { useGitStatusQuery, invalidateGit } from "@/lib/acp-queries";
 import { useStudioStore } from "@/stores/useStudioStore";
 import { FileDiff, parseUnifiedDiff, type FileDiffLine } from "@/components/primitives/FileDiff";
@@ -23,6 +24,7 @@ export interface TurnChangesProps {
   open: boolean;
   onClose: () => void;
   cwd: string | null;
+  edits?: ReturnType<typeof turnEdits>;
   files: string[];
 }
 
@@ -91,30 +93,37 @@ export const TurnChanges: React.FC<TurnChangesProps> = (props) => {
   return <TurnChangesBody {...props} />;
 };
 
-const TurnChangesBody: React.FC<TurnChangesProps> = ({ open, onClose, cwd, files }) => {
+const TurnChangesBody: React.FC<TurnChangesProps> = ({ open, onClose, cwd, files, edits }) => {
   const qc = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
-  const [diffCache, setDiffCache] = useState<Record<string, { lines: FileDiffLine[]; loading: boolean; error?: string }>>({});
+  const [diffCache, setDiffCache] = useState<
+    Record<
+      string,
+      { lines: FileDiffLine[]; loading: boolean; preview?: Awaited<ReturnType<typeof previewTurnEdit>>; error?: string }
+    >
+  >({});
 
   const statusQuery = useGitStatusQuery(cwd, open);
   const byPath = new Map((statusQuery.data?.files || []).map((f) => [f.path, f.status]));
 
   const restoreMutation = useMutation({
-    mutationFn: (file: string) => gitRestore(cwd as string, file),
+    mutationFn: (file: string) => undoTurnEdit(cwd as string, file, diffCache[file].preview!),
     onSuccess: (_r, file) => {
-      setMsg(`已还原 ${file}`);
+      setMsg(`已撤销本轮修改 · ${file}`);
+      setDiffCache({});
+      setExpandedFile(null);
       invalidateGit(qc);
     },
     onError: (err: unknown) => setMsg(`还原失败: ${errorMessage(err)}`),
   });
 
-  const canRestore = !!cwd && !statusQuery.isError;
+  const canRestore = !!cwd;
   const restoringFile = restoreMutation.isPending ? (restoreMutation.variables as string) : null;
 
   const handleRestore = (file: string) => {
     if (!cwd || restoreMutation.isPending) return;
-    if (!confirm(`确定放弃 ${file} 的当前修改吗？将恢复到 git HEAD 状态，未提交的内容会丢失。`)) return;
+    if (!confirm(`仅撤销上方预览中 ${file} 的本轮编辑？暂存区保持不变。`)) return;
     setMsg(null);
     restoreMutation.mutate(file);
   };
@@ -129,21 +138,23 @@ const TurnChangesBody: React.FC<TurnChangesProps> = ({ open, onClose, cwd, files
     setDiffCache((prev) => ({ ...prev, [file]: { lines: [], loading: true } }));
     try {
       if (!cwd) throw new Error("无可用工作区路径");
-      const res = await gitFile(cwd, file);
+      const steps = edits?.get(file);
+      const preview = steps ? await previewTurnEdit(cwd, file, steps) : undefined;
+      const res = preview ?? (await gitFile(cwd, file));
       let lines: FileDiffLine[] = [];
       if (res.unified) {
         lines = parseUnifiedDiff(res.unified).lines;
       } else if (res.before != null || res.after != null) {
         lines = createLinesFromText(res.before ?? "", res.after ?? "");
       }
-      setDiffCache((prev) => ({ ...prev, [file]: { lines, loading: false } }));
+      setDiffCache((prev) => ({ ...prev, [file]: { lines, preview, loading: false } }));
     } catch (err) {
       setDiffCache((prev) => ({
         ...prev,
         [file]: { lines: [], loading: false, error: (err as Error).message || "获取 Diff 失败" },
       }));
     }
-  }, [cwd, diffCache]);
+  }, [cwd, diffCache, edits]);
 
   const toggleExpand = (file: string) => {
     if (expandedFile === file) {
@@ -178,11 +189,12 @@ const TurnChangesBody: React.FC<TurnChangesProps> = ({ open, onClose, cwd, files
         )}
         {statusQuery.error && (
           <div className="p-2 rounded-lg bg-background border border-border text-muted-foreground">
-            读取 git 状态失败（该工作区可能不是 git 仓库），仅展示文件清单，不提供还原。
+            未能读取 Git 状态，仍可查看已记录的本轮补丁。
           </div>
         )}
         {msg && <div className="p-2 rounded-lg bg-background border border-border text-muted-foreground">{msg}</div>}
 
+        <p className="my-2 text-muted-foreground">展开差异后可撤销已验证的本轮编辑。缺少完整补丁的文件仅展示 Git 差异。</p>
         <div className="space-y-2">
           {files.map((f) => {
             const st = byPath.get(f);
@@ -229,16 +241,16 @@ const TurnChangesBody: React.FC<TurnChangesProps> = ({ open, onClose, cwd, files
                       <ExternalLink className="w-3 h-3" />
                       <span>审查</span>
                     </button>
-                    {canRestore && (
+                    {canRestore && isExpanded && diffState?.preview && (
                       <button
                         type="button"
                         onClick={() => handleRestore(f)}
                         disabled={restoringFile === f}
-                        title={st ? "git restore 到 HEAD（会丢弃未提交修改）" : "git 中无此文件记录，仍可尝试还原"}
+                        title="只撤销已核对的本轮差异"
                         className="flex items-center gap-1 px-1.5 py-0.5 rounded text-muted-foreground hover:text-destructive hover:bg-destructive/10 text-[10px] transition-colors disabled:opacity-40"
                       >
                         <Undo2 className="w-3 h-3" />
-                        <span>{restoringFile === f ? "还原中…" : "还原"}</span>
+                        <span>{restoringFile === f ? "撤销中…" : "撤销本轮"}</span>
                       </button>
                     )}
                   </div>

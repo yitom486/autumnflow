@@ -46,6 +46,7 @@ import {
 } from "@/components/agents/todo-list";
 import { ReasoningPanel } from "@/components/assistant/ReasoningPanel";
 import { ToolActivityPanel } from "@/components/assistant/ToolActivityPanel";
+import { turnEdits, relativeFile } from "@/lib/turn-edits";
 import { TurnChanges } from "@/components/assistant/TurnChanges";
 import { TurnDiffViewer } from "@/components/assistant/TurnDiffViewer";
 import {
@@ -718,6 +719,7 @@ const AssistantInlineToolPart: React.FC<ToolCallMessagePartProps> = React.memo((
   return (
     <AcpGenerativeToolCard
       tool={tc}
+      storageKey={"af-checklist:" + messageId + ":" + tc.id}
       onAction={
         onGenerativeAction
           ? async (act) => {
@@ -934,20 +936,21 @@ const AssistantMessageView: React.FC = React.memo(() => {
   );
 
   // 本轮实际改动过的文件（edit/diff/delete 且能定位路径），去重保序。
+  const edits = React.useMemo(() => turnEdits(acp?.toolCalls ?? [], cwd), [acp?.toolCalls, cwd]);
   const editedFiles = React.useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const tc of acp?.toolCalls || []) {
       const kind = (tc.kind || "").toLowerCase();
       if (kind !== "edit" && kind !== "diff" && kind !== "delete") continue;
-      const p = toolPath(tc);
+      const p = relativeFile(toolPath(tc) ?? "", cwd);
       if (p && !seen.has(p)) {
         seen.add(p);
         out.push(p);
       }
     }
-    return out;
-  }, [acp?.toolCalls]);
+    return Array.from(new Set([...out, ...edits.keys()]));
+  }, [acp?.toolCalls, edits, cwd]);
 
   // 常规工具（命令执行、文件编辑等）保持在折叠区；生成式 UI 工具内嵌于正文流渲染
   const regularTools = React.useMemo(() => {
@@ -1277,6 +1280,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
           )}
           {editedFiles.length > 0 && !running && (
             <TurnDiffViewer
+              edits={edits}
               files={editedFiles}
               cwd={cwd}
               className="my-2"
@@ -1434,6 +1438,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
         open={turnChangesOpen}
         onClose={() => setTurnChangesOpen(false)}
         cwd={cwd ?? null}
+        edits={edits}
         files={editedFiles}
       />
     </MessagePrimitive.Root>

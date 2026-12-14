@@ -433,7 +433,7 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
     const toolCwd =
       strField(tool.rawInput, ["cwd", "workdir", "workDir", "dir", "directory"]) || null;
     st.setTerminalCwd(toolCwd);
-    st.setTerminalPrefill(cmd);
+    st.setTerminalPrefill(strField(tool.rawInput, ["CommandLine", "command", "cmd", "script", "code"]) ?? cmd);
     st.setTerminalOpen(true);
   };
 

@@ -12,7 +12,7 @@ export const StatusBar: React.FC = () => {
   const base = getGatewayBase();
   const rootName = (cwd || "").split(/[\\/]/).filter(Boolean).pop() || "";
   return (
-    <footer className="flex h-6 shrink-0 items-stretch justify-between border-t border-border bg-muted/40 text-[11px] select-none">
+    <footer className="order-last flex h-6 shrink-0 items-stretch justify-between border-t border-border bg-muted/40 text-[11px] select-none">
       <RemoteButton />
       <div className="flex min-w-0 items-center gap-3 px-2 text-muted-foreground">
         {base ? (

@@ -449,18 +449,24 @@ function throwGatewayError(data: unknown, fallback: string, status = 500): never
 }
 
 export interface GitFileChange {
+  index: string;
+  worktree: string;
+  conflict: boolean;
+  original?: string;
   path: string;
   status: string;
   staged: boolean;
 }
 
 export interface GitStatusResult {
+  truncated?:boolean;
   repo: string;
   branch: string;
   files: GitFileChange[];
 }
 
 export interface GitFileResult {
+  hunks?: { id: string; label: string; number: number }[];
   repo: string;
   file: string;
   binary: boolean;
@@ -477,8 +483,10 @@ export async function gitStatus(cwd: string): Promise<GitStatusResult> {
   return data;
 }
 
-export async function gitFile(cwd: string, file: string): Promise<GitFileResult> {
-  const res = await apiFetch(`/api/universal/git/file?cwd=${encodeURIComponent(cwd)}&file=${encodeURIComponent(file)}`);
+export async function gitFile(cwd: string, file: string, scope = "all"): Promise<GitFileResult> {
+  const res = await apiFetch(
+    `/api/universal/git/file?cwd=${encodeURIComponent(cwd)}&file=${encodeURIComponent(file)}&scope=${scope}`,
+  );
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || "git diff 失败");
   return data;
@@ -951,4 +959,34 @@ export async function fetchTerminalOutput(agentId: string, request: acp.Terminal
   const data = await res.json();
   if (!res.ok || !data.ok) throw new Error(data.error || "终端暂不可用");
   return data.result;
+}
+
+export interface GitWorkspace {
+  branches: string[];
+  worktrees: { dir: string; branch: string }[];
+  log: string;
+  stashes: { id: string; label: string }[];
+  github: string | null;
+  index: string | null;
+}
+export type GitAction = "commit" | "branch" | "switch" | "worktree" | "stash" | "apply" | "merge";
+export async function gitWorkspace(cwd: string): Promise<GitWorkspace> {
+  const res = await apiFetch("/api/universal/git/workspace?" + new URLSearchParams({ cwd }));
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "无法加载仓库");
+  return data;
+}
+export async function gitOperation(
+  cwd: string,
+  route: "action" | "hunk" | "unstage",
+  body: Record<string, string | undefined>,
+) {
+  const res = await apiFetch("/api/universal/git/" + route, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd, ...body }),
+  });
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "操作失败");
+  return data.message as string | undefined;
 }

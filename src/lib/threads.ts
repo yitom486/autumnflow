@@ -12,6 +12,7 @@ import { mergeArtifacts } from "../../shared/acp-session-state";
 
 /** A prompt typed while the agent was still working. */
 export interface QueuedPrompt {
+  attachments?: import("./universal-api").Attachment[];
   id: string;
   text: string;
   createdAt: number;

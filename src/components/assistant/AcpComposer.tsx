@@ -16,7 +16,6 @@ import {
   X,
   ChevronDown,
   ArrowUp,
-  ArrowUpToLine,
   Laptop,
   FolderOpen,
   FileDiff,
@@ -29,6 +28,7 @@ import {
   Zap,
   SlidersHorizontal,
 } from "lucide-react";
+import { PromptQueue } from "./PromptQueue";
 import { Button } from "@/components/ui/button";
 import { configCurrentValue, findConfigOption, extractModelThinking, searchWorkspaceFiles, readWorkspaceFile, type Attachment, type ConfigOptionLike, type ModelCatalogEntry, type WorkspaceFileEntry } from "@/lib/universal-api";
 import type { ModelVariantGroupDto } from "../../../shared/contracts";
@@ -102,6 +102,16 @@ export interface AcpComposerProps {
   onStop?: () => Promise<void>;
   /** Prompts typed while the agent was working; shown so they can be withdrawn. */
   queuedPrompts?: QueuedPrompt[];
+  queuePaused?: boolean;
+  queueBusy?: boolean;
+  onChangeQueue?: (change: {
+    action: "pause" | "resume" | "move" | "edit" | "interrupt" | "clear";
+    submissionId?: number;
+    position?: number;
+    text?: string;
+    previous?: string;
+  }) => Promise<boolean>;
+  onInterrupt?: (text: string) => Promise<void>;
   /** Withdraw a queued prompt before it is sent. */
   onWithdraw?: (id: string) => void;
   /** Move a queued prompt to the front of the queue (index 0). */
@@ -334,7 +344,13 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     // 中同理（canSend 为 false）。用户看到的就是"按了回车没反应"。
     if (e.key === "Enter" && !e.shiftKey && !isCompositionKey(e.nativeEvent)) {
       const text = composerText.trim();
-      if (!text) return;
+      if (!text) {
+        if (p.attachments.length) {
+          e.preventDefault();
+          p.onSendAttachmentOnly();
+        }
+        return;
+      }
       e.preventDefault();
       clearDraft();
       if (p.onSubmitPrompt) p.onSubmitPrompt(text);
@@ -752,18 +768,20 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     if (canSendText) {
       const text = composerText.trim();
       clearDraft();
-      // 同 Enter：走应用，不走 assistant-ui 的 send()（就绪前是空操作）。
-      if (p.onSubmitPrompt) p.onSubmitPrompt(text);
+      // Explicit queueing leaves an outstanding approval or form open.
+      if (p.onQueue && canCancel) p.onQueue(text);
+      else if (p.onSubmitPrompt) p.onSubmitPrompt(text);
       else aui.composer.send();
     } else if (p.attachments.length > 0) p.onSendAttachmentOnly();
   };
 
-  // 插队发送：中断当前生成，清空跑道后立即发送（排队中的旧消息随后继续）。
-  const handleSteer = async () => {
+  // 服务端区分实时插话和打断后的优先发送。
+  const handleSteer = async (interrupt = false) => {
     if (!canSendText) return;
     const text = composerText.trim();
     clearDraft();
-    await p.onSteer?.(text);
+    if (interrupt) await p.onInterrupt?.(text);
+    else await p.onSteer?.(text);
   };
 
   return (
@@ -811,53 +829,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
           </div>
         )}
 
-        {p.queuedPrompts && p.queuedPrompts.length > 0 && (
-          <ul data-testid="composer-queue" className="mb-2 flex flex-col gap-1">
-            {p.queuedPrompts.map((item, idx) => (
-              <li
-                key={item.id}
-                className="flex items-center gap-1.5 rounded-lg border border-border/70 bg-muted/40 px-2.5 py-1.5 text-[12px] text-foreground"
-              >
-                <Clock className="w-3 h-3 shrink-0 text-muted-foreground" />
-                <span className="min-w-0 flex-1 truncate" title={item.text}>{item.text}</span>
-                <span className="shrink-0 text-[11px] text-muted-foreground mr-0.5">排队中</span>
-                {p.supportsSteeringInject && p.onSteerQueued && (
-                  <button
-                    type="button"
-                    onClick={() => p.onSteerQueued?.(item.id)}
-                    title="立即注入当前轮（steer）"
-                    aria-label={`立即插话: ${item.text.slice(0, 40)}`}
-                    className="shrink-0 inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-primary/10 transition-colors cursor-pointer"
-                  >
-                    <Zap className="w-3 h-3" />
-                    <span>插话</span>
-                  </button>
-                )}
-                {idx > 0 && p.onPrioritizeQueued && (
-                  <button
-                    type="button"
-                    onClick={() => p.onPrioritizeQueued?.(item.id)}
-                    title="移至队首（插队）"
-                    aria-label={`移至队首: ${item.text.slice(0, 40)}`}
-                    className="shrink-0 inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground hover:text-foreground hover:bg-accent transition-colors cursor-pointer"
-                  >
-                    <ArrowUpToLine className="w-3 h-3" />
-                    <span>插队</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => p.onWithdraw?.(item.id)}
-                  title="撤回这条排队消息"
-                  aria-label={`撤回排队消息: ${item.text.slice(0, 40)}`}
-                  className="shrink-0 rounded p-0.5 text-muted-foreground hover:text-destructive hover:bg-accent transition-colors cursor-pointer"
-                >
-                  <X className="w-3 h-3" />
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
+        <PromptQueue {...p} />
 
         <ComposerPrimitive.Root className="@container" onSubmit={clearDraft}>
           <div
@@ -964,8 +936,10 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                 p.isStreaming
                   ? p.supportsSteeringInject
                     ? `${p.agentTitle} 正在响应中…Enter 排队，或点「插话」实时注入当前轮次`
-                    : `${p.agentTitle} 正在响应中…可继续编辑，Enter 排队，或点「插队」立即打断`
-                  : `给 ${p.agentTitle} 描述任务，@ 引用文件，/ 调用命令`
+                    : `${p.agentTitle} 正在响应中…可继续编辑，Enter 排队，或点「打断」立即发送`
+                  : p.queuePaused
+                    ? "队列已暂停，Enter 加入队列，点击「继续队列」后执行"
+                    : `给 ${p.agentTitle} 描述任务，@ 引用文件，/ 调用命令`
               }
               className="w-full resize-none bg-transparent px-3.5 pt-3 pb-1.5 text-sm leading-6 text-foreground placeholder:text-muted-foreground/80 focus:outline-none max-h-48 min-h-[48px]"
             />
@@ -1208,11 +1182,11 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
 
                 {canCancel ? (
                   <>
-                    {canSendText && (
+                    {canSendAny && (
                       <button
                         type="button"
                         onClick={handleSendClick}
-                        title="加入排队队列：本轮完成后自动执行（持久化于 SQLite，刷新不丢失）"
+                        title={p.queuePaused ? "加入已暂停的队列" : "加入队列，保留待处理的审批和表单"}
                         className="h-7 px-2 rounded-md border border-border text-muted-foreground hover:text-foreground hover:bg-accent flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors"
                       >
                         <Clock className="w-3 h-3" />
@@ -1222,17 +1196,22 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                     {canSendText && p.onSteer && (
                       <button
                         type="button"
-                        onClick={handleSteer}
+                        onClick={() => void handleSteer()}
                         title={
                           p.supportsSteeringInject
                             ? "原生插话：不打断当前推理，实时将新指令注入本轮执行"
-                            : "插队发送：中断当前生成并立即发送（排队中的消息随后继续）"
+                            : "打断当前生成，优先执行此消息"
                         }
                         className="h-7 px-2.5 rounded-md border border-signal/50 text-signal hover:bg-signal/10 flex items-center gap-1 text-xs font-medium cursor-pointer transition-colors"
                       >
                         <Zap className="w-3 h-3" />
-                        <span>{p.supportsSteeringInject ? "插话" : "插队"}</span>
+                        <span>{p.supportsSteeringInject ? "插话" : "打断"}</span>
                       </button>
+                    )}
+                    {canSendText && p.supportsSteeringInject && p.onInterrupt && (
+                      <Button type="button" size="xs" variant="ghost" title="停止当前轮次，优先执行新消息" onClick={() => void handleSteer(true)}>
+                        打断
+                      </Button>
                     )}
                     <ComposerPrimitive.Cancel asChild>
                       <button
@@ -1250,7 +1229,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                     <button
                       type="button"
                       data-testid="composer-send"
-                      aria-label="发送消息"
+                      aria-label={p.queuePaused ? "加入已暂停的队列" : "发送消息"}
                       onClick={(e) => {
                         if (!canSendText && p.attachments.length > 0) {
                           e.preventDefault();
@@ -1260,15 +1239,14 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                         if (canSendText) clearDraft();
                       }}
                       disabled={!canSendAny || (p.isStreaming && !canSendText)}
-                      title={p.isStreaming ? "发送（将在当前生成结束后排队执行）" : "发送消息"}
+                      title={p.queuePaused ? "加入已暂停的队列" : p.isStreaming ? "排队" : "发送消息"}
                       className={`h-7 w-7 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
                         canSendText || (!p.isStreaming && canSendAny)
                           ? "bg-primary text-primary-foreground hover:bg-primary/90"
                           : "bg-muted text-muted-foreground/60 cursor-not-allowed"
                       }`}
                     >
-                      <ArrowUp className="w-4 h-4" />
-                      <span className="sr-only">发送</span>
+                      {p.queuePaused ? <Clock className="size-4" /> : <ArrowUp className="size-4" />}
                     </button>
                   </ComposerPrimitive.Send>
                 )}
@@ -1413,8 +1391,8 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
             {p.isStreaming
               ? p.supportsSteeringInject
                 ? "Enter 排队 · 插话实时注入 · Shift+Enter 换行"
-                : "Enter 排队 · 插队立即打断 · Shift+Enter 换行"
-              : "Enter 发送 · Shift+Enter 换行 · / 命令"}
+                : "Enter 排队 · 打断并发送 · Shift+Enter 换行"
+              : p.queuePaused ? "Enter 排队 · 队列已暂停" : "Enter 发送 · Shift+Enter 换行 · / 命令"}
           </div>
         </div>
       </div>

@@ -85,6 +85,25 @@ describe("terminal integration (P0/P1)", () => {
     useStudioStore.setState({ terminalOpen: false, terminalPrefill: null });
   });
 
+  it("preserves exact multiline commands beyond the display preview", async () => {
+    const command = "echo 'a  b'\\n" + "echo " + "x".repeat(300);
+    const { el, root } = await renderToolMessage([
+      { id: "long", title: "shell", kind: "execute", status: "completed", rawInput: { command } },
+    ]);
+    try {
+      await act(async () =>
+        Array.from(el.querySelectorAll("button"))
+          .find((b) => b.textContent?.includes("终端打开"))!
+          .click(),
+      );
+      expect(useStudioStore.getState().terminalPrefill).toBe(command);
+    } finally {
+      await act(async () => root.unmount());
+      el.remove();
+      useStudioStore.setState({ terminalOpen: false, terminalPrefill: null });
+    }
+  });
+
   it("open-in-terminal carries the tool cwd (null falls back to workspace)", async () => {
     useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null });
     const { el, root } = await renderToolMessage([
@@ -155,6 +174,16 @@ describe("terminal integration (P0/P1)", () => {
     const big = clampTerminalGeom({ x: 0, y: 0, w: 5000, h: 5000 }, 1600, 900);
     expect(big.w).toBe(1600 - 16);
     expect(big.h).toBe(900 - 16);
+  });
+
+  it("keeps title actions reachable when switching back to floating after shrinking the viewport", () => {
+    const start = defaultTerminalGeom(1440, 900);
+    for (const width of [900, 360]) {
+      const panel = clampTerminalGeom(start, width, 640);
+      expect(panel.x).toBeGreaterThanOrEqual(8);
+      expect(panel.x + panel.w).toBeLessThanOrEqual(width - 8);
+      expect(panel.y + panel.h).toBeLessThanOrEqual(632);
+    }
   });
 
   it("moves and resizes with edge fixing at minimum size", () => {

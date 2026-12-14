@@ -429,6 +429,9 @@ const InboxItemSchema = obj({
 });
 
 const InboxSchema = obj({
+  paused: opt(bool()),
+  steeringId: opt(int()),
+  interruptFor: opt(str()),
   items: arr(InboxItemSchema),
 }) as Schema<InboxState>;
 
@@ -724,7 +727,7 @@ export const ConversationView = remote("autumnflow.conversation-view", {
         displayText: opt(str()),
         blocks: opt(arr(PromptBlockSchema)),
         images: opt(arr(ImageSchema)),
-        delivery: opt(oneOf("auto", "queue", "steer")),
+        delivery: opt(oneOf("auto", "queue", "steer", "interrupt")),
       }),
       obj({
         outcome: oneOf("started", "queued", "steered"),
@@ -747,6 +750,10 @@ export const ConversationView = remote("autumnflow.conversation-view", {
       obj({ submissionId: int() }),
       obj({ steered: bool() }),
     ),
+    changeQueue: method(obj({
+      action: oneOf("pause","resume","move","edit","interrupt"),
+      submissionId: opt(int()), position: opt(int()), text: opt(str()), previous: opt(str()),
+    }),obj({changed:bool()})),
     clearInbox: method(undefined, obj({ removed: int() })),
     loadEarlier: method(
       obj({ limit: opt(int()) }),

@@ -273,6 +273,24 @@ export function listPtySessions(): Array<{
   }));
 }
 
+export async function endPtySession(id: string): Promise<boolean> {
+  const session = sessions.get(id);
+  if (!session || session.exited) return true;
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(false), 3000);
+    session.onExit(() => {
+      clearTimeout(timer);
+      if (sessions.get(id) === session) {
+        clearGraceTimer(id);
+        sessions.delete(id);
+        attachedWs.delete(id);
+      }
+      resolve(true);
+    });
+    session.kill();
+  });
+}
+
 export function destroyPtySession(id: string): void {
   clearGraceTimer(id);
   attachedWs.delete(id);
@@ -334,6 +352,8 @@ try {
   // 非 Node 运行时（Bun 无此需求）：忽略
 }
 
+const wiredSessions = new WeakSet<PtySession>();
+
 interface UpgradeHead {
   headers: Record<string, string | string[] | undefined>;
   url?: string;
@@ -347,27 +367,32 @@ interface UpgradeHead {
 function wirePtySocket(id: string, session: PtySession, ws: WebSocket): void {
   const initial = session.initialOutput?.();
   if (initial && ws.readyState === ws.OPEN) ws.send(initial);
-  session.onData((data) => {
-    if (ws.readyState === ws.OPEN) ws.send(data);
-  });
-  session.onExit((code) => {
-    clearGraceTimer(id);
-    try {
-      if (ws.readyState === ws.OPEN) ws.send(`\r\n\x1b[90m[shell exited ${code}]\x1b[0m\r\n`);
-    } catch {
-      // 关闭中：忽略
-    }
-    try {
-      ws.close(1000, `exited-${code}`);
-    } catch {
-      // 忽略
-    }
-    sessions.delete(id);
-    attachedWs.delete(id);
-  });
+  if (!wiredSessions.has(session)) {
+    wiredSessions.add(session);
+    // One pair of listeners per shell. Reconnects only change the owner.
+    session.onData((data) => {
+      if (sessions.get(id) !== session) return;
+      const socket = attachedWs.get(id);
+      if (socket && socket.readyState === socket.OPEN) socket.send(data);
+    });
+    session.onExit((code) => {
+      if (sessions.get(id) !== session) return;
+      clearGraceTimer(id);
+      const socket = attachedWs.get(id);
+      sessions.delete(id);
+      attachedWs.delete(id);
+      if (!socket) return;
+      try {
+        if (socket.readyState === socket.OPEN) socket.send("\r\n\x1b[90m[shell exited " + code + "]\x1b[0m\r\n");
+      } catch {
+        // The browser may already have disconnected.
+      }
+      socket.close(1000, "exited-" + code);
+    });
+  }
   // 客户端 → pty：全量透传（shell 自己回显；Ctrl+C 即 \x03 即 SIGINT）。
   ws.on("message", (msg: Buffer) => {
-    session.write(msg.toString());
+    if (attachedWs.get(id) === ws) session.write(msg.toString());
   });
   const onGone = () => {
     if (attachedWs.get(id) === ws) detachPtySession(id);
@@ -429,6 +454,11 @@ export async function attachPtyUpgrade(server: http.Server): Promise<void> {
     );
     wss.handleUpgrade(req as never, socket, head, (ws) => {
       // 续接优先：保留期内的同 id 会话直接交还新 WS（不 spawn 新 shell）。
+      const existing = getPtySession(ptyId);
+      if (existing && !ptyId.startsWith("acp-auth-") && path.resolve(existing.cwd) !== cwdCheck.cwd) {
+        ws.close(1008, "workspace mismatch");
+        return;
+      }
       const resumed = tryResumePtySession(ptyId);
       if (resumed) {
         attachPtySocket(ptyId, ws);

@@ -316,6 +316,9 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
     expect(second.outcome).toBe("queued");
     expect((await kernel.snapshotInbox(conversationId))?.items).toHaveLength(1);
 
+    // Explicit queueing must not trigger the 200 ms automatic dismissal for ordinary sends.
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect((await kernel.snapshotInteractions(conversationId))?.permissions).toHaveLength(1);
     // Approve first turn -> second queued turn auto-drains and emits generative UI placeholders.
     const perm = (await kernel.snapshotInteractions(conversationId))!.permissions[0];
     await manager.respondPermission(conversationId, perm.permissionId, {

@@ -16,7 +16,7 @@ import {
   type PendingElicitation,
   type PendingPermission,
 } from "@/lib/universal-api";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { useStudioStore, sessionOf } from "@/stores/useStudioStore";
 import { AgentRuntime, ConversationView } from "../../shared/contracts";
 import {
   normalizeDurablePromptBlock,
@@ -372,11 +372,12 @@ export function useStudioActions({
   const handleSend = useCallback(
     async (
       rawText?: string,
-      opts?: { delivery?: "auto" | "queue" | "steer"; displayText?: string },
+      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string },
     ) => {
       const st = useStudioStore.getState();
       const text = (rawText ?? "").trim();
       const stagedAttachments = [...attachments];
+      let draftKey = String(activeConversationId ?? "");
       if (!text && stagedAttachments.length === 0) return;
 
       const blocks: DurablePromptBlock[] = [];
@@ -402,7 +403,9 @@ export function useStudioActions({
       const dispatch = async () => {
         try {
           const cur = useStudioStore.getState();
-          let targetConvId = cur.activeConversationId;
+          let targetConvId = activeConversationId ?? cur.activeConversationId;
+          if (activeConversationId == null && cur.activeAgentId !== st.activeAgentId)
+            throw new Error("会话已切换，消息已保存到草稿");
           if (targetConvId == null) {
             const preferredModeId = cur.agentPrefs?.[cur.activeAgentId]?.modeId ?? null;
             const preferredApprovalMode = cur.agentPrefs?.[cur.activeAgentId]?.approvalMode;
@@ -422,6 +425,7 @@ export function useStudioActions({
             });
           }
 
+          draftKey = String(targetConvId);
           const payload = {
             requestId: makeRequestId(),
             text,
@@ -441,7 +445,10 @@ export function useStudioActions({
             );
           }
         } catch (err) {
-          useStudioStore.getState().setAttachments(stagedAttachments);
+          const latest = useStudioStore.getState();
+          const draft = sessionOf(latest, draftKey);
+          latest.setAttachments([...stagedAttachments, ...draft.attachments], draftKey);
+          if (text) latest.setDraft([text, draft.draft].filter(Boolean).join("\n"), draftKey);
           if (isAuthRequiredError(err)) {
             useStudioStore.getState().setAuthOk(st.activeAgentId, false);
             useStudioStore.getState().setAuthOpen(true);
@@ -490,11 +497,10 @@ export function useStudioActions({
       if (supportsSteeringInject) {
         await handleSend(text, { delivery: "steer" });
       } else {
-        await handleStop();
-        await handleSend(text, { delivery: "auto" });
+        await handleSend(text, { delivery: "interrupt" });
       }
     },
-    [handleSend, handleStop, supportsSteeringInject],
+    [handleSend, supportsSteeringInject],
   );
 
   const handleWithdraw = useCallback(
@@ -502,12 +508,23 @@ export function useStudioActions({
       const submissionId = Number(id);
       if (!Number.isInteger(submissionId)) return;
       try {
-        await convView.withdrawQueued(submissionId);
+        const { removed } = await convView.withdrawQueued(submissionId);
+        const item = view.queuedPrompts.find((q) => q.id === id);
+        if (removed && item && activeConversationId != null) {
+          const key = String(activeConversationId);
+          const state = useStudioStore.getState();
+          const current = sessionOf(state, key);
+          state.setDraft([current.draft, item.text].filter(Boolean).join("\n"), key);
+          state.setAttachments([...current.attachments, ...(item.attachments ?? [])], key);
+        }
+        if (!removed) setSystemBanner("未撤回，消息已开始或正在插话。");
+        return removed;
       } catch (err) {
         reportError("WithdrawQueued", err);
+        setSystemBanner(err instanceof Error ? err.message : String(err));
       }
     },
-    [convView],
+    [convView, activeConversationId, view.queuedPrompts, setSystemBanner],
   );
 
   const handlePrioritizeQueued = useCallback(
@@ -515,12 +532,13 @@ export function useStudioActions({
       const submissionId = Number(id);
       if (!Number.isInteger(submissionId)) return;
       try {
-        await convView.prioritizeQueued(submissionId);
+        if (!(await convView.prioritizeQueued(submissionId)).moved) setSystemBanner("队列已更新或消息已在队首。");
       } catch (err) {
         reportError("PrioritizeQueued", err);
+        setSystemBanner(err instanceof Error ? err.message : String(err));
       }
     },
-    [convView],
+    [convView, setSystemBanner],
   );
 
   const handleSteerQueued = useCallback(
@@ -528,12 +546,29 @@ export function useStudioActions({
       const submissionId = Number(id);
       if (!Number.isInteger(submissionId)) return;
       try {
-        await convView.steerQueued(submissionId);
+        if (!(await convView.steerQueued(submissionId)).steered)
+          setSystemBanner("未插话，当前轮次已结束或消息正在处理。");
       } catch (err) {
         reportError("SteerQueued", err);
+        setSystemBanner(err instanceof Error ? err.message : String(err));
       }
     },
-    [convView],
+    [convView, setSystemBanner],
+  );
+
+  const handleChangeQueue = useCallback(
+    async (change: Parameters<typeof convView.changeQueue>[0] | { action: "clear" }) => {
+      try {
+        if (change.action === "clear") return (await convView.clearInbox()).removed > 0;
+        const { changed } = await convView.changeQueue(change);
+        if (!changed) setSystemBanner("消息已变更或正在处理，请核对队列后重试。");
+        return changed;
+      } catch (err) {
+        setSystemBanner(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [convView, setSystemBanner],
   );
 
   const handlePermRespond = useCallback(
@@ -917,6 +952,7 @@ export function useStudioActions({
     handleResumeInterrupted,
     handleSteer,
     handleWithdraw,
+    handleChangeQueue,
     handlePrioritizeQueued,
     handleSteerQueued,
     handlePermRespond,

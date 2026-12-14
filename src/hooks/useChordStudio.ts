@@ -266,7 +266,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       displayText?: string;
       blocks?: DurablePromptBlock[];
       images?: DurableImage[];
-      delivery?: "auto" | "queue" | "steer";
+      delivery?: "auto" | "queue" | "steer" | "interrupt";
     }) => {
       if (!ref) throw new Error("No active conversation");
       return ref.send(args, BACKGROUND_CONTEXT);
@@ -299,6 +299,20 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
     async (submissionId: number) => {
       if (!ref) return { steered: false };
       return ref.steerQueued({ submissionId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const changeQueue = useCallback(
+    async (change: {
+      action: "pause" | "resume" | "move" | "edit" | "interrupt";
+      submissionId?: number;
+      position?: number;
+      text?: string;
+      previous?: string;
+    }) => {
+      if (!ref) return { changed: false };
+      return ref.changeQueue(change, BACKGROUND_CONTEXT);
     },
     [ref],
   );
@@ -474,6 +488,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       prioritizeQueued,
       steerQueued,
       clearInbox,
+      changeQueue,
       loadEarlier,
       fork,
       rewind,
@@ -510,6 +525,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       prioritizeQueued,
       steerQueued,
       clearInbox,
+      changeQueue,
       loadEarlier,
       fork,
       rewind,

@@ -17,7 +17,7 @@ export interface SendMessageInput {
   displayText?: string;
   blocks?: DurablePromptBlock[];
   images?: DurableImage[];
-  delivery?: "auto" | "queue" | "steer";
+  delivery?: "auto" | "queue" | "steer" | "interrupt";
 }
 
 export type SendMessageResult =

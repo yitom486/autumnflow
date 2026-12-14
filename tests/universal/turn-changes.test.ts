@@ -23,7 +23,15 @@ beforeEach(() => {
     if (u.includes("/git/status")) {
       return json({ ok: true, repo: "D:/repo", branch: "main", files: [{ path: "a.ts", status: "M", staged: false }] });
     }
-    if (u.includes("/git/restore")) {
+    if (u.includes("/fs/read")) return json({ ok: true, text: "user\nagent\n", mtimeMs: 42 });
+    if (u.includes("/fs/write")) {
+      expect(JSON.parse(String(init?.body))).toEqual({
+        cwd: "D:/repo",
+        path: "a.ts",
+        text: "user\n",
+        baseMtimeMs: 42,
+        force: false,
+      });
       return json({ ok: true });
     }
     throw new Error("unexpected fetch: " + u);
@@ -57,13 +65,21 @@ describe("TurnChanges (per-turn revert)", () => {
   it("lists files with git status and reverts one by one", async () => {
     globalThis.confirm = () => true;
     const { el, root } = await renderTurnChanges({
-      open: true, onClose: () => {}, cwd: "D:/repo", files: ["a.ts", "b.ts"],
+      open: true,
+      onClose: () => {},
+      cwd: "D:/repo",
+      files: ["a.ts", "b.ts"],
+      edits: new Map([["a.ts", [{ before: "user\n", after: "user\nagent\n" }]]]),
     });
     expect(el.innerHTML).toContain("a.ts");
     expect(el.innerHTML).toContain("b.ts");
     expect(el.innerHTML).toContain("修改");
+    expect(el.textContent).not.toContain("撤销本轮");
+    await act(async () => {
+      el.querySelector<HTMLButtonElement>('button[title="在当前弹窗内查看 Diff"]')!.click();
+    });
     const revertBtn = Array.from(el.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("还原") && !b.textContent?.includes("还原中")
+      b.textContent?.includes("撤销本轮")
     );
     expect(revertBtn).toBeTruthy();
     await act(async () => {
@@ -75,8 +91,9 @@ describe("TurnChanges (per-turn revert)", () => {
       });
     }
     expect(testGlobal.__calls.join("\n")).toContain("POST");
-    expect(testGlobal.__calls.join("\n")).toContain("/git/restore");
-    expect(el.innerHTML).toContain("已还原 a.ts");
+    expect(testGlobal.__calls.join("\n")).not.toContain("/git/restore");
+    expect(testGlobal.__calls.join("\n")).toContain("/fs/write");
+    expect(el.innerHTML).toContain("已撤销本轮修改 · a.ts");
     root.unmount();
     el.remove();
   });
@@ -95,7 +112,7 @@ describe("TurnChanges (per-turn revert)", () => {
     expect(el.innerHTML).toContain("a.ts");
     // 错误态已到，但说明文案含“还原”二字，故断言按钮级：无还原按钮
     expect(
-      Array.from(el.querySelectorAll("button")).filter((b) => b.textContent?.includes("还原")).length
+      Array.from(el.querySelectorAll("button")).filter((b) => b.textContent?.includes("撤销本轮")).length
     ).toBe(0);
     root.unmount();
     el.remove();

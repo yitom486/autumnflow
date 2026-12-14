@@ -479,7 +479,25 @@ export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | und
   return items.map((item) => ({
     id: String(item.submissionId),
     text: item.text,
-    attachments: [],
+    attachments: item.blocks.flatMap((block, i) => {
+      if (i === 0 && block.type === "text" && block.text === item.text) return [];
+      const name =
+        ("name" in block && block.name) ||
+        ("uri" in block && block.uri) ||
+        (block.type === "text" ? "引用文本" : block.type);
+      const mimeType = ("mimeType" in block && block.mimeType) || "text/plain";
+      return [
+        {
+          id: "queue-" + item.submissionId + "-" + i,
+          name,
+          mimeType,
+          block: { ...block },
+          size:
+            "data" in block ? Math.floor(block.data.length * 0.75) : "text" in block ? (block.text?.length ?? 0) : 0,
+          ...(block.type === "image" ? { preview: item.images.find((img) => img.name === block.name)?.src } : {}),
+        },
+      ];
+    }),
     createdAt: item.createdAt,
   }));
 }

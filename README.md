@@ -34,7 +34,7 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 - Markdown + 代码高亮（Shiki）+ Mermaid 图（按需加载）
 - React/TSX 与 HTML 生成预览在隔离沙箱中运行；预览所需的 React、Babel 和 Tailwind 随应用分发，无需连接公网。预览代码自行引用的远程资源仍需联网。
 - 附件：文本、图片、文件拖拽 / 粘贴；`@` 引用工作区文件（只读搜索，限定在 cwd 内）
-- 生成中支持 **排队**（落盘至 SQLite `InboxDoc`，本轮完成后自动消费，可随时撤回）与 **原生插话（Steer）**（支持方言的运行时直接向本轮实时注入新指令，不支持时自动中断并发送）
+- **消息队列**支持暂停、继续、编辑、拖动排序、置顶和撤回到草稿。置顶会等本轮结束，打断会停止本轮并优先执行指定消息。支持原生插话的运行时还可以在本轮接收补充指令。队列和暂停状态保存在 SQLite。
 
 **审批与表单**
 - 智能体请求权限（`session/request_permission`）时在输入框上方内联显示紧凑审批卡片（`InteractionPanel.tsx`），支持 Antigravity 安全警告横幅、提问型交互文案，以及 MCP 工具 **「本会话信任并批准」** 一键写入 `trustedMcpTools`
@@ -43,9 +43,8 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 **代码相关**
 - 宿主安全守卫（`server/runtime/host-fs.ts`）：按会话 `cwd` 隔离 `fs/read_text_file`（流式字节上限 + 防符号链接逃逸）、`fs/write_text_file`（严格限定工作区内）与 `terminal/*` 会话级终端托管
-- 集成终端：Node 网关下为真 PTY（`node-pty` + WebSocket，可跑 vim / ssh），Bun 网关下回落为单次命令执行；浮动面板、搜索、导出日志（`server/universal/pty.ts`、`TerminalDrawer.tsx`）
-- Git 改动查看：工作区状态、逐文件 diff（左右对照 / 统一 diff）、暂存、还原（`GitChangesModal.tsx`、`/api/universal/git/*`）
-- 本轮改动撤销：每条回复下方显示“改动 N”，可逐个文件查看 diff 或 `git restore` 还原（`src/components/assistant/TurnChanges.tsx`）
+- **集成终端**按项目管理标签页，支持底部停靠、分屏、浮窗、搜索和导出。来自工具卡片的命令先进入预览，选区可加入聊天草稿。Node 网关支持真 PTY，断开后 3 分钟内可续接同一会话。Bun 网关支持可取消的单次命令。
+- **Git 审查**分开显示暂存区和工作区，支持分块暂存、取消暂存、放弃修改、提交、分支、工作树、储藏和历史。工具记录提供可验证的文本差异时，展开本轮 Diff 后可单独撤销。Git 面板的文件级放弃会丢弃该文件的全部未暂存修改。
 
 **工作台**
 - AI 原生运维看板：顶栏“运维”或更多菜单进入，查看本地轮次成功率、P50/P95、吞吐、Agent 对比、错误类型、Trace span 瀑布，以及 Daemon / MCP / Telemetry 健康状态；“让 AI 诊断”只使用脱敏聚合摘要（`src/components/universal/ObservabilityDashboard.tsx`、`server/observability/`）
@@ -221,7 +220,7 @@ autumnflow/
 - [x] 前后端实时增量同步（Chord WebSocket，多窗口实时一致）
 - [x] 文件树与代码查看 / 编辑器
 - [x] 基于检查点的 Fork 与回滚（支持方言的运行时，含 Dry-Run 预演）
-- [ ] 提交、分支、PR 等 Git 操作
+- [x] 本地提交、分支、工作树和 GitHub PR 比较页入口
 - [x] 多个会话并行运行与跨会话状态隔离
 - [ ] 跨会话的用量与费用统计
 

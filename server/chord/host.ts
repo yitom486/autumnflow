@@ -417,6 +417,7 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
             return { steered };
           },
 
+          changeQueue: async (args) => ({ changed: await runtimeManager.changeQueue(conversationId, args) }),
           clearInbox: async () => {
             const removed = await kernel.clearInbox(conversationId);
             return { removed };

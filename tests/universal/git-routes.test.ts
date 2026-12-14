@@ -77,6 +77,19 @@ describe("git inspection routes", () => {
     expect(order[0]).toBe("timer");
   });
 
+  it("keeps literal Chinese paths and both sides of mixed staged changes", async () => {
+    if (!hasGit) throw new Error("git unavailable");
+    const file = "中文 -> 测试.txt";
+    const target = path.join(repo, file);
+    fs.writeFileSync(target, "staged");
+    spawnSync("git", ["add", "--", file], { cwd: repo });
+    fs.writeFileSync(target, "staged and edited");
+    const data = await (await handleUniversal(
+      req("/api/universal/git/status?cwd=" + encodeURIComponent(repo)),
+    ))!.json();
+    expect(data.files).toContainEqual(expect.objectContaining({ path: file, index: "A", worktree: "M" }));
+  });
+
   it("stages and restores a file change", async () => {
     if (!hasGit || !repo) return;
     // Stage new.txt
@@ -116,4 +129,72 @@ describe("git inspection routes", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
+});
+
+it("stages individual hunks, detects stale diffs, commits, switches branches and isolates worktrees", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "af-git-ops-"));
+  const cwd = path.join(tmp, "main");
+  fs.mkdirSync(cwd);
+  const git = (...args: string[]) => {
+    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
+    expect(result.status, result.stderr).toBe(0);
+    return result.stdout;
+  };
+  const call = async (route: string, body?: object, expected = 200) => {
+    const url =
+      "http://localhost/api/universal/git/" +
+      route +
+      (route.includes("?") ? "&" : "?") +
+      "cwd=" +
+      encodeURIComponent(cwd);
+    const res = (await handleUniversal(
+      authedRequest(
+        url,
+        body
+          ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ cwd, ...body }) }
+          : { method: "GET" },
+      ),
+    ))!;
+    const data = await res.json();
+    expect(res.status, JSON.stringify(data)).toEqual(expected);
+    return data;
+  };
+  try {
+    git("init", "-b", "main");
+    git("config", "user.name", "test");
+    git("config", "user.email", "t@t.t");
+    const file = "a.txt",
+      target = path.join(cwd, file);
+    const initial = Array.from({ length: 40 }, (_, i) => i + "\n").join("");
+    fs.writeFileSync(target, initial);
+    git("add", file);
+    git("commit", "-qm", "first");
+    fs.writeFileSync(target, "A\n" + initial + "B\n");
+    const diff = await call("file?scope=working&file=a.txt");
+    expect(diff.hunks.length).toBe(2);
+    const h = { action: "stage", file, id: diff.hunks[0].id };
+    await call("hunk", h);
+    expect(git("show", ":a.txt")).toBe("A\n" + initial);
+    await call("hunk", h, 409);
+    const staged = await call("file?scope=staged&file=a.txt");
+    expect(staged.after).toBe("A\n" + initial);
+    await call("hunk", { action: "unstage", file, id: staged.hunks[0].id });
+    await call("stage", { file });
+    await call("unstage", { file });
+    expect(git("diff", "--cached")).toBe("");
+    await call("stage", { file });
+    await call("action", { action: "commit", value: "second", index: "invalid" }, 409);
+    await call("action", { action: "commit", value: "second", index: (await call("workspace")).index });
+    await call("action", { action: "branch", value: "dev" });
+    await call("action", { action: "switch", value: "main" });
+    await call("action", { action: "worktree", value: "feature/demo" });
+    const ws = await call("workspace");
+    expect(ws.worktrees.map((w: { branch: string }) => w.branch)).toContain("feature/demo");
+    fs.writeFileSync(target, "temporary");
+    await call("action", { action: "stash", value: "save" });
+    await call("action", { action: "apply", value: (await call("workspace")).stashes[0].id });
+    expect(fs.readFileSync(target, "utf8")).toBe("temporary");
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

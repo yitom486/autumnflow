@@ -224,6 +224,16 @@ export default function App() {
     }
   }, []);
 
+  const backgroundTasks = view.backgroundTasks.length ? (
+    <BackgroundTasksBar
+      tasks={view.backgroundTasks}
+      onToggleNotify={actions.handleSetBackgroundTaskNotify}
+      onStopTask={actions.handleStopBackgroundTask}
+      onDismissTask={actions.handleDismissBackgroundTask}
+      onSendResultToAgent={actions.handleSendBackgroundTaskResult}
+      onInspectTerminal={actions.handleInspectBackgroundTerminal}
+    />
+  ) : null;
   const effectiveCodeMode = view.convView.meta ? view.convView.meta.codeMode : draftCodeMode;
   const resolvedSessionId =
     view.convView.meta?.externalSessionId ??
@@ -412,19 +422,16 @@ export default function App() {
                     respondingId={s.respondingId}
                   />
 
-                  <BackgroundTasksBar
-                    tasks={view.backgroundTasks}
-                    onToggleNotify={actions.handleSetBackgroundTaskNotify}
-                    onStopTask={actions.handleStopBackgroundTask}
-                    onDismissTask={actions.handleDismissBackgroundTask}
-                    onSendResultToAgent={actions.handleSendBackgroundTaskResult}
-                    onInspectTerminal={actions.handleInspectBackgroundTerminal}
-                  />
+                  {backgroundTasks}
 
                   <AcpComposer
-                    onSendAttachmentOnly={() => void actions.handleSend("", { delivery: "auto" })}
+                    onSendAttachmentOnly={() => void actions.handleSend("", { delivery: "queue" })}
                     onStop={actions.handleStop}
                     queuedPrompts={view.queuedPrompts}
+                    queuePaused={view.convView.inbox?.paused}
+                    queueBusy={!!(view.convView.inbox?.steeringId || view.convView.inbox?.interruptFor)}
+                    onChangeQueue={actions.handleChangeQueue}
+                    onInterrupt={(text) => actions.handleSend(text, { delivery: "interrupt" })}
                     onWithdraw={(id) => void actions.handleWithdraw(id)}
                     onPrioritizeQueued={(id) => void actions.handlePrioritizeQueued(id)}
                     onSteerQueued={(id) => void actions.handleSteerQueued(id)}
@@ -507,6 +514,7 @@ export default function App() {
         gitChangesOpen={s.gitChangesOpen}
         gitDiffFile={s.gitDiffFile}
         terminalOpen={s.terminalOpen}
+        terminalTasks={backgroundTasks}
         modelsOpen={s.modelsOpen}
         observabilityOpen={observabilityOpen}
         onCloseAuth={() => s.setAuthOpen(false)}

@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,6 +18,79 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await stack.cleanup();
     expect(errors, `Unexpected browser pageerror(s): ${errors.map((e) => e.message).join("; ")}`).toEqual([]);
     expect(serverErrors, `Unexpected 5xx responses: ${JSON.stringify(serverErrors)}`).toEqual([]);
+  });
+
+  test("opens Codex checklist receipts as interactive checklists across reload", async () => {
+    const { page } = stack;
+    const input = page.locator("textarea").first();
+    await input.fill("trigger_codex_checklist");
+    await input.press("Enter");
+    const item = page.getByRole("checkbox", { name: /撤销本轮时保留手动修改/ });
+    await expect(item).toBeVisible({ timeout: 12000 });
+    await item.click();
+    await expect(item).toBeChecked();
+    await expect(page.getByText("1 / 2 (50%)")).toBeVisible();
+    await page.reload();
+    await expect(item).toBeVisible({ timeout: 12000 });
+    await expect(item).toBeChecked();
+    await expect(page.getByText(/缺少可选项/)).toHaveCount(0);
+  });
+
+  test("edits and withdraws a paused queue, docks terminals and reviews a staged file", async () => {
+    const { page, workspaceA } = stack;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceA });
+    git("init", "-q");
+    git("add", "README.md");
+    const composer = page.locator("textarea").first();
+    await composer.fill("trigger_cancel");
+    await composer.press("Enter");
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeVisible();
+    await composer.fill("queued-test");
+    await composer.press("Enter");
+    const queue = page.getByTestId("composer-queue");
+    await expect(queue).toContainText("queued-test");
+    await page.getByRole("button", { name: "暂停", exact: true }).click();
+    await expect(page.getByText(/已暂停 · 1/)).toBeVisible();
+    await queue.getByRole("button", { name: "编辑排队消息" }).click();
+    await queue.getByLabel("编辑消息内容").fill("saved-queue");
+    await queue.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(queue.getByText("saved-queue")).toBeVisible();
+    await composer.fill("move-me");
+    await composer.press("Enter");
+    const rows = queue.getByRole("listitem");
+    await expect(rows).toHaveCount(2);
+    await rows.last().getByRole("button", { name: "调整顺序 2" }).press("ArrowUp");
+    await expect(rows.first()).toContainText("move-me");
+    await rows.last().getByRole("button", { name: /移至队首/ }).click();
+    await expect(rows.first()).toContainText("saved-queue");
+    await rows.first().getByRole("button", { name: /撤回排队消息/ }).click();
+    await expect(rows).toHaveCount(1);
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "清空", exact: true }).click();
+    await expect(rows).toHaveCount(0);
+    await expect(composer).toHaveValue("saved-queue");
+    await page.getByRole("button", { name: "继续队列" }).click();
+    await page.locator('[title^="集成终端"]').first().click();
+    const terminal = page.getByLabel("终端工作区");
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(1);
+    await terminal.getByLabel("左右分屏").click();
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+    await page.setViewportSize({ width: 900, height: 720 });
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+    for (const theme of ["dark", "oled", "dim", "light"]) {
+      await page.locator("html").evaluate((node, t) => node.setAttribute("data-theme", t), theme);
+      await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+      expect(await terminal.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+    }
+    await terminal.getByRole("button", { name: "浮窗" }).click();
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+    await terminal.getByRole("button", { name: "停靠" }).last().click();
+    await terminal.getByLabel("隐藏全部终端").click();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.locator('[title^="查看本地代码变更"]').first().click();
+    await expect(page.getByText("已暂存 · 1")).toBeVisible();
+    await page.getByRole("button", { name: "取消暂存", exact: true }).click();
+    await expect(page.getByText("工作区 · 1")).toBeVisible();
   });
 
   test("keeps a generated form editable after a dropped submission and accepts a retry", async () => {
@@ -295,14 +369,13 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(page.getByText("已中断", { exact: true }).first()).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.locator('[data-from="user"]').last()).toContainText(
-      "继续执行（崩溃重启后自动恢复）",
-      { timeout: 15_000 },
-    );
     await expect(page.locator('[data-from="assistant"]').last()).toContainText(
       "Auto-resumed after crash and completed remaining work. (contextIncluded=true)",
       { timeout: 15_000 },
     );
+    // Automatic recovery remains in the durable log, never as a user-authored bubble.
+    await expect(page.locator('[data-from="user"]').last()).toContainText("trigger_cancel");
+    await expect(page.locator('[data-from="user"]')).toHaveCount(2);
     await expect(page.locator('[data-turn-status="interrupted"]')).toHaveCount(0);
 
     // 4. When auto-resume is explicitly disabled (AUTUMNFLOW_AUTO_RESUME_INTERRUPTED=0),

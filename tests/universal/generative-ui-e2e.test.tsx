@@ -56,6 +56,26 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     container.remove();
   });
 
+  it("renders Codex MCP checklist arguments even when only a receipt is returned", async () => {
+    const payload = {
+      title: "首轮验收",
+      cardType: "checklist",
+      data: { items: [{ id: "a", title: "保留手改", description: "只撤销本轮" }] },
+    };
+    for (const args of [payload, JSON.stringify(payload)]) {
+      const tool = {
+        name: "show_interactive_card",
+        status: "completed",
+        rawInput: { type: "mcpToolCall", server: "studio-ui", tool: "show_interactive_card", arguments: args },
+        rawOutput: { content: [{ type: "text", text: "[Present: checklist] 呈现数据已生成" }] },
+      };
+      await act(async () => root.render(<AcpGenerativeToolCard tool={tool} />));
+      expect(container.textContent).toContain("保留手改");
+      expect(container.textContent).toContain("只撤销本轮");
+      expect(container.querySelector("[data-card-error]")).toBeNull();
+    }
+  });
+
   it("E2E: DecisionCard renders options, recommended badge, and handles user option clicks", async () => {
     const onSelect = vi.fn();
     const options = [

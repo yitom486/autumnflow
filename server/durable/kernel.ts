@@ -110,6 +110,7 @@ export interface CreateConversationInput {
 }
 
 export interface EnqueueSubmissionInput {
+  interrupt?: boolean;
   requestId?: string;
   text: string;
   displayText?: string;
@@ -133,7 +134,7 @@ interface StartedTurn {
 
 type PromptAdmission =
   | ({ outcome: "started" } & StartedTurn)
-  | { outcome: "queued"; submissionId: number; duplicate: boolean };
+  | { outcome: "queued"; submissionId: number; duplicate: boolean; interruptFor?: string };
 
 interface StartedQueuedTurn {
   turn: StartedTurn;
@@ -379,6 +380,7 @@ export class AutumnFlowDurableKernel {
         const inboxDraft = await tx.doc(InboxDoc, convId);
         const catDraft = await tx.doc(ConversationCatalogDoc);
 
+        delete inboxDraft.interruptFor;
         if (liveDraft.active && liveDraft.turnId) {
           const turnData: TurnEntryData = {
             turnId: liveDraft.turnId,
@@ -808,7 +810,8 @@ export class AutumnFlowDurableKernel {
     return this.session.commit(async (tx) => {
       const inboxDraft = await tx.doc(InboxDoc, convId);
       const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
-      if (idx < 0) return false;
+      if (idx < 0 || inboxDraft.steeringId === submissionId) return false;
+      if (idx === 0) delete inboxDraft.interruptFor;
       inboxDraft.items.splice(idx, 1);
       tx.settleSubmission(asSubmissionId(submissionId), {
         status: "unanswered",
@@ -831,11 +834,89 @@ export class AutumnFlowDurableKernel {
     return this.session.commit(async (tx) => {
       const inboxDraft = await tx.doc(InboxDoc, convId);
       const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
-      if (idx <= 0) return false;
+      if (idx <= 0 || inboxDraft.steeringId || inboxDraft.interruptFor) return false;
       const [item] = inboxDraft.items.splice(idx, 1);
       inboxDraft.items.unshift(item);
       return true;
     }, ctx);
+  }
+
+  async updateQueue(
+    conversationId: number,
+    change: {
+      action: "pause" | "resume" | "move" | "edit" | "interrupt";
+      submissionId?: number;
+      position?: number;
+      text?: string;
+      previous?: string;
+    },
+  ) {
+    const id = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inbox = await tx.doc(InboxDoc, id);
+      const live = await tx.doc(LiveTurnDoc, id);
+      if (inbox.steeringId || inbox.interruptFor) return null;
+      if (change.action === "pause" || change.action === "resume") {
+        inbox.paused = change.action === "pause";
+        return { interruptFor: null };
+      }
+      const idx = inbox.items.findIndex((i) => i.submissionId === change.submissionId);
+      if (idx < 0) return null;
+      const item = inbox.items[idx];
+      if (change.action === "edit") {
+        const text = change.text?.trim();
+        if (!text || (change.previous !== undefined && item.text !== change.previous)) return null;
+        const first = item.blocks[0];
+        if (first?.type === "text" && first.text === item.text) first.text = text;
+        else item.blocks.unshift({ type: "text", text });
+        item.text = text;
+        item.displayText = text;
+      } else {
+        const position = change.action === "interrupt" ? 0 : change.position;
+        if (position === undefined || !Number.isInteger(position) || position < 0 || position >= inbox.items.length)
+          return null;
+        const [moved] = inbox.items.splice(idx, 1);
+        inbox.items.splice(position, 0, moved);
+        if (change.action === "interrupt") {
+          if (live.active && live.turnId) {
+            inbox.interruptFor = live.turnId;
+            return { interruptFor: live.turnId };
+          }
+          inbox.paused = false;
+        }
+      }
+      return { interruptFor: null };
+    }, BACKGROUND_CONTEXT);
+  }
+
+  // Claim before calling the remote runtime. The normal drain and other windows
+  // must never dispatch or withdraw this item while its acknowledgement is pending.
+  async claimSteer(conversationId: number, submissionId: number, turnId: string) {
+    const id = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const live = await tx.doc(LiveTurnDoc, id);
+      const inbox = await tx.doc(InboxDoc, id);
+      const item = inbox.items.find((i) => i.submissionId === submissionId);
+      if (!item || !live.active || live.turnId !== turnId || inbox.steeringId || inbox.interruptFor) return null;
+      inbox.steeringId = submissionId;
+      return copyJson(item) as InboxItemState;
+    }, BACKGROUND_CONTEXT);
+  }
+
+  async finishSteer(conversationId: number, submissionId: number, sent: boolean) {
+    const id = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inbox = await tx.doc(InboxDoc, id);
+      if (inbox.steeringId !== submissionId) return false;
+      delete inbox.steeringId;
+      const row = (await tx.doc(ConversationCatalogDoc)).byId[String(id)];
+      if (sent) {
+        inbox.items = inbox.items.filter((item) => item.submissionId !== submissionId);
+        tx.settleSubmission(asSubmissionId(submissionId), { status: "unanswered", reason: "steered" });
+        if (row) row.queuedCount = inbox.items.length;
+      } else inbox.paused = true;
+      return sent && !row?.running && row?.lastTurnStatus === "done";
+    }, BACKGROUND_CONTEXT);
   }
 
   async popNextInboxItem(
@@ -845,6 +926,7 @@ export class AutumnFlowDurableKernel {
     const convId = asConversationId(conversationId);
     return this.session.commit(async (tx) => {
       const inboxDraft = await tx.doc(InboxDoc, convId);
+      if (inboxDraft.steeringId || inboxDraft.paused || inboxDraft.interruptFor) return null;
       const next = inboxDraft.items.shift() ?? null;
       const catDraft = await tx.doc(ConversationCatalogDoc);
       const catRow = catDraft.byId[String(conversationId)];
@@ -857,6 +939,9 @@ export class AutumnFlowDurableKernel {
     const convId = asConversationId(conversationId);
     return this.session.commit(async (tx) => {
       const inboxDraft = await tx.doc(InboxDoc, convId);
+      if (inboxDraft.steeringId) throw new Error("插话正在提交，请稍后重试");
+      delete inboxDraft.interruptFor;
+      // Clearing messages does not change the user’s pause preference.
       const removed = inboxDraft.items.length;
       for (const item of inboxDraft.items) {
         tx.settleSubmission(asSubmissionId(item.submissionId), {
@@ -898,8 +983,20 @@ export class AutumnFlowDurableKernel {
         }
         return { outcome: "queued", submissionId: Number(existing.id), duplicate: true };
       }
-      if (live.active || shouldQueue()) {
+      const inbox = await tx.doc(InboxDoc, convId);
+      if (input.interrupt && (inbox.steeringId || inbox.interruptFor)) throw new Error("正在处理优先消息，请稍后重试");
+      if (live.active || shouldQueue() || (!input.interrupt && (inbox.paused || inbox.steeringId))) {
         const { submission } = await this.queuePrompt(tx, convId, { ...input, requestId });
+        if (input.interrupt && live.active && live.turnId) {
+          inbox.items.unshift(inbox.items.pop()!);
+          inbox.interruptFor = live.turnId;
+          return {
+            outcome: "queued",
+            submissionId: Number(submission.id),
+            duplicate: false,
+            interruptFor: live.turnId,
+          };
+        }
         return { outcome: "queued", submissionId: Number(submission.id), duplicate: false };
       }
       const turn = await this.writeTurn(tx, convId, live, { ...input, turnId, requestId });
@@ -981,8 +1078,10 @@ export class AutumnFlowDurableKernel {
     tx: Tx,
     conversationId: ConversationId,
     live: LiveTurnState,
+    force = false,
   ): Promise<StartedQueuedTurn | null> {
     const inbox = await tx.doc(InboxDoc, conversationId);
+    if ((inbox.paused && !force) || inbox.steeringId) return null;
     const head = inbox.items[0];
     if (!head) return null;
     const prompt = copyJson(head) as InboxItemState;
@@ -1183,9 +1282,12 @@ export class AutumnFlowDurableKernel {
       }
 
       // Reserve the next turn in the same commit so a new send cannot jump the inbox.
-      const nextTurn = input.status === "done" && input.shouldStartNext?.()
-        ? await this.startInboxHead(tx, convId, liveDraft)
-        : null;
+      const interrupt = inboxDraft.interruptFor === input.turnId && input.status !== "interrupted";
+      delete inboxDraft.interruptFor;
+      const nextTurn =
+        (input.status === "done" || interrupt) && input.shouldStartNext?.()
+          ? await this.startInboxHead(tx, convId, liveDraft, interrupt)
+          : null;
       return { turnEntryId: Number(entry.id), nextTurn };
     }, ctx);
   }

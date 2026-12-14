@@ -30,6 +30,23 @@ terminalRouter.get("/pty/status", async () => {
   });
 });
 
+terminalRouter.post("/pty/end", jsonBody(z.object({ ptyId: z.string().min(1).max(64) })), async (c) => {
+  const { ptyId } = c.get("body");
+  if (ptyId.startsWith("acp-auth-")) return json({ ok: false, error: "请在认证面板关闭登录会话" }, 400);
+  const { endPtySession } = await import("../pty");
+  return (await endPtySession(ptyId))
+    ? json({ ok: true })
+    : json({ ok: false, error: "未确认 shell 退出，请重试" }, 504);
+});
+
+const commands = new Map<string, () => void>();
+terminalRouter.post("/cancel", jsonBody(z.object({ id: z.string().min(1) })), async (c) => {
+  const stop = commands.get(c.get("body").id);
+  if (!stop) return json({ ok: false, error: "命令未运行" }, 404);
+  stop();
+  return json({ ok: true });
+});
+
 const numLike = z.union([z.number(), z.string()]).nullish();
 const resizeBody = z.looseObject({ ptyId: optStr, cols: numLike, rows: numLike });
 
@@ -49,7 +66,7 @@ terminalRouter.post("/pty/resize", jsonBody(resizeBody), async (c) => {
 // Basic guards only (cwd required + exists + is-dir, non-empty, 8k length cap).
 // Every caller must already hold the gateway token (routes.ts auth middleware).
 const EXEC_MAX_CHARS = 8000;
-const execBody = z.looseObject({ cwd: optStr, command: optStr });
+const execBody = z.looseObject({ cwd: optStr, command: optStr, id: z.string().min(1).max(96).optional() });
 
 terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
   try {
@@ -75,25 +92,74 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
     if (!isDir) return json({ ok: false, error: `工作目录不存在或不是目录：${targetCwd}` }, 400);
     // WSL 工作区：UNC 不能做子进程 cwd，改走 wsl.exe --cd（shell 真目录不变）。
     const plan = execSpawnForCwd(process.platform, targetCwd, cmd, process.cwd());
+    const id = body.id;
+    if (id && commands.has(id)) return json({ ok: false, error: "命令正在执行" }, 409);
     const proc = spawn(plan.shell, plan.args, {
+      detached: process.platform !== "win32",
       cwd: plan.spawnCwd,
       env: { ...process.env, TERM: "xterm-256color" },
       windowsHide: true,
     });
 
+    proc.stdin.end();
+    let cancelled = false;
+    let closed = false;
+    let disconnected = false;
+    const stop = () => {
+      if (cancelled || closed) return;
+      cancelled = true;
+      if (!proc.pid) return;
+      if (process.platform === "win32") {
+        const killer = spawn("taskkill", ["/pid", String(proc.pid), "/T", "/F"], {
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        killer.on("error", () => proc.kill());
+      } else {
+        try {
+          process.kill(-proc.pid, "SIGTERM");
+        } catch {
+          proc.kill();
+        }
+        const timer = setTimeout(() => {
+          if (!closed && proc.pid)
+            try {
+              process.kill(-proc.pid, "SIGKILL");
+            } catch {
+              proc.kill("SIGKILL");
+            }
+        }, 1500);
+        timer.unref?.();
+      }
+    };
+    if (id) commands.set(id, stop);
+    const signal = c.req.raw.signal;
+    const abort = () => {
+      disconnected = true;
+      stop();
+    };
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
     const stream = new ReadableStream({
+      cancel: abort,
       start(controller) {
-        const enc = new TextEncoder();
-        proc.stdout.on("data", (chunk: Buffer) => controller.enqueue(chunk));
-        proc.stderr.on("data", (chunk: Buffer) => controller.enqueue(chunk));
-        proc.on("close", (code) => {
-          controller.enqueue(enc.encode(`\r\n\x1b[90m[Process finished with exit code ${code ?? 0}]\x1b[0m\r\n`));
-          controller.close();
-        });
-        proc.on("error", (err) => {
-          controller.enqueue(enc.encode(`\r\n\x1b[31m[Process error: ${err.message}]\x1b[0m\r\n`));
-          controller.close();
-        });
+        const write = (chunk: Buffer) => {
+          if (!closed && !disconnected) controller.enqueue(chunk);
+        };
+        const finish = (message: string) => {
+          if (closed) return;
+          write(Buffer.from("\r\n\x1b[90m[" + message + "]\x1b[0m\r\n"));
+          closed = true;
+          if (id) commands.delete(id);
+          signal.removeEventListener("abort", abort);
+          if (!disconnected) controller.close();
+        };
+        proc.stdout.on("data", write);
+        proc.stderr.on("data", write);
+        proc.once("close", (code, sig) =>
+          finish(cancelled ? "已取消" : "Process finished with exit code " + (code ?? sig)),
+        );
+        proc.once("error", (err) => finish("Process error: " + err.message));
       },
     });
 

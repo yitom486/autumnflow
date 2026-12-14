@@ -93,6 +93,27 @@ describe("pty helpers (真终端服务端)", () => {
     expect(getPtySession("test-pty-1")).toBeUndefined();
   });
 
+  it("explicit termination waits for exit and removes the live shell", async () => {
+    const log: string[] = [];
+    const id = "pty-test-terminate";
+    const session = createPtySession(id, os.tmpdir(), { cols: 80, rows: 24 }, fakeSpawner(log));
+    try {
+      const result = await handleUniversal(
+        authedRequest("http://localhost/api/universal/terminal/pty/end", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ ptyId: id }),
+        }),
+      );
+      expect(result?.status).toBe(200);
+      expect(session.exited).toBe(true);
+      expect(getPtySession(id)).toBeUndefined();
+      expect(log).toEqual(["kill"]);
+    } finally {
+      destroyPtySession(id);
+    }
+  });
+
   it("status/resize routes", async () => {
     useStudioStore.getState().resetStudio();
     const status = await handleUniversal(

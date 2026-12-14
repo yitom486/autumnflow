@@ -84,6 +84,7 @@ export interface StudioModalsProps {
   gitChangesOpen: boolean;
   gitDiffFile: string | null;
   terminalOpen: boolean;
+  terminalTasks?:React.ReactNode;
   modelsOpen: boolean;
   observabilityOpen: boolean;
   onCloseAuth: () => void;
@@ -181,6 +182,7 @@ export const StudioModals: React.FC<StudioModalsProps> = (p) => (
       <Suspense fallback={p.terminalOpen ? <LazyModalFallback /> : null}>
         <TerminalWorkspace
           isOpen={p.terminalOpen}
+          tasks={p.terminalTasks}
           onClose={p.onCloseTerminal}
           cwd={p.effectiveCwd}
         />
