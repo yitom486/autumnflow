@@ -120,18 +120,19 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   if (permissions.length === 0 && elicitations.length === 0) return null;
 
   return (
-    <div
+    <section
       role="dialog"
       aria-label="等待你的选择"
-      className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-background/70 p-4 pt-[12vh] backdrop-blur-[2px]"
+      aria-live="polite"
+      className="mx-auto w-full max-w-[640px]"
     >
-      <div className="w-full max-w-[min(620px,calc(100vw-32px))] space-y-3 rounded-2xl border border-border bg-card p-5 text-foreground shadow-2xl">
-        <div className="flex items-start gap-2 border-b border-border pb-3">
-          <ShieldAlert className="mt-0.5 w-5 h-5 shrink-0 text-warning" />
-          <div>
-            <h2 className="text-sm font-bold">智能体正在等待你的选择</h2>
-            <p className="text-xs text-muted-foreground">
-              多窗口同步生效：批准、拒绝或填写表单后本轮将继续执行。
+      <div className="max-h-[min(52vh,520px)] space-y-2 overflow-y-auto rounded-xl border border-border bg-card/95 p-3 text-foreground shadow-lg">
+        <div className="flex items-start gap-2 border-b border-border pb-2">
+          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" />
+          <div className="min-w-0">
+            <h2 className="text-[12.5px] font-bold">智能体正在等待你的选择</h2>
+            <p className="text-[11px] text-muted-foreground">
+              批准、拒绝或填写后本轮继续；多窗口同步生效。
             </p>
           </div>
         </div>
@@ -154,7 +155,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
           />
         ))}
       </div>
-    </div>
+    </section>
   );
 };
 

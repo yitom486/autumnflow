@@ -155,7 +155,10 @@ export async function launchWebStack(options?: {
     AUTUMNFLOW_HOME: appHome,
     ACP_GATEWAY_TOKEN: TEST_TOKEN,
     ACP_AGENTS_JSON: agentsJson,
-    ACP_PUBLIC_DIR: process.env.ACP_PUBLIC_DIR || path.join(projectRoot, "dist"),
+    // E2E must serve the freshly built repo dist. An ambient
+    // ACP_PUBLIC_DIR (e.g. set when running inside the packaged app) points at
+    // app.asar/dist and would make every page "Not Found".
+    ACP_PUBLIC_DIR: process.env.ACP_E2E_PUBLIC_DIR || path.join(projectRoot, "dist"),
     AUTUMNFLOW_DAEMON_PORT: String(daemonPort),
     MCP_PORT: String(mcpPort),
     PORT: String(gatewayPort),

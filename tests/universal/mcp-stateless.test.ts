@@ -89,6 +89,19 @@ describe("Studio MCP 2026 stateless transport", () => {
         (result.structuredContent as { title?: string } | undefined)?.title,
       ).toBe("无状态卡片");
 
+      const empty = await client.callTool({
+        name: "show_interactive_card",
+        arguments: {
+          title: "空选项",
+          cardType: "decision",
+          data: { options: [] },
+        },
+      });
+      expect(empty.isError).toBe(true);
+      expect(
+        (empty.content as Array<{ type: string; text?: string }>)[0]?.text,
+      ).toContain("至少需要 2 个 options");
+
       expect(responseSessionHeaders.length).toBeGreaterThan(0);
       expect(responseSessionHeaders.every((value) => value === null)).toBe(true);
     } finally {

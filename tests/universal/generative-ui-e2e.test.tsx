@@ -741,6 +741,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
       root.render(<AcpGenerativeToolCard tool={emptyDecisionTool} />);
     });
     expect(container.textContent).toContain("无选项的卡片");
-    expect(container.textContent).toContain("暂未下发具体的选项列表数据");
+    expect(container.textContent).toContain("缺少可选项，交互卡片已忽略");
+    expect(container.querySelector('[data-card-error="decision-missing-options"]')).toBeTruthy();
   });
 });

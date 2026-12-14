@@ -49,13 +49,15 @@ afterEach(() => {
 });
 
 describe("interaction panel", () => {
-  it("pops the pending approval up as its own dialog", async () => {
+  it("renders the pending approval as an inline dialog", async () => {
     const view = await render({ permissions: [permission()] });
     try {
       const dialog = document.querySelector('[role="dialog"]');
       expect(dialog).toBeTruthy();
       expect(dialog?.textContent).toContain("等待你的选择");
-      // The card is portaled out of the composer, so look at the document.
+      expect(dialog?.className).toContain("max-w-[640px]");
+      expect(dialog?.className).not.toContain("fixed");
+      // The card is rendered above the composer in the same document.
       expect(document.body.textContent).toContain("写入文件");
     } finally {
       await act(async () => view.root.unmount());

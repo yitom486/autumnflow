@@ -37,7 +37,8 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 - 生成中支持 **排队**（落盘至 SQLite `InboxDoc`，本轮完成后自动消费，可随时撤回）与 **原生插话（Steer）**（支持方言的运行时直接向本轮实时注入新指令，不支持时自动中断并发送）
 
 **审批与表单**
-- 智能体请求权限（`session/request_permission`）时弹出独立审批弹窗（`InteractionPanel.tsx`），支持 Antigravity 安全警告横幅、提问型交互文案，以及 MCP 工具 **「本会话信任并批准」** 一键写入 `trustedMcpTools`
+- 智能体请求权限（`session/request_permission`）时在输入框上方内联显示紧凑审批卡片（`InteractionPanel.tsx`），支持 Antigravity 安全警告横幅、提问型交互文案，以及 MCP 工具 **「本会话信任并批准」** 一键写入 `trustedMcpTools`
+- **原生交互与富卡片的边界**：权限审批与结构化输入走 ACP 原生 `request_permission` / `elicitation`，由系统自己的交互卡片处理；`show_interactive_card` 只用于已有完整数据的方案对比、清单、指标和表单。空 options / items / metrics / fields 的 MCP 调用会直接返回工具错误，不再渲染成一张空决策卡。
 - 智能体请求结构化输入（`elicitation/create`）时按 JSON Schema 渲染表单（`ElicitationCard.tsx`），待处理请求随 Durable 持久化并在多窗口同步
 
 **代码相关**

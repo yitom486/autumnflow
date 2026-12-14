@@ -14,7 +14,7 @@ import {
   DiagramType,
   AccentColor,
 } from "./EditorialDiagramCard";
-import { HelpCircle, SlidersHorizontal, ListChecks, BarChart3 } from "lucide-react";
+import { HelpCircle, SlidersHorizontal, ListChecks, BarChart3, TriangleAlert } from "lucide-react";
 import type { GenerativeCardAction } from "@/lib/present-result";
 import {
   normalizeGenerativeToolName,
@@ -637,13 +637,18 @@ export const AcpGenerativeToolCard: React.FC<{
       }
       if (options.length === 0) {
         return (
-          <div className="my-2.5 w-full rounded-xl border border-border bg-card/70 p-4 text-xs text-foreground">
-            <div className="flex items-center gap-2 font-medium mb-1">
-              <HelpCircle className="w-4 h-4 text-primary shrink-0" />
-              <span>{title}</span>
+          <div
+            role="status"
+            data-card-error="decision-missing-options"
+            className="my-2 flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-warning"
+          >
+            <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="font-medium">「{title}」缺少可选项，交互卡片已忽略</div>
+              <div className="mt-0.5 text-warning/90">
+                请让智能体重新发起带选项的请求，或直接在下方输入框回复。
+              </div>
             </div>
-            {description && <p className="text-muted-foreground mb-2 leading-relaxed">{description}</p>}
-            <p className="text-muted-foreground/70 italic text-[11px]">（智能体暂未下发具体的选项列表数据）</p>
           </div>
         );
       }

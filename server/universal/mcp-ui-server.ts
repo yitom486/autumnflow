@@ -158,6 +158,30 @@ export function setStudioSkillEnabled(name: string, enabled: boolean): boolean {
   return true;
 }
 
+/** Reject empty rich-card payloads before they reach the chat as dead cards. */
+function interactiveCardDataIssue(kind: string, data: unknown): string | null {
+  const rec =
+    data !== null && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null;
+  const list = (key: string): unknown[] =>
+    rec && Array.isArray(rec[key]) ? (rec[key] as unknown[]) : [];
+
+  if (kind === "decision" && list("options").length < 2) {
+    return "show_interactive_card/decision 至少需要 2 个 options；权限审批或简单是/否确认请走 ACP 原生 session/request_permission，不要用本工具。";
+  }
+  if (kind === "checklist" && list("items").length < 1) {
+    return "show_interactive_card/checklist 至少需要 1 个 items；数据为空时不要调用本工具。";
+  }
+  if (kind === "metrics" && list("metrics").length < 1) {
+    return "show_interactive_card/metrics 至少需要 1 个 metrics；数据为空时不要调用本工具。";
+  }
+  if (kind === "form" && list("fields").length < 1) {
+    return "show_interactive_card/form 至少需要 1 个 fields；只收集少量参数时优先用 ACP elicitation 或 prompt_form。";
+  }
+  return null;
+}
+
 /**
  * Creates the McpServer instance with registered Generative UI tools.
  *
@@ -211,7 +235,7 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
         data: z
           .union([z.record(z.string(), z.unknown()), z.array(z.unknown()), z.string()])
           .describe(
-            "卡片核心数据结构。规范格式（严禁留空）：\n" +
+            "卡片核心数据结构（严禁留空；空数据会直接返回工具错误）：\n" +
             "- decision: { options: [{ id: 'opt1', label: '方案名', description: '说明', recommended: true, badge: '推荐' }] }\n" +
             "- checklist: { items: [{ id: 't1', title: '任务标题', checked: false, description: '说明' }] }\n" +
             "- metrics: { metrics: [{ label: '指标名', value: '100ms', change: '+5%', status: 'good' }] }\n" +
@@ -231,6 +255,11 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
         else if (cardType === "form") normalizedData = { fields: normalizedData };
         else if (cardType === "metrics") normalizedData = { metrics: normalizedData };
         else if (cardType === "checklist") normalizedData = { items: normalizedData };
+      }
+
+      const issue = interactiveCardDataIssue(cardType, normalizedData);
+      if (issue) {
+        return { content: [{ type: "text", text: issue }], isError: true };
       }
 
       const canonical = JSON.stringify({ title, cardType, data: normalizedData });
