@@ -875,6 +875,11 @@ const EditComposerView: React.FC = () => {
 };
 
 const BranchPickerView: React.FC<{ className?: string }> = ({ className }) => {
+  // This external-store runtime does not implement `setMessages`, so branch
+  // switching is unsupported. Hide the picker instead of exposing dead
+  // controls and legacy live→settled duplicate branches.
+  const visible = useAuiState((s) => s.message.branchCount > 1 && s.thread.capabilities.switchToBranch);
+  if (!visible) return null;
   return (
     <BranchPickerPrimitive.Root
       hideWhenSingleBranch

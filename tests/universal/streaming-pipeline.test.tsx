@@ -555,6 +555,48 @@ describe("snapshot-vs-delta streaming, projection ref stability, and tool card w
     const m2 = projectTranscriptAndLiveToMessages(transcript, live2);
     const m3 = projectTranscriptAndLiveToMessages(transcript, live3);
 
+    // The live and settled projections share one stable assistant message id;
+    // otherwise assistant-ui keeps the old live message as a sibling branch
+    // and every reply shows a phantom "1 / 2" BranchPicker.
+    expect(m1[1].id).toBe("turn-t1");
+    const settledTranscript: TranscriptWindowDto = {
+      entries: [
+        transcript.entries[0],
+        {
+          id: 2,
+          conversationId: 1,
+          kind: "af.turn",
+          data: {
+            turnId: "t1",
+            externalTurnId: null,
+            userEntryId: 1,
+            status: "done",
+            stopReason: "end_turn",
+            errorMessage: null,
+            errorKind: null,
+            errorNextAction: null,
+            text: "hi",
+            progressText: null,
+            thought: null,
+            thoughtTiming: null,
+            toolCalls: [],
+            plan: [],
+            contentBlocks: [],
+            artifacts: [],
+            images: [],
+            usage: null,
+            model: null,
+            mode: null,
+            startedAt: 1000,
+            completedAt: 2000,
+          },
+        },
+      ],
+      hasEarlier: false,
+      oldestEntryId: 1,
+    };
+    expect(projectTranscriptAndLiveToMessages(settledTranscript, undefined)[1].id).toBe(m1[1].id);
+
     // Historical message keeps exact same object identity across every live tick
     expect(m2[0]).toBe(m1[0]);
     expect(m3[0]).toBe(m1[0]);

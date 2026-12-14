@@ -171,6 +171,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
     }
     case "af.turn": {
       const d = entry.data;
+      const messageId = d.turnId.trim() ? `turn-${d.turnId}` : `entry-${entry.id}`;
       const content =
         d.text ||
         (d.status === "error" && d.errorMessage
@@ -181,7 +182,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
               ? "_已取消本轮响应。_"
               : "");
       return {
-        id: `entry-${entry.id}`,
+        id: messageId,
         entryId: entry.id,
         turnId: d.turnId,
         role: "assistant",
@@ -301,7 +302,7 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
     (subagentHint ? `子任务运行中：${subagentHint.label || subagentHint.id}` : undefined);
 
   const msg: Message = {
-    id: `live-${live.turnId}`,
+    id: `turn-${live.turnId}`,
     turnId: live.turnId,
     role: "assistant",
     content: live.text,
