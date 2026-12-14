@@ -385,6 +385,32 @@ function mergeDisplayUsage(
   };
 }
 
+const TURN_STATUS_PRIORITY: Record<NonNullable<Message["turnStatus"]>, number> = {
+  error: 4,
+  interrupted: 3,
+  cancelled: 2,
+  done: 1,
+};
+
+/**
+ * A late background fragment often follows a failed main turn. Keep the most
+ * severe terminal state so the merged card still renders its error banner and
+ * resume action instead of being downgraded to the background turn's `done`.
+ */
+function mergeAssistantStatus(
+  previous: Message,
+  incoming: Message,
+): Pick<Message, "turnStatus" | "stopReason" | "errorMessage"> {
+  const previousRank = previous.turnStatus ? TURN_STATUS_PRIORITY[previous.turnStatus] : 0;
+  const incomingRank = incoming.turnStatus ? TURN_STATUS_PRIORITY[incoming.turnStatus] : 0;
+  const source = incomingRank >= previousRank ? incoming : previous;
+  return {
+    turnStatus: source.turnStatus ?? previous.turnStatus ?? incoming.turnStatus,
+    stopReason: source.stopReason ?? previous.stopReason ?? incoming.stopReason,
+    errorMessage: source.errorMessage ?? previous.errorMessage ?? incoming.errorMessage,
+  };
+}
+
 /**
  * Background ACP turns are durable assistant entries, not new chat bubbles.
  * Fold them into the preceding assistant bubble so late background work stays
@@ -415,9 +441,7 @@ export function coalesceBackgroundAssistantMessages(messages: Message[]): Messag
       id: prev.id,
       entryId: msg.entryId ?? prev.entryId,
       turnId: msg.turnId ?? prev.turnId,
-      turnStatus: msg.turnStatus ?? prev.turnStatus,
-      stopReason: msg.stopReason ?? prev.stopReason,
-      errorMessage: msg.errorMessage ?? prev.errorMessage,
+      ...mergeAssistantStatus(prev, msg),
       timestamp: msg.timestamp || prev.timestamp,
       startedAt: prev.startedAt ?? msg.startedAt,
       completedAt: msg.completedAt ?? prev.completedAt,

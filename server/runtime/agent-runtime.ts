@@ -416,6 +416,12 @@ export class ManagedAgentRuntime {
         runtime: decoratedPlugin,
         workspaceRoot,
         clientInfo: { name: "autumnflow", version: "0.2.0" },
+        // Long builds/tests can be silent for minutes, especially when a
+        // pipeline such as `cmd | tail` buffers output. The SDK's default
+        // 5-minute idle ceiling used to abort those still-running turns as
+        // ACP_PROTOCOL_ERROR; rely on explicit cancellation and transport
+        // failure instead of treating silence as a dead prompt.
+        promptIdleTimeoutMs: 0,
         hostCapabilities: {
           readTextFile: true,
           writeTextFile: true,

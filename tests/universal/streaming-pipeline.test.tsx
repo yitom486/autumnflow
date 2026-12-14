@@ -13,7 +13,7 @@ import {
   snapToSafeCodepointEnd,
   useSmoothStreamText,
 } from "@/hooks/useSmoothStreamText";
-import { projectTranscriptAndLiveToMessages } from "@/lib/durable-view-adapter";
+import { projectTranscriptAndLiveToMessages, coalesceBackgroundAssistantMessages } from "@/lib/durable-view-adapter";
 import { ToolActivityPanel, DEFAULT_VISIBLE_TOOL_CARDS } from "@/components/assistant/ToolActivityPanel";
 import type { LiveTurnState } from "../../shared/durable-types";
 import type { TranscriptWindowDto } from "../../shared/contracts";
@@ -651,6 +651,44 @@ describe("snapshot-vs-delta streaming, projection ref stability, and tool card w
     expect(m2[1].toolCalls).toBe(m1[1].toolCalls);
     // Untouched tool item keeps exact object identity when a new tool is appended
     expect(m3[1].toolCalls![0]).toBe(m1[1].toolCalls![0]);
+  });
+
+  it("keeps a failed main turn's terminal state when a late background fragment is folded in", () => {
+    const main: Message = {
+      id: "turn-main",
+      role: "assistant",
+      entryId: 202,
+      turnId: "main",
+      turnStatus: "error",
+      stopReason: "error",
+      errorMessage: "请求超时 (300s 无活动): session/prompt",
+      content: "",
+      thought: "长思考",
+      timestamp: "12:00",
+      toolCalls: [],
+    };
+    const late: Message = {
+      ...main,
+      id: "turn-bg",
+      entryId: 203,
+      turnId: "bg",
+      turnStatus: "done",
+      stopReason: "background",
+      errorMessage: null,
+      content: "**执行失败**：请求超时 (300s 无活动): session/prompt",
+      thought: "",
+      toolCalls: [{ id: "tc-late", title: "gh run watch", status: "failed" }],
+    };
+
+    const merged = coalesceBackgroundAssistantMessages([main, late]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].id).toBe("turn-main");
+    expect(merged[0].entryId).toBe(203);
+    expect(merged[0].turnStatus).toBe("error");
+    expect(merged[0].stopReason).toBe("error");
+    expect(merged[0].errorMessage).toContain("请求超时");
+    expect(merged[0].content).toContain("执行失败");
+    expect(merged[0].toolCalls?.[0]?.id).toBe("tc-late");
   });
 
   it("windows ToolActivityPanel to the latest cards by default and expands earlier ones on demand", async () => {
