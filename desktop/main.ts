@@ -100,6 +100,9 @@ if (shouldDisableHardwareAcceleration(app.getPath("userData"), process.env)) {
 /** 所有窗口；每个窗口一个工作区（渲染端按窗口用 sessionStorage 隔离“当前工作区”）。 */
 const windows = new Set<BrowserWindow>();
 let win: BrowserWindow | null = null; // 最近聚焦的窗口
+/** Task-completion notifications are deduped across windows for ten minutes. */
+const notifiedTaskKeys = new Map<string, number>();
+const TASK_NOTIFICATION_DEDUPE_MS = 10 * 60_000;
 
 const gpuCrashTracker = new CrashWindowTracker({ windowMs: 60_000, autoRecoverLimit: 2 });
 let gpuFallbackDialogOpen = false;
@@ -1095,6 +1098,47 @@ ipcMain.handle("window:close", (e) => {
 ipcMain.handle("window:isMaximized", (e) => {
   assertOurSender(e, "window:isMaximized");
   return senderWin(e)?.isMaximized() ?? false;
+});
+
+ipcMain.handle("notification:taskDone", (event, raw: unknown) => {
+  assertOurSender(event, "notification:taskDone");
+  if (!Notification.isSupported()) return false;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
+  const payload = raw as Record<string, unknown>;
+  const title = typeof payload.title === "string" ? payload.title.trim().slice(0, 160) : "";
+  const body = typeof payload.body === "string" ? payload.body.trim().slice(0, 500) : "";
+  if (!title || !body) return false;
+  const conversationId =
+    typeof payload.conversationId === "number" &&
+    Number.isInteger(payload.conversationId) &&
+    payload.conversationId > 0
+      ? payload.conversationId
+      : null;
+  const turnId = typeof payload.turnId === "string" ? payload.turnId.slice(0, 200) : "";
+  const key = `${conversationId ?? "draft"}:${turnId || title}`;
+  const now = Date.now();
+  for (const [existingKey, at] of notifiedTaskKeys) {
+    if (now - at > TASK_NOTIFICATION_DEDUPE_MS) notifiedTaskKeys.delete(existingKey);
+  }
+  if (notifiedTaskKeys.has(key)) return false;
+  // The user is already looking at the app: don't steal attention.
+  if ([...windows].some((w) => !w.isDestroyed() && w.isFocused())) return false;
+  notifiedTaskKeys.set(key, now);
+  try {
+    const notification = new Notification({ title, body });
+    notification.on("click", () => {
+      openMainWindow();
+      const target = BrowserWindow.getFocusedWindow() || [...windows].find((w) => !w.isDestroyed());
+      if (target && !target.isDestroyed() && conversationId != null) {
+        target.webContents.send("app:command", "conversation.open", conversationId);
+      }
+    });
+    notification.show();
+    return true;
+  } catch (err) {
+    console.warn("[Electron] task notification failed:", err);
+    return false;
+  }
 });
 
 // ---- 工作台：新窗口 / 最近文件夹 / 在文件管理器中显示 / 复制路径 ----

@@ -12,5 +12,6 @@ export { useStudioActions } from "./useStudioActions";
 export { useSlashCommands } from "./useSlashCommands";
 export { useWorkbenchCommands } from "./useWorkbenchCommands";
 export { useStickToBottom } from "./useStickToBottom";
+export { useTaskCompletionNotification } from "./useTaskCompletionNotification";
 export { useFavicon } from "./useFavicon";
 export { useLightboxViewport } from "./useLightboxViewport";

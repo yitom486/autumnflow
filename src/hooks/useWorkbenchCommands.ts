@@ -1,7 +1,7 @@
 /**
  * 注册全应用命令，并把原生菜单（app:command）与浏览器模式下的快捷键接到命令注册表。
  */
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { registerCommands, runCommand, matchesKey, listCommands, type Command } from "@/lib/commands";
 import { useWorkbenchStore, isDirty } from "@/stores/useWorkbenchStore";
 import { useUpdateStore } from "@/stores/useUpdateStore";
@@ -16,9 +16,13 @@ const ISSUES_URL = "https://github.com/yitom486/autumnflow/issues";
 export function useWorkbenchCommands(opts: {
   onNewSession: (targetCwd?: string) => void;
   onSelectWorkspace?: (path: string, name?: string) => void;
+  /** Focus a conversation from a native notification / menu command. */
+  onOpenConversation?: (conversationId: number) => void;
 }) {
   const { onNewSession, onSelectWorkspace } = opts;
   const recents = useStudioStore((s) => s.recentWorkspaces);
+  const openConversationRef = useRef(opts.onOpenConversation);
+  openConversationRef.current = opts.onOpenConversation;
 
   useEffect(() => {
     const wb = () => useWorkbenchStore.getState();
@@ -42,6 +46,16 @@ export function useWorkbenchCommands(opts: {
       { id: "palette.open", title: "命令面板", group: "视图", keybinding: "Ctrl+Shift+P", run: () => wb().setPaletteOpen(true) },
       { id: "window.new", title: "新建窗口", group: "文件", keybinding: "Ctrl+Shift+N", when: () => !!desktop, run: () => desktop?.newWindow() },
       { id: "session.new", title: "新会话", group: "文件", run: (payload) => onNewSession(typeof payload === "string" ? payload : undefined) },
+      {
+        id: "conversation.open",
+        title: "打开会话",
+        group: "会话",
+        hidden: true,
+        run: (payload) => {
+          const id = typeof payload === "number" ? payload : Number(payload);
+          if (Number.isInteger(id) && id > 0) openConversationRef.current?.(id);
+        },
+      },
       {
         id: "workspace.openFolder", title: "打开文件夹…", group: "文件", keybinding: "Ctrl+O",
         run: () => {

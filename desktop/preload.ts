@@ -24,6 +24,10 @@ contextBridge.exposeInMainWorld("autumnflow", {
   maximize: (): Promise<void> => ipcRenderer.invoke("window:maximize"),
   close: (): Promise<void> => ipcRenderer.invoke("window:close"),
   isMaximized: (): Promise<boolean> => ipcRenderer.invoke("window:isMaximized"),
+  notifications: {
+    taskDone: (payload: TaskDoneNotification): Promise<boolean> =>
+      ipcRenderer.invoke("notification:taskDone", payload),
+  },
   updates: {
     getInfo: (): Promise<UpdateInfo> => ipcRenderer.invoke("update:getInfo"),
     getState: (): Promise<unknown> => ipcRenderer.invoke("update:getState"),
@@ -62,6 +66,13 @@ contextBridge.exposeInMainWorld("autumnflow", {
 
 type UpdateInstallMode = "silent" | "elevated" | "manual";
 type LinuxPackageType = "appimage" | "deb" | "rpm" | "pacman";
+
+type TaskDoneNotification = {
+  conversationId?: number | null;
+  turnId?: string;
+  title: string;
+  body: string;
+};
 
 type UpdateInfo = {
   version: string;

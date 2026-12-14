@@ -11,6 +11,7 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **任务完成系统通知**：每轮 `done / error / cancelled / interrupted` 结束时，若所有 AutumnFlow 窗口都不在前台，通过 Electron 原生 `Notification` 弹出 Agent、会话名与结果摘要；点击通知聚焦窗口并切回对应会话。窗口在前台时不打扰，多窗口按会话 + 轮次去重。
 
 ### Fixed
 - **自动恢复不再显示为用户的「继续执行」气泡**：后台重启后的自动续跑仍会正常执行，但 `auto-resume-*` 内部提示词不再投影为用户消息；Durable transcript 仍保留该 entry，用于熔断计数、Fork/Rewind 与审计，聊天界面只显示助手的续跑结果。

@@ -20,6 +20,7 @@ import {
   useConversationStream,
   useStudioActions,
   useStudioSessionView,
+  useTaskCompletionNotification,
   useWorkbenchCommands,
 } from "@/hooks";
 import { projectTranscriptAndLiveToMessages } from "@/lib/durable-view-adapter";
@@ -74,6 +75,14 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
     [stream.transcript, stream.live],
   );
   const isStreaming = stream.live ? Boolean(stream.live.active) : view.isStreaming;
+  useTaskCompletionNotification({
+    conversationId: activeConversationId,
+    conversationTitle: view.headerSessionTitle,
+    agentName: view.activeAgent?.title || view.activeAgent?.name,
+    isRunning: isStreaming,
+    liveTurnId: stream.live?.turnId ?? null,
+    messages,
+  });
   const contentReady =
     activeConversationId === null
       ? view.convView.contentReady
@@ -201,6 +210,13 @@ export default function App() {
   useWorkbenchCommands({
     onNewSession: openNewSessionDialog,
     onSelectWorkspace: actions.handleSelectWorkspace,
+    onOpenConversation: (convId) => {
+      const row = view.convList.catalog?.byId[String(convId)];
+      useStudioStore.getState().setActiveConversationId(convId, {
+        agentId: row?.agentId || useStudioStore.getState().activeAgentId,
+        sessionId: row?.externalSessionId ?? null,
+      });
+    },
   });
 
   const sidebarPanel = usePanelRef();
