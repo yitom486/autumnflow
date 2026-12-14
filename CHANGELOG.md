@@ -9,17 +9,22 @@
 
 ## [Unreleased]
 
-### Changed
-- **权限/提问交互改为输入框上方内联小卡片**：`InteractionPanel` 移除全屏遮罩与居中弹窗，改为贴近 composer 的紧凑卡片（最大 640px、内部滚动），原生 `request_permission` / `elicitation` 仍走系统自己的交互层。
-- **收紧 MCP 富卡片边界**：`show_interactive_card` 的 decision / checklist / metrics / form 数据为空或选项不足时直接返回工具错误；工具描述与 MCP instructions 明确权限审批、是/否确认走 ACP 原生 `request_permission` / `elicitation`，不再渲染空决策卡。
-- **高危命令权限预览默认折叠为 10 行**：终端工具卡的超长命令（Python/Shell heredoc 等）不再一次性铺满整屏；超过 10 行时显示「展开全部（N 行）」，展开后可再次收起，审批时不再需要滑过整段脚本。
-- **通过 shadcn CLI 集成 beUI `TodoList`、`ToolApproval`、`ToolResult` 与 `ContextMeter`**：消息内执行计划卡片（`acp.plan`）升级为 `@beui/todo-list`（可折叠、动态进度计数、SVG 状态形变、完成后自动收起）；标准工具权限审批升级为 `@beui/tool-approval`（语法高亮命令预览与 10 行折叠、单次/始终允许/拒绝一键操作，多题选项卡继续走 `@beui/approval-card`）；展开的工具执行详情升级为 `@beui/tool-result`（带一键复制、JSON/Bash 懒加载语法高亮与状态徽标，保留大输出溢写与 exit 1 无匹配分级）；顶栏上下文用量升级为 `@beui/context-meter`（环形占比、分段明细、预警变色与一键压缩）。
-- **会话结束后仍接收并持久化 ACP 后台事件**：`RuntimeManager` 不再只处理活跃轮次内的事件；turn settle 之后到达的 `agent_message_chunk` / `agent_message_item` / `agent_thought_chunk` / `tool_call(_update)` 会先进入短暂缓冲，再以 `userEntryId=null` 的后台 assistant turn 写入 Durable transcript，避免 Codex/子智能体在 `end_turn` 后完成的消息被吞掉；真实新一轮开始前会先冲刷缓冲，不把后台事件混进新轮次。
-
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.2.7] - 2026-12-14
+
+### Changed
+- **权限/提问交互改为输入框上方内联小卡片**：`InteractionPanel` 移除全屏遮罩与居中弹窗，改为贴近 composer 的紧凑卡片（最大 640px、内部滚动），补齐自动焦点管理（打字时不抢焦、关闭归还焦点）与 `Esc` 快捷取消；原生 `request_permission` / `elicitation` 仍走系统自己的交互层。
+- **收紧 MCP 富卡片边界**：`show_interactive_card` 的 decision / checklist / metrics / form 数据为空或选项不足时直接返回工具错误；工具描述与 MCP instructions 明确权限审批、是/否确认走 ACP 原生 `request_permission` / `elicitation`，不再渲染空决策卡。
+- **高危命令权限预览默认折叠为 10 行**：终端工具卡的超长命令（Python/Shell heredoc 等）不再一次性铺满整屏；超过 10 行时显示「展开全部（N 行）」，展开后可再次收起，审批时不再需要滑过整段脚本。
+- **通过 shadcn CLI 集成 beUI `TodoList`、`ToolApproval`、`ToolResult` 与 `ContextMeter`**：消息内执行计划卡片（`acp.plan`）升级为 `@beui/todo-list`（可折叠、动态进度计数、SVG 状态形变、完成后自动收起）；标准工具权限审批升级为 `@beui/tool-approval`（语法高亮命令预览与 10 行折叠、单次/始终允许/拒绝一键操作，多题选项卡继续走 `@beui/approval-card`）；展开的工具执行详情升级为 `@beui/tool-result`（带一键复制、JSON/Bash 懒加载语法高亮与状态徽标，保留大输出溢写与 exit 1 无匹配分级）；顶栏上下文用量升级为 `@beui/context-meter`（环形占比、分段明细、预警变色与一键压缩）。
+- **清爽化工具调用列表与消息内上下文条**：`ToolActivityPanel` 折叠行移除重复的绿色 `exit 0` 边框胶囊、常驻灰框「终端打开」按钮（改为悬停/聚焦渐显）及冗余 `成功` 列，自动剥离 `/usr/bin/zsh -lc` / `/bin/bash -c` 外壳前缀；消息内 `ContextBar` 改为无边框单行微型内联进度条；抽离共享按需 Shiki 高亮器到 `src/lib/shiki-highlighter.ts` 并清理废弃 `CodeComparison` 与 `SessionControls`。
+- **会话结束后仍接收并持久化 ACP 后台事件**：`RuntimeManager` 不再只处理活跃轮次内的事件；turn settle 之后到达的 `agent_message_chunk` / `agent_message_item` / `agent_thought_chunk` / `tool_call(_update)` 会先进入短暂缓冲，再以 `userEntryId=null` 的后台 assistant turn 写入 Durable transcript（真实新一轮开始前先冲刷缓冲，并已补充真实 stdio 迟到消息与 Fork/Rewind 回归测试）。
+### Added
+- **后台任务实时状态条、SQLite 持久化与崩溃重启自动续跑**：输入框上方新增 `BackgroundTasksBar`，统一展示跨回合宿主命令、运行中子智能体、空闲期 `opencode/child-session` 子会话与后台流式消息，支持查看/刷新终端日志、手动终止、一键开启「完成后唤醒」与已完成/中断任务一键回报；后端新增 SQLite WAL 文档 `BackgroundTasksDoc` 持久化任务元信息，进程崩溃或重启后 `recoverAfterRestart` 自动结算为 `interrupted` 并在开机恢复时按 30 分钟窗口与 2 次熔断策略自动续跑。
 ### Fixed
+- **修复 Codex 调用内置 `studio-ui` 富卡片触发 300s 超时**：为全部 6 个 `studio-ui` 工具补齐标准 MCP 只读/封闭世界 `annotations`（`readOnlyHint: true`、`openWorldHint: false`），并在 `InteractionBroker` 中对零输入 `studio-ui`（及 `auto_all` 下无字段 MCP 审批）elicitation 做双保险自动放行；同时修复富卡片失败降级未提取对象 `rawError.message` 的问题。
 - **收窄可观测性总览载荷并分离 MCP 长连接计数**：`/api/universal/observability/overview` 的 `recent` / `recentErrors` 不再携带完整 `spans` 明细且窗口扫描改为摘要投影；MCP v2 无状态服务将 `subscriptions/listen` 长连接 SSE 流独立计入 `activeStreams`，不再占住 `activeRequests` 或悬挂长时请求 span。
 - **优化长文本流式投影与 Markdown 复杂块增量扫描**：`TurnEventProjector` 尾部追加改为 O(delta) 增量 `appendText` 提交并同步占位生成式工具卡片顺序；`useSmoothStreamText` 接入 `createIncrementalComplexMarkdownScanner` 复用已闭合块前缀，避免每次流式增量全量重扫全文。
 
@@ -532,7 +537,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.6...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.7...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -560,3 +565,4 @@
 [0.2.4]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.4
 [0.2.5]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.5
 [0.2.6]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.6
+[0.2.7]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.7
