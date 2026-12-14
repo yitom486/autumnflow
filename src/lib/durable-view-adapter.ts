@@ -282,7 +282,14 @@ export function projectTranscriptMessages(transcript: TranscriptWindowDto | unde
   if (!transcript?.entries || transcript.entries.length === 0) return [];
   const cached = transcriptMessagesCache.get(transcript);
   if (cached) return cached;
-  const messages = transcript.entries.map(entryToMessageCached);
+  // Auto-resume prompts are internal continuation instructions. They stay in
+  // the durable transcript for circuit-breaking/forking, but must not render
+  // as user chat bubbles.
+  const messages = transcript.entries
+    .filter(
+      (entry) => !(entry.kind === "af.user" && entry.data.requestId?.startsWith("auto-resume-")),
+    )
+    .map(entryToMessageCached);
   transcriptMessagesCache.set(transcript, messages);
   return messages;
 }

@@ -691,6 +691,63 @@ describe("snapshot-vs-delta streaming, projection ref stability, and tool card w
     expect(merged[0].toolCalls?.[0]?.id).toBe("tc-late");
   });
 
+  it("hides internal auto-resume prompts from the chat transcript", () => {
+    const transcript: TranscriptWindowDto = {
+      entries: [
+        {
+          id: 1,
+          conversationId: 1,
+          kind: "af.user",
+          data: {
+            requestId: "auto-resume-1-turn-x",
+            externalMessageId: null,
+            text: "内部自动恢复提示",
+            displayText: "继续执行（崩溃重启后自动恢复）",
+            blocks: [],
+            images: [],
+            createdAt: 1000,
+          },
+        },
+        {
+          id: 2,
+          conversationId: 1,
+          kind: "af.turn",
+          data: {
+            turnId: "turn-resumed",
+            externalTurnId: null,
+            userEntryId: 1,
+            status: "done",
+            stopReason: "end_turn",
+            errorMessage: null,
+            errorKind: null,
+            errorNextAction: null,
+            text: "自动恢复完成。",
+            progressText: null,
+            thought: null,
+            thoughtTiming: null,
+            toolCalls: [],
+            plan: [],
+            contentBlocks: [],
+            artifacts: [],
+            images: [],
+            usage: null,
+            model: null,
+            mode: null,
+            startedAt: 1100,
+            completedAt: 1200,
+          },
+        },
+      ],
+      hasEarlier: false,
+      oldestEntryId: 1,
+    };
+
+    const messages = projectTranscriptAndLiveToMessages(transcript, undefined);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].role).toBe("assistant");
+    expect(messages[0].content).toContain("自动恢复完成");
+  });
+
   it("windows ToolActivityPanel to the latest cards by default and expands earlier ones on demand", async () => {
     const total = DEFAULT_VISIBLE_TOOL_CARDS + 12;
     const tools = Array.from({ length: total }, (_, i) => ({
