@@ -90,6 +90,10 @@ export interface ToolApprovalProps {
   onAlwaysAllow?: () => void;
   /** Called when the "Deny" button is pressed. */
   onDeny?: () => void;
+  /** Called when the card is dismissed/cancelled without selecting an option. */
+  onDismiss?: () => void;
+  /** Optional quiet cancel button label shown alongside custom deny labels. */
+  cancelLabel?: string;
   /** Override any built-in string. */
   labels?: Partial<ToolApprovalMessages>;
   /** Classes merged onto the root element. */
@@ -140,6 +144,8 @@ export function ToolApproval({
   onApprove,
   onAlwaysAllow,
   onDeny,
+  onDismiss,
+  cancelLabel,
   labels,
   className,
 }: ToolApprovalProps) {
@@ -202,26 +208,38 @@ export function ToolApproval({
                 {tool}
               </div>
             </div>
-            <span
-              className={cn(
-                "relative shrink-0 overflow-hidden rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
-                getStatusBadgeClass(status),
-              )}
-            >
-              {/* The label rolls up as the status moves on. */}
-              <AnimatePresence mode="popLayout" initial={false}>
-                <motion.span
-                  key={status}
-                  initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6 }}
-                  animate={{ opacity: 1, y: 0 }}
-                  exit={reduce ? { opacity: 0 } : { opacity: 0, y: -6 }}
-                  transition={{ duration: reduce ? 0.12 : 0.18, ease: EASE_OUT }}
-                  className="block"
+            <div className="flex shrink-0 items-center gap-1.5">
+              <span
+                className={cn(
+                  "relative shrink-0 overflow-hidden rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                  getStatusBadgeClass(status),
+                )}
+              >
+                {/* The label rolls up as the status moves on. */}
+                <AnimatePresence mode="popLayout" initial={false}>
+                  <motion.span
+                    key={status}
+                    initial={reduce ? { opacity: 0 } : { opacity: 0, y: 6 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={reduce ? { opacity: 0 } : { opacity: 0, y: -6 }}
+                    transition={{ duration: reduce ? 0.12 : 0.18, ease: EASE_OUT }}
+                    className="block"
+                  >
+                    {t(status)}
+                  </motion.span>
+                </AnimatePresence>
+              </span>
+              {pending && onDismiss ? (
+                <button
+                  type="button"
+                  aria-label="Dismiss"
+                  onClick={onDismiss}
+                  className="grid size-6 place-items-center rounded-full text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
                 >
-                  {t(status)}
-                </motion.span>
-              </AnimatePresence>
-            </span>
+                  <X className="size-3.5" />
+                </button>
+              ) : null}
+            </div>
           </div>
           {description ? (
             <p className="mt-2 leading-5 text-muted-foreground">{description}</p>
@@ -305,6 +323,17 @@ export function ToolApproval({
             >
               {t("deny")}
             </motion.button>
+            {onDismiss && cancelLabel && cancelLabel !== t("deny") ? (
+              <motion.button
+                type="button"
+                onClick={onDismiss}
+                whileTap={reduce ? undefined : { scale: 0.97 }}
+                transition={SPRING_PRESS}
+                className="ml-auto rounded-full px-2.5 py-1.5 text-xs font-medium text-muted-foreground outline-none transition-colors hover:bg-foreground/[0.06] hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                {cancelLabel}
+              </motion.button>
+            ) : null}
           </motion.div>
         ) : null}
       </AnimatePresence>

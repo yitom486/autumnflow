@@ -107,9 +107,10 @@ describe("interaction panel", () => {
     }
   });
 
-  it("refuses the request when the deny button is clicked", async () => {
+  it("refuses the request when the deny option or dismiss/cancel controls are clicked", async () => {
     const view = await render({ permissions: [permission()] });
     try {
+      expect(document.body.textContent).toContain("【安全授权】执行 [edit] 写入文件");
       const deny = Array.from(document.querySelectorAll("button")).find(
         (b) => (b.textContent || "").trim() === "拒绝执行",
       );
@@ -118,6 +119,24 @@ describe("interaction panel", () => {
       expect(view.onRespondPermission).toHaveBeenCalledWith(
         expect.objectContaining({ permissionId: "perm-1" }),
         "reject_once",
+      );
+
+      const cancelBtn = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "拒绝",
+      );
+      expect(cancelBtn).toBeTruthy();
+      await act(async () => (cancelBtn as HTMLButtonElement).click());
+      expect(view.onRespondPermission).toHaveBeenLastCalledWith(
+        expect.objectContaining({ permissionId: "perm-1" }),
+        null,
+      );
+
+      const dismissBtn = document.querySelector('button[aria-label="Dismiss"]');
+      expect(dismissBtn).toBeTruthy();
+      await act(async () => (dismissBtn as HTMLButtonElement).click());
+      expect(view.onRespondPermission).toHaveBeenLastCalledWith(
+        expect.objectContaining({ permissionId: "perm-1" }),
+        null,
       );
     } finally {
       await act(async () => view.root.unmount());

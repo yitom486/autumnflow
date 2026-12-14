@@ -461,11 +461,12 @@ function PermissionPrompt({
       {toolApprovalOptions ? (
         <ToolApproval
           tool={toolName || (toolKind ? `${toolKind}` : toolTitle)}
-          title={`${kindPrefix}${toolTitle}`}
+          title={`【安全授权】执行 ${kindPrefix}${toolTitle}`}
           description={descriptionText}
           parameters={toolApprovalParameters}
           defaultOpen={toolApprovalParameters.length > 0}
           status={busy ? "approving" : "pending"}
+          cancelLabel="拒绝"
           labels={{
             viewDetails: "查看参数详情",
             allowOnce: toolApprovalOptions.allowOnce?.name || "批准执行",
@@ -506,6 +507,10 @@ function PermissionPrompt({
               toolApprovalOptions.reject?.kind ?? "reject_once",
             )
           }
+          onDismiss={() => {
+            setPendingHighRiskChoice(null);
+            onRespond(p, null);
+          }}
           className="w-full"
         />
       ) : (
