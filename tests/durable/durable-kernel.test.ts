@@ -143,6 +143,69 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     await kernel2.close();
   });
 
+  it("repairs unfiled conversations by adopting transcript cwd and pruning empty placeholders", async () => {
+    const dir = await makeTempDir();
+    let clock = 1_700_000_000_000;
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(dir, "orphans.sqlite"),
+      toolOutputsDir: path.join(dir, "spools"),
+      now: () => (clock += 100),
+    });
+    try {
+      const settleWithToolCwds = async (cwds: string[]): Promise<number> => {
+        const { conversationId } = await kernel.createConversation({
+          agentId: "codex",
+          cwd: null,
+        });
+        const turn = await kernel.beginTurn(conversationId, {
+          text: "Inspect the workspace",
+          blocks: [],
+        });
+        const projector = new TurnEventProjector({
+          kernel,
+          conversationId,
+          turnId: turn.turnId,
+          minCommitIntervalMs: 5,
+        });
+        for (const [index, cwd] of cwds.entries()) {
+          projector.handleRawUpdate({
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: `tc-${index}`,
+              title: "run command",
+              kind: "execute",
+              rawInput: { cwd },
+            },
+          });
+        }
+        await projector.flush();
+        await kernel.settleTurn(conversationId, { turnId: turn.turnId, status: "done" });
+        return conversationId;
+      };
+
+      const adoptedId = await settleWithToolCwds(["/repo/adopted"]);
+      const ambiguousId = await settleWithToolCwds(["/repo/a", "/repo/b"]);
+      const empty = await kernel.createConversation({ agentId: "codex", cwd: null });
+
+      clock += 2 * 60 * 60 * 1000;
+      const report = await kernel.repairOrphanConversations();
+      expect(report.adoptedConversations).toEqual([
+        { conversationId: adoptedId, cwd: "/repo/adopted" },
+      ]);
+      expect(report.prunedConversations).toContain(empty.conversationId);
+      expect(report.prunedConversations).not.toContain(adoptedId);
+      expect(report.prunedConversations).not.toContain(ambiguousId);
+
+      expect((await kernel.snapshotMeta(adoptedId))?.cwd).toBe("/repo/adopted");
+      expect((await kernel.snapshotMeta(ambiguousId))?.cwd).toBeNull();
+      const catalog = await kernel.listCatalog();
+      expect(catalog.find((row) => row.conversationId === empty.conversationId)).toBeUndefined();
+      expect(catalog.find((row) => row.conversationId === adoptedId)?.cwd).toBe("/repo/adopted");
+    } finally {
+      await kernel.close();
+    }
+  });
+
   it("returns the original turn for a retried request after settlement and during another turn", async () => {
     const dir = await makeTempDir();
     const options = { dbPath: path.join(dir, "retry.sqlite"), toolOutputsDir: path.join(dir, "spools") };

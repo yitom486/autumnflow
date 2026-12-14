@@ -248,18 +248,17 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
           });
         }
       } else {
-        if (p.currentWorkspace && isPathMatchingEnv(p.currentWorkspace)) {
-          matchedKey = normalizeCwd(p.currentWorkspace) || p.currentWorkspace;
-        } else {
-          matchedKey = "general";
-          if (!map.has(matchedKey)) {
-            map.set(matchedKey, {
-              id: "general",
-              name: "General",
-              items: [],
-              isCurrent: false,
-            });
-          }
+        // A conversation without a cwd cannot be attributed to whichever
+        // project happens to be open. Keep legacy/unfiled sessions in their
+        // own bucket instead of duplicating them under every workspace.
+        matchedKey = "general";
+        if (!map.has(matchedKey)) {
+          map.set(matchedKey, {
+            id: "general",
+            name: "未归档",
+            items: [],
+            isCurrent: false,
+          });
         }
       }
 

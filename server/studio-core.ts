@@ -55,6 +55,15 @@ export async function startStudioCore(
         { "autumnflow.recovery.phase": "restart" },
         () => kernel.recoverAfterRestart(),
       );
+      const orphanRepair = await kernel.repairOrphanConversations();
+      if (
+        orphanRepair.adoptedConversations.length > 0 ||
+        orphanRepair.prunedConversations.length > 0
+      ) {
+        console.log(
+          `[StudioCore] Repaired ${orphanRepair.adoptedConversations.length} unfiled conversation(s), pruned ${orphanRepair.prunedConversations.length} empty placeholder(s).`,
+        );
+      }
       if (
         recovery.recoveredConversations.length > 0 ||
         recovery.recoveredBackgroundTaskConversations.length > 0

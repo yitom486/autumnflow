@@ -27,6 +27,7 @@ export {
   type CreateConversationInput,
   type EnqueueSubmissionInput,
   type OpenDurableKernelOptions,
+  type OrphanConversationRepairReport,
   type RestartRecoveryReport,
   type SettleTurnInput,
 } from "./kernel";

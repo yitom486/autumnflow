@@ -158,6 +158,24 @@ export interface RestartRecoveryReport {
   recoveredBackgroundTaskConversations: number[];
 }
 
+export interface OrphanConversationRepairReport {
+  adoptedConversations: Array<{ conversationId: number; cwd: string }>;
+  prunedConversations: number[];
+}
+
+/** Empty unfiled placeholders older than this are safe to remove at boot. */
+const EMPTY_ORPHAN_GRACE_MS = 60 * 60 * 1000;
+
+/** Read the workspace recorded on a tool call, when the agent provided one. */
+function toolCallCwd(rawInput: TurnEntryData["toolCalls"][number]["rawInput"]): string | null {
+  if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
+  const cwd = rawInput["cwd"];
+  if (typeof cwd !== "string") return null;
+  const trimmed = cwd.trim();
+  if (!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return null;
+  return trimmed;
+}
+
 export function asConversationId(id: number): ConversationId {
   return id as ConversationId;
 }
@@ -456,6 +474,75 @@ export class AutumnFlowDurableKernel {
       preservedInboxItems,
       recoveredBackgroundTaskConversations,
     };
+  }
+
+  /**
+   * Repair conversations that predate workspace tracking.
+   *
+   * A conversation without `cwd` used to be rendered under whichever project
+   * happened to be open, so bootstrap leftovers followed every new project.
+   * Adopt a workspace when the transcript names exactly one, and prune empty
+   * untitled placeholders that never received a message.
+   */
+  async repairOrphanConversations(
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<OrphanConversationRepairReport> {
+    const report: OrphanConversationRepairReport = {
+      adoptedConversations: [],
+      prunedConversations: [],
+    };
+    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    if (!catalog) return report;
+    const now = this.now();
+
+    for (const row of Object.values(catalog.byId)) {
+      if (
+        row.cwd ||
+        row.origin === "subagent" ||
+        row.parentConversationId !== null ||
+        row.running ||
+        row.awaitingInteraction ||
+        row.queuedCount > 0
+      ) {
+        continue;
+      }
+
+      const { entries } = await this.readEntriesWindow(
+        row.conversationId,
+        { limit: 500 },
+        ctx,
+      );
+
+      if (entries.length === 0) {
+        if (!row.title && now - row.updatedAt >= EMPTY_ORPHAN_GRACE_MS) {
+          await this.deleteConversation(row.conversationId, ctx);
+          report.prunedConversations.push(row.conversationId);
+        }
+        continue;
+      }
+
+      const observedCwds = new Set<string>();
+      for (const entry of entries) {
+        if (entry.kind !== "af.turn") continue;
+        for (const call of entry.data.toolCalls) {
+          const cwd = toolCallCwd(call.rawInput);
+          if (cwd) observedCwds.add(cwd);
+        }
+      }
+
+      if (observedCwds.size !== 1) continue;
+      const [cwd] = observedCwds;
+      await this.updateMeta(
+        row.conversationId,
+        (draft) => {
+          draft.cwd = cwd;
+        },
+        ctx,
+      );
+      report.adoptedConversations.push({ conversationId: row.conversationId, cwd });
+    }
+
+    return report;
   }
 
   // ── Conversations & Catalog ──
