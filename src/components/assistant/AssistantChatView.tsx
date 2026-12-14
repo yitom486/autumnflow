@@ -471,32 +471,38 @@ const UsagePanel: React.FC<{ msg: Message }> = ({ msg }) => {
     (u.cachedTokens != null && cacheBase > 0 ? Math.min(1, u.cachedTokens / cacheBase) : null);
   const row = "flex items-center justify-between gap-2";
   return (
-    <div className="rounded-lg bg-background/70 border border-border px-3 py-2">
-      <button type="button" onClick={() => setOpen(!open)} className="w-full text-left">
-        <div className="flex items-center gap-2 font-mono text-[10px] text-muted-foreground">
-          <span>
-            {u.size > 0 ? `context ${u.used.toLocaleString()}/${u.size.toLocaleString()}` : "上下文占用：agent 未提供"}
-          </span>
-          {u.size > 0 && <span className="tabular-nums">{(pct * 100).toFixed(1)}%</span>}
-          {u.cost ? (
-            <span>
-              · {u.costScope === "session" ? "会话累计费用" : "运行时费用"} ${u.cost.amount} {u.cost.currency}
+    <div className="px-1">
+      <button
+        type="button"
+        onClick={() => setOpen(!open)}
+        className="flex w-full items-center gap-2 py-0.5 text-left font-mono text-[10.5px] text-muted-foreground/75 transition-colors hover:text-foreground cursor-pointer"
+      >
+        <span>
+          {u.size > 0 ? `context ${u.used.toLocaleString()}/${u.size.toLocaleString()}` : "上下文占用：agent 未提供"}
+        </span>
+        {u.size > 0 && (
+          <>
+            <span className="h-1 w-12 shrink-0 overflow-hidden rounded-full bg-muted/80">
+              <span
+                className={cn("block h-full rounded-full transition-[width] duration-500", bar)}
+                style={{ width: `${(pct * 100).toFixed(1)}%` }}
+              />
             </span>
-          ) : null}
-          {cacheRate != null ? <span>· 缓存 {(cacheRate * 100).toFixed(1)}%</span> : null}
-          <ChevronDown
-            className={cn("w-3 h-3 ml-auto transition-transform duration-300", open && "rotate-180")}
-          />
-        </div>
-        {u.size > 0 && <div className="h-1 rounded-full bg-muted overflow-hidden mt-1.5">
-          <div
-            className={cn("h-full rounded-full transition-[width] duration-500", bar)}
-            style={{ width: `${(pct * 100).toFixed(1)}%` }}
-          />
-        </div>}
+            <span className="tabular-nums">{(pct * 100).toFixed(1)}%</span>
+          </>
+        )}
+        {u.cost ? (
+          <span>
+            · {u.costScope === "session" ? "会话累计费用" : "运行时费用"} ${u.cost.amount} {u.cost.currency}
+          </span>
+        ) : null}
+        {cacheRate != null ? <span>· 缓存 {(cacheRate * 100).toFixed(1)}%</span> : null}
+        <ChevronDown
+          className={cn("size-3 ml-auto shrink-0 transition-transform duration-200", open && "rotate-180")}
+        />
       </button>
       {open && (
-        <div className="grid grid-cols-2 gap-x-4 gap-y-1 pt-2 mt-1.5 border-t border-border/60 font-mono text-[10px] text-muted-foreground animate-fade-slide-in">
+        <div className="mt-1.5 grid grid-cols-2 gap-x-4 gap-y-1 rounded-lg border border-border/50 bg-muted/20 px-3 py-2 font-mono text-[10px] text-muted-foreground animate-fade-slide-in">
           <div className={row}><span>窗口总量</span><span className="tabular-nums">{u.size > 0 ? u.size.toLocaleString() : "agent 未提供"}</span></div>
           <div className={row}><span>剩余</span><span className="tabular-nums">{u.size > 0 ? remain.toLocaleString() : "agent 未提供"}</span></div>
           <div className={row}><span>本轮用时</span><span className="tabular-nums">{turnMs != null ? fmtElapsed(turnMs) : "—"}</span></div>

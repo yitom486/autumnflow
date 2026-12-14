@@ -19,7 +19,6 @@ import {
   CollapsibleRoot,
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
-import { Badge } from "@/components/ui/badge";
 import {
   ToolResult,
   ToolResultOutput,
@@ -142,6 +141,21 @@ function computeDiffStats(
 
   if (additions === 0 && deletions === 0) return null;
   return { additions, deletions };
+}
+
+export function stripShellWrapper(raw: string): string {
+  const firstLine = raw.trim().split("\n")[0]?.trim() ?? "";
+  const match = /^(?:\/(?:usr\/)?bin\/)?(?:zsh|bash|sh)\s+-[a-zA-Z]*c\s+([\s\S]+)$/.exec(firstLine);
+  if (!match) return firstLine;
+  const inner = match[1].trim();
+  if (
+    inner.length >= 2 &&
+    ((inner.startsWith('"') && inner.endsWith('"')) ||
+      (inner.startsWith("'") && inner.endsWith("'")))
+  ) {
+    return inner.slice(1, -1).trim();
+  }
+  return inner.replace(/^['"]/, "").trim();
 }
 
 const CompactDiffBlock: React.FC<{ diff: string }> = memo(({ diff }) => {
@@ -367,15 +381,16 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
   }, [tool, output, category, open]);
   const isUnifiedDiff = useMemo(() => (open ? looksLikeUnifiedDiff(output) : false), [open, output]);
 
+  const strippedCmd = isTerminal && cmd ? stripShellWrapper(cmd) : "";
   const cleanTitle =
     isFileTool && targetFile
       ? targetFile
-      : isTerminal && cmd
-        ? cmd.trim().split("\n")[0].length > 84
-          ? `${cmd.trim().split("\n")[0].slice(0, 81)}…`
-          : cmd.trim().split("\n")[0]
-        : displayTitle.length > 84
-          ? `${displayTitle.slice(0, 81)}…`
+      : strippedCmd
+        ? strippedCmd.length > 88
+          ? `${strippedCmd.slice(0, 85)}…`
+          : strippedCmd
+        : displayTitle.length > 88
+          ? `${displayTitle.slice(0, 85)}…`
           : displayTitle;
 
   const isRunning = state === "running";
@@ -435,24 +450,19 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
       className="ml-auto flex shrink-0 items-center gap-2"
       onClick={(e) => e.stopPropagation()}
     >
-      {category === "execute" && exitCode !== undefined && (
-        <Badge
-          variant="outline"
-          className={cn(
-            "h-4 min-w-[46px] justify-center shrink-0 px-1.5 font-mono text-[10px] leading-none tabular-nums",
-            exitCode === 0
-              ? "border-success/35 bg-success/10 text-success"
-              : isNoMatch
-                ? "border-border bg-muted/50 text-muted-foreground"
-                : "border-destructive/40 bg-destructive/10 text-destructive",
-          )}
-          title={isNoMatch ? "查询或探测命令未命中（POSIX exit 1，非执行异常）" : undefined}
+      {isTerminal && cmd && (
+        <button
+          type="button"
+          onClick={openInTerminal}
+          className="flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-sans text-muted-foreground opacity-0 transition-opacity group-hover/af-tool-card:opacity-100 focus-visible:opacity-100 hover:bg-accent hover:text-foreground shrink-0 cursor-pointer"
+          title="在终端中打开（只填入、不自动执行）"
         >
-          exit {exitCode}
-        </Badge>
+          <Terminal className="size-3" />
+          <span className="sr-only lg:not-sr-only">终端打开</span>
+        </button>
       )}
       {diffStats && (
-        <span className="inline-flex shrink-0 items-center gap-1 rounded border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10px] leading-none tabular-nums">
+        <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[10.5px] leading-none tabular-nums">
           {diffStats.additions > 0 && (
             <span className="text-success">+{diffStats.additions}</span>
           )}
@@ -462,25 +472,31 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
         </span>
       )}
       {isFileTool && targetFile && <DiffButton file={targetFile} />}
-      {isTerminal && cmd && (
-        <button
-          type="button"
-          onClick={openInTerminal}
-          className="flex items-center gap-1 px-1.5 py-0.5 rounded-chip bg-field border border-line-strong hover:bg-hover-2 text-ink-2 text-[10px] font-sans transition-colors shrink-0 cursor-pointer"
-          title="在终端中打开（只填入、不自动执行）"
+      {category === "execute" && exitCode !== undefined && (
+        <span
+          className={cn(
+            "shrink-0 font-mono text-[10.5px] leading-none tabular-nums",
+            exitCode === 0
+              ? "text-muted-foreground/55"
+              : isNoMatch
+                ? "text-muted-foreground/70"
+                : "rounded-full bg-destructive/10 px-1.5 py-0.5 text-[10px] text-destructive",
+          )}
+          title={isNoMatch ? "查询或探测命令未命中（POSIX exit 1，非执行异常）" : undefined}
         >
-          <Terminal className="w-3 h-3" />
-          <span className="sr-only lg:not-sr-only">终端打开</span>
-        </button>
+          exit {exitCode}
+        </span>
       )}
-      <span className="w-11 shrink-0 text-right">
-        {tool.startedAt != null && (
+      {state !== "completed" && (
+        <span className={cn("shrink-0 text-[11px] whitespace-nowrap font-medium", statusTone)}>
+          {TOOL_ACTIVITY_LABELS[state]}
+        </span>
+      )}
+      {tool.startedAt != null && (
+        <span className="w-10 shrink-0 text-right text-muted-foreground/65">
           <LiveElapsed startedAt={tool.startedAt} completedAt={tool.completedAt} />
-        )}
-      </span>
-      <span className={cn("w-10 shrink-0 text-right text-[11px] whitespace-nowrap font-medium", statusTone)}>
-        {TOOL_ACTIVITY_LABELS[state]}
-      </span>
+        </span>
+      )}
     </div>
   );
 
@@ -493,15 +509,15 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
             "animate-spin text-signal [animation-duration:0.7s] motion-reduce:animate-none",
           isApproval && "text-warning animate-pulse motion-reduce:animate-none",
           !isRunning && !isApproval && isFailed && !isCancelled && "text-destructive",
-          !isRunning && !isApproval && (!isFailed || isCancelled) && "text-muted-foreground",
+          !isRunning && !isApproval && (!isFailed || isCancelled) && "text-muted-foreground/70",
         )}
       />
-      <span className="w-8 shrink-0 text-[11px] font-medium text-muted-foreground">
+      <span className="shrink-0 text-[11px] font-medium text-muted-foreground/70">
         {categoryLabel}
       </span>
       <span
         className={cn(
-          "min-w-0 flex-1 truncate text-left font-mono text-xs text-foreground/90",
+          "min-w-0 flex-1 truncate text-left font-mono text-[11.5px] text-foreground/85",
           isCancelled && "line-through text-muted-foreground",
           isRunning && "shimmer shimmer-speed-140 motion-reduce:animate-none",
         )}
@@ -521,7 +537,7 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
       <div
         data-slot="af-tool-card"
         data-tool-status={state}
-        className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-3 py-1 text-xs"
+        className="group/af-tool-card flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-3 py-0.5 text-xs"
       >
         {leftSummary}
         {rightControls}
@@ -537,11 +553,11 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
       data-tool-status={state}
       open={open}
       onOpenChange={handleOpenChange}
-      className="group/af-tool-card w-full min-w-0 rounded-lg transition-colors"
+      className="group/af-tool-card w-full min-w-0 transition-colors"
       style={{ "--animation-duration": `${CARD_ANIMATION_DURATION}ms` } as React.CSSProperties}
     >
-      <div className="flex min-h-8 w-full min-w-0 items-center gap-2 rounded-lg px-3 py-0.5 hover:bg-muted/45 transition-colors">
-        <CollapsibleTrigger className="group/trigger flex min-w-0 flex-1 items-center gap-2 py-1 text-left cursor-pointer outline-none active:scale-[0.995] transition-transform">
+      <div className="flex min-h-7 w-full min-w-0 items-center gap-2 rounded-md px-3 py-0.5 hover:bg-foreground/[0.04] transition-colors">
+        <CollapsibleTrigger className="group/trigger flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left cursor-pointer outline-none active:scale-[0.995] transition-transform">
           {leftSummary}
         </CollapsibleTrigger>
         {rightControls}
@@ -550,7 +566,7 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
           aria-label={open ? "收起工具详情" : "展开工具详情"}
           aria-expanded={open}
           onClick={() => handleOpenChange(!open)}
-          className="flex w-4 h-5 shrink-0 items-center justify-center text-muted-foreground hover:text-foreground cursor-pointer outline-none"
+          className="flex w-4 h-5 shrink-0 items-center justify-center text-muted-foreground/60 hover:text-foreground cursor-pointer outline-none"
         >
           <ChevronDown
             className={cn(
@@ -674,7 +690,7 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
         open={isOpen}
         onOpenChange={handleOpenChange}
         className={cn(
-          "group/tool-group-root relative w-full overflow-hidden rounded-xl border border-border/80 bg-surface/80 shadow-xs transition-colors",
+          "group/tool-group-root relative w-full overflow-hidden rounded-xl border border-border/50 bg-muted/20 transition-colors",
           className,
         )}
         style={{ "--animation-duration": `${GROUP_ANIMATION_DURATION}ms` } as React.CSSProperties}
@@ -688,7 +704,7 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
 
         <CollapsibleTrigger
           data-slot="tool-group-trigger"
-          className="group/trigger flex w-full items-center gap-2 px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:text-foreground active:scale-[0.995] cursor-pointer outline-none"
+          className="group/trigger flex w-full items-center gap-2 px-3 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:text-foreground active:scale-[0.995] cursor-pointer outline-none"
         >
           {running ? (
             <Loader2
@@ -759,7 +775,7 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
           {isOpen && (
             <div
               className={cn(
-                "max-h-80 overflow-y-auto overscroll-contain border-t border-border/60 py-1.5 flex flex-col gap-0.5",
+                "max-h-80 overflow-y-auto overscroll-contain border-t border-border/40 py-1 flex flex-col gap-px",
                 "[&>*]:animate-in [&>*]:fade-in-0 [&>*]:slide-in-from-top-1 [&>*]:duration-200 [&>*]:ease-[cubic-bezier(0.32,0.72,0,1)]",
                 "[&>*]:motion-reduce:animate-none",
                 "[&>*:nth-child(2)]:[animation-delay:40ms]",

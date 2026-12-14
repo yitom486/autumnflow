@@ -4,7 +4,7 @@ import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
-import { CommandPreview } from "@/components/assistant/ToolActivityPanel";
+import { CommandPreview, stripShellWrapper } from "@/components/assistant/ToolActivityPanel";
 import type { Message } from "@/lib/message-types";
 import {
   firstLines,
@@ -197,5 +197,13 @@ describe("tool widget utils & Bug #1/#2 regression guards", () => {
     expect(openTermBtns).toHaveLength(1);
     root.unmount();
     el.remove();
+  });
+
+  it("strips redundant zsh/bash -lc wrappers for cleaner collapsed terminal row titles", () => {
+    expect(stripShellWrapper(`/usr/bin/zsh -lc "git status --short --branch"`)).toBe(
+      "git status --short --branch",
+    );
+    expect(stripShellWrapper(`/bin/bash -c 'echo hello'`)).toBe("echo hello");
+    expect(stripShellWrapper("bun test")).toBe("bun test");
   });
 });
