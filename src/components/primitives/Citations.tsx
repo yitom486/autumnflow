@@ -8,7 +8,7 @@ import {
 } from "react";
 import { BookOpenText, ChevronDown, ExternalLink, Globe2 } from "lucide-react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
-import { AgentDisclosure } from "@/components/primitives/AgentDisclosure";
+import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { EASE_OUT, SPRING_LAYOUT, SPRING_SWAP } from "@/lib/motion-primitives";
 import { useFavicon } from "@/hooks/useFavicon";
 import { cn } from "@/lib/utils";

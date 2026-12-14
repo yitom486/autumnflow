@@ -20,6 +20,13 @@ import {
   CollapsibleTrigger,
 } from "@/components/ui/collapsible";
 import { Badge } from "@/components/ui/badge";
+import {
+  ToolResult,
+  ToolResultOutput,
+  type ToolResultKind,
+  type ToolResultStatus,
+} from "@/components/agents/tool-result";
+import type { AgentCodeLanguage } from "@/components/agents/agent-code";
 import { AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
 import { AcpToolContents } from "@/components/assistant/AcpToolContents";
 import {
@@ -198,12 +205,34 @@ export function CommandPreview({ command }: { command: string }) {
   );
 }
 
+function detectToolOutputLanguage(text: string, isTerminal: boolean): AgentCodeLanguage {
+  const trimmed = text.trim();
+  if (
+    (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+    (trimmed.startsWith("[") && trimmed.endsWith("]"))
+  ) {
+    try {
+      JSON.parse(trimmed);
+      return "json";
+    } catch {
+      // fall through
+    }
+  }
+  return isTerminal ? "bash" : "text";
+}
+
 const CompactTerminalBlock: React.FC<{
+  toolName: string;
+  title: string;
+  kind: ToolResultKind;
+  status: ToolResultStatus;
+  meta?: string;
+  isNoMatch?: boolean;
   command?: string;
   output?: string;
   err?: string;
   isError?: boolean;
-}> = memo(({ command, output, err, isError }) => {
+}> = memo(({ toolName, title, kind, status, meta, isNoMatch, command, output, err, isError }) => {
   const trimmedOutput = useMemo(() => {
     if (!output) return "";
     if (command && output.startsWith(`$ ${command}`)) {
@@ -212,35 +241,64 @@ const CompactTerminalBlock: React.FC<{
     return output;
   }, [command, output]);
 
+  const copyPayload = useMemo(() => {
+    const parts: string[] = [];
+    if (command) parts.push(`$ ${command}`);
+    if (trimmedOutput) parts.push(trimmedOutput);
+    if (err) parts.push(err);
+    return parts.join("\n\n");
+  }, [command, trimmedOutput, err]);
+
+  const outputLang = useMemo(
+    () => detectToolOutputLanguage(trimmedOutput, kind === "terminal"),
+    [trimmedOutput, kind],
+  );
+
   return (
-    <div
-      data-slot="af-tool-terminal"
-      className={cn(
-        "overflow-hidden rounded-md border bg-muted/40 font-mono text-[11px] select-text",
-        isError ? "border-destructive/40" : "border-border/70",
-      )}
-    >
-      {command && <CommandPreview command={command} />}
-      {trimmedOutput && (
-        <pre
-          className={cn(
-            "max-h-48 overflow-auto overscroll-contain px-2.5 py-2 leading-relaxed whitespace-pre-wrap break-words",
-            isError && !err ? "text-destructive" : "text-foreground/90",
+    <div data-slot="af-tool-terminal" className="select-text">
+      <ToolResult
+        tool={toolName}
+        title={title}
+        kind={kind}
+        status={status}
+        meta={meta}
+        defaultOpen={true}
+        collapseOnComplete={false}
+        maxHeight={220}
+        copyText={copyPayload || undefined}
+        labels={{
+          running: "运行中",
+          success: isNoMatch ? "无匹配" : "已完成",
+          error: "失败",
+          cancelled: "已取消",
+          copy: "复制输出",
+          copied: "已复制",
+          retry: "重试",
+        }}
+        className={cn(isError && "rounded-2xl ring-1 ring-destructive/30")}
+      >
+        <div className="space-y-2">
+          {command && <CommandPreview command={command} />}
+          {trimmedOutput && (
+            <ToolResultOutput
+              language={outputLang}
+              className={cn(isError && !err && "text-destructive")}
+            >
+              {trimmedOutput}
+            </ToolResultOutput>
           )}
-        >
-          <code>{trimmedOutput}</code>
-        </pre>
-      )}
-      {err && (
-        <div className="border-t border-destructive/35 bg-destructive/5">
-          <div className="px-2.5 pt-1.5 text-[10px] font-sans font-medium text-destructive">
-            错误输出
-          </div>
-          <pre className="max-h-36 overflow-auto overscroll-contain px-2.5 py-1.5 leading-relaxed text-destructive whitespace-pre-wrap break-words">
-            <code>{err}</code>
-          </pre>
+          {err && (
+            <div className="rounded-lg border border-destructive/35 bg-destructive/5 p-2">
+              <div className="mb-1 text-[10px] font-sans font-medium text-destructive">
+                错误输出
+              </div>
+              <ToolResultOutput language="text" className="text-destructive">
+                {err}
+              </ToolResultOutput>
+            </div>
+          )}
         </div>
-      )}
+      </ToolResult>
     </div>
   );
 });
@@ -516,6 +574,12 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
               <CompactDiffBlock diff={output} />
             ) : isTerminal ? (
               <CompactTerminalBlock
+                toolName={tool.name || "terminal"}
+                title={cmd ? "终端执行" : displayTitle}
+                kind="terminal"
+                status={isRunning ? "running" : isCancelled ? "cancelled" : isFailed ? "error" : "success"}
+                meta={exitCode !== undefined ? `exit ${exitCode}` : undefined}
+                isNoMatch={isNoMatch}
                 command={cmd}
                 output={output}
                 err={err}
@@ -523,6 +587,11 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
               />
             ) : output || err ? (
               <CompactTerminalBlock
+                toolName={tool.name || categoryLabel}
+                title={category === "fetch" ? "请求响应" : "工具输出"}
+                kind={category === "fetch" ? "request" : "custom"}
+                status={isRunning ? "running" : isCancelled ? "cancelled" : isFailed ? "error" : "success"}
+                isNoMatch={isNoMatch}
                 output={output}
                 err={err}
                 isError={isFailed && !isCancelled}

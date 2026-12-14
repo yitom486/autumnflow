@@ -16,7 +16,6 @@ import {
   XCircle,
   Trash2,
   LogOut,
-  Gauge,
   Info,
   ChevronDown,
   Terminal,
@@ -26,6 +25,7 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { ContextMeter, type ContextSegment } from "@/components/agents/context-meter";
 import type { AcpAgentQuota } from "@yitom/acp-client";
 import { agentQuota, type AgentSummary } from "@/lib/universal-api";
 import { supportsCodeMode } from "../../../shared/acp-code-mode";
@@ -490,13 +490,50 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
             >
               {sessionTitle || "当前会话"}
             </span>
-            {usage && (
-              <span className="items-center gap-1 font-mono text-[10px] text-muted-foreground hidden lg:inline-flex pl-1 border-l border-border/60">
-                <Gauge className="w-3 h-3" />
-                {usage.used.toLocaleString()}/{usage.size.toLocaleString()}
-                {usage.cost && <span className="text-success">${usage.cost.amount}</span>}
-              </span>
-            )}
+            {usage && usage.size > 0 && (() => {
+              const cachedTokens =
+                typeof usage.cacheHitRate === "number" && usage.cacheHitRate > 0
+                  ? Math.min(usage.used, Math.round(usage.used * usage.cacheHitRate))
+                  : 0;
+              const segments: ContextSegment[] =
+                cachedTokens > 0 && cachedTokens < usage.used
+                  ? [
+                      { key: "cached", label: "缓存命中", tokens: cachedTokens },
+                      { key: "active", label: "当前上下文", tokens: usage.used - cachedTokens },
+                    ]
+                  : [{ key: "context", label: "当前上下文", tokens: usage.used }];
+              const canCompact = Boolean(
+                supportsCompaction && onCompactSession && conversationId && !isStreaming && !busy,
+              );
+              return (
+                <div className="hidden lg:inline-flex items-center gap-1.5 pl-2 border-l border-border/60">
+                  <ContextMeter
+                    segments={segments}
+                    limit={usage.size}
+                    side="bottom"
+                    align="end"
+                    onCompact={canCompact ? () => void onCompactSession?.(null) : undefined}
+                    compacting={busy}
+                    labels={{
+                      trigger: "上下文占用：{percent}%，已用 {used} / {limit} tokens",
+                      collapse: "收起上下文明细",
+                      tokens: "/ {limit} tokens",
+                      free: "剩余空间",
+                      warning: "接近上下文上限，建议压缩以释放空间。",
+                      danger: "上下文即将耗尽，较早消息可能被截断。",
+                      compact: "压缩上下文",
+                      compacting: "正在压缩…",
+                      warningReached: "上下文窗口已用 {percent}%",
+                    }}
+                  />
+                  {usage.cost && (
+                    <span className="font-mono text-[10px] text-success tabular-nums">
+                      ${usage.cost.amount}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         ) : (
           <span className="text-xs text-muted-foreground truncate">尚未开始会话 · 发送第一条消息即新建</span>

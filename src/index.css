@@ -88,6 +88,9 @@
 
   /* Bare `border` keeps the v3 look (v4 default would be currentColor). */
   --default-border-color: hsl(var(--border));
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-in-out: cubic-bezier(0.77, 0, 0.175, 1);
+  --ease-drawer: cubic-bezier(0.32, 0.72, 0, 1);
 }
 
 @theme {
@@ -254,8 +257,6 @@
     --syntax-punctuation: hsl(var(--muted-foreground));
     --syntax-tag: #7ee787;
   }
-
-
 
   /*
    * Tailwind v4 的裸 `border` 默认是 currentColor（--default-border-color 并不会被
@@ -721,4 +722,11 @@ code, pre, kbd, samp {
 }
 .animate-bouncing-dot {
   animation: bouncing-dot 1.2s infinite ease-in-out both;
+}
+
+@utility scrollbar-hide {
+  &::-webkit-scrollbar {
+    display: none;
+  }
+  scrollbar-width: none;
 }

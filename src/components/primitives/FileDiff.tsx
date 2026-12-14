@@ -17,7 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { AgentDisclosure } from "@/components/primitives/AgentDisclosure";
+import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { SPRING_PRESS, SPRING_SWAP } from "@/lib/motion-primitives";
 import { cn } from "@/lib/utils";
 

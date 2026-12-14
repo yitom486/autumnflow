@@ -39,6 +39,11 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { AcpMarkdownText, AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
 import { AcpContentBlocks, AcpSessionArtifacts } from "./AcpSessionArtifacts";
 import { AcpImagePart } from "@/components/assistant/AcpMedia";
+import {
+  TodoList,
+  type TodoItem,
+  type TodoItemStatus,
+} from "@/components/agents/todo-list";
 import { ReasoningPanel } from "@/components/assistant/ReasoningPanel";
 import { ToolActivityPanel } from "@/components/assistant/ToolActivityPanel";
 import { TurnChanges } from "@/components/assistant/TurnChanges";
@@ -1191,49 +1196,40 @@ const AssistantMessageView: React.FC = React.memo(() => {
         </div>
 
         {acp?.plan && acp.plan.length > 0 && (() => {
-          const completedCount = acp.plan.filter((pl) => pl.status === "completed").length;
+          const items: TodoItem[] = acp.plan.map((pl, idx) => {
+            const rawStatus = (pl.status ?? "").toLowerCase();
+            const status: TodoItemStatus =
+              rawStatus === "completed" || rawStatus === "done"
+                ? "completed"
+                : rawStatus === "in_progress" || rawStatus === "in-progress" || rawStatus === "running"
+                  ? "in-progress"
+                  : rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "skipped"
+                    ? "cancelled"
+                    : "pending";
+            return {
+              id: `plan-${idx}`,
+              title: pl.content,
+              status,
+              detail: pl.priority || undefined,
+            };
+          });
           return (
-            <div
-              data-slot="execution-plan"
-              className="rounded-lg bg-background/70 border border-border px-3 py-2 text-xs space-y-1.5"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-muted-foreground">执行计划</span>
-                <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-                  {completedCount} / {acp.plan.length}
-                </span>
-              </div>
-              {acp.plan.map((pl, idx) => (
-                <div key={idx} className="flex items-center gap-2 text-muted-foreground">
-                  <span
-                    className={cn(
-                      "w-1.5 h-1.5 rounded-full shrink-0",
-                      pl.status === "completed"
-                        ? "bg-success"
-                        : pl.status === "in_progress"
-                          ? "bg-warning animate-pulse"
-                          : "bg-muted-foreground/60",
-                    )}
-                  />
-                  <span
-                    className={cn(
-                      "flex-1 truncate",
-                      pl.status === "completed"
-                        ? "line-through text-muted-foreground/70"
-                        : pl.status === "in_progress"
-                          ? "text-foreground font-medium"
-                          : "text-muted-foreground",
-                    )}
-                  >
-                    {pl.content}
-                  </span>
-                  {pl.priority && (
-                    <span className="font-mono text-[10px] text-muted-foreground shrink-0">
-                      {pl.priority}
-                    </span>
-                  )}
-                </div>
-              ))}
+            <div data-slot="execution-plan">
+              <TodoList
+                items={items}
+                title="执行计划"
+                collapseOnComplete={!running}
+                labels={{
+                  title: "执行计划",
+                  label: "执行计划",
+                  progress: "{completed} / {total} 项已完成",
+                  empty: "暂无计划项",
+                  pending: "待执行",
+                  inProgress: "进行中",
+                  completed: "已完成",
+                  cancelled: "已取消",
+                }}
+              />
             </div>
           );
         })()}

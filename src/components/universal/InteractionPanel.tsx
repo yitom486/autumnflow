@@ -1,6 +1,11 @@
 import React, { useMemo, useState } from "react";
 import { Server, ShieldAlert, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import {
+  ToolApproval,
+  ToolApprovalCode,
+  type ToolApprovalParameter,
+} from "@/components/agents/tool-approval";
 import ApprovalCard, {
   type ApprovalOptionItem,
   type ApprovalQuestion,
@@ -192,6 +197,87 @@ function isRejectChoice(optionId: string | null, optionKind?: string): boolean {
   return /^(?:reject|deny|cancel|refuse|decline)/i.test(optionId);
 }
 
+const COMMAND_PREVIEW_MAX_LINES = 10;
+
+interface ToolPermissionOptionSet {
+  allowOnce: { optionId: string; name: string; kind?: string } | null;
+  allowAlways: { optionId: string; name: string; kind?: string } | null;
+  reject: { optionId: string; name: string; kind?: string } | null;
+}
+
+/**
+ * Map standard tool permission options (`allow_once` / `allow_always` / `reject_*`)
+ * into beUI's `<ToolApproval />` action slots. Returns `null` when the request
+ * carries non-standard multi-branch options that belong in `<ApprovalCard />`.
+ */
+function resolveToolApprovalOptions(
+  rawOptions: PendingPermission["options"] | undefined,
+): ToolPermissionOptionSet | null {
+  if (!rawOptions || rawOptions.length === 0) {
+    return {
+      allowOnce: { optionId: "allow_once", name: "批准执行", kind: "allow_once" },
+      allowAlways: null,
+      reject: { optionId: "reject_once", name: "拒绝", kind: "reject_once" },
+    };
+  }
+  let allowOnce: ToolPermissionOptionSet["allowOnce"] = null;
+  let allowAlways: ToolPermissionOptionSet["allowAlways"] = null;
+  let reject: ToolPermissionOptionSet["reject"] = null;
+
+  for (const opt of rawOptions) {
+    const item = {
+      optionId: opt.optionId,
+      name: opt.name || opt.optionId,
+      kind: opt.kind,
+    };
+    const isReject = isRejectChoice(opt.optionId, opt.kind);
+    const isAlwaysAllow =
+      opt.kind === "allow_always" ||
+      (!opt.kind && /^(?:allow_always|always_allow|trust)/i.test(opt.optionId));
+
+    if (isReject) {
+      if (reject && opt.kind === "reject_always") continue;
+      if (reject) return null;
+      reject = item;
+    } else if (isAlwaysAllow) {
+      if (allowAlways) return null;
+      allowAlways = item;
+    } else {
+      if (allowOnce) return null;
+      allowOnce = item;
+    }
+  }
+
+  if (!allowOnce && allowAlways) {
+    allowOnce = allowAlways;
+    allowAlways = null;
+  }
+  if (!allowOnce) return null;
+  return { allowOnce, allowAlways, reject };
+}
+
+function CommandPreviewValue({ command }: { command: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const lines = command.split(/\r?\n/);
+  const isLong = lines.length > COMMAND_PREVIEW_MAX_LINES;
+  const visible = isLong && !expanded ? lines.slice(0, COMMAND_PREVIEW_MAX_LINES).join("\n") : command;
+
+  return (
+    <div className="space-y-1">
+      <ToolApprovalCode code={visible} language="bash" />
+      {isLong && (
+        <button
+          type="button"
+          onClick={() => setExpanded((prev) => !prev)}
+          className="text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+        >
+          {expanded ? "收起命令" : `展开全部（${lines.length} 行）`}
+        </button>
+      )}
+    </div>
+  );
+}
+
 function PermissionPrompt({
   p,
   onRespond,
@@ -246,6 +332,55 @@ function PermissionPrompt({
   const isHighRisk = opsRisk?.level === "high";
   const mcpParts =
     !p.nonAutoApprovable && !isHighRisk && !isQuestion ? extractMcpToolParts(tool) : null;
+
+  const toolName = typeof tool?.name === "string" && tool.name ? tool.name : undefined;
+  const commandText =
+    (typeof tool?.command === "string" && tool.command) ||
+    (rawToolInput?.command ? String(rawToolInput.command) : "") ||
+    "";
+  const pathText =
+    (typeof tool?.path === "string" && tool.path) ||
+    (rawToolInput?.path ? String(rawToolInput.path) : "") ||
+    "";
+  const descriptionText =
+    typeof tool?.description === "string" && tool.description && tool.description !== toolTitle
+      ? tool.description
+      : undefined;
+  const toolApprovalOptions = useMemo(
+    () => (isQuestion ? null : resolveToolApprovalOptions(p.options)),
+    [isQuestion, p.options],
+  );
+  const toolApprovalParameters = useMemo<ToolApprovalParameter[]>(() => {
+    const params: ToolApprovalParameter[] = [];
+    if (commandText) {
+      params.push({
+        id: "command",
+        label: "命令",
+        value: <CommandPreviewValue command={commandText} />,
+      });
+    }
+    if (pathText) {
+      params.push({
+        id: "path",
+        label: "路径",
+        value: pathText,
+      });
+    }
+    return params;
+  }, [commandText, pathText]);
+
+  const handlePermissionDecision = (
+    optionId: string | null,
+    label: string,
+    optionKind?: string,
+  ) => {
+    if (opsRisk?.requiresConfirmTap && optionId && !isRejectChoice(optionId, optionKind)) {
+      setPendingHighRiskChoice({ optionId, label });
+      return;
+    }
+    setPendingHighRiskChoice(null);
+    onRespond(p, optionId);
+  };
 
   const options: ApprovalOptionItem[] =
     p.options && p.options.length > 0
@@ -323,82 +458,134 @@ function PermissionPrompt({
         </div>
       )}
 
-      <ApprovalCard
-        externallyManaged
-        questions={cardQuestions}
-        labels={{
-          skip: "拒绝",
-          continue: isQuestion ? "下一题" : "授权执行",
-          send: busy ? "提交中…" : isQuestion ? "提交回答" : "批准执行",
-          customPlaceholder: isQuestion ? "补充自定义回答（可选）…" : "说明或参数补充（可选）…",
-          sentMessage: "请求已处理",
-        }}
-        onSubmitted={(answers, customAnswers) => {
-          if (hasStructuredQuestions) {
-            const answersMap: Record<string, string[]> = {};
-            let firstSelectedValue: string | null = null;
-            for (let qi = 0; qi < structuredSpecs.length; qi += 1) {
-              const spec = structuredSpecs[qi];
-              const pickedIndices = answers[qi] ?? [];
-              const values: string[] = [];
-              for (const idx of pickedIndices) {
-                const item = spec.card.options[idx];
-                const val =
-                  typeof item === "string" ? item : item?.value || item?.label || "";
-                if (val) values.push(val);
+      {toolApprovalOptions ? (
+        <ToolApproval
+          tool={toolName || (toolKind ? `${toolKind}` : toolTitle)}
+          title={`${kindPrefix}${toolTitle}`}
+          description={descriptionText}
+          parameters={toolApprovalParameters}
+          defaultOpen={toolApprovalParameters.length > 0}
+          status={busy ? "approving" : "pending"}
+          labels={{
+            viewDetails: "查看参数详情",
+            allowOnce: toolApprovalOptions.allowOnce?.name || "批准执行",
+            alwaysAllow: toolApprovalOptions.allowAlways?.name || "本会话始终允许",
+            deny: toolApprovalOptions.reject?.name || "拒绝",
+            pending: "等待授权",
+            approving: "提交中…",
+            approved: "已批准",
+            denied: "已拒绝",
+            running: "执行中",
+            complete: "已完成",
+            error: "失败",
+          }}
+          onApprove={
+            toolApprovalOptions.allowOnce
+              ? () =>
+                  handlePermissionDecision(
+                    toolApprovalOptions.allowOnce!.optionId,
+                    toolApprovalOptions.allowOnce!.name,
+                    toolApprovalOptions.allowOnce!.kind,
+                  )
+              : undefined
+          }
+          onAlwaysAllow={
+            toolApprovalOptions.allowAlways
+              ? () =>
+                  handlePermissionDecision(
+                    toolApprovalOptions.allowAlways!.optionId,
+                    toolApprovalOptions.allowAlways!.name,
+                    toolApprovalOptions.allowAlways!.kind,
+                  )
+              : undefined
+          }
+          onDeny={() =>
+            handlePermissionDecision(
+              toolApprovalOptions.reject?.optionId ?? null,
+              toolApprovalOptions.reject?.name ?? "拒绝",
+              toolApprovalOptions.reject?.kind ?? "reject_once",
+            )
+          }
+          className="w-full"
+        />
+      ) : (
+        <ApprovalCard
+          externallyManaged
+          questions={cardQuestions}
+          labels={{
+            skip: "拒绝",
+            continue: isQuestion ? "下一题" : "授权执行",
+            send: busy ? "提交中…" : isQuestion ? "提交回答" : "批准执行",
+            customPlaceholder: isQuestion ? "补充自定义回答（可选）…" : "说明或参数补充（可选）…",
+            sentMessage: "请求已处理",
+          }}
+          onSubmitted={(answers, customAnswers) => {
+            if (hasStructuredQuestions) {
+              const answersMap: Record<string, string[]> = {};
+              let firstSelectedValue: string | null = null;
+              for (let qi = 0; qi < structuredSpecs.length; qi += 1) {
+                const spec = structuredSpecs[qi];
+                const pickedIndices = answers[qi] ?? [];
+                const values: string[] = [];
+                for (const idx of pickedIndices) {
+                  const item = spec.card.options[idx];
+                  const val =
+                    typeof item === "string" ? item : item?.value || item?.label || "";
+                  if (val) values.push(val);
+                }
+                const freeText = customAnswers[qi]?.trim();
+                if (freeText) values.push(freeText);
+                if (values.length > 0) {
+                  answersMap[spec.answerKey] = values;
+                  if (!firstSelectedValue) firstSelectedValue = values[0];
+                }
               }
-              const freeText = customAnswers[qi]?.trim();
-              if (freeText) values.push(freeText);
-              if (values.length > 0) {
-                answersMap[spec.answerKey] = values;
-                if (!firstSelectedValue) firstSelectedValue = values[0];
-              }
+              const optionId =
+                p.options?.[0]?.optionId || firstSelectedValue || "allow_once";
+              setPendingHighRiskChoice(null);
+              onRespond(p, optionId, {
+                answers: Object.keys(answersMap).length > 0 ? answersMap : undefined,
+              });
+              return;
             }
+
+            const selectedIdx = answers[0]?.[0] ?? 0;
+            const opt = options[selectedIdx];
+            const rawOpt = p.options?.[selectedIdx];
             const optionId =
-              p.options?.[0]?.optionId || firstSelectedValue || "allow_once";
+              typeof opt === "string"
+                ? opt
+                : opt?.value || rawOpt?.optionId || null;
+            const label =
+              typeof opt === "string"
+                ? opt
+                : opt?.label || rawOpt?.name || optionId || "批准执行";
+            const freeText = customAnswers[0]?.trim();
+
+            if (opsRisk?.requiresConfirmTap && optionId && !isRejectChoice(optionId, rawOpt?.kind)) {
+              setPendingHighRiskChoice({ optionId, label });
+              return;
+            }
             setPendingHighRiskChoice(null);
-            onRespond(p, optionId, {
-              answers: Object.keys(answersMap).length > 0 ? answersMap : undefined,
-            });
-            return;
-          }
-
-          const selectedIdx = answers[0]?.[0] ?? 0;
-          const opt = options[selectedIdx];
-          const rawOpt = p.options?.[selectedIdx];
-          const optionId =
-            typeof opt === "string"
-              ? opt
-              : opt?.value || rawOpt?.optionId || null;
-          const label =
-            typeof opt === "string"
-              ? opt
-              : opt?.label || rawOpt?.name || optionId || "批准执行";
-          const freeText = customAnswers[0]?.trim();
-
-          if (opsRisk?.requiresConfirmTap && optionId && !isRejectChoice(optionId, rawOpt?.kind)) {
-            setPendingHighRiskChoice({ optionId, label });
-            return;
-          }
-          setPendingHighRiskChoice(null);
-          if (isQuestion && (freeText || optionId)) {
-            const values = [
-              ...(optionId ? [optionId] : []),
-              ...(freeText ? [freeText] : []),
-            ];
-            onRespond(p, optionId || freeText || null, {
-              answers: { [String(toolTitle)]: values },
-            });
-            return;
-          }
-          onRespond(p, optionId);
-        }}
-        onDismiss={() => {
-          setPendingHighRiskChoice(null);
-          onRespond(p, null);
-        }}
-        className="w-full max-w-full"
-      />
+            if (isQuestion && (freeText || optionId)) {
+              const values = [
+                ...(optionId ? [optionId] : []),
+                ...(freeText ? [freeText] : []),
+              ];
+              onRespond(p, optionId || freeText || null, {
+                answers: { [String(toolTitle)]: values },
+              });
+              return;
+            }
+            onRespond(p, optionId);
+          }}
+          onDismiss={() => {
+            setPendingHighRiskChoice(null);
+            onRespond(p, null);
+          }}
+          className="w-full max-w-full"
+        />
+      )}
 
       {pendingHighRiskChoice && opsRisk?.requiresConfirmTap && (
         <div

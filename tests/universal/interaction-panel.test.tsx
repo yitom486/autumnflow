@@ -75,33 +75,50 @@ describe("interaction panel", () => {
     }
   });
 
-  it("answers the request with the chosen option", async () => {
-    const view = await render({ permissions: [permission()] });
+  it("approves standard tool permissions in one click via beUI ToolApproval", async () => {
+    const view = await render({
+      permissions: [
+        permission({
+          options: [
+            { optionId: "allow_once", name: "仅允许本次", kind: "allow_once" },
+            { optionId: "allow_always", name: "本会话始终允许", kind: "allow_always" },
+            { optionId: "reject_once", name: "拒绝执行", kind: "reject_once" },
+          ],
+        }),
+      ],
+    });
     try {
-      const option = Array.from(document.querySelectorAll("button")).find((b) =>
-        (b.textContent || "").includes("仅允许本次")
+      const allowOnce = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "仅允许本次",
       );
-      expect(option).toBeTruthy();
-      await act(async () => (option as HTMLButtonElement).click());
-      const submit = Array.from(document.querySelectorAll("button")).find((b) =>
-        (b.textContent || "").trim() === "批准执行"
+      const allowAlways = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "本会话始终允许",
       );
-      expect(submit).toBeTruthy();
-      await act(async () => (submit as HTMLButtonElement).click());
-      expect(view.onRespondPermission).toHaveBeenCalledWith(expect.objectContaining({ permissionId: "perm-1" }), "allow_once");
+      expect(allowOnce).toBeTruthy();
+      expect(allowAlways).toBeTruthy();
+      await act(async () => (allowOnce as HTMLButtonElement).click());
+      expect(view.onRespondPermission).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionId: "perm-1" }),
+        "allow_once",
+      );
     } finally {
       await act(async () => view.root.unmount());
       view.host.remove();
     }
   });
 
-  it("refuses the request when the card is dismissed", async () => {
+  it("refuses the request when the deny button is clicked", async () => {
     const view = await render({ permissions: [permission()] });
     try {
-      const skip = Array.from(document.querySelectorAll("button")).find((b) => (b.textContent || "").trim() === "拒绝");
-      expect(skip).toBeTruthy();
-      await act(async () => (skip as HTMLButtonElement).click());
-      expect(view.onRespondPermission).toHaveBeenCalledWith(expect.objectContaining({ permissionId: "perm-1" }), null);
+      const deny = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "拒绝执行",
+      );
+      expect(deny).toBeTruthy();
+      await act(async () => (deny as HTMLButtonElement).click());
+      expect(view.onRespondPermission).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionId: "perm-1" }),
+        "reject_once",
+      );
     } finally {
       await act(async () => view.root.unmount());
       view.host.remove();
@@ -134,16 +151,11 @@ describe("interaction panel", () => {
       expect(document.body.textContent).not.toContain("本会话信任并批准");
 
       // First approval click opens inline double-confirm bar without immediately executing
-      const allowOption = Array.from(document.querySelectorAll("button")).find((b) =>
-        (b.textContent || "").includes("仅允许本次"),
+      const allowOption = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "仅允许本次",
       );
       expect(allowOption).toBeTruthy();
       await act(async () => (allowOption as HTMLButtonElement).click());
-      const submit = Array.from(document.querySelectorAll("button")).find(
-        (b) => (b.textContent || "").trim() === "批准执行",
-      );
-      expect(submit).toBeTruthy();
-      await act(async () => (submit as HTMLButtonElement).click());
       expect(view.onRespondPermission).not.toHaveBeenCalled();
 
       const confirmBar = document.querySelector('[data-testid="high-risk-confirm-bar"]');
@@ -181,19 +193,55 @@ describe("interaction panel", () => {
     });
     const view = await render({ permissions: [highRiskPerm] });
     try {
-      const rejectOption = Array.from(document.querySelectorAll("button")).find((b) =>
-        (b.textContent || "").includes("拒绝执行"),
+      const rejectOption = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "拒绝执行",
       );
+      expect(rejectOption).toBeTruthy();
       await act(async () => (rejectOption as HTMLButtonElement).click());
-      const submit = Array.from(document.querySelectorAll("button")).find(
-        (b) => (b.textContent || "").trim() === "批准执行",
-      );
-      await act(async () => (submit as HTMLButtonElement).click());
       expect(view.onRespondPermission).toHaveBeenCalledWith(
         expect.objectContaining({ permissionId: "perm-high-reject" }),
         "reject_once",
       );
       expect(document.querySelector('[data-testid="high-risk-confirm-bar"]')).toBeNull();
+    } finally {
+      await act(async () => view.root.unmount());
+      view.host.remove();
+    }
+  });
+
+  it("keeps beUI ApprovalCard for structured multi-question prompts", async () => {
+    const questionPerm = permission({
+      permissionId: "perm-question",
+      kind: "question",
+      questions: [
+        {
+          id: "arch",
+          question: "核心分层倾向采用哪种架构？",
+          options: [
+            { id: "hex", label: "六边形架构" },
+            { id: "mvc", label: "分层 MVC" },
+          ],
+        },
+      ],
+    });
+    const view = await render({ permissions: [questionPerm] });
+    try {
+      expect(document.body.textContent).toContain("核心分层倾向采用哪种架构");
+      const choice = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("六边形架构"),
+      );
+      expect(choice).toBeTruthy();
+      await act(async () => (choice as HTMLButtonElement).click());
+      const submit = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("提交回答"),
+      );
+      expect(submit).toBeTruthy();
+      await act(async () => (submit as HTMLButtonElement).click());
+      expect(view.onRespondPermission).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionId: "perm-question" }),
+        "allow_once",
+        { answers: { arch: ["hex"] } },
+      );
     } finally {
       await act(async () => view.root.unmount());
       view.host.remove();

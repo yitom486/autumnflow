@@ -13,6 +13,7 @@
 - **权限/提问交互改为输入框上方内联小卡片**：`InteractionPanel` 移除全屏遮罩与居中弹窗，改为贴近 composer 的紧凑卡片（最大 640px、内部滚动），原生 `request_permission` / `elicitation` 仍走系统自己的交互层。
 - **收紧 MCP 富卡片边界**：`show_interactive_card` 的 decision / checklist / metrics / form 数据为空或选项不足时直接返回工具错误；工具描述与 MCP instructions 明确权限审批、是/否确认走 ACP 原生 `request_permission` / `elicitation`，不再渲染空决策卡。
 - **高危命令权限预览默认折叠为 10 行**：终端工具卡的超长命令（Python/Shell heredoc 等）不再一次性铺满整屏；超过 10 行时显示「展开全部（N 行）」，展开后可再次收起，审批时不再需要滑过整段脚本。
+- **通过 shadcn CLI 集成 beUI `TodoList`、`ToolApproval`、`ToolResult` 与 `ContextMeter`**：消息内执行计划卡片（`acp.plan`）升级为 `@beui/todo-list`（可折叠、动态进度计数、SVG 状态形变、完成后自动收起）；标准工具权限审批升级为 `@beui/tool-approval`（语法高亮命令预览与 10 行折叠、单次/始终允许/拒绝一键操作，多题选项卡继续走 `@beui/approval-card`）；展开的工具执行详情升级为 `@beui/tool-result`（带一键复制、JSON/Bash 懒加载语法高亮与状态徽标，保留大输出溢写与 exit 1 无匹配分级）；顶栏上下文用量升级为 `@beui/context-meter`（环形占比、分段明细、预警变色与一键压缩）。
 - **会话结束后仍接收并持久化 ACP 后台事件**：`RuntimeManager` 不再只处理活跃轮次内的事件；turn settle 之后到达的 `agent_message_chunk` / `agent_message_item` / `agent_thought_chunk` / `tool_call(_update)` 会先进入短暂缓冲，再以 `userEntryId=null` 的后台 assistant turn 写入 Durable transcript，避免 Codex/子智能体在 `end_turn` 后完成的消息被吞掉；真实新一轮开始前会先冲刷缓冲，不把后台事件混进新轮次。
 
 ### Added
