@@ -54,6 +54,7 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await queue.getByRole("button", { name: "编辑排队消息" }).click();
     await queue.getByLabel("编辑消息内容").fill("saved-queue");
     await queue.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(queue.getByLabel("编辑消息内容")).toBeHidden();
     await expect(queue.getByText("saved-queue")).toBeVisible();
     await composer.fill("move-me");
     await composer.press("Enter");

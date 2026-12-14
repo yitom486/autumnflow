@@ -4,6 +4,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { handleUniversal } from "../../server/universal/routes";
+import { parsePorcelain } from "../../server/universal/git";
 import { authedRequest } from "../helpers/gateway-auth";
 
 function req(urlPath: string): Request {
@@ -79,7 +80,12 @@ describe("git inspection routes", () => {
 
   it("keeps literal Chinese paths and both sides of mixed staged changes", async () => {
     if (!hasGit) throw new Error("git unavailable");
-    const file = "中文 -> 测试.txt";
+    // Windows NTFS forbids `>` in filenames; test real Chinese path on disk and
+    // verify literal ` -> ` parsing via parsePorcelain on all platforms.
+    expect(parsePorcelain("AM 中文 -> 测试.txt\0")).toContainEqual(
+      expect.objectContaining({ path: "中文 -> 测试.txt", index: "A", worktree: "M" }),
+    );
+    const file = process.platform === "win32" ? "中文 - 测试.txt" : "中文 -> 测试.txt";
     const target = path.join(repo, file);
     fs.writeFileSync(target, "staged");
     spawnSync("git", ["add", "--", file], { cwd: repo });
