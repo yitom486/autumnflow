@@ -13,6 +13,7 @@
 - **权限/提问交互改为输入框上方内联小卡片**：`InteractionPanel` 移除全屏遮罩与居中弹窗，改为贴近 composer 的紧凑卡片（最大 640px、内部滚动），原生 `request_permission` / `elicitation` 仍走系统自己的交互层。
 - **收紧 MCP 富卡片边界**：`show_interactive_card` 的 decision / checklist / metrics / form 数据为空或选项不足时直接返回工具错误；工具描述与 MCP instructions 明确权限审批、是/否确认走 ACP 原生 `request_permission` / `elicitation`，不再渲染空决策卡。
 - **高危命令权限预览默认折叠为 10 行**：终端工具卡的超长命令（Python/Shell heredoc 等）不再一次性铺满整屏；超过 10 行时显示「展开全部（N 行）」，展开后可再次收起，审批时不再需要滑过整段脚本。
+- **会话结束后仍接收并持久化 ACP 后台事件**：`RuntimeManager` 不再只处理活跃轮次内的事件；turn settle 之后到达的 `agent_message_chunk` / `agent_message_item` / `agent_thought_chunk` / `tool_call(_update)` 会先进入短暂缓冲，再以 `userEntryId=null` 的后台 assistant turn 写入 Durable transcript，避免 Codex/子智能体在 `end_turn` 后完成的消息被吞掉；真实新一轮开始前会先冲刷缓冲，不把后台事件混进新轮次。
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->

@@ -35,4 +35,4 @@ export {
   ToolOutputChannel,
   ToolOutputSpool,
 } from "./output-spool";
-export { TurnEventProjector, type TurnProjectorOptions } from "./projector";
+export { TurnEventProjector, extractTextFromContent, type TurnProjectorOptions } from "./projector";

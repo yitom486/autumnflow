@@ -104,7 +104,7 @@ function asString(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }
 
-function extractTextFromContent(value: unknown): string {
+export function extractTextFromContent(value: unknown): string {
   if (typeof value === "string") return value;
   const rec = asRecord(value);
   if (rec) {

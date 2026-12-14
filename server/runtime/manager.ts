@@ -40,6 +40,7 @@ import {
   type CapabilitiesState,
   type CustomAgentRecord,
   type DurablePromptBlock,
+  type DurableToolCall,
   type HostApprovalMode,
   type JsonValue,
   type TrustedMcpRule,
@@ -48,6 +49,7 @@ import {
 import {
   AutumnFlowDurableKernel,
   TurnEventProjector,
+  extractTextFromContent,
   type BeginTurnInput,
 } from "../durable";
 import {
@@ -118,6 +120,20 @@ interface ActiveTurnHandle {
   promise: Promise<void>;
 }
 
+/** Late ACP updates after a turn settles are durable transcript messages, not drops. */
+interface IdleUpdateBuffer {
+  text: string;
+  thought: string;
+  startedAt: number;
+  lastAt: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  messageId: string | null;
+  toolCalls: Map<string, DurableToolCall>;
+}
+
+const IDLE_UPDATE_FLUSH_MS = 900;
+const MAX_COMPLETED_IDLE_MESSAGES = 100;
+
 const SHUTDOWN_INTERRUPTED_MESSAGE =
   "后台守护进程重启，本轮任务已中断；已保留重启前的全部进度，进程恢复后将自动接续或可点击「继续执行」。";
 const DEFAULT_MAX_AUTO_RESUME_ATTEMPTS = 2;
@@ -165,6 +181,8 @@ export class RuntimeManager {
   private readonly replayCollectors = new Map<string, ReplayEntryCollector>();
 
   private readonly activeTurns = new Map<number, ActiveTurnHandle>();
+  private readonly idleBuffers = new Map<number, IdleUpdateBuffer>();
+  private readonly completedIdleMessages = new Map<number, Set<string>>();
   private readonly deletingConversations = new Set<number>();
   private readonly interactions: InteractionBroker;
   private readonly sessionOps: ConversationSessionOps;
@@ -537,6 +555,7 @@ export class RuntimeManager {
   }
 
   async deleteConversation(conversationId: number, deleteRemote = false): Promise<void> {
+    this.clearIdleBuffer(conversationId);
     if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
     if (this.activeTurns.has(conversationId)) throw new Error("会话仍在运行，请先停止本轮再删除。");
     this.deletingConversations.add(conversationId);
@@ -638,6 +657,7 @@ export class RuntimeManager {
   // ── Turn Execution, Steering & Durable Inbox Auto-Drain ──
 
   async sendMessage(conversationId: number, input: SendMessageInput): Promise<SendMessageResult> {
+    await this.flushIdleBuffer(conversationId);
     const meta = await this.kernel.snapshotMeta(conversationId);
     if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
     if (!meta) {
@@ -746,6 +766,8 @@ export class RuntimeManager {
     input: { text: string; blocks: DurablePromptBlock[] },
     traceContext: { model?: string | null; approvalMode?: string | null } = {},
   ): void {
+    // Never merge late background updates into a freshly started real turn.
+    void this.flushIdleBuffer(conversationId);
     let telemetry: TurnTelemetryHandle | null = null;
     const projector = new TurnEventProjector({
       kernel: this.kernel,
@@ -1128,6 +1150,22 @@ export class RuntimeManager {
       return;
     }
 
+    if (event.type === "subagent_update") {
+      const state = event.state || "";
+      const terminal = /done|complete|finish|error|cancel|fail/i.test(state);
+      if (event.summary || terminal) {
+        const label = event.label || event.agentId;
+        const summary = event.summary ? `：${event.summary}` : "";
+        void this.kernel.appendSystem(convId, {
+          text: `后台子智能体 ${label} ${state || "已完成"}${summary}`,
+          kind: "subagent",
+        }).catch((err) => {
+          console.error(`[RuntimeManager] Failed to persist idle subagent update for conv ${convId}:`, err);
+        });
+      }
+      return;
+    }
+
     // Outside an active turn, still sync config_options / provider_notice into Durable meta.
     if (event.type === "config_options") {
       void this.kernel
@@ -1197,6 +1235,8 @@ export class RuntimeManager {
       return;
     }
 
+    if (this.captureIdleUpdate(convId, update)) return;
+
     // Idle-time metadata updates (mode, config_options, available_commands, title).
     const kind = String(update.sessionUpdate ?? update.type ?? "");
     if (kind === "current_mode_update" && typeof update.currentModeId === "string") {
@@ -1224,6 +1264,207 @@ export class RuntimeManager {
       const title = update.title.trim();
       void this.kernel.updateMeta(convId, (draft) => { draft.title = title; }).catch(() => {});
     }
+  }
+
+  /**
+   * Preserve content that arrives after the prompt turn has settled.
+   *
+   * ACP normally scopes session/update to a prompt turn, but background agents
+   * and Codex item/completed notifications can arrive late. Dropping them makes
+   * the UI lose real work, so buffer them into a synthetic assistant turn and
+   * commit it after a short quiet period.
+   */
+  private captureIdleUpdate(conversationId: number, update: Record<string, unknown>): boolean {
+    const kind = String(update.sessionUpdate ?? update.type ?? "");
+    const now = this.kernel.now();
+
+    if (kind === "agent_message_item") {
+      const phase = typeof update.phase === "string" ? update.phase : "";
+      const messageId = typeof update.messageId === "string" ? update.messageId : null;
+      if (messageId && this.wasIdleMessageCompleted(conversationId, messageId)) return true;
+      if (phase === "started") return true;
+      if (phase !== "completed") return false;
+      const text = typeof update.text === "string" ? update.text : "";
+      const buffer = this.ensureIdleBuffer(conversationId);
+      buffer.messageId = messageId;
+      if (text) buffer.text = text;
+      if (messageId) this.markIdleMessageCompleted(conversationId, messageId);
+      this.scheduleIdleFlush(conversationId, buffer, 0);
+      return true;
+    }
+
+    if (kind === "agent_message_chunk") {
+      const messageId = typeof update.messageId === "string" ? update.messageId : null;
+      if (messageId && this.wasIdleMessageCompleted(conversationId, messageId)) return true;
+      const text = extractTextFromContent(update.content ?? update.text);
+      if (!text) return true;
+      const buffer = this.ensureIdleBuffer(conversationId);
+      buffer.messageId = messageId;
+      buffer.text += text;
+      buffer.lastAt = now;
+      this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
+      return true;
+    }
+
+    if (kind === "agent_thought_chunk") {
+      const text = extractTextFromContent(update.content ?? update.text);
+      if (!text) return true;
+      const buffer = this.ensureIdleBuffer(conversationId);
+      buffer.thought += text;
+      buffer.lastAt = now;
+      this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
+      return true;
+    }
+
+    if (kind === "tool_call" || kind === "tool_call_update") {
+      const buffer = this.ensureIdleBuffer(conversationId);
+      this.captureIdleToolCall(buffer, update, now);
+      buffer.lastAt = now;
+      this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
+      return true;
+    }
+
+    return false;
+  }
+
+  private captureIdleToolCall(buffer: IdleUpdateBuffer, update: Record<string, unknown>, now: number): void {
+    const id =
+      (typeof update.toolCallId === "string" && update.toolCallId) ||
+      (typeof update.id === "string" && update.id) ||
+      `bg-tool-${randomUUID()}`;
+    const previous = buffer.toolCalls.get(id);
+    const rawStatus = typeof update.status === "string" ? update.status : previous?.status ?? "running";
+    const status: DurableToolCall["status"] =
+      rawStatus === "pending" ||
+      rawStatus === "in_progress" ||
+      rawStatus === "running" ||
+      rawStatus === "completed" ||
+      rawStatus === "failed" ||
+      rawStatus === "cancelled"
+        ? rawStatus
+        : "running";
+    const terminal = status === "completed" || status === "failed" || status === "cancelled";
+    const title =
+      (typeof update.title === "string" && update.title) ||
+      (typeof update.name === "string" && update.name) ||
+      previous?.title ||
+      "后台工具调用";
+    buffer.toolCalls.set(id, {
+      id,
+      title,
+      kind: typeof update.kind === "string" ? update.kind : previous?.kind ?? null,
+      name: typeof update.name === "string" ? update.name : previous?.name ?? null,
+      status,
+      startedAt: previous?.startedAt ?? now,
+      completedAt: terminal ? now : null,
+      rawInput: toStrictJson(update.rawInput ?? previous?.rawInput ?? null),
+      locations: previous?.locations ?? [],
+      rawOutput: toStrictJson(update.rawOutput ?? previous?.rawOutput ?? null),
+      rawError: toStrictJson(update.rawError ?? previous?.rawError ?? null),
+      content: previous?.content ?? [],
+      outputOverflow: null,
+      exitCode:
+        typeof update.exitCode === "number"
+          ? update.exitCode
+          : previous?.exitCode ?? null,
+      subagentId: previous?.subagentId ?? null,
+      subagentLabel: previous?.subagentLabel ?? null,
+    });
+  }
+
+  private ensureIdleBuffer(conversationId: number): IdleUpdateBuffer {
+    const existing = this.idleBuffers.get(conversationId);
+    if (existing) return existing;
+    const now = this.kernel.now();
+    const buffer: IdleUpdateBuffer = {
+      text: "",
+      thought: "",
+      startedAt: now,
+      lastAt: now,
+      timer: null,
+      messageId: null,
+      toolCalls: new Map(),
+    };
+    this.idleBuffers.set(conversationId, buffer);
+    return buffer;
+  }
+
+  private scheduleIdleFlush(conversationId: number, buffer: IdleUpdateBuffer, delayMs: number): void {
+    if (buffer.timer) clearTimeout(buffer.timer);
+    buffer.timer = setTimeout(() => {
+      buffer.timer = null;
+      void this.flushIdleBuffer(conversationId);
+    }, delayMs);
+    buffer.timer.unref?.();
+  }
+
+  private async flushIdleBuffer(conversationId: number): Promise<void> {
+    const buffer = this.idleBuffers.get(conversationId);
+    if (!buffer) return;
+    this.idleBuffers.delete(conversationId);
+    if (buffer.timer) clearTimeout(buffer.timer);
+    if (!buffer.text.trim() && !buffer.thought.trim()) return;
+
+    const now = this.kernel.now();
+    const data: TurnEntryData = {
+      turnId: `bg-${randomUUID()}`,
+      externalTurnId: null,
+      userEntryId: null,
+      status: "done",
+      stopReason: "background",
+      errorMessage: null,
+      errorKind: null,
+      errorNextAction: null,
+      text: buffer.text,
+      progressText: null,
+      thought: buffer.thought || null,
+      thoughtTiming: buffer.thought
+        ? { startedAt: buffer.startedAt, completedAt: now }
+        : null,
+      toolCalls: [...buffer.toolCalls.values()],
+      plan: [],
+      contentBlocks: [],
+      artifacts: [],
+      images: [],
+      usage: null,
+      model: null,
+      mode: null,
+      startedAt: buffer.startedAt,
+      completedAt: now,
+    };
+    try {
+      await this.kernel.appendImportedEntries(conversationId, [{ kind: "af.turn", data }]);
+    } catch (err) {
+      console.error(`[RuntimeManager] Failed to persist idle background message for conv ${conversationId}:`, err);
+    }
+  }
+
+  private clearIdleBuffer(conversationId: number): void {
+    const buffer = this.idleBuffers.get(conversationId);
+    if (buffer?.timer) clearTimeout(buffer.timer);
+    this.idleBuffers.delete(conversationId);
+    this.completedIdleMessages.delete(conversationId);
+  }
+
+  private wasIdleMessageCompleted(conversationId: number, messageId: string): boolean {
+    return this.completedIdleMessages.get(conversationId)?.has(messageId) ?? false;
+  }
+
+  private markIdleMessageCompleted(conversationId: number, messageId: string): void {
+    let set = this.completedIdleMessages.get(conversationId);
+    if (!set) {
+      set = new Set();
+      this.completedIdleMessages.set(conversationId, set);
+    }
+    set.add(messageId);
+    if (set.size > MAX_COMPLETED_IDLE_MESSAGES) {
+      const oldest = set.values().next().value;
+      if (oldest) set.delete(oldest);
+    }
+  }
+
+  private async flushAllIdleBuffers(): Promise<void> {
+    await Promise.allSettled([...this.idleBuffers.keys()].map((id) => this.flushIdleBuffer(id)));
   }
 
   private routeChildSessionUpdate(
@@ -1500,6 +1741,7 @@ export class RuntimeManager {
   }
 
   async shutdown(): Promise<void> {
+    await this.flushAllIdleBuffers();
     this.capabilitiesObs?.detach();
     this.capabilitiesObs = null;
 

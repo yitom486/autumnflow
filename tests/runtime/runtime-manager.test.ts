@@ -121,6 +121,65 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
     expect(customCline.manifest.command).toBe("cline");
   });
 
+  it("persists late background session updates after the turn has settled", async () => {
+    const conv = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspaceA,
+      title: "Background updates",
+    });
+    await manager.sendMessage(conv.conversationId, { text: "trigger_inspect_session" });
+    await manager.waitForTurn(conv.conversationId);
+    const meta = await kernel.snapshotMeta(conv.conversationId);
+    expect(meta?.externalSessionId).toBeTruthy();
+
+    // ACP normally ends a turn with the prompt response, but background agents
+    // can still emit session/update afterwards. Route it through the same
+    // inbound path the engine uses and make sure it becomes durable.
+    const dispatch = (
+      manager as unknown as {
+        handleSessionUpdate: (agentId: string, params: Record<string, unknown>) => void;
+      }
+    ).handleSessionUpdate.bind(manager);
+    dispatch("mock-acp", {
+      sessionId: meta!.externalSessionId,
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "bg-tool-1",
+        title: "读取测试卡池",
+        name: "read_file",
+        kind: "read",
+        status: "completed",
+        rawInput: { path: "card-engine/cards.json" },
+      },
+    });
+    dispatch("mock-acp", {
+      sessionId: meta!.externalSessionId,
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "后台子任务完成：Card-Engine 1EE7 测试卡池验收与交接。" },
+      },
+    });
+
+    await waitUntil(async () => {
+      const win = await kernel.readEntriesWindow(conv.conversationId);
+      return win.entries.some(
+        (entry) => entry.kind === "af.turn" && entry.data.stopReason === "background",
+      );
+    });
+
+    const win = await kernel.readEntriesWindow(conv.conversationId);
+    const background = win.entries.find(
+      (entry) => entry.kind === "af.turn" && entry.data.stopReason === "background",
+    );
+    expect(background?.kind).toBe("af.turn");
+    if (background?.kind === "af.turn") {
+      expect(background.data.text).toContain("Card-Engine 1EE7");
+      expect(background.data.userEntryId).toBeNull();
+      expect(background.data.toolCalls).toHaveLength(1);
+      expect(background.data.toolCalls[0]?.title).toBe("读取测试卡池");
+    }
+  });
+
   it("serves multiple workspaces on one AcpClientEngine and enforces StudioHostGuard write boundaries", async () => {
     const convA = await manager.createConversation({
       agentId: "mock-acp",

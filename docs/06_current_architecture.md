@@ -214,6 +214,7 @@ flowchart TB
   model variant、trusted MCP 等控件。
 - **会话绑定**：会话创建后锁定运行时，不允许中途换 agent 污染上下文；换运行时必须新建会话。
 - **交互代理**：`InteractionBroker` 统一处理 permission / elicitation / plan，写入 Durable 后广播。
+- **轮次外事件**：turn settle 后到达的 `session/update` 不会丢弃；`RuntimeManager` 短暂缓冲后以 `userEntryId=null` 的后台 assistant turn 写入 transcript，真实新一轮开始前先冲刷缓冲，避免后台消息混入新轮次。
 - **宿主守卫**：`StudioHostGuard` 把 `fs/*` 与 `terminal/*` 限制在会话 `cwd`，并做符号链接逃逸检查。
 - **MCP 健康**：`McpConnectionHealth` 记录发现/断开/活跃客户端，界面只展示真实观测值。
 
