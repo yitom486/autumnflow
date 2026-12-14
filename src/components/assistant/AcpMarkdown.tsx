@@ -28,7 +28,7 @@ import { getMathPlugins, loadMathPlugins, subscribeMath } from "@/components/ass
 import { cn } from "@/lib/utils";
 import { AcpImageView, isSafeLinkHref, isSafeMediaSrc } from "@/components/assistant/AcpMedia";
 import { Citation } from "@/components/primitives/Citations";
-import { getHighlighter, ensureLanguage } from "@/components/magicui/code-comparison";
+import { getHighlighter, ensureLanguage } from "@/lib/shiki-highlighter";
 import { useThemeStore } from "@/stores/useThemeStore";
 import { StableTextPart } from "./StableTextPart";
 

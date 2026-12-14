@@ -224,6 +224,50 @@ const app = acp
       return { stopReason: "end_turn" };
     }
 
+    // Scenario: Real post-end_turn late background updates pushed over stdio
+    if (promptText.includes("trigger_late_background_update")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "主轮次已结束，后台任务继续运行中。" },
+        },
+      });
+      const timer = setTimeout(() => {
+        void (async () => {
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "late-stdio-tool",
+              title: "后台部署验证",
+              kind: "execute",
+              status: "in_progress",
+            },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "late-stdio-tool",
+              status: "completed",
+              rawOutput: { ok: true },
+            },
+          });
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "REAL_STDIO_LATE_BACKGROUND_RESULT: 全部校验通过" },
+            },
+          });
+        })().catch(() => {});
+      }, 150);
+      timer.unref?.();
+      return { stopReason: "end_turn" };
+    }
+
     // Scenario: Separated Reasoning + Terminal Tool + Streamdown Markdown
     if (promptText.includes("trigger_think_and_tool")) {
       await ctx.client.notify(acp.methods.client.session.update, {

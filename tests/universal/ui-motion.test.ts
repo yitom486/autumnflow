@@ -5,7 +5,6 @@ import { createElement as h } from "react";
 import { renderToString } from "react-dom/server";
 import { Skeleton } from "../../src/components/ui/skeleton";
 import { Markdown } from "../../src/components/universal/Markdown";
-import { CodeComparison } from "../../src/components/magicui/code-comparison";
 import { guessLanguage } from "../../src/lib/universal-api";
 import { reportError, subscribeErrors, dismissError, clearErrors } from "../../src/lib/error-bus";
 import { ErrorBoundary } from "../../src/components/ErrorBoundary";
@@ -66,17 +65,13 @@ describe("motion primitives (shadcn + magic ui)", () => {
     // configured paths must actually exist
     expect(fs.existsSync(path.join(root, cfg.tailwind.css))).toBe(true);
     expect(fs.existsSync(path.join(root, "src/components/ui"))).toBe(true);
-    expect(fs.existsSync(path.join(root, "src/components/magicui"))).toBe(true);
+    expect(fs.existsSync(path.join(root, "src/components/agents"))).toBe(true);
   });
 
-  it("CodeComparison renders filename plus both panes (fallback path)", () => {
-    const html = renderToString(
-      h(CodeComparison, { beforeCode: "const a = 1;", afterCode: "const a = 2;", language: "typescript", filename: "a.ts" })
-    );
-    expect(html).toContain("a.ts");
-    expect(html).toContain("改动前");
-    expect(html).toContain("改动后");
-    expect(html).toContain("const a = 1;");
+  it("dead CodeComparison component is retired in favor of shared shiki-highlighter", () => {
+    const root = process.cwd();
+    expect(fs.existsSync(path.join(root, "src/components/magicui/code-comparison.tsx"))).toBe(false);
+    expect(fs.existsSync(path.join(root, "src/lib/shiki-highlighter.ts"))).toBe(true);
   });
 
   it("guessLanguage maps known extensions and falls back to text", () => {

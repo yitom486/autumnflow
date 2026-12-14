@@ -114,6 +114,14 @@ export function parseStructuredQuestions(
  * - 高危安全提示横幅（例如 Antigravity `agy.security.warning`）
  * - 一键信任当前会话指定 MCP 工具（`setSessionTrustedMcpTools`）
  */
+function isActivelyTypingInField(el: Element | null): boolean {
+  if (!el) return false;
+  if (el instanceof HTMLTextAreaElement || el instanceof HTMLInputElement) {
+    return el.value.trim().length > 0;
+  }
+  return el instanceof HTMLElement && el.isContentEditable && (el.textContent?.trim().length ?? 0) > 0;
+}
+
 export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   permissions,
   elicitations,
@@ -122,14 +130,64 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   onTrustMcpTool,
   respondingId,
 }) => {
-  if (permissions.length === 0 && elicitations.length === 0) return null;
+  const panelRef = React.useRef<HTMLElement | null>(null);
+  const previousFocusRef = React.useRef<HTMLElement | null>(null);
+  const hasItems = permissions.length > 0 || elicitations.length > 0;
+  const activeKey =
+    permissions[0]?.permissionId ?? elicitations[0]?.elicitationId ?? null;
+
+  React.useEffect(() => {
+    if (!activeKey) {
+      const prev = previousFocusRef.current;
+      previousFocusRef.current = null;
+      if (prev && prev.isConnected && typeof prev.focus === "function") {
+        prev.focus({ preventScroll: true });
+      }
+      return;
+    }
+
+    const active = document.activeElement;
+    if (
+      active instanceof HTMLElement &&
+      panelRef.current &&
+      !panelRef.current.contains(active)
+    ) {
+      previousFocusRef.current = active;
+    }
+    if (!isActivelyTypingInField(active)) {
+      panelRef.current?.focus({ preventScroll: true });
+    }
+  }, [activeKey]);
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
+    if (e.key !== "Escape") return;
+    const firstPerm = permissions.find((item) => respondingId !== item.permissionId);
+    if (firstPerm) {
+      e.preventDefault();
+      e.stopPropagation();
+      onRespondPermission(firstPerm, null);
+      return;
+    }
+    const firstElic = elicitations.find((item) => respondingId !== item.elicitationId);
+    if (firstElic) {
+      e.preventDefault();
+      e.stopPropagation();
+      onRespondElicitation(firstElic, { action: "cancel" });
+    }
+  };
+
+  if (!hasItems) return null;
 
   return (
     <section
+      ref={panelRef}
       role="dialog"
       aria-label="等待你的选择"
+      aria-modal="false"
       aria-live="polite"
-      className="mx-auto w-full max-w-[640px]"
+      tabIndex={-1}
+      onKeyDown={handleKeyDown}
+      className="mx-auto w-full max-w-[640px] outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-xl"
     >
       <div className="max-h-[min(52vh,520px)] space-y-2 overflow-y-auto rounded-xl border border-border bg-card/95 p-3 text-foreground shadow-lg">
         <div className="flex items-start gap-2 border-b border-border pb-2">
@@ -137,7 +195,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
           <div className="min-w-0">
             <h2 className="text-[12.5px] font-bold">智能体正在等待你的选择</h2>
             <p className="text-[11px] text-muted-foreground">
-              批准、拒绝或填写后本轮继续；多窗口同步生效。
+              批准、拒绝或填写后本轮继续；按 Esc 可快速取消，多窗口同步生效。
             </p>
           </div>
         </div>

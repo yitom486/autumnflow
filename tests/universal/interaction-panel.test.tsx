@@ -266,4 +266,38 @@ describe("interaction panel", () => {
       view.host.remove();
     }
   });
+
+  it("focuses the inline dialog for keyboard users and cancels on Escape without stealing non-empty composer focus", async () => {
+    const view = await render({ permissions: [permission({ permissionId: "perm-kbd" })] });
+    try {
+      const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
+      expect(dialog).toBeTruthy();
+      expect(document.activeElement).toBe(dialog);
+
+      await act(async () => {
+        dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      });
+      expect(view.onRespondPermission).toHaveBeenCalledWith(
+        expect.objectContaining({ permissionId: "perm-kbd" }),
+        null,
+      );
+    } finally {
+      await act(async () => view.root.unmount());
+      view.host.remove();
+    }
+
+    // When the user is mid-sentence in a textarea, appearing permission must not yank focus away.
+    const textarea = document.createElement("textarea");
+    textarea.value = "正在输入排队消息";
+    document.body.appendChild(textarea);
+    textarea.focus();
+    const view2 = await render({ permissions: [permission({ permissionId: "perm-kbd-2" })] });
+    try {
+      expect(document.activeElement).toBe(textarea);
+    } finally {
+      await act(async () => view2.root.unmount());
+      view2.host.remove();
+      textarea.remove();
+    }
+  });
 });

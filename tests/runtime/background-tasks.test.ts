@@ -279,4 +279,66 @@ describe("Background tasks tracking, idle fixes, and auto-wakeup", () => {
     expect(manager.dismissBackgroundTask(conversationId, "*")).toBe(true);
     expect(manager.getBackgroundTasks(conversationId).items).toHaveLength(0);
   }, 20000);
+
+  it("persists real stdio post-end_turn updates end-to-end and keeps Fork & Rewind safe with userEntryId=null turns", async () => {
+    const { conversationId } = await manager.createConversation({
+      agentId: "mock-acp",
+      cwd: workspace,
+      openImmediately: true,
+    });
+
+    // 1. Real stdio black-box test: prompt settles, then mock-acp-agent emits late tool+text updates over stdio.
+    await manager.sendMessage(conversationId, { text: "trigger_late_background_update" });
+    await manager.waitForTurn(conversationId);
+
+    await waitUntil(async () => {
+      const win = await kernel.readEntriesWindow(conversationId, { limit: 20 });
+      return win.entries.some(
+        (e) =>
+          e.kind === "af.turn" &&
+          e.data.userEntryId === null &&
+          e.data.stopReason === "background" &&
+          e.data.text.includes("REAL_STDIO_LATE_BACKGROUND_RESULT") &&
+          e.data.toolCalls.some((tc) => tc.id === "late-stdio-tool" && tc.status === "completed"),
+      );
+    }, 6000);
+
+    // 2. Forking a conversation that contains synthetic userEntryId=null background turns preserves them cleanly.
+    const forked = await manager.forkConversation(conversationId, {
+      title: "包含后台消息的分支",
+    });
+    const forkedWin = await kernel.readEntriesWindow(forked.conversationId, { limit: 20 });
+    const forkedBgTurn = forkedWin.entries.find(
+      (e) => e.kind === "af.turn" && e.data.stopReason === "background",
+    );
+    expect(forkedBgTurn?.kind).toBe("af.turn");
+    if (forkedBgTurn?.kind === "af.turn") {
+      expect(forkedBgTurn.data.userEntryId).toBeNull();
+      expect(forkedBgTurn.data.text).toContain("REAL_STDIO_LATE_BACKGROUND_RESULT");
+    }
+
+    // Subsequent normal turn on the forked conversation works without drift.
+    await manager.sendMessage(forked.conversationId, { text: "fork_followup_check" });
+    await manager.waitForTurn(forked.conversationId);
+    const afterFollowup = await kernel.readEntriesWindow(forked.conversationId, { limit: 20 });
+    const turns = afterFollowup.entries.filter((e) => e.kind === "af.turn");
+    expect(turns.length).toBeGreaterThanOrEqual(3);
+
+    // 3. Rewind entry appended after a synthetic background turn keeps transcript intact.
+    const bgEntry = afterFollowup.entries.find(
+      (e) => e.kind === "af.turn" && e.data.stopReason === "background",
+    )!;
+    await kernel.appendRewind(forked.conversationId, {
+      targetEntryId: bgEntry.id,
+      externalMessageId: null,
+      filesRewound: false,
+      note: "回滚到后台消息检查点",
+    });
+    const afterRewind = await kernel.readEntriesWindow(forked.conversationId, { limit: 20 });
+    expect(
+      afterRewind.entries.some(
+        (e) => e.kind === "af.rewind" && e.data.targetEntryId === bgEntry.id,
+      ),
+    ).toBe(true);
+  }, 20000);
 });

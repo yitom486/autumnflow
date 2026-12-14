@@ -6,7 +6,7 @@ import {
   useEffect,
   useState,
 } from "react";
-import { ensureLanguage, getHighlighter } from "@/components/magicui/code-comparison";
+import { ensureLanguage, getHighlighter } from "@/lib/shiki-highlighter";
 import { cn } from "@/lib/utils";
 
 export type AgentCodeLanguage =

@@ -7,7 +7,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { parseNotebook, type CellView, type OutputView } from "@/lib/notebook";
-import { getHighlighter, ensureLanguage } from "@/components/magicui/code-comparison";
+import { getHighlighter, ensureLanguage } from "@/lib/shiki-highlighter";
 import { useThemeStore } from "@/stores/useThemeStore";
 import { hasMath } from "@/lib/markdown-preprocess";
 import { getMathPlugins, loadMathPlugins } from "@/components/assistant/math-plugins";
