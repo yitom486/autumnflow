@@ -13,6 +13,8 @@ AutumnFlow（秋水）是一个**面向通用 ACP 编码智能体的全能桌面
 
 ---
 
+[用户指南](./docs/user-guide/README.md) · [创建第一个会话](./docs/user-guide/start.md) · [检查一次小修改](./docs/user-guide/approvals.md)
+
 ## 功能
 
 以下功能都已在代码中实现（括号内为主要实现位置）：
