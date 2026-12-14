@@ -171,6 +171,33 @@ const CompactDiffBlock: React.FC<{ diff: string }> = memo(({ diff }) => {
 
 CompactDiffBlock.displayName = "CompactDiffBlock";
 
+/** Long high-risk commands are capped at 10 lines until the user expands them. */
+export function CommandPreview({ command }: { command: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const lines = command.split("\n");
+  const shown = expanded ? command : lines.slice(0, 10).join("\n");
+  const truncated = lines.length > 10;
+
+  return (
+    <div className="border-b border-border/60 bg-background/70 px-2.5 py-1.5 text-foreground/90">
+      <pre className="max-h-52 overflow-auto overscroll-contain whitespace-pre-wrap break-all font-mono text-[11px] leading-relaxed">
+        <span className="select-none text-muted-foreground">$ </span>
+        {shown}
+        {!expanded && truncated ? "\n…" : ""}
+      </pre>
+      {truncated && (
+        <button
+          type="button"
+          onClick={() => setExpanded((value) => !value)}
+          className="mt-1 text-[10px] font-sans font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
+        >
+          {expanded ? "收起命令" : `展开全部（${lines.length} 行）`}
+        </button>
+      )}
+    </div>
+  );
+}
+
 const CompactTerminalBlock: React.FC<{
   command?: string;
   output?: string;
@@ -193,12 +220,7 @@ const CompactTerminalBlock: React.FC<{
         isError ? "border-destructive/40" : "border-border/70",
       )}
     >
-      {command && (
-        <div className="border-b border-border/60 bg-background/70 px-2.5 py-1.5 text-foreground/90 overflow-x-auto whitespace-pre">
-          <span className="select-none text-muted-foreground">$ </span>
-          {command}
-        </div>
-      )}
+      {command && <CommandPreview command={command} />}
       {trimmedOutput && (
         <pre
           className={cn(
