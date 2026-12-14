@@ -103,7 +103,10 @@ describe("observability overview", () => {
     });
     expect(overview.totals.successRate).toBeCloseTo(13 / 14);
     expect(overview.recent).toHaveLength(12);
+    expect("spans" in overview.recent[0]).toBe(false);
+    expect("eventCount" in overview.recent[0]).toBe(false);
     expect(overview.recentErrors).toHaveLength(1);
+    expect("spans" in overview.recentErrors[0]).toBe(false);
     expect(overview.recentErrors[0]).toMatchObject({
       traceId: "trace-13",
       errorKind: "TEST_FAILURE",

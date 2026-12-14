@@ -105,6 +105,7 @@ interface McpUiRuntime {
   handler: McpHttpHandler;
   nodeHandler: ReturnType<typeof toNodeHandler>;
   activeRequests: number;
+  activeStreams: number;
   stopping: boolean;
 }
 
@@ -564,6 +565,8 @@ async function readRequestBody(req: http.IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
 }
 
+const SUBSCRIPTION_LISTEN_METHOD = "subscriptions/listen";
+
 async function handleMcpRequest(
   runtime: McpUiRuntime,
   req: http.IncomingMessage,
@@ -577,8 +580,16 @@ async function handleMcpRequest(
   const startedMs = Date.now();
   let body: unknown;
   let method = "unknown";
+  let trackingRpcRequest = true;
+  let trackingStream = false;
   runtime.activeRequests += 1;
   studioMcpHealth.requestStarted();
+  const finishRpcTracking = () => {
+    if (!trackingRpcRequest) return;
+    trackingRpcRequest = false;
+    studioMcpHealth.requestFinished();
+    runtime.activeRequests = Math.max(0, runtime.activeRequests - 1);
+  };
   try {
     if (req.method === "POST") {
       try {
@@ -590,6 +601,17 @@ async function handleMcpRequest(
       }
     }
     method = requestMethod(body);
+    if (method === SUBSCRIPTION_LISTEN_METHOD) {
+      // Modern MCP 2026-07-28 `subscriptions/listen` holds an SSE stream open for
+      // the client lifetime. Release the short-lived RPC counter so idle listeners
+      // are not misreported as stuck active requests or multi-hour RPC spans.
+      finishRpcTracking();
+      trackingStream = true;
+      runtime.activeStreams += 1;
+      await runtime.nodeHandler(req, res, body);
+      if (res.statusCode >= 400) studioMcpHealth.requestFailed();
+      return;
+    }
     await getObservability().runSpan(
       "autumnflow.mcp.request",
       {
@@ -616,8 +638,10 @@ async function handleMcpRequest(
     if (!res.headersSent && !res.destroyed) rpcError(res, 500, -32603, "Internal MCP error");
     else if (!res.writableEnded) res.end();
   } finally {
-    studioMcpHealth.requestFinished();
-    runtime.activeRequests = Math.max(0, runtime.activeRequests - 1);
+    finishRpcTracking();
+    if (trackingStream) {
+      runtime.activeStreams = Math.max(0, runtime.activeStreams - 1);
+    }
   }
 }
 
@@ -656,6 +680,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
       handler,
       nodeHandler,
       activeRequests: 0,
+      activeStreams: 0,
       stopping: false,
     };
     const validateHost = localhostHostValidation();
@@ -688,6 +713,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           transport: "streamable-http",
           mode: "stateless",
           activeRequests: runtime.activeRequests,
+          activeStreams: runtime.activeStreams,
         }));
       } else if (pathname === "/mcp") {
         void handleMcpRequest(runtime, req, res);

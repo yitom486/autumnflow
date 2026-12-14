@@ -145,6 +145,87 @@ export function getComplexMarkdownRanges(markdown: string): MarkdownBlockRange[]
   return ranges;
 }
 
+function findLineRewindOffset(text: string, minOffset: number): number {
+  const len = text.length;
+  if (len <= minOffset) return minOffset;
+  const endsWithNewline = text.charCodeAt(len - 1) === 10 /* \n */;
+  // If `text` ends with `\n`, rewind 1 line (potential GFM table header awaiting separator).
+  // If `text` ends mid-line, rewind 2 lines (current partial line + potential header above it).
+  const nl1 = text.lastIndexOf("\n", endsWithNewline ? len - 2 : len - 1);
+  if (endsWithNewline) {
+    return Math.max(minOffset, nl1 + 1);
+  }
+  if (nl1 <= minOffset) return minOffset;
+  const nl2 = text.lastIndexOf("\n", nl1 - 1);
+  return Math.max(minOffset, nl2 + 1);
+}
+
+/**
+ * Incremental complex-block scanner for streaming prose:
+ * - Preserves already-closed complex blocks from the immutable prefix so
+ *   high-frequency streaming deltas only scan the newly appended tail (O(delta))
+ *   instead of re-splitting and re-scanning the entire message on every chunk.
+ * - Falls back transparently to a full scan whenever `nextText` does not extend
+ *   `prevText` (e.g., retry rollback or turn-end rewrite).
+ */
+export function createIncrementalComplexMarkdownScanner(): (
+  markdown: string,
+) => MarkdownBlockRange[] {
+  let prevText = "";
+  let prevRanges: MarkdownBlockRange[] = [];
+
+  return (markdown: string): MarkdownBlockRange[] => {
+    if (!markdown) {
+      prevText = "";
+      prevRanges = [];
+      return prevRanges;
+    }
+    if (markdown === prevText) {
+      return prevRanges;
+    }
+
+    if (prevText.length > 0 && markdown.startsWith(prevText)) {
+      const prevLen = prevText.length;
+      const last = prevRanges.length > 0 ? prevRanges[prevRanges.length - 1] : undefined;
+      let prefix: MarkdownBlockRange[];
+      let resumeOffset: number;
+
+      if (last && last.end === prevLen) {
+        // The trailing range touched EOF (unclosed fence/math or trailing GFM table);
+        // re-scan from its start while keeping all earlier immutable ranges intact.
+        prefix = prevRanges.slice(0, -1);
+        resumeOffset = last.start;
+      } else {
+        prefix = prevRanges;
+        const minOffset = last ? last.end : 0;
+        resumeOffset = findLineRewindOffset(prevText, minOffset);
+      }
+
+      const tailRanges = getComplexMarkdownRanges(markdown.slice(resumeOffset));
+      if (tailRanges.length === 0) {
+        prevText = markdown;
+        prevRanges = prefix;
+        return prevRanges;
+      }
+
+      const merged = prefix.slice();
+      for (const range of tailRanges) {
+        merged.push({
+          start: range.start + resumeOffset,
+          end: range.end + resumeOffset,
+        });
+      }
+      prevText = markdown;
+      prevRanges = merged;
+      return prevRanges;
+    }
+
+    prevText = markdown;
+    prevRanges = getComplexMarkdownRanges(markdown);
+    return prevRanges;
+  };
+}
+
 /**
  * Pace reveal cursor across complex Markdown blocks:
  * - Advances prose before a complex block cleanly up to its `start` offset.

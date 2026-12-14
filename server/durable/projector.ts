@@ -66,12 +66,18 @@ function isGenerativeToolName(name?: string | null, title?: string | null): bool
   return check(name) || check(title);
 }
 
+function segmentSeparator(hasPriorText: boolean, tailChars: string): string {
+  if (!hasPriorText) return "";
+  if (tailChars.endsWith("\n\n")) return "";
+  if (tailChars.endsWith("\n")) return "\n";
+  return "\n\n";
+}
+
 function joinTextSegments(base: string, addition: string): string {
   if (!base) return addition;
   if (!addition) return base;
-  if (base.endsWith("\n\n")) return `${base}${addition}`;
-  if (base.endsWith("\n")) return `${base}\n${addition}`;
-  return `${base}\n\n${addition}`;
+  const sep = segmentSeparator(true, base);
+  return sep ? `${base}${sep}${addition}` : `${base}${addition}`;
 }
 
 function formatRetryStatusHint(
@@ -311,8 +317,14 @@ export class TurnEventProjector {
   private readonly segmentIndexByMessageId = new Map<string, number>();
   /** True when an anonymous segment was paused by thought and should break before next text. */
   private sealBeforeNextText = false;
-  /** True whenever composed text changed since the last `LiveTurnDoc` write. */
-  private textDirty = false;
+  /** True when a non-tail edit or retry rollback requires full `composeText()` rewrite on next flush. */
+  private textFullRecompose = false;
+  /** Buffered tail-only text delta for O(delta) `appendText` commits on the hot streaming path. */
+  private pendingTextAppend = "";
+  /** Mirrors whether the composed text across `segments` is currently non-empty (valid when `!textFullRecompose`). */
+  private composedHasText = false;
+  /** Last 2 characters of composed text for exact segment separator calculation (valid when `!textFullRecompose`). */
+  private composedTailChars = "";
   /** Active in-turn retry/reconnect notice (cleared once new output or tool activity arrives). */
   private activeRetryNotice: DurableRetryNotice | null = null;
   private retryNoticeDirty = false;
@@ -348,6 +360,36 @@ export class TurnEventProjector {
     this.sealBeforeNextText = false;
   }
 
+  private syncComposedTail(composed: string): void {
+    this.composedHasText = composed.length > 0;
+    this.composedTailChars = composed.slice(-2);
+  }
+
+  private markFullTextRecompose(): void {
+    this.textFullRecompose = true;
+    this.pendingTextAppend = "";
+  }
+
+  private recordTailAppend(delta: string, startedNewSegment: boolean): void {
+    if (!delta || this.textFullRecompose) return;
+    const sep = startedNewSegment
+      ? segmentSeparator(this.composedHasText, this.composedTailChars)
+      : "";
+    const chunk = sep ? `${sep}${delta}` : delta;
+    this.pendingTextAppend += chunk;
+    this.composedHasText = true;
+    this.composedTailChars =
+      chunk.length >= 2 ? chunk.slice(-2) : `${this.composedTailChars}${chunk}`.slice(-2);
+  }
+
+  private writeFullComposedText(live: LiveTurnState): boolean {
+    const composed = this.composeText();
+    this.textFullRecompose = false;
+    this.pendingTextAppend = "";
+    this.syncComposedTail(composed);
+    return writeLiveText(live, composed);
+  }
+
   private resetPendingMessage(): void {
     if (this.activeSegmentIndex !== null) {
       const idx = this.activeSegmentIndex;
@@ -366,7 +408,7 @@ export class TurnEventProjector {
       this.activeSegmentIndex = null;
     }
     this.sealBeforeNextText = false;
-    this.textDirty = true;
+    this.markFullTextRecompose();
   }
 
   private appendGenerativePlaceholderSegment(toolCallId: string): void {
@@ -381,7 +423,7 @@ export class TurnEventProjector {
       sealed: true,
       completed: true,
     });
-    this.textDirty = true;
+    this.markFullTextRecompose();
   }
 
   constructor(options: TurnProjectorOptions) {
@@ -478,7 +520,7 @@ export class TurnEventProjector {
               this.conversationId,
               (live) => {
                 if (!live.active) return;
-                live.text = this.composeText();
+                this.writeFullComposedText(live);
                 live.retryNotice = this.activeRetryNotice;
                 if (this.activeRetryNotice) {
                   live.statusHint = hint;
@@ -712,7 +754,7 @@ export class TurnEventProjector {
         if (finalText !== null) {
           if (seg.text !== finalText) {
             seg.text = finalText;
-            this.textDirty = true;
+            this.markFullTextRecompose();
           }
           if (this.activeRetryNotice !== null) {
             this.activeRetryNotice = null;
@@ -736,14 +778,14 @@ export class TurnEventProjector {
         });
         this.segmentIndexByMessageId.set(msgId, nextIdx);
         if (finalText !== null) {
-          this.textDirty = true;
+          this.recordTailAppend(finalText, true);
           if (this.activeRetryNotice !== null) {
             this.activeRetryNotice = null;
             this.retryNoticeDirty = true;
           }
         }
       }
-      if (this.textDirty || this.retryNoticeDirty) {
+      if (this.textFullRecompose || this.pendingTextAppend.length > 0 || this.retryNoticeDirty) {
         this.progress.mark();
       }
       return;
@@ -768,8 +810,14 @@ export class TurnEventProjector {
               // Ignore late or replayed chunks for an already completed messageId.
               accepted = false;
             } else {
+              const wasEmpty = seg.text.length === 0;
               seg.text += text;
               this.sealBeforeNextText = false;
+              if (existingIdx === this.segments.length - 1) {
+                this.recordTailAppend(text, wasEmpty);
+              } else {
+                this.markFullTextRecompose();
+              }
             }
           } else {
             this.sealActiveSegment();
@@ -778,25 +826,32 @@ export class TurnEventProjector {
             this.segmentIndexByMessageId.set(chunkMessageId, nextIdx);
             this.activeSegmentIndex = nextIdx;
             this.sealBeforeNextText = false;
+            this.recordTailAppend(text, true);
           }
         } else {
           if (this.sealBeforeNextText) {
             this.sealActiveSegment();
           }
-          const active =
-            this.activeSegmentIndex !== null ? this.segments[this.activeSegmentIndex] : undefined;
+          const activeIdx = this.activeSegmentIndex;
+          const active = activeIdx !== null ? this.segments[activeIdx] : undefined;
           if (active && !active.sealed && !active.completed && active.messageId === null) {
+            const wasEmpty = active.text.length === 0;
             active.text += text;
+            if (activeIdx === this.segments.length - 1) {
+              this.recordTailAppend(text, wasEmpty);
+            } else {
+              this.markFullTextRecompose();
+            }
           } else {
             this.sealActiveSegment();
             const nextIdx = this.segments.length;
             this.segments.push({ messageId: null, text, sealed: false, completed: false });
             this.activeSegmentIndex = nextIdx;
+            this.recordTailAppend(text, true);
           }
           this.sealBeforeNextText = false;
         }
         if (accepted) {
-          this.textDirty = true;
           if (this.activeRetryNotice !== null) {
             this.activeRetryNotice = null;
             this.retryNoticeDirty = true;
@@ -977,6 +1032,11 @@ export class TurnEventProjector {
           this.sealActiveSegment();
         }
       }
+      if (isGenerative) {
+        // Reserve the placeholder segment synchronously so any subsequent text
+        // chunk arriving before `enqueueStructural` commits lands AFTER the card.
+        this.appendGenerativePlaceholderSegment(callId);
+      }
       if (this.activeRetryNotice !== null) {
         this.activeRetryNotice = null;
         this.retryNoticeDirty = true;
@@ -1045,8 +1105,7 @@ export class TurnEventProjector {
 
             if (isGenerativeToolName(target.name, target.title)) {
               this.appendGenerativePlaceholderSegment(target.id);
-              writeLiveText(live, this.composeText());
-              this.textDirty = false;
+              this.writeFullComposedText(live);
             }
             live.statusHint = isTerminalToolStatus(target.status)
               ? null
@@ -1286,17 +1345,24 @@ export class TurnEventProjector {
   }
 
   private async flushBufferedDeltas(mode: "immediate" | "deferred"): Promise<number> {
-    const textDirty = this.textDirty;
+    const fullRecompose = this.textFullRecompose;
+    const composedText = fullRecompose ? this.composeText() : null;
+    const appendDelta = fullRecompose ? "" : this.pendingTextAppend;
     const retryNoticeDirty = this.retryNoticeDirty;
-    const composedText = textDirty ? this.composeText() : null;
     const retryNotice = this.activeRetryNotice;
     const thought = this.pendingThought;
     const thoughtStartedAt = this.thoughtStartedAt;
     const toolDeltas = new Map(this.pendingToolOutput);
 
-    if (!textDirty && !retryNoticeDirty && !thought && toolDeltas.size === 0) return 0;
+    if (!fullRecompose && !appendDelta && !retryNoticeDirty && !thought && toolDeltas.size === 0) {
+      return 0;
+    }
 
-    this.textDirty = false;
+    if (fullRecompose && composedText !== null) {
+      this.textFullRecompose = false;
+      this.syncComposedTail(composedText);
+    }
+    this.pendingTextAppend = "";
     this.retryNoticeDirty = false;
     this.pendingThought = "";
     this.pendingToolOutput.clear();
@@ -1306,21 +1372,25 @@ export class TurnEventProjector {
       (live) => {
         if (!live.active) return;
         if (live.status === "starting") live.status = "running";
+        let hasFreshOutput = false;
         if (composedText !== null) {
-          const hasFreshOutput = writeLiveText(live, composedText);
-          if (hasFreshOutput && !retryNotice) {
-            live.statusHint = null;
-          }
-          if (hasFreshOutput && live.thoughtTiming && live.thoughtTiming.completedAt === null) {
-            live.thoughtTiming = {
-              ...live.thoughtTiming,
-              completedAt: this.kernel.now(),
-            };
-          }
+          hasFreshOutput = writeLiveText(live, composedText);
+        } else if (appendDelta.length > 0) {
+          appendText(live as Draft<LiveTurnState>, "text", appendDelta);
+          hasFreshOutput = true;
+        }
+        if (hasFreshOutput && !retryNotice) {
+          live.statusHint = null;
+        }
+        if (hasFreshOutput && live.thoughtTiming && live.thoughtTiming.completedAt === null) {
+          live.thoughtTiming = {
+            ...live.thoughtTiming,
+            completedAt: this.kernel.now(),
+          };
         }
         if (retryNoticeDirty) {
           live.retryNotice = retryNotice;
-          if (!retryNotice && !thought && composedText && composedText.length > 0) {
+          if (!retryNotice && !thought && live.text.length > 0) {
             live.statusHint = null;
           }
         }

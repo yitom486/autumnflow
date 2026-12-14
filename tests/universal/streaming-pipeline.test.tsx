@@ -2,6 +2,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  createIncrementalComplexMarkdownScanner,
   extractOpenMermaidTail,
   getComplexMarkdownRanges,
   paceComplexMarkdown,
@@ -67,6 +68,50 @@ describe("streaming-markdown scanner and pacing", () => {
     expect(md.slice(ranges[0].start, ranges[0].end)).toBe("```ts\nconst x = 1;\n```\n");
     expect(md.slice(ranges[1].start, ranges[1].end)).toBe("| A | B |\n| --- | --- |\n| 1 | 2 |\n");
     expect(md.slice(ranges[2].start, ranges[2].end)).toBe("$$\nE = mc^2\n$$\n");
+  });
+
+  it("matches full getComplexMarkdownRanges across every character boundary and resets on contraction", () => {
+    const scan = createIncrementalComplexMarkdownScanner();
+    const md = [
+      "Intro paragraph.",
+      "",
+      "```ts",
+      "const a = 1;",
+      "const b = 2;",
+      "```",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "| 3 | 4 |",
+      "",
+      "$$",
+      "E = mc^2",
+      "$$",
+      "",
+      "\\[",
+      "x + y = z",
+      "\\]",
+      "",
+      "> ~~~py",
+      "> print('hi')",
+      "> ~~~",
+      "",
+      "Outro line.",
+    ].join("\n");
+
+    for (let len = 0; len <= md.length; len += 1) {
+      const prefix = md.slice(0, len);
+      expect(scan(prefix)).toEqual(getComplexMarkdownRanges(prefix));
+    }
+
+    // Identical input returns cached ranges
+    const sameRef = scan(md);
+    expect(scan(md)).toBe(sameRef);
+
+    // Contraction / rewrite falls back cleanly
+    const rewritten = "Short\n\n```js\n1\n```\n";
+    expect(scan(rewritten)).toEqual(getComplexMarkdownRanges(rewritten));
   });
 
   it("releases complex blocks dynamically on native rAF without fixed 32ms caps and respects optional budgets", () => {

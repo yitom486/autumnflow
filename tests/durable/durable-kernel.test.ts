@@ -809,4 +809,78 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     await projector.dispose();
     await kernel.close();
   });
+
+  it("keeps incremental tail appends, newline separators, non-tail edits, and generative placeholders exact", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "incremental-append.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/proj",
+      title: "Incremental append fidelity",
+    });
+    const { turnId } = await kernel.beginTurn(conversationId, {
+      text: "test",
+      blocks: [{ type: "text", text: "test" }],
+    });
+
+    const projector = new TurnEventProjector({ kernel, conversationId, turnId });
+
+    // Segment 1 ends with single newline -> next segment adds only one `\n`
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "Line 1" } },
+    });
+    await projector.flush();
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "\n" } },
+    });
+    await projector.flush();
+
+    // Segment 2 ends with double newline -> next segment adds no extra newline
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "Line 2\n\n" } },
+    });
+    await projector.flush();
+
+    // Segment 3 has no trailing newline
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m3", content: { type: "text", text: "Line 3" } },
+    });
+    await projector.flush();
+
+    let live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("Line 1\n\nLine 2\n\nLine 3");
+
+    // Non-tail update on m1 triggers exact full recompose
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_item", messageId: "m1", phase: "completed", text: "Line 1 (edited)\n" },
+    });
+    await projector.flush();
+    live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("Line 1 (edited)\n\nLine 2\n\nLine 3");
+
+    // Generative tool call inserts placeholder and subsequent tail chunk appends cleanly
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "gen-1",
+        name: "show_interactive_card",
+        title: "show_interactive_card",
+        status: "completed",
+      },
+    });
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "After card" } },
+    });
+    await projector.flush();
+
+    live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("Line 1 (edited)\n\nLine 2\n\nLine 3\n\n::acp-tool[gen-1]::\n\nAfter card");
+
+    await projector.dispose();
+    await kernel.close();
+  });
 });

@@ -18,6 +18,10 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+### Fixed
+- **收窄可观测性总览载荷并分离 MCP 长连接计数**：`/api/universal/observability/overview` 的 `recent` / `recentErrors` 不再携带完整 `spans` 明细且窗口扫描改为摘要投影；MCP v2 无状态服务将 `subscriptions/listen` 长连接 SSE 流独立计入 `activeStreams`，不再占住 `activeRequests` 或悬挂长时请求 span。
+- **优化长文本流式投影与 Markdown 复杂块增量扫描**：`TurnEventProjector` 尾部追加改为 O(delta) 增量 `appendText` 提交并同步占位生成式工具卡片顺序；`useSmoothStreamText` 接入 `createIncrementalComplexMarkdownScanner` 复用已闭合块前缀，避免每次流式增量全量重扫全文。
+
 ## [0.2.6] - 2026-12-13
 
 ### Added

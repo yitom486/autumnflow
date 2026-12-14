@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { getComplexMarkdownRanges, paceComplexMarkdown } from "@/lib/streaming-markdown";
+import {
+  createIncrementalComplexMarkdownScanner,
+  paceComplexMarkdown,
+  type MarkdownBlockRange,
+} from "@/lib/streaming-markdown";
 
 export const SMOOTHING_TIME_CONSTANT_MS = 60;
 /**
@@ -9,14 +13,7 @@ export const SMOOTHING_TIME_CONSTANT_MS = 60;
  */
 export const SNAPSHOT_SNAP_THRESHOLD_CHARS = 800;
 
-function mightHaveComplexMarkdown(text: string): boolean {
-  return (
-    text.includes("```") ||
-    text.includes("~~~") ||
-    text.includes("|") ||
-    text.includes("$$")
-  );
-}
+const EMPTY_COMPLEX_RANGES: readonly MarkdownBlockRange[] = [];
 
 /**
  * Exponential catch-up stream position (`1 - exp(-dt / 60ms)`):
@@ -72,8 +69,12 @@ export function useSmoothStreamText(
   const [displayedLen, setDisplayedLen] = useState<number>(() => text.length);
   const displayedLenRef = useRef(displayedLen);
   const positionRef = useRef(displayedLen);
+  const scanComplexRangesRef = useRef<((markdown: string) => MarkdownBlockRange[]) | null>(null);
+  if (scanComplexRangesRef.current === null) {
+    scanComplexRangesRef.current = createIncrementalComplexMarkdownScanner();
+  }
   const complexRanges = useMemo(
-    () => (isStreaming && mightHaveComplexMarkdown(text) ? getComplexMarkdownRanges(text) : []),
+    () => (isStreaming ? scanComplexRangesRef.current!(text) : EMPTY_COMPLEX_RANGES),
     [text, isStreaming],
   );
   const targetRef = useRef({ text, complexRanges });

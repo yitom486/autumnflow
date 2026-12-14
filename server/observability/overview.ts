@@ -100,6 +100,24 @@ function agentStats(
     .sort((left, right) => right.turns - left.turns);
 }
 
+function toTraceSummary(
+  trace: ObservabilityTraceSummary,
+): ObservabilityTraceSummary {
+  return {
+    traceId: trace.traceId,
+    startedMs: trace.startedMs,
+    durationMs: trace.durationMs,
+    rootName: trace.rootName,
+    status: trace.status,
+    outcome: trace.outcome,
+    agentId: trace.agentId,
+    conversationId: trace.conversationId,
+    turnId: trace.turnId,
+    spanCount: trace.spanCount,
+    errorKind: trace.errorKind,
+  };
+}
+
 export async function buildObservabilityOverview(
   options: BuildObservabilityOverviewOptions,
 ): Promise<ObservabilityOverview> {
@@ -113,10 +131,13 @@ export async function buildObservabilityOverview(
   const ordered = traces
     .slice()
     .sort((left, right) => right.startedMs - left.startedMs);
-  const recent = ordered.slice(0, 12);
+  const recent: ObservabilityTraceSummary[] = ordered
+    .slice(0, 12)
+    .map(toTraceSummary);
   const recentErrors: ObservabilityTraceSummary[] = ordered
     .filter((trace) => trace.outcome === "error")
-    .slice(0, 8);
+    .slice(0, 8)
+    .map(toTraceSummary);
 
   return {
     generatedAt: now,

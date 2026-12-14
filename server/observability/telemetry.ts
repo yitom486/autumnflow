@@ -448,14 +448,14 @@ export class ObservabilityService {
     return trace ? traceView(trace) : null;
   }
 
-  async getTurnTraces(windowMs: number): Promise<ObservabilityTraceView[]> {
+  async getTurnTraces(windowMs: number): Promise<ObservabilityTraceSummary[]> {
     return (await this.getTurnTraceWindow(windowMs)).traces;
   }
 
   async getTurnTraceWindow(
     windowMs: number,
     maxTraces = MAX_OVERVIEW_TRACES,
-  ): Promise<{ traces: ObservabilityTraceView[]; truncated: boolean }> {
+  ): Promise<{ traces: ObservabilityTraceSummary[]; truncated: boolean }> {
     await this.ensureInit();
     if (!this.recorder) return { traces: [], truncated: false };
     const startMin = Date.now() - Math.max(60_000, windowMs);
@@ -474,7 +474,7 @@ export class ObservabilityService {
       if (!cursor || page.traces.length === 0) break;
     }
     return {
-      traces: traces.slice(0, budget).map(traceView),
+      traces: traces.slice(0, budget).map(traceSummary),
       truncated: Boolean(cursor) || traces.length > budget,
     };
   }
@@ -524,7 +524,7 @@ export function setObservabilityForTests(next: ObservabilityService | null): voi
   service = next;
 }
 
-export function summarizeTraces(traces: readonly ObservabilityTraceView[]): {
+export function summarizeTraces(traces: readonly ObservabilityTraceSummary[]): {
   total: number;
   ok: number;
   errors: number;

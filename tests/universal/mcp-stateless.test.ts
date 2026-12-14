@@ -349,7 +349,59 @@ describe("Studio MCP 2026 stateless transport", () => {
     expect(response.status).toBe(200);
     await response.text();
     const health = await fetch(new URL("/health", url));
-    const body = (await health.json()) as { activeRequests: number };
+    const body = (await health.json()) as { activeRequests: number; activeStreams: number };
     expect(body.activeRequests).toBe(0);
+    expect(body.activeStreams).toBe(0);
+  });
+
+  it("tracks long-lived subscriptions/listen streams separately from active RPC requests", async () => {
+    const { url } = await startMcpUiServer(0);
+    const controller = new AbortController();
+    const listenResponse = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream, application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "MCP-Method": "subscriptions/listen",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "subscriptions/listen",
+        params: {
+          notifications: {
+            toolsListChanged: true,
+          },
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    try {
+      expect(listenResponse.status).toBe(200);
+      const healthOpen = (await (await fetch(new URL("/health", url))).json()) as {
+        activeRequests: number;
+        activeStreams: number;
+      };
+      expect(healthOpen.activeRequests).toBe(0);
+      expect(healthOpen.activeStreams).toBe(1);
+      expect(getStudioMcpHealthSnapshot().activeRequests).toBe(0);
+    } finally {
+      controller.abort();
+      await listenResponse.body?.cancel().catch(() => {});
+    }
+
+    await delay(50);
+    const healthClosed = (await (await fetch(new URL("/health", url))).json()) as {
+      activeRequests: number;
+      activeStreams: number;
+    };
+    expect(healthClosed.activeRequests).toBe(0);
+    expect(healthClosed.activeStreams).toBe(0);
   });
 });
