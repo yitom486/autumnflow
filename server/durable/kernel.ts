@@ -1500,6 +1500,103 @@ export class AutumnFlowDurableKernel {
     }, ctx);
   }
 
+  /**
+   * Read privacy-safe numeric `af.turn` usage samples updated since `windowStartMs`.
+   * Never extracts prompt text, assistant text, tool outputs, or file paths.
+   * Deduplicates by monotonic entry ID so forked conversations never double-count ancestry.
+   */
+  async readTurnUsageSamples(
+    windowStartMs: number,
+    options: { maxConversations?: number; maxEntriesPerConversation?: number } = {},
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<
+    Array<{
+      entryId: number;
+      conversationId: number;
+      agentId: string;
+      timestampMs: number;
+      usage: NonNullable<TurnEntryData["usage"]>;
+    }>
+  > {
+    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    if (!catalog) return [];
+
+    const maxConversations = Math.max(1, Math.min(options.maxConversations ?? 200, 500));
+    const maxEntriesPerConversation = Math.max(
+      10,
+      Math.min(options.maxEntriesPerConversation ?? 400, 1000),
+    );
+    const pageSize = 100;
+
+    const candidates = Object.values(catalog.byId)
+      .filter((row) => row.updatedAt >= windowStartMs)
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, maxConversations);
+
+    if (candidates.length === 0) return [];
+
+    const seenEntryIds = new Set<number>();
+    const samples: Array<{
+      entryId: number;
+      conversationId: number;
+      agentId: string;
+      timestampMs: number;
+      usage: NonNullable<TurnEntryData["usage"]>;
+    }> = [];
+
+    await this.session.commit(async (tx) => {
+      for (const row of candidates) {
+        const convId = asConversationId(row.conversationId);
+        let maxEntryId: EntryId | undefined;
+        let scanned = 0;
+
+        while (scanned < maxEntriesPerConversation) {
+          const remaining = maxEntriesPerConversation - scanned;
+          const limit = Math.min(pageSize, remaining);
+          const page = await tx.scanEntries(
+            {
+              conversationId: convId,
+              order: "descending",
+              ...(maxEntryId !== undefined ? { maxEntryId } : {}),
+            },
+            limit,
+          );
+          if (page.items.length === 0) break;
+          scanned += page.items.length;
+
+          let reachedBeforeWindow = false;
+          for (const rec of page.items) {
+            const entryId = Number(rec.id);
+            if (AfTurnEntry.is(rec)) {
+              const turnTs = rec.data.completedAt || rec.data.startedAt;
+              if (turnTs < windowStartMs && rec.data.startedAt < windowStartMs) {
+                reachedBeforeWindow = true;
+                break;
+              }
+              if (rec.data.usage && !seenEntryIds.has(entryId)) {
+                seenEntryIds.add(entryId);
+                samples.push({
+                  entryId,
+                  conversationId: row.conversationId,
+                  agentId: row.agentId,
+                  timestampMs: turnTs,
+                  usage: rec.data.usage,
+                });
+              }
+            }
+          }
+
+          if (reachedBeforeWindow || page.items.length < limit) break;
+          const lastId = Number(page.items[page.items.length - 1].id);
+          if (lastId <= 1) break;
+          maxEntryId = asEntryId(lastId - 1);
+        }
+      }
+    }, ctx);
+
+    return samples;
+  }
+
   // ── Snapshots & Live Observers (Bridge into Chord Host Facets) ──
 
   snapshotCatalog(ctx: Context = BACKGROUND_CONTEXT): Promise<Readonly<ConversationCatalogState> | undefined> {

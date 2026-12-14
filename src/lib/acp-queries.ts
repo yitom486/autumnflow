@@ -85,14 +85,19 @@ export function invalidateGit(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: ["universal", "git"], exact: false });
 }
 
-/** Live operations overview; polls only while the dashboard is mounted. */
-export function useObservabilityOverview(windowMs: number, enabled = true) {
+/** Live operations overview; polls at a gentle cadence only while mounted and unpaused. */
+export function useObservabilityOverview(
+  windowMs: number,
+  enabled = true,
+  refetchInterval: number | false = 15_000,
+) {
   return useQuery({
     queryKey: acpKeys.observabilityOverview(windowMs),
     queryFn: () => getObservabilityOverview(windowMs),
     enabled,
-    refetchInterval: 5_000,
-    staleTime: 2_000,
+    refetchInterval: enabled ? refetchInterval : false,
+    placeholderData: (previousData) => previousData,
+    staleTime: 5_000,
     retry: 1,
   });
 }
@@ -100,13 +105,15 @@ export function useObservabilityOverview(windowMs: number, enabled = true) {
 export function useObservabilityTraces(
   query: ObservabilityTraceQuery = {},
   enabled = true,
+  refetchInterval: number | false = 15_000,
 ) {
   return useQuery({
     queryKey: acpKeys.observabilityTraces(query),
     queryFn: () => getObservabilityTraces(query),
     enabled,
-    refetchInterval: 5_000,
-    staleTime: 2_000,
+    refetchInterval: enabled ? refetchInterval : false,
+    placeholderData: (previousData) => previousData,
+    staleTime: 5_000,
     retry: 1,
   });
 }

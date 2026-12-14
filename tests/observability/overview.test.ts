@@ -255,7 +255,8 @@ describe("observability overview", () => {
   });
 
   it("places traces in five-minute buckets and ignores traces outside the window", async () => {
-    const now = Date.now();
+    // Fixed wall-clock inside [12:00, 12:05) so clock-aligned 5m buckets are deterministic
+    const now = Date.UTC(2026, 11, 14, 12, 4, 0);
     const traceAt = (
       traceId: string,
       offsetMs: number,
@@ -279,6 +280,7 @@ describe("observability overview", () => {
     const overview = await buildObservabilityOverview({
       service,
       windowMs: 60 * 60 * 1000,
+      now,
       work: {
         activeTurns: 0,
         queuedPrompts: 0,
@@ -323,6 +325,185 @@ describe("observability overview", () => {
     expect(overview.throughput[11]).toMatchObject({ total: 1, errors: 0 });
     expect(overview.throughput[10]).toMatchObject({ total: 1, errors: 1 });
     expect(overview.throughput.reduce((sum, bucket) => sum + bucket.total, 0)).toBe(2);
+  });
+
+  it("keeps clock-aligned bucket timestamps stable across polls and uses 6h buckets for 7d", async () => {
+    const service = {
+      getTurnTraceWindow: async () => ({ traces: [] as ObservabilityTraceView[], truncated: false }),
+    } as unknown as ObservabilityService;
+    const base = {
+      service,
+      work: {
+        activeTurns: 0,
+        queuedPrompts: 0,
+        pendingPermissions: 0,
+        pendingElicitations: 0,
+        connectedAgents: [],
+      },
+      daemon: {
+        mode: "local" as const,
+        healthy: true,
+        pid: null,
+        uptimeMs: 0,
+        activeTurns: 0,
+        connectedAgents: 0,
+        draining: false,
+      },
+      mcp: {
+        mode: "stateless" as const,
+        protocolVersion: "2026-07-28",
+        running: false,
+        url: null,
+        port: null,
+        discoveries: 0,
+        disconnects: 0,
+        requests: 0,
+        failures: 0,
+        activeRequests: 0,
+        lastRequestAt: null,
+        lastDiscoveredAt: null,
+        hasDiscoveredClient: false,
+      },
+      telemetry: {
+        enabled: true,
+        storage: "sqlite" as const,
+        dbPath: null,
+        droppedSpans: 0,
+        droppedMeasurements: 0,
+      },
+    };
+
+    const poll1 = await buildObservabilityOverview({
+      ...base,
+      windowMs: 24 * 60 * 60 * 1000,
+      now: Date.UTC(2026, 11, 14, 12, 10, 5),
+    });
+    const poll2 = await buildObservabilityOverview({
+      ...base,
+      windowMs: 24 * 60 * 60 * 1000,
+      now: Date.UTC(2026, 11, 14, 12, 10, 20),
+    });
+    expect(poll1.throughput.map((b) => b.bucketMs)).toEqual(
+      poll2.throughput.map((b) => b.bucketMs),
+    );
+
+    const sevenDay = await buildObservabilityOverview({
+      ...base,
+      windowMs: 7 * 24 * 60 * 60 * 1000,
+      now: Date.UTC(2026, 11, 14, 12, 10, 5),
+    });
+    expect(sevenDay.throughput).toHaveLength(28);
+  });
+
+  it("merges token usage samples into overview.tokens and per-agent stats", async () => {
+    const now = Date.UTC(2026, 11, 14, 12, 0, 0);
+    const service = {
+      getTurnTraceWindow: async () => ({
+        traces: [trace(0, "ok", "opencode")],
+        truncated: false,
+      }),
+    } as unknown as ObservabilityService;
+
+    const overview = await buildObservabilityOverview({
+      service,
+      windowMs: 24 * 60 * 60 * 1000,
+      now,
+      usageSamples: [
+        {
+          entryId: 10,
+          conversationId: 1,
+          agentId: "opencode",
+          timestampMs: now - 60_000,
+          usage: {
+            usedTokens: 200_000,
+            maxTokens: 1_000_000,
+            inputTokens: 10_000,
+            outputTokens: 2_000,
+            thoughtTokens: 3_000,
+            totalTokens: 115_000,
+            cachedReadTokens: 100_000,
+            cachedWriteTokens: 0,
+            costUsd: 0.12,
+            currency: "USD",
+          },
+        },
+        {
+          entryId: 11,
+          conversationId: 2,
+          agentId: "codex",
+          timestampMs: now - 30_000,
+          usage: {
+            usedTokens: 129_200,
+            maxTokens: 258_400,
+            promptTokens: 81_210,
+            inputTokens: 457,
+            outputTokens: 143,
+            cachedReadTokens: 80_753,
+            cachedWriteTokens: 0,
+            costUsd: null,
+            currency: null,
+          },
+        },
+      ],
+      work: {
+        activeTurns: 0,
+        queuedPrompts: 0,
+        pendingPermissions: 0,
+        pendingElicitations: 0,
+        connectedAgents: [],
+      },
+      daemon: {
+        mode: "local",
+        healthy: true,
+        pid: null,
+        uptimeMs: 0,
+        activeTurns: 0,
+        connectedAgents: 0,
+        draining: false,
+      },
+      mcp: {
+        mode: "stateless",
+        protocolVersion: "2026-07-28",
+        running: false,
+        url: null,
+        port: null,
+        discoveries: 0,
+        disconnects: 0,
+        requests: 0,
+        failures: 0,
+        activeRequests: 0,
+        lastRequestAt: null,
+        lastDiscoveredAt: null,
+        hasDiscoveredClient: false,
+      },
+      telemetry: {
+        enabled: true,
+        storage: "sqlite",
+        dbPath: null,
+        droppedSpans: 0,
+        droppedMeasurements: 0,
+      },
+    });
+
+    expect(overview.tokens).toMatchObject({
+      turnsWithUsage: 2,
+      uncachedInputTokens: 10_457,
+      cachedReadTokens: 180_753,
+      outputTokens: 2_143,
+      thoughtTokens: 3_000,
+      netTokens: 15_600,
+      contextSessions: 2,
+      estimatedCostUsd: 0.12,
+      currency: "USD",
+      snapshotOnlyAgents: ["codex"],
+    });
+    expect(overview.tokens.contextPeakRatio).toBeCloseTo(0.5);
+    expect(overview.tokens.contextAvgRatio).toBeCloseTo(0.35);
+    expect(overview.agents.find((a) => a.agentId === "opencode")?.tokens?.netTokens).toBe(15_000);
+    expect(overview.agents.find((a) => a.agentId === "codex")?.tokens).toMatchObject({
+      netTokens: 600,
+      snapshotOnly: true,
+    });
   });
 
   it("clamps the requested window to one hour through seven days", async () => {
