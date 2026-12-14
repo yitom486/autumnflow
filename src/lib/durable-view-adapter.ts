@@ -32,6 +32,7 @@ import type { Message } from "./message-types";
 import type { PendingElicitation, PendingPermission, AgentSummary } from "./universal-api";
 import type { QueuedPrompt, UsageState } from "@/stores/studio/types";
 import type { SessionItem } from "@/components/universal/SessionRow";
+import { mergeAssistantTurns } from "@/lib/threads";
 
 function formatTime(epochMs: number): string {
   try {
@@ -349,14 +350,97 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
  * ticks so downstream `WeakMap` caches (`convertAcpMessages`, assistant-ui's
  * external store converter, and `React.memo` on tool cards) stay O(1).
  */
+function addUsagePart(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a + b;
+}
+
+function mergeDisplayUsage(
+  previous: Message["usage"],
+  incoming: Message["usage"],
+): Message["usage"] {
+  if (!previous) return incoming;
+  if (!incoming) return previous;
+  const previousCost = previous.cost;
+  const incomingCost = incoming.cost;
+  return {
+    ...incoming,
+    // used/size describe the context snapshot; keep the newest window.
+    used: incoming.used || previous.used,
+    size: incoming.size || previous.size,
+    cost:
+      previousCost && incomingCost && previousCost.currency === incomingCost.currency
+        ? { amount: previousCost.amount + incomingCost.amount, currency: incomingCost.currency }
+        : incomingCost ?? previousCost,
+    cachedTokens: addUsagePart(previous.cachedTokens, incoming.cachedTokens),
+    inputTokens: addUsagePart(previous.inputTokens, incoming.inputTokens),
+    outputTokens: addUsagePart(previous.outputTokens, incoming.outputTokens),
+    totalTokens: addUsagePart(previous.totalTokens, incoming.totalTokens),
+    thoughtTokens: addUsagePart(previous.thoughtTokens, incoming.thoughtTokens),
+    cachedWriteTokens: addUsagePart(previous.cachedWriteTokens, incoming.cachedWriteTokens),
+    sessionInputTokens: incoming.sessionInputTokens ?? previous.sessionInputTokens,
+    sessionOutputTokens: incoming.sessionOutputTokens ?? previous.sessionOutputTokens,
+    sessionTotalTokens: incoming.sessionTotalTokens ?? previous.sessionTotalTokens,
+  };
+}
+
+/**
+ * Background ACP turns are durable assistant entries, not new chat bubbles.
+ * Fold them into the preceding assistant bubble so late background work stays
+ * visible in context without leaving a trail of tiny tool-only cards.
+ *
+ * The group keeps the first message id: assistant-ui's external store updates
+ * that message in place as later background turns arrive instead of retaining
+ * each one as a sibling branch.
+ */
+export function coalesceBackgroundAssistantMessages(messages: Message[]): Message[] {
+  const out: Message[] = [];
+  let changed = false;
+  for (const msg of messages) {
+    const prev = out[out.length - 1];
+    const adjacentAssistant =
+      prev?.role === "assistant" &&
+      msg.role === "assistant" &&
+      msg.stopReason === "background";
+    if (!adjacentAssistant) {
+      out.push(msg);
+      continue;
+    }
+
+    const [merged] = mergeAssistantTurns([prev, msg]);
+    out[out.length - 1] = {
+      ...merged,
+      // Keep the group id stable while latest entry metadata stays actionable.
+      id: prev.id,
+      entryId: msg.entryId ?? prev.entryId,
+      turnId: msg.turnId ?? prev.turnId,
+      turnStatus: msg.turnStatus ?? prev.turnStatus,
+      stopReason: msg.stopReason ?? prev.stopReason,
+      errorMessage: msg.errorMessage ?? prev.errorMessage,
+      timestamp: msg.timestamp || prev.timestamp,
+      startedAt: prev.startedAt ?? msg.startedAt,
+      completedAt: msg.completedAt ?? prev.completedAt,
+      seenAt: msg.seenAt ?? prev.seenAt,
+      usage: mergeDisplayUsage(prev.usage, msg.usage),
+      citations: msg.citations?.length ? msg.citations : prev.citations,
+      statusHint: msg.statusHint ?? prev.statusHint,
+      model: msg.model ?? prev.model,
+      mode: msg.mode ?? prev.mode,
+    };
+    changed = true;
+  }
+  return changed ? out : messages;
+}
+
 export function projectTranscriptAndLiveToMessages(
   transcript: TranscriptWindowDto | undefined,
   live: LiveTurnState | undefined,
 ): Message[] {
   const committed = projectTranscriptMessages(transcript);
   const liveMsg = projectLiveMessage(live);
-  if (!liveMsg) return committed;
-  return committed.length === 0 ? [liveMsg] : [...committed, liveMsg];
+  const combined = !liveMsg ? committed : committed.length === 0 ? [liveMsg] : [...committed, liveMsg];
+  return coalesceBackgroundAssistantMessages(combined);
 }
 
 export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | undefined): QueuedPrompt[] {

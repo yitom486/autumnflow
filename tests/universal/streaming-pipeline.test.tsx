@@ -597,6 +597,53 @@ describe("snapshot-vs-delta streaming, projection ref stability, and tool card w
     };
     expect(projectTranscriptAndLiveToMessages(settledTranscript, undefined)[1].id).toBe(m1[1].id);
 
+    // Background turns append to the preceding assistant bubble instead of
+    // creating a trail of tiny tool/thought-only cards.
+    const backgroundTranscript: TranscriptWindowDto = {
+      entries: [
+        ...settledTranscript.entries,
+        {
+          id: 3,
+          conversationId: 1,
+          kind: "af.turn",
+          data: {
+            turnId: "bg-1",
+            externalTurnId: null,
+            userEntryId: null,
+            status: "done",
+            stopReason: "background",
+            errorMessage: null,
+            errorKind: null,
+            errorNextAction: null,
+            text: "后台任务完成。",
+            progressText: null,
+            thought: "后台思考",
+            thoughtTiming: null,
+            toolCalls: [tool0],
+            plan: [],
+            contentBlocks: [],
+            artifacts: [],
+            images: [],
+            usage: null,
+            model: null,
+            mode: null,
+            startedAt: 2100,
+            completedAt: 2200,
+          },
+        },
+      ],
+      hasEarlier: false,
+      oldestEntryId: 1,
+    };
+    const coalesced = projectTranscriptAndLiveToMessages(backgroundTranscript, undefined);
+    expect(coalesced).toHaveLength(2);
+    expect(coalesced[1].id).toBe("turn-t1");
+    expect(coalesced[1].entryId).toBe(3);
+    expect(coalesced[1].content).toContain("hi");
+    expect(coalesced[1].content).toContain("后台任务完成。");
+    expect(coalesced[1].thought).toContain("后台思考");
+    expect(coalesced[1].toolCalls?.[0]?.id).toBe("tc-0");
+
     // Historical message keeps exact same object identity across every live tick
     expect(m2[0]).toBe(m1[0]);
     expect(m3[0]).toBe(m1[0]);
