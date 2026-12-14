@@ -1,3 +1,4 @@
+import { executeRemote, inspectRemote, remoteCommand, remoteName } from "../git-remote";
 import { parseWslCwd, wslUncFromLinux } from "../wsl";
 import { lstat } from "node:fs/promises";
 /**
@@ -6,6 +7,7 @@ import { lstat } from "node:fs/promises";
  * Guards: cwd must exist + be a git repo; file must stay inside cwd;
  * outputs are byte-capped.
  */
+import { createMiddleware } from "hono/factory";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { json, jsonBody, optStr, type BodyEnv } from "./shared";
@@ -18,16 +20,15 @@ const fileOpBody = z.looseObject({ cwd: optStr, file: optStr });
 
 /** POST stage/restore share the same shape: {cwd, file} → git <args> -- <rel>. */
 function fileOp(gitArgs: string[], label: string) {
-  return async (c: Context<BodyEnv<z.infer<typeof fileOpBody>>>) => {
+  return async (c: Context<BodyEnv<z.infer<typeof fileOpBody>> & Worktree>) => {
     try {
       const body = c.get("body");
-      const resolved = await resolveRepo(String(body.cwd || ""));
-      if (!resolved.repo) return json({ ok: false, error: resolved.error }, 400);
-      const target = repoRelative(resolved.repo, String(body.file || ""));
+      const repo = c.get("repo");
+      const target = repoRelative(repo, String(body.file || ""));
       if (!target) return json({ ok: false, error: "file 必须位于仓库内" }, 400);
       const stat = await lstat(target.abs).catch(() => null);
       if (stat?.isDirectory()) return json({ ok: false, error: "请选择单个文件" }, 400);
-      const res = await runGit(resolved.repo, [...gitArgs, "--", target.rel]);
+      const res = await runGit(repo, [...gitArgs, "--", target.rel]);
       if (!res.ok) return json({ ok: false, error: res.out || `${label} 失败` }, 500);
       return json({ ok: true });
     } catch (err: unknown) {
@@ -38,8 +39,47 @@ function fileOp(gitArgs: string[], label: string) {
 
 export const gitRouter = new Hono();
 
-gitRouter.post("/stage", jsonBody(fileOpBody), fileOp(["add"], "git add"));
-gitRouter.post("/restore", jsonBody(fileOpBody), fileOp(["restore"], "git restore"));
+// The UI can be open in several windows. Keep branch switches, index changes
+// and network operations on one worktree mutually exclusive across those windows.
+type Worktree = { Variables: { body: { cwd?: string | null }; repo: string } };
+const gitJobs = new Set<string>();
+const reserveWorktree = createMiddleware<Worktree>(async (c, next) => {
+  const { repo, error } = await resolveRepo(c.get("body").cwd ?? "");
+  if (!repo) return json({ ok: false, error }, 400);
+  if (gitJobs.has(repo)) return json({ ok: false, error: "此工作树正在处理 Git 操作，请稍后重试。" }, 409);
+  gitJobs.add(repo);
+  c.set("repo", repo);
+  try {
+    await next();
+  } finally {
+    gitJobs.delete(repo);
+  }
+});
+
+gitRouter.get("/remote", async (c) => {
+  const { repo, error } = await resolveRepo(c.req.query("cwd") ?? "");
+  if (!repo) return json({ ok: false, error }, 400);
+  const remote = c.req.query("remote");
+  if (remote && !remoteName.safeParse(remote).success) return json({ ok: false, error: "远程名无效" }, 400);
+  try {
+    return json({ ok: true, ...(await inspectRemote(repo, remote)) });
+  } catch (err) {
+    return json({ ok: false, error: errorMessage(err) }, 409);
+  }
+});
+
+gitRouter.post("/remote", jsonBody(remoteCommand), reserveWorktree, async (c) => {
+  const command = c.get("body");
+  const repo = c.get("repo");
+  try {
+    return json({ ok: true, ...(await executeRemote(repo, command)) });
+  } catch (err) {
+    return json({ ok: false, error: errorMessage(err) }, 409);
+  }
+});
+
+gitRouter.post("/stage", jsonBody(fileOpBody), reserveWorktree, fileOp(["add"], "git add"));
+gitRouter.post("/restore", jsonBody(fileOpBody), reserveWorktree, fileOp(["restore"], "git restore"));
 
 gitRouter.get("/status", async (c) => {
   const resolved = await resolveRepo(c.req.query("cwd") || "");
@@ -58,10 +98,9 @@ gitRouter.get("/status", async (c) => {
   });
 });
 
-gitRouter.post("/unstage", jsonBody(fileOpBody), async (c) => {
-  const { cwd, file } = c.get("body");
-  const { repo, error } = await resolveRepo(cwd || "");
-  if (!repo) return json({ ok: false, error }, 400);
+gitRouter.post("/unstage", jsonBody(fileOpBody), reserveWorktree, async (c) => {
+  const { file } = c.get("body");
+  const repo = c.get("repo");
   const t = repoRelative(repo, file || "");
   if (!t) return json({ ok: false, error: "路径无效" }, 400);
   const head = await runGit(repo, ["rev-parse", "--verify", "HEAD"]);
@@ -139,10 +178,10 @@ gitRouter.post(
   jsonBody(
     z.object({ cwd: z.string(), file: z.string(), id: z.string(), action: z.enum(["stage", "unstage", "restore"]) }),
   ),
+  reserveWorktree,
   async (c) => {
-    const { cwd, file, id, action } = c.get("body");
-    const { repo, error } = await resolveRepo(cwd);
-    if (!repo) return json({ ok: false, error }, 400);
+    const { file, id, action } = c.get("body");
+    const repo = c.get("repo");
     const t = repoRelative(repo, file);
     if (!t) return json({ ok: false, error: "路径无效" }, 400);
     const { hunks } = await readDiff(repo, t.rel, action === "unstage" ? "staged" : "working");
@@ -223,10 +262,10 @@ gitRouter.post(
       index: z.string().optional(),
     }),
   ),
+  reserveWorktree,
   async (c) => {
-    const { cwd, action, value, index } = c.get("body");
-    const { repo, error } = await resolveRepo(cwd);
-    if (!repo) return json({ ok: false, error }, 400);
+    const { action, value, index } = c.get("body");
+    const repo = c.get("repo");
     const invalid = (error: string) => json({ ok: false, error }, 409);
     if (!value || value.includes("\0")) return invalid("请输入名称或提交说明");
     let args: string[];
@@ -261,11 +300,14 @@ gitRouter.post(
         const folder =
           path.basename(repo) + "-" + value.replace(/[^a-zA-Z0-9_.-]/g, "-") + "-" + digest(value).slice(0, 6);
         args = ["worktree", "add", "-b", value, "../" + folder, "HEAD"];
-      } else if (action === "branch") args = ["switch", "-c", value];
+      } else if (action === "branch") args = ["switch", "--no-overwrite-ignore", "-c", value];
       else {
         if (!(await runGit(repo, ["show-ref", "--verify", "--quiet", "refs/heads/" + value])).ok)
           return invalid("请选择现有本地分支");
-        args = action === "merge" ? ["merge", "--ff-only", "refs/heads/" + value] : ["switch", "--", value];
+        args =
+          action === "merge"
+            ? ["merge", "--ff-only", "--no-overwrite-ignore", "refs/heads/" + value]
+            : ["switch", "--no-overwrite-ignore", "--", value];
       }
     }
     const result = await runGit(repo, args);

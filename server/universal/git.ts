@@ -2,7 +2,7 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { gitSpawnForCwd, parseWslCwd, wslUncFromLinux } from "./wsl";
+import { gitSpawnForCwd, parseWslCwd, wslUncFromLinux, type SpawnPlan } from "./wsl";
 
 export const GIT_MAX_BYTES = 300_000;
 
@@ -13,18 +13,41 @@ export const GIT_MAX_BYTES = 300_000;
  * 后都会问一次 git status，智能体提交时会连续写文件，于是 git status 一次次
  * 同步执行，其它请求（回应提问、聊天流）全排在后面，界面就成了"提交中…"卡住。
  */
-export function runGit(
-  cwd: string,
-  args: string[],
-  input?: string,
+export function runGit(cwd: string, args: string[], input?: string, timeout = 15_000) {
+  const plan = gitSpawnForCwd(process.platform, cwd, ["--literal-pathspecs", ...args], process.cwd());
+  return runCommand(plan, input, timeout);
+}
+
+// GitHub authentication belongs to the CLI. No tokens are read into the UI.
+export function runGithub(cwd: string, args: string[], input?: string) {
+  const wsl = process.platform === "win32" ? parseWslCwd(cwd) : null;
+  const plan = wsl
+    ? {
+        shell: "wsl.exe",
+        args: ["-d", wsl.distro, "--cd", wsl.linuxPath, "--", "gh", ...args],
+        spawnCwd: process.cwd(),
+      }
+    : { shell: "gh", args, spawnCwd: cwd };
+  return runCommand(plan, input, 45_000);
+}
+
+function runCommand(
+  plan: SpawnPlan,
+  input: string | undefined,
+  timeout: number,
 ): Promise<{ ok: boolean; out: string; truncated?: boolean }> {
   return new Promise((resolve) => {
     try {
-      // WSL 工作区：UNC 做不了子进程 cwd，改走 wsl.exe --cd（仓库语义不变）。
-      const plan = gitSpawnForCwd(process.platform, cwd, ["--literal-pathspecs", ...args], process.cwd());
       const child = spawn(plan.shell, plan.args, {
         cwd: plan.spawnCwd,
         windowsHide: true,
+        env: {
+          ...process.env,
+          GIT_TERMINAL_PROMPT: "0",
+          GH_PROMPT_DISABLED: "1",
+          GH_NO_UPDATE_NOTIFIER: "1",
+          GCM_INTERACTIVE: "never",
+        },
       });
       let out = "";
       let err = "";
@@ -44,8 +67,9 @@ export function runGit(
         try {
           child.kill();
         } catch {}
+        err = "操作超时，请刷新核对结果";
         finish(false);
-      }, 15_000);
+      }, timeout);
       child.stdout?.on("data", (d) => {
         if (out.length < GIT_MAX_BYTES) out += d;
         else truncated = true;
@@ -54,7 +78,10 @@ export function runGit(
       child.stderr?.on("data", (d) => {
         if (err.length < GIT_MAX_BYTES) err += d;
       });
-      child.on("error", () => finish(false));
+      child.on("error", (error) => {
+        err = error.message;
+        finish(false);
+      });
       child.on("close", (code) => finish(code === 0));
     } catch (err) {
       resolve({ ok: false, out: (err as Error).message });

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
+import { GitRemotePanel } from "./GitRemotePanel";
+import { useMutation, useQueryClient, useQuery, useIsMutating } from "@tanstack/react-query";
 import { X, RefreshCw, FileDiff, Columns2, AlignLeft, Plus, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -55,7 +56,7 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
   const loading = statusQuery.isFetching;
 
   const [scope, setScope] = useState<"working" | "staged">("working");
-  const [panel, setPanel] = useState<"changes" | "branches" | "log" | "stash">("changes");
+  const [panel, setPanel] = useState<"changes" | "branches" | "log" | "stash" | "remote">("changes");
   const [draft, setDraft] = useState("");
   const [name, setName] = useState("");
   const workspace = useQuery({
@@ -76,7 +77,8 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
     onError: (err) => setMsg(errorMessage(err)),
     onSettled: () => invalidateGit(qc),
   });
-  const busy = mutation.isPending || statusQuery.isFetching || workspace.isFetching;
+  const syncing = useIsMutating({ mutationKey: ["git-remote", cwd] }) > 0;
+  const busy = syncing || mutation.isPending || statusQuery.isFetching || workspace.isFetching;
   const run = (task: () => Promise<unknown>, question?: string) => {
     if (!busy && cwd && (!question || confirm(question))) mutation.mutate(task);
   };
@@ -213,15 +215,24 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
             [
               ["changes", "变更"],
               ["branches", "分支与工作树"],
+              ["remote", "远程与 PR"],
               ["log", "历史"],
               ["stash", "储藏"],
             ] as const
           ).map(([key, label]) => (
-            <Button key={key} size="sm" variant={panel === key ? "secondary" : "ghost"} onClick={() => setPanel(key)}>
+            <Button
+              key={key}
+              size="sm"
+              variant={panel === key ? "secondary" : "ghost"}
+              onClick={() => {
+                setMsg(null);
+                setPanel(key);
+              }}
+            >
               {label}
             </Button>
           ))}
-          {data?.github && branch && branch !== "HEAD" && (
+          {panel !== "remote" && data?.github && branch && branch !== "HEAD" && (
             <a
               className="ml-auto whitespace-nowrap text-primary hover:underline"
               href={"https://github.com/" + data.github + "/compare/" + encodeURIComponent(branch) + "?expand=1"}
@@ -240,6 +251,16 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
         )}
         {!cwd && <div className="p-4 text-muted-foreground">无会话工作目录：先打开或新建一个会话。</div>}
 
+        {cwd && (
+          <GitRemotePanel
+            key={cwd}
+            cwd={cwd}
+            active={panel === "remote"}
+            busy={busy}
+            dirty={files.length > 0}
+            localBranches={data?.branches ?? []}
+          />
+        )}
         {panel === "branches" && (
           <div className="space-y-3 overflow-auto py-2">
             <div className="flex flex-wrap items-center gap-2">
@@ -287,7 +308,10 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                     }
                     const state = useStudioStore.getState();
                     const pending = sessionOf(state, "");
-                    if ((pending.draft || pending.attachments.length) && !confirm("切换工作树将清空新会话草稿和附件，继续？"))
+                    if (
+                      (pending.draft || pending.attachments.length) &&
+                      !confirm("切换工作树将清空新会话草稿和附件，继续？")
+                    )
                       return;
                     state.setWorkspace(w.dir);
                     onClose();
@@ -569,7 +593,11 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                             )}
                           </div>
                         )}
-                        <DiffLines lines={h ? group.slice(1) : group} language={guessLanguage(detail.file)} variant={view} />
+                        <DiffLines
+                          lines={h ? group.slice(1) : group}
+                          language={guessLanguage(detail.file)}
+                          variant={view}
+                        />
                       </section>
                     );
                   })}

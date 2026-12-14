@@ -93,6 +93,61 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(page.getByText("工作区 · 1")).toBeVisible();
   });
 
+  test("pushes to a local bare remote and confirms before sharing a GitHub PR", async () => {
+    const { page, workspaceA, tmpDir } = stack;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceA, encoding: "utf8" }).trim();
+    const bare = join(tmpDir, "review.git");
+    git("init", "-q", "--bare", "-b", "main", bare);
+    git("init", "-q", "-b", "demo");
+    git("add", "README.md");
+    git(
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.com",
+      "-c",
+      "commit.gpgSign=false",
+      "commit",
+      "-qm",
+      "演示提交",
+    );
+    git("remote", "add", "origin", bare);
+    await page.locator('[title^="查看本地代码变更"]').first().click();
+    await page.getByRole("button", { name: "远程与 PR" }).click();
+    const panel = page.getByLabel("远程同步");
+    await expect(panel).toContainText("origin/demo");
+    const push = panel.getByRole("button", { name: "推送", exact: true });
+    page.once("dialog", (d) => d.dismiss());
+    await push.click();
+    expect(git("--git-dir=" + bare, "branch", "--list")).toBe("");
+    page.once("dialog", (d) => d.accept());
+    await push.click();
+    await expect(panel).toContainText("已推送");
+    await expect(panel).toContainText("领先 0 · 落后 0");
+    expect(git("--git-dir=" + bare, "rev-parse", "demo")).toBe(git("rev-parse", "HEAD"));
+    await panel.getByRole("button", { name: "添加远程" }).click();
+    await panel.getByLabel("远程名称").fill("review");
+    await panel.getByLabel("仓库地址").fill("https://github.com/example/review.git");
+    await panel.getByRole("button", { name: "添加", exact: true }).click();
+    await expect(panel.getByLabel("PR 标题")).toHaveValue("演示提交");
+    await panel.getByLabel("目标分支").fill("main");
+    await panel.getByLabel("PR 说明").fill("测试说明");
+    await expect(panel.getByRole("button", { name: "草稿", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await page.setViewportSize({ width: 720, height: 780 });
+    for (const theme of ["dark", "oled", "dim", "light"]) {
+      await page.locator("html").evaluate((node, t) => node.setAttribute("data-theme", t), theme);
+      expect(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+    }
+    let prompt = "";
+    page.once("dialog", (d) => {
+      prompt = d.message();
+      void d.dismiss();
+    });
+    await panel.getByRole("button", { name: "创建 PR", exact: true }).click();
+    expect(prompt).toContain("demo → main");
+    await expect(panel.getByLabel("PR 说明")).toHaveValue("测试说明");
+  });
+
   test("keeps a generated form editable after a dropped submission and accepts a retry", async () => {
     const { page } = stack;
     let dropNext = false;
