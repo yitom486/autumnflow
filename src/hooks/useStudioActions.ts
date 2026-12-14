@@ -21,6 +21,7 @@ import { AgentRuntime, ConversationView } from "../../shared/contracts";
 import {
   normalizeDurablePromptBlock,
   toStrictJson,
+  type BackgroundTaskItem,
   type DurableImage,
   type DurablePromptBlock,
   type HostApprovalMode,
@@ -789,6 +790,105 @@ export function useStudioActions({
     }
   }, []);
 
+  const handleSetBackgroundTaskNotify = useCallback(
+    async (taskId: string, notifyOnExit: boolean) => {
+      try {
+        await convView.setBackgroundTaskNotify(taskId, notifyOnExit);
+      } catch (err) {
+        reportError("SetBackgroundTaskNotify", err);
+      }
+    },
+    [convView],
+  );
+
+  const handleStopBackgroundTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await convView.stopBackgroundTask(taskId);
+      } catch (err) {
+        reportError("StopBackgroundTask", err);
+      }
+    },
+    [convView],
+  );
+
+  const handleDismissBackgroundTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await convView.dismissBackgroundTask(taskId);
+      } catch (err) {
+        reportError("DismissBackgroundTask", err);
+      }
+    },
+    [convView],
+  );
+
+  const handleInspectBackgroundTerminal = useCallback(
+    async (terminalId: string): Promise<{ output: string; truncated?: boolean } | null> => {
+      try {
+        const res = await convView.terminalDisplayOutput(terminalId);
+        if (res && typeof res === "object" && !Array.isArray(res)) {
+          const rec = res as Record<string, unknown>;
+          return {
+            output: typeof rec.output === "string" ? rec.output : "",
+            truncated: Boolean(rec.truncated),
+          };
+        }
+        return { output: "" };
+      } catch (err) {
+        reportError("InspectBackgroundTerminal", err);
+        throw err;
+      }
+    },
+    [convView],
+  );
+
+  const handleSendBackgroundTaskResult = useCallback(
+    async (task: BackgroundTaskItem) => {
+      let fullOutput = task.preview ?? "";
+      if (task.kind === "terminal" && task.terminalId) {
+        try {
+          const res = await convView.terminalDisplayOutput(task.terminalId);
+          if (res && typeof res === "object" && !Array.isArray(res)) {
+            const raw = (res as Record<string, unknown>).output;
+            if (typeof raw === "string" && raw.trim()) {
+              fullOutput = raw.trim();
+            }
+          }
+        } catch {
+          // Fall back to cached preview if terminal snapshot is no longer available.
+        }
+      }
+      const statusText =
+        task.status === "completed"
+          ? task.exitCode !== null
+            ? `exit ${task.exitCode}`
+            : "已完成"
+          : task.status === "failed"
+          ? task.exitCode !== null
+            ? `失败 (exit ${task.exitCode})`
+            : "失败"
+          : "已取消";
+      const lines = [
+        `[后台任务结果回报]`,
+        `任务: ${task.title}`,
+        `状态: ${statusText}`,
+      ];
+      if (task.command) lines.push(`命令: ${task.command}`);
+      if (task.summary) lines.push(`摘要: ${task.summary}`);
+      if (fullOutput) {
+        const tail = fullOutput.length > 3000 ? `…\n${fullOutput.slice(-3000)}` : fullOutput;
+        lines.push(`输出:\n\`\`\`\n${tail}\n\`\`\``);
+      }
+      lines.push("请基于上述结果继续处理。");
+      await handleSend(lines.join("\n"), {
+        delivery: "auto",
+        displayText: `[汇报后台任务] ${task.title} (${statusText})`,
+      });
+    },
+    [convView, handleSend],
+  );
+
   return {
     runLocal,
     handleSelectWorkspace,
@@ -825,5 +925,10 @@ export function useStudioActions({
     handleToggleCodeMode,
     handleAuthenticated,
     handleLogout,
+    handleSetBackgroundTaskNotify,
+    handleStopBackgroundTask,
+    handleDismissBackgroundTask,
+    handleInspectBackgroundTerminal,
+    handleSendBackgroundTaskResult,
   };
 }

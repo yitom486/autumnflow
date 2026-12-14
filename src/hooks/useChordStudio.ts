@@ -252,6 +252,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
   const interactions = useWatch(ref?.interactions);
   const transcript = useWatch(watchStream ? ref?.transcript : undefined);
   const modelVariants = useWatch(ref?.modelVariants);
+  const backgroundTasks = useWatch(ref?.backgroundTasks);
 
   const ensureOpen = useCallback(async () => {
     if (!ref) throw new Error("No active conversation");
@@ -430,6 +431,30 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
     [ref],
   );
 
+  const setBackgroundTaskNotify = useCallback(
+    async (taskId: string, notifyOnExit: boolean) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.setBackgroundTaskNotify({ taskId, notifyOnExit }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const stopBackgroundTask = useCallback(
+    async (taskId: string) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.stopBackgroundTask({ taskId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
+  const dismissBackgroundTask = useCallback(
+    async (taskId: string) => {
+      if (!ref) throw new Error("No active conversation");
+      return ref.dismissBackgroundTask({ taskId }, BACKGROUND_CONTEXT);
+    },
+    [ref],
+  );
+
   return useMemo(
     () => ({
       ref,
@@ -441,6 +466,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       interactions,
       transcript,
       modelVariants,
+      backgroundTasks,
       ensureOpen,
       send,
       cancel,
@@ -462,6 +488,9 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       respondElicitation,
       readToolOutput,
       terminalDisplayOutput,
+      setBackgroundTaskNotify,
+      stopBackgroundTask,
+      dismissBackgroundTask,
     }),
     [
       ref,
@@ -473,6 +502,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       interactions,
       transcript,
       modelVariants,
+      backgroundTasks,
       ensureOpen,
       send,
       cancel,
@@ -494,6 +524,9 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       respondElicitation,
       readToolOutput,
       terminalDisplayOutput,
+      setBackgroundTaskNotify,
+      stopBackgroundTask,
+      dismissBackgroundTask,
     ],
   );
 }

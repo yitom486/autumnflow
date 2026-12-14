@@ -8,6 +8,7 @@ import { ExternalHistoryDialog } from "@/components/universal/SessionHistoryTool
 import { SessionDeleteDialog } from "@/components/universal/SessionDeleteDialog";
 import { Sidebar } from "@/components/universal/Sidebar";
 import { InteractionPanel } from "@/components/universal/InteractionPanel";
+import { BackgroundTasksBar } from "@/components/universal/BackgroundTasksBar";
 import { StudioModals } from "@/components/universal/StudioModals";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TitleBar } from "@/components/universal/TitleBar";
@@ -409,6 +410,15 @@ export default function App() {
                     onTrustMcpTool={actions.handleTrustMcpTool}
                     onRespondElicitation={actions.handleElicRespond}
                     respondingId={s.respondingId}
+                  />
+
+                  <BackgroundTasksBar
+                    tasks={view.backgroundTasks}
+                    onToggleNotify={actions.handleSetBackgroundTaskNotify}
+                    onStopTask={actions.handleStopBackgroundTask}
+                    onDismissTask={actions.handleDismissBackgroundTask}
+                    onSendResultToAgent={actions.handleSendBackgroundTaskResult}
+                    onInspectTerminal={actions.handleInspectBackgroundTerminal}
                   />
 
                   <AcpComposer

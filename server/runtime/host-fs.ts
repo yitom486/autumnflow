@@ -43,6 +43,29 @@ export const sessionCwdStorage = new AsyncLocalStorage<string>();
 
 export type HostActivityEmitter = (sessionId: string, kind: string, detail?: unknown) => void;
 
+export type HostTerminalEvent =
+  | {
+      type: "started";
+      sessionId: string;
+      terminalId: string;
+      command: string;
+      args: string[];
+      cwd: string;
+      startedAt: number;
+    }
+  | {
+      type: "exited";
+      sessionId: string;
+      terminalId: string;
+      exitCode: number | null;
+      signal: string | null;
+      output: string;
+      killedByUser: boolean;
+      completedAt: number;
+    };
+
+export type HostTerminalEventEmitter = (event: HostTerminalEvent) => void;
+
 const UNIX_BLOCKED_READ_WRITE = ["/etc", "/proc", "/sys"];
 const WIN_BLOCKED_READ_WRITE = ["c:\\windows", "c:\\program files", "c:\\program files (x86)"];
 
@@ -116,17 +139,25 @@ async function readBoundedTextFile(
 export class StudioHostGuard {
   private readonly agentId: string;
   private readonly emitActivity: HostActivityEmitter;
+  private readonly emitTerminalEvent?: HostTerminalEventEmitter;
   private readonly sessionRoots = new Map<string, string[]>();
   readonly terminals = new AcpTerminalManager();
   private readonly terminalOwners = new Map<string, string>();
+  private readonly killedByUserTerminals = new Set<string>();
+  private readonly exitedTerminals = new Set<string>();
   private readonly releasedTerminals = new Map<
     string,
     { sessionId: string; output: AcpTerminalOutputSnapshot }
   >();
 
-  constructor(agentId: string, emitActivity: HostActivityEmitter) {
+  constructor(
+    agentId: string,
+    emitActivity: HostActivityEmitter,
+    emitTerminalEvent?: HostTerminalEventEmitter,
+  ) {
     this.agentId = agentId;
     this.emitActivity = emitActivity;
+    this.emitTerminalEvent = emitTerminalEvent;
   }
 
   /** Validate and normalize session roots (`cwd` + `additionalDirectories`). */
@@ -154,7 +185,10 @@ export class StudioHostGuard {
     this.sessionRoots.delete(sessionId);
     this.terminals.releaseSession(sessionId);
     for (const [tid, owner] of this.terminalOwners) {
-      if (owner === sessionId) this.terminalOwners.delete(tid);
+      if (owner === sessionId) {
+        this.terminalOwners.delete(tid);
+        this.killedByUserTerminals.delete(tid);
+      }
     }
     for (const [tid, entry] of this.releasedTerminals) {
       if (entry.sessionId === sessionId) this.releasedTerminals.delete(tid);
@@ -164,6 +198,8 @@ export class StudioHostGuard {
   releaseAll(): void {
     this.terminals.releaseAll();
     this.terminalOwners.clear();
+    this.killedByUserTerminals.clear();
+    this.exitedTerminals.clear();
     this.releasedTerminals.clear();
   }
 
@@ -302,9 +338,10 @@ export class StudioHostGuard {
       );
     }
     this.emitActivity(sid, "terminal_create", { command, args: params.args, cwd });
+    const args = params.args ?? [];
     const created = this.terminals.create({
       command,
-      args: params.args ?? [],
+      args,
       cwd,
       workspaceRoot: sessionCwd || cwd,
       env: params.env ?? undefined,
@@ -313,7 +350,64 @@ export class StudioHostGuard {
       sessionId: sid,
     });
     this.terminalOwners.set(created.terminalId, sid);
+    const startedAt = Date.now();
+    this.emitTerminalEvent?.({
+      type: "started",
+      sessionId: sid,
+      terminalId: created.terminalId,
+      command,
+      args,
+      cwd,
+      startedAt,
+    });
+    void this.terminals.waitForExit(created.terminalId).then(
+      (exit) => {
+        if (this.exitedTerminals.has(created.terminalId)) return;
+        this.exitedTerminals.add(created.terminalId);
+        if (this.exitedTerminals.size > 500) {
+          const oldest = this.exitedTerminals.values().next().value;
+          if (oldest) this.exitedTerminals.delete(oldest);
+        }
+        let output = "";
+        try {
+          output = this.terminalDisplayOutput({
+            sessionId: sid,
+            terminalId: created.terminalId,
+          }).output;
+        } catch {
+          const released = this.releasedTerminals.get(created.terminalId);
+          if (released) output = released.output.output;
+        }
+        const killedByUser = this.killedByUserTerminals.delete(created.terminalId);
+        this.emitTerminalEvent?.({
+          type: "exited",
+          sessionId: sid,
+          terminalId: created.terminalId,
+          exitCode: exit.exitCode ?? null,
+          signal: exit.signal ?? null,
+          output,
+          killedByUser,
+          completedAt: Date.now(),
+        });
+      },
+      () => {
+        this.killedByUserTerminals.delete(created.terminalId);
+      },
+    );
     return Promise.resolve(created);
+  }
+
+  /** Terminate a still-owned session terminal from the host UI. */
+  killTerminalByUser(sessionId: string, terminalId: string): boolean {
+    if (this.terminalOwners.get(terminalId) !== sessionId) return false;
+    this.killedByUserTerminals.add(terminalId);
+    try {
+      this.terminals.kill(terminalId);
+      return true;
+    } catch {
+      this.killedByUserTerminals.delete(terminalId);
+      return false;
+    }
   }
 
   private requireTerminalOwner(sessionId: string, terminalId: string): void {

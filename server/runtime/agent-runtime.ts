@@ -67,6 +67,7 @@ import {
   decorateTransportWithSessionCwd,
   sessionCwdStorage,
   StudioHostGuard,
+  type HostTerminalEvent,
 } from "./host-fs";
 import { getStudioMcpHealthSnapshot, studioMcpHealth, type McpHealthSnapshot } from "./mcp-health";
 
@@ -127,6 +128,7 @@ export interface ManagedRuntimeCallbacks {
   ) => Promise<AcpElicitationResponse>;
   onElicitationComplete?: (agentId: string, params: AcpElicitationCompleteNotification) => void;
   onActivity?: (agentId: string, sessionId: string, kind: string, detail?: unknown) => void;
+  onTerminalEvent?: (agentId: string, event: HostTerminalEvent) => void;
   onStderrLine?: (agentId: string, line: string) => void;
 }
 
@@ -247,9 +249,15 @@ export class ManagedAgentRuntime {
   constructor(profile: RuntimeAgentProfile, callbacks: ManagedRuntimeCallbacks = {}) {
     this.profile = profile;
     this.callbacks = callbacks;
-    this.hostGuard = new StudioHostGuard(profile.id, (sessionId, kind, detail) => {
-      this.callbacks.onActivity?.(profile.id, sessionId, kind, detail);
-    });
+    this.hostGuard = new StudioHostGuard(
+      profile.id,
+      (sessionId, kind, detail) => {
+        this.callbacks.onActivity?.(profile.id, sessionId, kind, detail);
+      },
+      (event) => {
+        this.callbacks.onTerminalEvent?.(profile.id, event);
+      },
+    );
     this.terminalAuth = new TerminalAuthentication({
       id: profile.id,
       name: profile.name,
@@ -809,6 +817,10 @@ export class ManagedAgentRuntime {
 
   terminalDisplayOutput(params: acp.TerminalOutputRequest): AcpTerminalOutputSnapshot {
     return this.hostGuard.terminalDisplayOutput(params);
+  }
+
+  killTerminalByUser(sessionId: string, terminalId: string): boolean {
+    return this.hostGuard.killTerminalByUser(sessionId, terminalId);
   }
 
   private toRuntimeError(error: AppError): Error {

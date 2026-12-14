@@ -402,6 +402,32 @@ export type PendingInteractionsState = {
   elicitations: PendingElicitationState[];
 };
 
+export type BackgroundTaskKind = "terminal" | "subagent" | "background_stream";
+export type BackgroundTaskStatus = "running" | "completed" | "failed" | "cancelled";
+
+export type BackgroundTaskItem = {
+  id: string;
+  kind: BackgroundTaskKind;
+  title: string;
+  command: string | null;
+  status: BackgroundTaskStatus;
+  startedAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  exitCode: number | null;
+  signal: string | null;
+  summary: string | null;
+  preview: string | null;
+  notifyOnExit: boolean;
+  canStop: boolean;
+  terminalId: string | null;
+  childConversationId: number | null;
+};
+
+export type BackgroundTasksState = {
+  items: BackgroundTaskItem[];
+};
+
 export type ConversationCatalogRow = {
   conversationId: number;
   agentId: string;

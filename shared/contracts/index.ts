@@ -24,6 +24,7 @@ import {
   type Schema,
 } from "@earendil-works/chord";
 import type {
+  BackgroundTasksState,
   CapabilitiesState,
   ConversationCatalogState,
   ConversationMetaState,
@@ -471,6 +472,29 @@ const PendingInteractionsSchema = obj({
   elicitations: arr(PendingElicitationSchema),
 }) as Schema<PendingInteractionsState>;
 
+const BackgroundTaskItemSchema = obj({
+  id: str(),
+  kind: oneOf("terminal", "subagent", "background_stream"),
+  title: str(),
+  command: nullableStr,
+  status: oneOf("running", "completed", "failed", "cancelled"),
+  startedAt: num(),
+  updatedAt: num(),
+  completedAt: nullableNum,
+  exitCode: nullableInt,
+  signal: nullableStr,
+  summary: nullableStr,
+  preview: nullableStr,
+  notifyOnExit: bool(),
+  canStop: bool(),
+  terminalId: nullableStr,
+  childConversationId: nullableInt,
+});
+
+const BackgroundTasksSchema = obj({
+  items: arr(BackgroundTaskItemSchema),
+}) as Schema<BackgroundTasksState>;
+
 const UserEntryDataSchema = obj({
   requestId: nullableStr,
   text: str(),
@@ -683,6 +707,7 @@ export const ConversationView = remote("autumnflow.conversation-view", {
     interactions: PendingInteractionsSchema,
     transcript: TranscriptWindowSchema,
     modelVariants: ModelVariantGroupSchema,
+    backgroundTasks: BackgroundTasksSchema,
   },
   methods: {
     ensureOpen: method(
@@ -823,6 +848,18 @@ export const ConversationView = remote("autumnflow.conversation-view", {
     terminalDisplayOutput: method(
       obj({ terminalId: str() }),
       jsonSchema,
+    ),
+    setBackgroundTaskNotify: method(
+      obj({ taskId: str(), notifyOnExit: bool() }),
+      obj({ ok: bool() }),
+    ),
+    stopBackgroundTask: method(
+      obj({ taskId: str() }),
+      obj({ stopped: bool() }),
+    ),
+    dismissBackgroundTask: method(
+      obj({ taskId: str() }),
+      obj({ removed: bool() }),
     ),
   },
 });

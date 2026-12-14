@@ -37,6 +37,9 @@ import {
   extractModeFromConfigOptions,
   syncMetaModeId,
   toStrictJson,
+  type BackgroundTaskItem,
+  type BackgroundTasksState,
+  type BackgroundTaskStatus,
   type CapabilitiesState,
   type CustomAgentRecord,
   type DurablePromptBlock,
@@ -66,6 +69,14 @@ import {
   toAcpPromptBlocks,
   type AgentRuntimeStatusView,
 } from "./agent-runtime";
+import {
+  BackgroundTaskRegistry,
+  buildBackgroundWakeupPrompt,
+  formatTerminalTitle,
+  truncateTaskPreview,
+  type BackgroundTasksListener,
+} from "./background-tasks";
+import type { HostTerminalEvent } from "./host-fs";
 import { InteractionBroker } from "./interaction-broker";
 import {
   buildAutoResumePrompt,
@@ -183,6 +194,9 @@ export class RuntimeManager {
   private readonly activeTurns = new Map<number, ActiveTurnHandle>();
   private readonly idleBuffers = new Map<number, IdleUpdateBuffer>();
   private readonly completedIdleMessages = new Map<number, Set<string>>();
+  private readonly backgroundTasks = new BackgroundTaskRegistry();
+  private readonly idleChildConversations = new Map<string, Promise<number>>();
+  private readonly idleChildParentTasks = new Map<number, { parentConversationId: number; taskId: string }>();
   private readonly deletingConversations = new Set<number>();
   private readonly interactions: InteractionBroker;
   private readonly sessionOps: ConversationSessionOps;
@@ -285,6 +299,7 @@ export class RuntimeManager {
         this.interactions.handleElicitationRequest(agentId, payload),
       onElicitationComplete: (agentId, params) =>
         this.interactions.handleElicitationComplete(agentId, params),
+      onTerminalEvent: (agentId, event) => this.handleTerminalEvent(agentId, event),
     });
     this.runtimes.set(profile.id, runtime);
     return runtime;
@@ -332,11 +347,25 @@ export class RuntimeManager {
 
   private handleRuntimeDisconnected(agentId: string): void {
     // Drop opened-session mappings for this disconnected agent so next turn re-opens/restores.
+    const now = this.kernel.now();
     for (const [key, convId] of [...this.sessionToConversation.entries()]) {
       if (key.startsWith(`${agentId}:`)) {
         this.sessionToConversation.delete(key);
         this.openedSessions.delete(convId);
         this.openedSessionAgents.delete(convId);
+        for (const task of this.backgroundTasks.getState(convId).items) {
+          if (task.status === "running") {
+            this.backgroundTasks.update(convId, task.id, (prev) => ({
+              ...prev,
+              status: "cancelled",
+              updatedAt: now,
+              completedAt: now,
+              canStop: false,
+              notifyOnExit: false,
+              summary: prev.summary ?? "智能体连接已断开",
+            }));
+          }
+        }
       }
     }
     this.emitAttachedSessions();
@@ -556,6 +585,7 @@ export class RuntimeManager {
 
   async deleteConversation(conversationId: number, deleteRemote = false): Promise<void> {
     this.clearIdleBuffer(conversationId);
+    this.backgroundTasks.clearConversation(conversationId);
     if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
     if (this.activeTurns.has(conversationId)) throw new Error("会话仍在运行，请先停止本轮再删除。");
     this.deletingConversations.add(conversationId);
@@ -1132,6 +1162,182 @@ export class RuntimeManager {
     return this.sessionOps.terminalDisplayOutput(agentId, sessionId, terminalId);
   }
 
+  // ── Background Tasks Registry & Auto-Wakeup Controls ──
+
+  getBackgroundTasks(conversationId: number): BackgroundTasksState {
+    return this.backgroundTasks.getState(conversationId);
+  }
+
+  onBackgroundTasks(listener: BackgroundTasksListener): () => void {
+    return this.backgroundTasks.onChange(listener);
+  }
+
+  setBackgroundTaskNotify(
+    conversationId: number,
+    taskId: string,
+    notifyOnExit: boolean,
+  ): boolean {
+    const updated = this.backgroundTasks.update(conversationId, taskId, (prev) => ({
+      ...prev,
+      notifyOnExit: prev.status === "running" ? notifyOnExit : false,
+      updatedAt: this.kernel.now(),
+    }));
+    return updated !== null;
+  }
+
+  stopBackgroundTask(conversationId: number, taskId: string): boolean {
+    const task = this.backgroundTasks.get(conversationId, taskId);
+    if (!task || task.status !== "running" || task.kind !== "terminal" || !task.terminalId) {
+      return false;
+    }
+    const agentId = this.openedSessionAgents.get(conversationId);
+    const externalSessionId = this.openedSessions.get(conversationId);
+    if (!agentId || !externalSessionId) return false;
+    const runtime = this.runtimes.get(agentId);
+    if (!runtime) return false;
+    return runtime.killTerminalByUser(externalSessionId, task.terminalId);
+  }
+
+  dismissBackgroundTask(conversationId: number, taskId: string): boolean {
+    if (taskId === "*") {
+      return this.backgroundTasks.remove(conversationId, "*");
+    }
+    const task = this.backgroundTasks.get(conversationId, taskId);
+    if (!task || task.status === "running") return false;
+    return this.backgroundTasks.remove(conversationId, taskId);
+  }
+
+  private handleTerminalEvent(agentId: string, event: HostTerminalEvent): void {
+    const convId = this.resolveConversationIdForSession(agentId, event.sessionId);
+    if (convId === null) return;
+    const taskId = `terminal:${event.terminalId}`;
+
+    if (event.type === "started") {
+      const fullCommand = [event.command, ...event.args].filter(Boolean).join(" ").trim();
+      this.backgroundTasks.upsert(convId, {
+        id: taskId,
+        kind: "terminal",
+        title: formatTerminalTitle(event.command, event.args),
+        command: fullCommand || null,
+        status: "running",
+        startedAt: event.startedAt,
+        updatedAt: event.startedAt,
+        completedAt: null,
+        exitCode: null,
+        signal: null,
+        summary: null,
+        preview: null,
+        notifyOnExit: false,
+        canStop: true,
+        terminalId: event.terminalId,
+        childConversationId: null,
+      });
+      return;
+    }
+
+    const existing = this.backgroundTasks.get(convId, taskId);
+    const isActiveTurn = this.activeTurns.has(convId);
+    if (isActiveTurn && !existing?.notifyOnExit) {
+      this.backgroundTasks.remove(convId, taskId);
+      return;
+    }
+
+    const status: BackgroundTaskStatus = event.killedByUser
+      ? "cancelled"
+      : event.exitCode === 0
+      ? "completed"
+      : "failed";
+    const shouldWakeup = Boolean(existing?.notifyOnExit && !event.killedByUser);
+    const preview = truncateTaskPreview(event.output);
+    const summary = event.killedByUser
+      ? "已手动终止"
+      : event.exitCode === 0
+      ? "命令执行完成 (exit 0)"
+      : event.exitCode !== null
+      ? `命令退出码 ${event.exitCode}`
+      : event.signal
+      ? `收到信号 ${event.signal}`
+      : "命令已退出";
+
+    const updated =
+      this.backgroundTasks.update(convId, taskId, (prev) => ({
+        ...prev,
+        status,
+        updatedAt: event.completedAt,
+        completedAt: event.completedAt,
+        exitCode: event.exitCode,
+        signal: event.signal,
+        summary,
+        preview,
+        canStop: false,
+        notifyOnExit: false,
+      })) ??
+      this.backgroundTasks.upsert(convId, {
+        id: taskId,
+        kind: "terminal",
+        title: "后台命令",
+        command: null,
+        status,
+        startedAt: event.completedAt,
+        updatedAt: event.completedAt,
+        completedAt: event.completedAt,
+        exitCode: event.exitCode,
+        signal: event.signal,
+        summary,
+        preview,
+        notifyOnExit: false,
+        canStop: false,
+        terminalId: event.terminalId,
+        childConversationId: null,
+      });
+
+    if (!isActiveTurn) {
+      void this.kernel
+        .appendSystem(convId, {
+          text: `后台命令「${updated.title}」${summary}`,
+          kind: "background_task",
+        })
+        .catch((err) => {
+          console.error(
+            `[RuntimeManager] Failed to persist background terminal completion for conv ${convId}:`,
+            err,
+          );
+        });
+    }
+
+    if (shouldWakeup) {
+      void this.triggerBackgroundWakeup(convId, updated, event.output);
+    }
+  }
+
+  private async triggerBackgroundWakeup(
+    conversationId: number,
+    task: BackgroundTaskItem,
+    fullOutput?: string | null,
+  ): Promise<void> {
+    if (this.draining || this.deletingConversations.has(conversationId)) return;
+    const prompt = buildBackgroundWakeupPrompt(task, fullOutput);
+    try {
+      await this.sendMessage(conversationId, {
+        requestId: `bg-wakeup-${task.id}-${task.completedAt ?? this.kernel.now()}`,
+        text: prompt.text,
+        displayText: prompt.displayText,
+        delivery: "auto",
+      });
+    } catch (err) {
+      console.error(
+        `[RuntimeManager] Background wakeup failed for conv ${conversationId} task ${task.id}:`,
+        err,
+      );
+      void this.kernel
+        .appendSystem(conversationId, {
+          text: `后台任务「${task.title}」自动唤醒会话失败：${err instanceof Error ? err.message : String(err)}`,
+          kind: "background_task",
+        })
+        .catch(() => {});
+    }
+  }
+
   // ── Inbound Event Routing from AcpClientEngine ──
 
   private resolveConversationIdForSession(agentId: string, sessionId: string | undefined): number | null {
@@ -1145,6 +1351,10 @@ export class RuntimeManager {
     if (convId === null) return;
 
     const active = this.activeTurns.get(convId);
+    if (event.type === "subagent_update") {
+      this.trackSubagentBackgroundTask(convId, event, Boolean(active));
+    }
+
     if (active) {
       active.projector.handleSessionEvent(event);
       return;
@@ -1206,27 +1416,25 @@ export class RuntimeManager {
 
     const active = this.activeTurns.get(convId);
     if (
-      active &&
       childSessionMeta &&
       typeof childSessionMeta.id === "string" &&
       childSessionMeta.id.trim() &&
       typeof childSessionMeta.parentID === "string" &&
       childSessionMeta.parentID.trim()
     ) {
-      this.routeChildSessionUpdate(
-        agentId,
-        convId,
-        active,
-        {
-          childExternalId: childSessionMeta.id.trim(),
-          parentExternalId: childSessionMeta.parentID.trim(),
-          title:
-            typeof childSessionMeta.title === "string" && childSessionMeta.title.trim()
-              ? childSessionMeta.title.trim()
-              : null,
-        },
-        params,
-      );
+      const childInfo = {
+        childExternalId: childSessionMeta.id.trim(),
+        parentExternalId: childSessionMeta.parentID.trim(),
+        title:
+          typeof childSessionMeta.title === "string" && childSessionMeta.title.trim()
+            ? childSessionMeta.title.trim()
+            : null,
+      };
+      if (active) {
+        this.routeChildSessionUpdate(agentId, convId, active, childInfo, params);
+      } else {
+        this.routeIdleChildSessionUpdate(agentId, convId, childInfo, update);
+      }
       return;
     }
 
@@ -1282,13 +1490,19 @@ export class RuntimeManager {
       const phase = typeof update.phase === "string" ? update.phase : "";
       const messageId = typeof update.messageId === "string" ? update.messageId : null;
       if (messageId && this.wasIdleMessageCompleted(conversationId, messageId)) return true;
-      if (phase === "started") return true;
+      if (phase === "started") {
+        const buffer = this.ensureIdleBuffer(conversationId);
+        buffer.lastAt = now;
+        this.syncIdleStreamBackgroundTask(conversationId, buffer);
+        return true;
+      }
       if (phase !== "completed") return false;
       const text = typeof update.text === "string" ? update.text : "";
       const buffer = this.ensureIdleBuffer(conversationId);
       buffer.messageId = messageId;
       if (text) buffer.text = text;
       if (messageId) this.markIdleMessageCompleted(conversationId, messageId);
+      this.syncIdleStreamBackgroundTask(conversationId, buffer);
       this.scheduleIdleFlush(conversationId, buffer, 0);
       return true;
     }
@@ -1302,6 +1516,7 @@ export class RuntimeManager {
       buffer.messageId = messageId;
       buffer.text += text;
       buffer.lastAt = now;
+      this.syncIdleStreamBackgroundTask(conversationId, buffer);
       this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
       return true;
     }
@@ -1312,6 +1527,7 @@ export class RuntimeManager {
       const buffer = this.ensureIdleBuffer(conversationId);
       buffer.thought += text;
       buffer.lastAt = now;
+      this.syncIdleStreamBackgroundTask(conversationId, buffer);
       this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
       return true;
     }
@@ -1320,6 +1536,7 @@ export class RuntimeManager {
       const buffer = this.ensureIdleBuffer(conversationId);
       this.captureIdleToolCall(buffer, update, now);
       buffer.lastAt = now;
+      this.syncIdleStreamBackgroundTask(conversationId, buffer);
       this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
       return true;
     }
@@ -1403,7 +1620,8 @@ export class RuntimeManager {
     if (!buffer) return;
     this.idleBuffers.delete(conversationId);
     if (buffer.timer) clearTimeout(buffer.timer);
-    if (!buffer.text.trim() && !buffer.thought.trim()) return;
+    this.backgroundTasks.remove(conversationId, "idle-stream");
+    if (!buffer.text.trim() && !buffer.thought.trim() && buffer.toolCalls.size === 0) return;
 
     const now = this.kernel.now();
     const data: TurnEntryData = {
@@ -1437,6 +1655,36 @@ export class RuntimeManager {
     } catch (err) {
       console.error(`[RuntimeManager] Failed to persist idle background message for conv ${conversationId}:`, err);
     }
+
+    const parentRef = this.idleChildParentTasks.get(conversationId);
+    if (parentRef) {
+      this.idleChildParentTasks.delete(conversationId);
+      const prevParentTask = this.backgroundTasks.get(
+        parentRef.parentConversationId,
+        parentRef.taskId,
+      );
+      const shouldWakeup = Boolean(prevParentTask?.notifyOnExit);
+      const updated = this.backgroundTasks.update(
+        parentRef.parentConversationId,
+        parentRef.taskId,
+        (prev) => ({
+          ...prev,
+          status: "completed",
+          updatedAt: now,
+          completedAt: now,
+          summary: "后台子会话已完成输出",
+          preview: truncateTaskPreview(buffer.text || buffer.thought || prev.preview),
+          notifyOnExit: false,
+        }),
+      );
+      if (shouldWakeup && updated) {
+        void this.triggerBackgroundWakeup(
+          parentRef.parentConversationId,
+          updated,
+          buffer.text || buffer.thought || null,
+        );
+      }
+    }
   }
 
   private clearIdleBuffer(conversationId: number): void {
@@ -1444,6 +1692,180 @@ export class RuntimeManager {
     if (buffer?.timer) clearTimeout(buffer.timer);
     this.idleBuffers.delete(conversationId);
     this.completedIdleMessages.delete(conversationId);
+    this.backgroundTasks.remove(conversationId, "idle-stream");
+  }
+
+  private syncIdleStreamBackgroundTask(conversationId: number, buffer: IdleUpdateBuffer): void {
+    const toolList = [...buffer.toolCalls.values()];
+    const latestTool = toolList.length > 0 ? toolList[toolList.length - 1] : null;
+    const preview = truncateTaskPreview(
+      buffer.text || buffer.thought || (latestTool ? `工具：${latestTool.title}` : null),
+    );
+    const title =
+      latestTool && !buffer.text.trim()
+        ? `后台执行：${latestTool.title}`
+        : "正在接收后台消息";
+    this.backgroundTasks.upsert(conversationId, {
+      id: "idle-stream",
+      kind: "background_stream",
+      title,
+      command: null,
+      status: "running",
+      startedAt: buffer.startedAt,
+      updatedAt: buffer.lastAt,
+      completedAt: null,
+      exitCode: null,
+      signal: null,
+      summary: toolList.length > 0 ? `${toolList.length} 个后台工具调用` : null,
+      preview,
+      notifyOnExit: false,
+      canStop: false,
+      terminalId: null,
+      childConversationId: null,
+    });
+  }
+
+  private trackSubagentBackgroundTask(
+    conversationId: number,
+    event: Extract<AcpSessionEvent, { type: "subagent_update" }>,
+    isActiveTurn: boolean,
+  ): void {
+    const taskId = `subagent:${event.agentId}`;
+    const state = event.state || "";
+    const terminal = /done|complete|finish|error|cancel|fail/i.test(state);
+    const now = this.kernel.now();
+    const existing = this.backgroundTasks.get(conversationId, taskId);
+    const label = event.label || existing?.title || event.agentId;
+
+    if (!terminal) {
+      this.backgroundTasks.upsert(conversationId, {
+        id: taskId,
+        kind: "subagent",
+        title: label,
+        command: null,
+        status: "running",
+        startedAt: existing?.startedAt ?? now,
+        updatedAt: now,
+        completedAt: null,
+        exitCode: null,
+        signal: null,
+        summary: event.summary ?? existing?.summary ?? (state || "运行中"),
+        preview: truncateTaskPreview(event.summary ?? existing?.preview),
+        notifyOnExit: existing?.notifyOnExit ?? false,
+        canStop: false,
+        terminalId: null,
+        childConversationId: existing?.childConversationId ?? null,
+      });
+      return;
+    }
+
+    if (isActiveTurn && !existing?.notifyOnExit) {
+      this.backgroundTasks.remove(conversationId, taskId);
+      return;
+    }
+
+    const status: BackgroundTaskStatus = /cancel/i.test(state)
+      ? "cancelled"
+      : /error|fail/i.test(state)
+      ? "failed"
+      : "completed";
+    const shouldWakeup = Boolean(existing?.notifyOnExit && existing.status === "running");
+    const updated = this.backgroundTasks.upsert(conversationId, {
+      id: taskId,
+      kind: "subagent",
+      title: label,
+      command: null,
+      status,
+      startedAt: existing?.startedAt ?? now,
+      updatedAt: now,
+      completedAt: now,
+      exitCode: null,
+      signal: null,
+      summary: event.summary ?? existing?.summary ?? (state || "已完成"),
+      preview: truncateTaskPreview(event.summary ?? existing?.preview),
+      notifyOnExit: false,
+      canStop: false,
+      terminalId: null,
+      childConversationId: existing?.childConversationId ?? null,
+    });
+    if (shouldWakeup) {
+      void this.triggerBackgroundWakeup(conversationId, updated, event.summary ?? null);
+    }
+  }
+
+  private routeIdleChildSessionUpdate(
+    agentId: string,
+    parentConversationId: number,
+    child: { childExternalId: string; parentExternalId: string; title: string | null },
+    update: Record<string, unknown>,
+  ): void {
+    const key = `${agentId}:${child.childExternalId}`;
+    let pending = this.idleChildConversations.get(key);
+    if (!pending) {
+      pending = (async () => {
+        const parentMeta = await this.kernel.snapshotMeta(parentConversationId);
+        const found = await this.kernel.findByExternalSession(agentId, child.childExternalId);
+        if (found) {
+          if (child.title && !found.title) {
+            await this.kernel
+              .updateMeta(found.conversationId, (draft) => {
+                draft.title = child.title;
+              })
+              .catch(() => {});
+          }
+          return found.conversationId;
+        }
+        const created = await this.kernel.createConversation({
+          agentId,
+          externalSessionId: child.childExternalId,
+          cwd: parentMeta?.cwd ?? null,
+          title: child.title,
+          origin: "subagent",
+          parentConversationId,
+          parentExternalSessionId: child.parentExternalId,
+        });
+        return created.conversationId;
+      })();
+      this.idleChildConversations.set(key, pending);
+      void pending.catch(() => {
+        this.idleChildConversations.delete(key);
+      });
+    }
+
+    void pending
+      .then((childConvId) => {
+        const handled = this.captureIdleUpdate(childConvId, update);
+        if (!handled) return;
+        const now = this.kernel.now();
+        const taskId = `subagent:${child.childExternalId}`;
+        this.idleChildParentTasks.set(childConvId, { parentConversationId, taskId });
+        const existing = this.backgroundTasks.get(parentConversationId, taskId);
+        const textHint = extractTextFromContent(update.content ?? update.text);
+        this.backgroundTasks.upsert(parentConversationId, {
+          id: taskId,
+          kind: "subagent",
+          title: child.title || existing?.title || `子会话 ${child.childExternalId.slice(0, 8)}`,
+          command: null,
+          status: "running",
+          startedAt: existing?.startedAt ?? now,
+          updatedAt: now,
+          completedAt: null,
+          exitCode: null,
+          signal: null,
+          summary: existing?.summary ?? "后台子会话输出中",
+          preview: truncateTaskPreview(textHint || existing?.preview),
+          notifyOnExit: existing?.notifyOnExit ?? false,
+          canStop: false,
+          terminalId: null,
+          childConversationId: childConvId,
+        });
+      })
+      .catch((err) => {
+        console.error(
+          `[RuntimeManager] Idle child session route failed for parent conv ${parentConversationId}:`,
+          err,
+        );
+      });
   }
 
   private wasIdleMessageCompleted(conversationId: number, messageId: string): boolean {
@@ -1755,6 +2177,9 @@ export class RuntimeManager {
     this.sessionToConversation.clear();
     this.openedSessions.clear();
     this.openedSessionAgents.clear();
+    this.idleChildConversations.clear();
+    this.idleChildParentTasks.clear();
+    this.backgroundTasks.clearAll();
     this.emitAttachedSessions();
     this.interactions.clear();
   }

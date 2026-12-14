@@ -149,6 +149,10 @@ export function useStudioSessionView(s: StudioShallow) {
     () => inboxItemsToQueuedPrompts(convView.inbox?.items),
     [convView.inbox?.items],
   );
+  const backgroundTasks = useMemo(
+    () => convView.backgroundTasks?.items ?? [],
+    [convView.backgroundTasks],
+  );
   const { permissions, elicitations } = useMemo(
     () => interactionsToPending(convView.interactions),
     [convView.interactions],
@@ -217,6 +221,7 @@ export function useStudioSessionView(s: StudioShallow) {
     sessions,
     usage,
     queuedPrompts,
+    backgroundTasks,
     permissions,
     elicitations,
     isStreaming,
