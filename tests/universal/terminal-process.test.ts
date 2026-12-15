@@ -143,6 +143,9 @@ for (const shell of ["bash", "zsh"]) {
       const stop = await connectTerminalRelay("ws://127.0.0.1:" + address.port, TEST_GATEWAY_TOKEN);
       await connected;
       const home = mkdtempSync(join(tmpdir(), "terminal-profile-"));
+      // Ubuntu's system zshrc can ask for a one-key response to a completion
+      // audit before it reads the fixture. Leave host completion out of this PTY.
+      if (shell === "zsh") writeFileSync(join(home, ".zshenv"), "skip_global_compinit=1\n");
       writeFileSync(join(home, "." + shell + "rc"), 'export PROFILE_TEST=loaded\n');
       vi.stubEnv("HOME", home);
       vi.stubEnv("ZDOTDIR", home);
@@ -151,9 +154,13 @@ for (const shell of ["bash", "zsh"]) {
       const query = new URLSearchParams({ ptyId: id, cwd: tmpdir(), token: TEST_GATEWAY_TOKEN, trackCwd: "status" });
       const socket = new WebSocket(`ws://127.0.0.1:${address.port}${PTY_PATH}?${query}`);
       let promptReady = false;
+      let startup = "";
       const results: TerminalResult[] = [];
       socket.on("message", (data, binary) => {
-        if (!binary) return;
+        if (!binary) {
+          if (!promptReady) startup = (startup + data.toString()).slice(-500);
+          return;
+        }
         const frame = JSON.parse(data.toString());
         if (frame.type === "shell-status" && frame.commandRunning === false) promptReady = true;
         if (frame.type === "terminal-result") results.push(frame.result);
@@ -180,7 +187,7 @@ for (const shell of ["bash", "zsh"]) {
         expect(await a()).toMatchObject(empty);
         socket.send(Buffer.from(JSON.stringify({ conversationId: 41, title: "Build" })));
         // A successful WebSocket upgrade can precede .zshrc and line editor initialization.
-        await expect.poll(() => promptReady, { timeout: 5000 }).toBe(true);
+        await expect.poll(() => promptReady ? "ready" : startup, { timeout: 5000 }).toBe("ready");
         socket.send('echo PRIVATE_OUTPUT_$PROFILE_TEST >&2; (exit 7)\r');
         await expect.poll(() => results.length, { timeout: 5000 }).toBe(1);
         const [result] = results;

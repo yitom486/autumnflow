@@ -143,22 +143,16 @@ export function prepareShellIntegration(shell: string) {
     } else {
       env.ZDOTDIR = root;
       if (process.env.ZDOTDIR !== undefined) env.AF_ORIGINAL_ZDOTDIR = process.env.ZDOTDIR;
-      // Source .zshenv under the original ZDOTDIR, including any override
-      // it makes for .zshrc. Restore before the real .zshrc and all children.
-      const restore = 'if (( ${+AF_ORIGINAL_ZDOTDIR} )); then export ZDOTDIR="$AF_ORIGINAL_ZDOTDIR"; unset AF_ORIGINAL_ZDOTDIR; else unset ZDOTDIR; fi';
+      // Restore the real ZDOTDIR before system completion, .zshrc and
+      // plugins run. Zsh itself loads the rest of the user's startup files.
       write(".zshenv", [
-        'typeset -g __af_rc_dir="$ZDOTDIR"',
-        restore,
-        'if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi',
-        'if [[ -o rcs ]]; then',
-        '  if (( ${+ZDOTDIR} )); then typeset -g AF_ORIGINAL_ZDOTDIR="$ZDOTDIR"; fi',
-        '  ZDOTDIR="$__af_rc_dir"',
+        'if (( ${+AF_ORIGINAL_ZDOTDIR} )); then',
+        '  export ZDOTDIR="$AF_ORIGINAL_ZDOTDIR"',
+        '  unset AF_ORIGINAL_ZDOTDIR',
+        'else',
+        '  unset ZDOTDIR',
         'fi',
-        'unset __af_rc_dir',
-      ].join("\n"));
-      write(".zshrc", [
-        restore,
-        'if [[ -r ${ZDOTDIR-$HOME}/.zshrc ]]; then source "${ZDOTDIR-$HOME}/.zshrc"; fi',
+        'if [[ -r ${ZDOTDIR-$HOME}/.zshenv ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi',
         "__autumnflow_start() { builtin printf '" + osc + "C\\007'; }",
         "__autumnflow_done() { builtin printf '" + osc + "D;%d\\007' \"$?\"; }",
         'preexec_functions+=(__autumnflow_start)',
