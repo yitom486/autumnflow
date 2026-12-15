@@ -37,12 +37,31 @@ export function computeAnchorScrollDelta(
 export interface ReadingAnchor {
   messageId: string;
   offset: number;
-  block?: { index: number; tag: string; offset: number };
+  block?: { index: number; tag: string; offset: number; scope?: "body" | "message" };
   entryId?: number;
 }
 
 const messageSelector = '[data-slot="message"][data-message-id]';
+const messageBodySelector = '[data-slot="message-body"]';
 const blockSelector = "p, li, pre, h1, h2, h3, h4, h5, h6, tr, blockquote";
+
+function findVisibleBlock(
+  root: Element,
+  bounds: DOMRect,
+  scope: "body" | "message",
+): ReadingAnchor["block"] | undefined {
+  const blocks = root.querySelectorAll(blockSelector);
+  for (let index = 0; index < blocks.length; index++) {
+    const block = blocks[index];
+    const rect = block.getBoundingClientRect();
+    if (!rect.height || rect.bottom <= bounds.top) continue;
+    if (rect.top < bounds.bottom) {
+      return { index, tag: block.tagName, offset: rect.top - bounds.top, scope };
+    }
+    break;
+  }
+  return undefined;
+}
 
 export function captureReadingAnchor(viewport: HTMLElement, content: HTMLElement): ReadingAnchor | undefined {
   const bounds = viewport.getBoundingClientRect();
@@ -52,18 +71,15 @@ export function captureReadingAnchor(viewport: HTMLElement, content: HTMLElement
     if (box.top >= bounds.bottom) break;
     const anchor: ReadingAnchor = { messageId: message.dataset.messageId!, offset: box.top - bounds.top };
     // A single reply can span many screens. Prefer a paragraph when reflow
-    // above the reader (e.g. a different panel width) changes its offset.
+    // above the reader (e.g. a different panel width or collapsed tools) changes its offset.
     if (box.top < bounds.top) {
-      const blocks = message.querySelectorAll(blockSelector);
-      for (let index = 0; index < blocks.length; index++) {
-        const block = blocks[index];
-        const rect = block.getBoundingClientRect();
-        if (!rect.height || rect.bottom <= bounds.top) continue;
-        if (rect.top < bounds.bottom) {
-          anchor.block = { index, tag: block.tagName, offset: rect.top - bounds.top };
-        }
-        break;
-      }
+      const body = message.querySelector(messageBodySelector);
+      const bodyRect = body?.getBoundingClientRect();
+      const bodyBlock =
+        body && bodyRect && bodyRect.height > 0 && bodyRect.bottom > bounds.top && bodyRect.top < bounds.bottom
+          ? findVisibleBlock(body, bounds, "body")
+          : undefined;
+      anchor.block = bodyBlock ?? findVisibleBlock(message, bounds, "message");
     }
     return anchor;
   }
@@ -73,7 +89,8 @@ export function readingAnchorTop(viewport: HTMLElement, content: HTMLElement, an
   const message = Array.from(content.querySelectorAll<HTMLElement>(messageSelector))
     .find((el) => el.dataset.messageId === anchor.messageId);
   if (!message) return null;
-  const block = anchor.block && message.querySelectorAll(blockSelector)[anchor.block.index];
+  const root = anchor.block?.scope === "body" ? message.querySelector(messageBodySelector) : message;
+  const block = anchor.block && root ? root.querySelectorAll(blockSelector)[anchor.block.index] : undefined;
   const useBlock = block && block.tagName === anchor.block?.tag && block.getBoundingClientRect().height > 0;
   const node = useBlock ? block : message;
   const offset = useBlock ? anchor.block!.offset : anchor.offset;

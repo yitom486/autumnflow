@@ -26,7 +26,10 @@ import {
   useWorkbenchCommands,
 } from "@/hooks";
 import { projectTranscriptAndLiveToMessages, projectTranscriptMessages } from "@/lib/durable-view-adapter";
+import type { Message } from "@/lib/message-types";
 import { useActiveSession, useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
+
+const EMPTY_MESSAGES: Message[] = [];
 
 const FileTreePanel = lazy(() => import("@/components/workbench/FileTreePanel"));
 const EditorPane = lazy(() => import("@/components/workbench/EditorPane"));
@@ -132,7 +135,7 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
     activeConversationId === null
       ? view.convView.contentReady
       : view.convView.contentReady &&
-        (stream.transcript !== undefined ||
+        ((stream.transcript !== undefined && stream.live !== undefined) ||
           refState?.kind === "failed" ||
           refState?.kind === "ended");
 
@@ -147,12 +150,14 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
     stream.transcript?.hasEarlier ? stream.transcript.oldestEntryId : null,
     view.convView.loadEarlier,
   );
+  const threadReady = contentReady && !restoringHistory;
+  const threadMessages = threadReady ? messages : EMPTY_MESSAGES;
 
   return (
     <AcpAssistantProvider
-      messages={messages}
+      messages={threadMessages}
       isRunning={isStreaming}
-      hasEarlier={Boolean(stream.transcript?.hasEarlier)}
+      hasEarlier={threadReady && Boolean(stream.transcript?.hasEarlier)}
       onLoadEarlier={async () => {
         await view.convView.loadEarlier(60);
       }}
@@ -181,8 +186,8 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
       }}
     >
       <AssistantChatView
-        messages={messages}
-        contentReady={contentReady && !restoringHistory}
+        messages={threadMessages}
+        contentReady={threadReady}
         pendingPermissions={view.permissions}
         pendingElicitations={view.elicitations}
         capabilities={view.runtimeCaps}

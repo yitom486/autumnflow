@@ -6,6 +6,7 @@ import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvide
 import { AcpComposer } from "@/components/assistant/AcpComposer";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
+import { captureReadingAnchor, readingAnchorTop } from "@/lib/scroll-follow";
 import { convertAcpMessage } from "@/lib/acp-assistant";
 import * as threadsMod from "@/lib/threads";
 import type { Message } from "@/lib/message-types";
@@ -898,5 +899,85 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("anchors body paragraphs independently of tool panel expansion or collapse above them", async () => {
+    const { el, rerender } = await mountView({
+      messages: [
+        {
+          id: "m-tools",
+          role: "assistant",
+          content: "First body paragraph.\n\nTarget body paragraph.",
+          toolCalls: [
+            { id: "tc-1", title: "run step 1", kind: "execute", status: "running", rawOutput: "tool output line" },
+          ],
+          isStreaming: true,
+          timestamp: "10:10",
+        },
+      ],
+      isRunning: true,
+    });
+
+    const viewport = el.querySelector<HTMLDivElement>('[aria-label="会话消息"]')!;
+    const msg = el.querySelector<HTMLElement>('[data-slot="message"][data-message-id="m-tools"]')!;
+    const body = msg.querySelector<HTMLElement>('[data-slot="message-body"]')!;
+    const bodyParagraphs = Array.from(body.querySelectorAll("p"));
+    expect(bodyParagraphs.length).toBeGreaterThanOrEqual(2);
+
+    let scrollTop = 450;
+    let toolPanelHeight = 360;
+    Object.defineProperty(viewport, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v;
+      },
+    });
+    viewport.getBoundingClientRect = () =>
+      ({ top: 100, bottom: 500, height: 400, left: 0, right: 600, width: 600, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+
+    const wireRects = () => {
+      const m = el.querySelector<HTMLElement>('[data-slot="message"][data-message-id="m-tools"]')!;
+      const b = m.querySelector<HTMLElement>('[data-slot="message-body"]')!;
+      const ps = Array.from(b.querySelectorAll("p"));
+      m.getBoundingClientRect = () =>
+        ({ top: 100 - scrollTop, bottom: 100 + toolPanelHeight + 400 - scrollTop, height: toolPanelHeight + 400, left: 0, right: 600, width: 600, x: 0, y: 100 - scrollTop, toJSON: () => ({}) }) as DOMRect;
+      b.getBoundingClientRect = () =>
+        ({ top: 100 + toolPanelHeight - scrollTop, bottom: 100 + toolPanelHeight + 400 - scrollTop, height: 400, left: 0, right: 600, width: 600, x: 0, y: 100 + toolPanelHeight - scrollTop, toJSON: () => ({}) }) as DOMRect;
+      ps[0].getBoundingClientRect = () =>
+        ({ top: 100 + toolPanelHeight - scrollTop, bottom: 100 + toolPanelHeight + 60 - scrollTop, height: 60, left: 0, right: 600, width: 600, x: 0, y: 100 + toolPanelHeight - scrollTop, toJSON: () => ({}) }) as DOMRect;
+      ps[1].getBoundingClientRect = () =>
+        ({ top: 100 + toolPanelHeight + 80 - scrollTop, bottom: 100 + toolPanelHeight + 140 - scrollTop, height: 60, left: 0, right: 600, width: 600, x: 0, y: 100 + toolPanelHeight + 80 - scrollTop, toJSON: () => ({}) }) as DOMRect;
+    };
+    wireRects();
+
+    const anchor = captureReadingAnchor(viewport, viewport.firstElementChild as HTMLElement);
+    expect(anchor?.block?.scope).toBe("body");
+    expect(anchor?.block?.index).toBe(1);
+
+    // Tool panel finishes with more tools and collapses from 360px down to 48px.
+    await rerender({
+      messages: [
+        {
+          id: "m-tools",
+          role: "assistant",
+          content: "First body paragraph.\n\nTarget body paragraph.",
+          toolCalls: [
+            { id: "tc-1", title: "run step 1", kind: "execute", status: "completed", rawOutput: "ok" },
+            { id: "tc-2", title: "run step 2", kind: "execute", status: "completed", rawOutput: "more tool paragraphs" },
+          ],
+          isStreaming: false,
+          timestamp: "10:11",
+        },
+      ],
+      isRunning: false,
+    });
+    toolPanelHeight = 48;
+    scrollTop = 0;
+    wireRects();
+
+    const restoredTop = readingAnchorTop(viewport, viewport.firstElementChild as HTMLElement, anchor!);
+    // Body offset shifted from 360->48 (-312px), so restored scrollTop aligns paragraph 2 at same viewport offset (450 - 312 = 138).
+    expect(restoredTop).toBe(138);
   });
 });

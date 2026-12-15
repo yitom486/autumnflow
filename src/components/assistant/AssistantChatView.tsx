@@ -764,7 +764,7 @@ const ASSISTANT_MESSAGE_PARTS = {
 
 /** 独立 Memoized 正文容器：隔绝思维链/工具组频繁重排与时间戳跳秒，支持正文与生成式交互卡片按占位符交错混排 */
 const AssistantMessageBody: React.FC = React.memo(() => (
-  <div className="space-y-2">
+  <div data-slot="message-body" className="space-y-2">
     <MessagePrimitive.Parts components={ASSISTANT_MESSAGE_PARTS} />
   </div>
 ));
@@ -1812,7 +1812,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           scrollToBottomOnThreadSwitch={false}
           tabIndex={0}
           aria-label="会话消息"
-          className="flex-1 overflow-y-auto [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+          className="flex-1 overflow-y-auto [overflow-anchor:none] [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           <ThreadPrimitive.Empty>
             {conversationLoadError ? (

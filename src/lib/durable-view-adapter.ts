@@ -624,7 +624,12 @@ export function catalogToSessionItems(
   const attachedSet = options?.attachedIds ? new Set(options.attachedIds) : null;
   const rows: ConversationCatalogRow[] = Object.values(catalog.byId)
     .filter((row) => row.origin !== "subagent")
-    .sort((a, b) => b.updatedAt - a.updatedAt);
+    .sort(
+      (a, b) =>
+        b.createdAt - a.createdAt ||
+        b.updatedAt - a.updatedAt ||
+        b.conversationId - a.conversationId,
+    );
 
   return rows.map((row) => ({
     conversationId: row.conversationId,
@@ -635,6 +640,7 @@ export function catalogToSessionItems(
     agentLabel: agentTitle(row.agentId),
     cwd: row.cwd ?? undefined,
     title: row.title ?? undefined,
+    createdAt: new Date(row.createdAt).toISOString(),
     updatedAt: new Date(row.updatedAt).toISOString(),
     running: row.running,
     awaitingInteraction: row.awaitingInteraction,

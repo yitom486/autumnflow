@@ -129,4 +129,44 @@ describe("session liveness & sidebar projection", () => {
     expect(items[2].lastTurnStatus).toBeNull();
     expect(resolveSessionLiveness(items[2]).kind).toBe("idle");
   });
+
+  it("projects createdAt and orders catalog items by createdAt descending regardless of newer updatedAt events", () => {
+    const catalog: ConversationCatalogState = {
+      byId: {
+        "1": {
+          conversationId: 1,
+          agentId: "codex",
+          externalSessionId: "ext-1",
+          cwd: "/repo",
+          title: "Older Task With Recent Event",
+          origin: "created",
+          parentConversationId: null,
+          running: true,
+          awaitingInteraction: false,
+          queuedCount: 0,
+          createdAt: 1000,
+          updatedAt: 9000,
+        },
+        "2": {
+          conversationId: 2,
+          agentId: "codex",
+          externalSessionId: "ext-2",
+          cwd: "/repo",
+          title: "Newer Initiated Task",
+          origin: "created",
+          parentConversationId: null,
+          running: false,
+          awaitingInteraction: false,
+          queuedCount: 0,
+          createdAt: 5000,
+          updatedAt: 5500,
+        },
+      },
+    };
+
+    const items = catalogToSessionItems(catalog, (id) => id);
+    expect(items.map((item) => item.conversationId)).toEqual([2, 1]);
+    expect(items[0].createdAt).toBe(new Date(5000).toISOString());
+    expect(items[1].createdAt).toBe(new Date(1000).toISOString());
+  });
 });

@@ -83,4 +83,107 @@ describe("stick to bottom", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("preserves active reading anchors across layout-driven scroll events and keeps streaming pinned through clamping and fractional DPI", async () => {
+    let observeResize = () => {};
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) {
+        observeResize = () => callback([{
+          target: viewport.firstElementChild!,
+          contentRect: { width: 400, height: scrollHeight },
+        } as ResizeObserverEntry], this as unknown as ResizeObserver);
+      }
+      observe() {}
+      disconnect() {}
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let scrollHeight = 2000;
+    let scrollTop = 0;
+    let blockTop = 650;
+    let viewport!: HTMLDivElement;
+    let blockEl!: HTMLParagraphElement;
+    let msgEl!: HTMLDivElement;
+    let scroll!: ReturnType<typeof useStickToBottom>;
+    function Harness() {
+      scroll = useStickToBottom({ smoothFollow: false });
+      return createElement("div", { ref: scroll.viewportRef },
+        createElement("div", { ref: scroll.contentRef },
+          createElement("div", { "data-slot": "message", "data-message-id": "m1" },
+            createElement("div", { "data-slot": "message-body" },
+              createElement("p", null, "Anchored paragraph")))));
+    }
+
+    try {
+      await act(async () => root.render(createElement(Harness)));
+      viewport = scroll.viewportRef.current as HTMLDivElement;
+      msgEl = viewport.querySelector('[data-message-id="m1"]') as HTMLDivElement;
+      blockEl = viewport.querySelector("p") as HTMLParagraphElement;
+      Object.defineProperties(viewport, {
+        clientHeight: { configurable: true, value: 400 },
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+        scrollTop: {
+          configurable: true,
+          get: () => scrollTop,
+          set: (top: number) => {
+            scrollTop = Math.min(Math.max(0, top), Math.max(0, scrollHeight - 400));
+          },
+        },
+      });
+      viewport.getBoundingClientRect = () =>
+        ({ top: 100, bottom: 500, height: 400, left: 0, right: 400, width: 400, x: 0, y: 100, toJSON: () => ({}) }) as DOMRect;
+      msgEl.getBoundingClientRect = () =>
+        ({ top: 100 - scrollTop, bottom: 2000 - scrollTop, height: 1900, left: 0, right: 400, width: 400, x: 0, y: 100 - scrollTop, toJSON: () => ({}) }) as DOMRect;
+      blockEl.getBoundingClientRect = () => {
+        const top = 100 + blockTop - scrollTop;
+        return { top, bottom: top + 40, height: 40, left: 0, right: 400, width: 400, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      };
+
+      // Restore to an anchored paragraph. While async blocks settle above it,
+      // scrollHeight grows and a browser-initiated scroll event fires: readingAnchor
+      // must survive so ResizeObserver can re-align to the shifted paragraph.
+      scroll.restoreTo(650, {
+        messageId: "m1",
+        offset: 0,
+        block: { index: 0, tag: "P", offset: 0, scope: "body" },
+      });
+      expect(scrollTop).toBe(650);
+
+      blockTop = 820;
+      scrollHeight = 2300;
+      scrollTop = 620;
+      viewport.dispatchEvent(new Event("scroll"));
+      observeResize();
+      expect(scrollTop).toBe(820);
+
+      // position() reads live scrollTop when viewport has non-zero clientHeight.
+      scrollTop = 500;
+      expect(scroll.position().top).toBe(500);
+
+      // Pinned bottom viewport must stay pinned if content briefly shrinks (clamping
+      // scrollTop down) and grows before the async scroll event arrives.
+      scroll.restoreTo(null);
+      expect(scroll.position().pinned).toBe(true);
+      expect(scrollTop).toBe(1900);
+      scrollTop = 1850;
+      scrollHeight = 2320;
+      viewport.dispatchEvent(new Event("scroll"));
+      expect(scroll.position().pinned).toBe(true);
+
+      // Fractional DPI scaling can leave 1.5px remaining at max scrollTop;
+      // scrolling down into that range must still re-pin.
+      scroll.pauseFollowing();
+      scrollTop = 1000;
+      viewport.dispatchEvent(new Event("scroll"));
+      expect(scroll.position().pinned).toBe(false);
+      scrollTop = scrollHeight - 400 - 1.5;
+      viewport.dispatchEvent(new Event("scroll"));
+      expect(scroll.position().pinned).toBe(true);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      vi.unstubAllGlobals();
+    }
+  });
 });

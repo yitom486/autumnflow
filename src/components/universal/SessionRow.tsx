@@ -29,6 +29,7 @@ export interface SessionItem {
   externalSessionId?: string;
   title?: string | null;
   cwd?: string;
+  createdAt?: string | null;
   updatedAt?: string | null;
   origin?: "created" | "imported" | "forked" | "subagent";
   kind?: "main" | "subagent";
@@ -142,7 +143,7 @@ export interface SessionRowProps {
 
 export const SessionRow = React.memo<SessionRowProps>(
   ({ session, active, supportsFork, onOpen, onFork, onDelete, running, agentLabel }) => {
-    const time = compactTimeAgo(session.updatedAt);
+    const time = compactTimeAgo(session.createdAt ?? session.updatedAt);
     const [hovered, setHovered] = useState(false);
     const sessionTitle = session.title || "未命名会话";
     const liveness = resolveSessionLiveness(

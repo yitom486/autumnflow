@@ -4,6 +4,9 @@ import { captureReadingAnchor, getNextFollowScrollTop, readingAnchorTop, type Re
 /** 距底部小于该值视为“在底部”（与“回到底部”按钮隐藏的状态一致）。 */
 export const STICK_THRESHOLD_PX = 80;
 
+/** 小数 DPI（125%/150%）下贴底 `scrollHeight - scrollTop - clientHeight` 可能有 ~1.5px 误差。 */
+const AT_BOTTOM_TOLERANCE_PX = 2;
+
 /** 小幅逐行增高在此像素内同步贴底（零帧滞后）；大块突增走 34ms 指数阻尼缓动。 */
 export const DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX = 120;
 
@@ -46,11 +49,20 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const contentRef = useRef<HTMLDivElement | null>(null);
   const pinned = useRef(true);
   const lastTop = useRef(0);
+  const lastScrollHeight = useRef(0);
+  const lastClientHeight = useRef(0);
+  const scrollbarPointerActive = useRef(false);
   /** 要放回的位置：内容还没长到那么高时先记着，长高了再放（用户一动就作废）。 */
   const pendingTop = useRef<number | null>(null);
   const readingAnchor = useRef<ReadingAnchor | undefined>(undefined);
   const followRaf = useRef<number | null>(null);
   const followLastTs = useRef<number>(0);
+
+  const syncScrollMetrics = useCallback((el: HTMLElement) => {
+    lastTop.current = el.scrollTop;
+    lastScrollHeight.current = el.scrollHeight;
+    lastClientHeight.current = el.clientHeight;
+  }, []);
 
   const cancelFollowEase = useCallback(() => {
     if (followRaf.current !== null && typeof window !== "undefined") {
@@ -65,8 +77,8 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     cancelFollowEase();
     // 写 scrollHeight 会被浏览器夹到最大可滚动值，回读得到真实位置。
     el.scrollTop = el.scrollHeight;
-    lastTop.current = el.scrollTop;
-  }, [cancelFollowEase]);
+    syncScrollMetrics(el);
+  }, [cancelFollowEase, syncScrollMetrics]);
 
   const follow = useCallback(() => {
     const el = viewportRef.current;
@@ -105,19 +117,19 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       followLastTs.current = now;
       const nextTop = getNextFollowScrollTop(node.scrollTop, targetMax, dt);
       node.scrollTop = nextTop;
-      lastTop.current = node.scrollTop;
+      syncScrollMetrics(node);
 
       if (Math.abs(targetMax - node.scrollTop) > 0.75) {
         followRaf.current = window.requestAnimationFrame(tick);
       } else {
         node.scrollTop = targetMax;
-        lastTop.current = node.scrollTop;
+        syncScrollMetrics(node);
         followRaf.current = null;
       }
     };
 
     followRaf.current = window.requestAnimationFrame(tick);
-  }, [smoothFollow, instantThresholdPx, snapToBottom]);
+  }, [smoothFollow, instantThresholdPx, snapToBottom, syncScrollMetrics]);
 
   const applyPending = useCallback(() => {
     const el = viewportRef.current;
@@ -129,9 +141,9 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     if (top === null) return;
     cancelFollowEase();
     if (Math.abs(el.scrollTop - top) > 0.5) el.scrollTop = top;
-    lastTop.current = el.scrollTop;
-    if (target !== null || Math.abs(el.scrollTop - top) < 1) pendingTop.current = null;
-  }, [cancelFollowEase]);
+    syncScrollMetrics(el);
+    if (target !== null || (!anchor && Math.abs(el.scrollTop - top) < 1)) pendingTop.current = null;
+  }, [cancelFollowEase, syncScrollMetrics]);
 
   /** 放回某个位置；null = 立即贴底。 */
   const restoreTo = useCallback(
@@ -151,9 +163,10 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const position = useCallback(() => {
     const el = viewportRef.current;
     const content = contentRef.current;
+    const liveTop = el && el.clientHeight > 0 ? el.scrollTop : lastTop.current;
     const anchor = !pinned.current && el && content ? captureReadingAnchor(el, content) : undefined;
     return {
-      top: pendingTop.current ?? lastTop.current,
+      top: pendingTop.current ?? liveTop,
       pinned: pinned.current,
       ...(anchor ? { anchor } : {}),
     };
@@ -164,8 +177,8 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     pinned.current = false;
     pendingTop.current = null;
     readingAnchor.current = undefined;
-    if (viewportRef.current) lastTop.current = viewportRef.current.scrollTop;
-  }, [cancelFollowEase]);
+    if (viewportRef.current) syncScrollMetrics(viewportRef.current);
+  }, [cancelFollowEase, syncScrollMetrics]);
 
   const preserveReadingPosition = useCallback(() => {
     pauseFollowing();
@@ -176,22 +189,36 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     const el = viewportRef.current;
     const content = contentRef.current;
     if (!el || !content) return;
+    syncScrollMetrics(el);
 
     const onScroll = () => {
       const delta = el.scrollTop - lastTop.current;
-      lastTop.current = el.scrollTop;
-      if (Math.abs(delta) > 1 && readingAnchor.current) pauseFollowing();
+      const layoutChanged =
+        el.scrollHeight !== lastScrollHeight.current ||
+        el.clientHeight !== lastClientHeight.current;
+      syncScrollMetrics(el);
+      const userScrollbarMove = !layoutChanged || scrollbarPointerActive.current;
+      if (Math.abs(delta) > 1 && readingAnchor.current && userScrollbarMove) pauseFollowing();
       if (pendingTop.current !== null) return;
       const remaining = distanceFromBottom(el);
-      // Layout-only scroll events must not reattach a paused reader near the bottom.
-      if (delta < -1 && remaining > 1) pauseFollowing();
-      else if (delta > 0 && remaining <= 1) pinned.current = true;
+      // Layout-only scroll events must not detach a pinned bottom reader
+      // or reattach a paused reader near the bottom.
+      if (delta < -1 && remaining > AT_BOTTOM_TOLERANCE_PX && userScrollbarMove) pauseFollowing();
+      else if (delta > 0 && remaining <= AT_BOTTOM_TOLERANCE_PX) pinned.current = true;
+    };
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.target !== el) return;
+      scrollbarPointerActive.current = true;
+      if (readingAnchor.current) pauseFollowing();
+    };
+    const onPointerUp = () => {
+      scrollbarPointerActive.current = false;
     };
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || nestedScrollHandles(e.target, el, e.deltaY)) return;
       if (e.deltaY !== 0 && readingAnchor.current) pauseFollowing();
       if (e.deltaY < 0 && (el.scrollTop > 0 || pendingTop.current !== null)) pauseFollowing();
-      if (e.deltaY > 0 && distanceFromBottom(el) <= 1) restoreTo(null);
+      if (e.deltaY > 0 && distanceFromBottom(el) <= AT_BOTTOM_TOLERANCE_PX) restoreTo(null);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || !(e.target instanceof Element) ||
@@ -200,7 +227,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       const down = ["ArrowDown", "PageDown", "End"].includes(e.key) || (e.key === " " && !e.shiftKey);
       if (up && !nestedScrollHandles(e.target, el, -1)) pauseFollowing();
       if (down && !nestedScrollHandles(e.target, el, 1)) {
-        if (distanceFromBottom(el) <= 1) restoreTo(null);
+        if (distanceFromBottom(el) <= AT_BOTTOM_TOLERANCE_PX) restoreTo(null);
         else if (readingAnchor.current) pauseFollowing();
       }
     };
@@ -216,6 +243,9 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     };
 
     el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("pointerdown", onPointerDown, { passive: true });
+    window.addEventListener("pointerup", onPointerUp, { passive: true });
+    window.addEventListener("pointercancel", onPointerUp, { passive: true });
     el.addEventListener("wheel", onWheel, { passive: true });
     el.addEventListener("touchmove", onTouchMove, { passive: true });
     el.addEventListener("keydown", onKey);
@@ -241,14 +271,18 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     ro.observe(el);
     return () => {
       cancelFollowEase();
+      scrollbarPointerActive.current = false;
       el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointerup", onPointerUp);
+      window.removeEventListener("pointercancel", onPointerUp);
       el.removeEventListener("wheel", onWheel);
       el.removeEventListener("touchmove", onTouchMove);
       el.removeEventListener("keydown", onKey);
       el.removeEventListener("click", onDisclosure, true);
       ro.disconnect();
     };
-  }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase]);
+  }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase, syncScrollMetrics]);
 
   return { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending };
 }

@@ -290,24 +290,31 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
           grp = map.values().next().value;
         }
         if (grp) {
+          const nowIso = new Date().toISOString();
           grp.items.unshift({
             sessionId: p.activeSessionId,
             title: `当前会话 (${p.activeSessionId.slice(0, 8)})`,
             cwd: grp.path || p.currentWorkspace || undefined,
-            updatedAt: new Date().toISOString(),
+            createdAt: nowIso,
+            updatedAt: nowIso,
           });
         }
       }
     }
 
-    // Current project first, then the latest conversation activity. Sort
-    // before taking the five-row preview, without mutating the catalog.
-    const activity = (item?: SessionItem) => Date.parse(item?.updatedAt ?? "") || 0;
+    // Current project first, then sort sessions and projects by task initiation
+    // time (`createdAt`) so incoming streaming/meta events never reshuffle rows.
+    const initiatedAt = (item?: SessionItem) =>
+      Date.parse(item?.createdAt ?? item?.updatedAt ?? "") || 0;
+    const compareSessions = (a: SessionItem, b: SessionItem) =>
+      initiatedAt(b) - initiatedAt(a) ||
+      (b.conversationId ?? 0) - (a.conversationId ?? 0) ||
+      b.sessionId.localeCompare(a.sessionId);
     const list = Array.from(map.values());
-    for (const group of list) group.items.sort((a, b) => activity(b) - activity(a));
+    for (const group of list) group.items.sort(compareSessions);
     list.sort((a, b) =>
       Number(b.isCurrent) - Number(a.isCurrent) ||
-      activity(b.items[0]) - activity(a.items[0]) ||
+      initiatedAt(b.items[0]) - initiatedAt(a.items[0]) ||
       a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
     );
 
@@ -399,7 +406,7 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                 </span>
               )}
               <span className="font-mono text-[10px] text-muted-foreground/60">
-                {compactTimeAgo(s.updatedAt)}
+                {compactTimeAgo(s.createdAt ?? s.updatedAt)}
               </span>
             </span>
           ),
