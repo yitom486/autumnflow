@@ -71,6 +71,37 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(page.getByTestId("steer-receipt")).toHaveCount(0);
   });
 
+  test("returns to the same paragraph after switching conversations and resizing the workspace", async () => {
+    const { page } = stack;
+    await page.getByTestId("welcome-runtime-picker").locator('[data-runtime-id="mock-native"]').click();
+    const input = page.locator("textarea").first();
+    await input.fill("trigger_steer_reflow");
+    await input.press("Enter");
+    const viewport = page.getByLabel("会话消息", { exact: true });
+    const paragraph = viewport.locator("p").filter({ hasText: /^Paragraph 18 / });
+    await expect(viewport.getByText(/^Paragraph 42 /)).toBeInViewport({ timeout: 12000 });
+    const offset = () => paragraph.evaluate((node) =>
+      node.getBoundingClientRect().top - node.closest('[aria-label="会话消息"]')!.getBoundingClientRect().top,
+    );
+    await expect.poll(() => viewport.evaluate((node) =>
+      node.scrollHeight - node.scrollTop - node.clientHeight,
+    )).toBeLessThan(2);
+    await paragraph.evaluate((node) => node.scrollIntoView({ block: "start", behavior: "instant" }));
+    await expect.poll(async () => Math.abs(await offset())).toBeLessThan(2);
+    await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
+    const originalTop = await viewport.evaluate((node) => node.scrollTop);
+    const sidebar = page.locator("aside").first();
+    await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
+    await page.setViewportSize({ width: 980, height: 720 });
+    await sidebar.getByTitle("绑定运行时：Native Fixture").click();
+    await expect(paragraph).toBeInViewport();
+    await expect.poll(async () => Math.abs(await offset())).toBeLessThan(2);
+    expect(await viewport.evaluate((node) => node.scrollTop)).toBeGreaterThan(originalTop + 100);
+    await page.getByTestId("scroll-to-bottom").click();
+    await expect(viewport.getByText(/^Paragraph 42 /)).toBeInViewport();
+  });
+
   test("opens Codex checklist receipts as interactive checklists across reload", async () => {
     const { page } = stack;
     const input = page.locator("textarea").first();

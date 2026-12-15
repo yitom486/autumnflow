@@ -26,7 +26,7 @@ import {
   useWorkbenchCommands,
 } from "@/hooks";
 import { projectTranscriptAndLiveToMessages, projectTranscriptMessages } from "@/lib/durable-view-adapter";
-import { useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
+import { useActiveSession, useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
 
 const FileTreePanel = lazy(() => import("@/components/workbench/FileTreePanel"));
 const EditorPane = lazy(() => import("@/components/workbench/EditorPane"));
@@ -51,6 +51,39 @@ interface StudioChatPaneProps {
   onDeleteConversation: (id: number | null) => void;
   onOpenDiff: (file?: string | null) => void;
   belowChat: React.ReactNode;
+}
+
+/** Rebuild just enough of the Chord window to reach an off-screen bookmark.
+ * Drive each request from the observed cursor, not a timer or live text deltas.
+ */
+function useRestoreHistory(
+  ready: boolean,
+  oldestEntryId: number | null,
+  loadEarlier: StudioChatPaneProps["view"]["convView"]["loadEarlier"],
+) {
+  const anchor = useActiveSession((session) => session.ui.scroll?.anchor);
+  const [settled, setSettled] = useState<typeof anchor>();
+  const needsPage = ready && anchor?.entryId != null && oldestEntryId != null &&
+    oldestEntryId > anchor.entryId && settled !== anchor;
+
+  useEffect(() => {
+    if (!ready || !anchor || settled === anchor) return;
+    if (!needsPage) {
+      setSettled(anchor);
+      return;
+    }
+    let cancelled = false;
+    const stop = () => {
+      if (!cancelled) setSettled(anchor);
+    };
+    // An older daemon may return zero at its window limit. Fall back to the
+    // available history on errors or lack of progress, never loop or block chat.
+    void loadEarlier(200).then(({ loaded }) => {
+      if (!loaded) stop();
+    }, stop);
+    return () => { cancelled = true; };
+  }, [ready, anchor, settled, needsPage, oldestEntryId, loadEarlier]);
+  return needsPage;
 }
 
 /**
@@ -93,6 +126,12 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
           view.convView.refState?.kind === "failed" ||
           view.convView.refState?.kind === "ended");
 
+  const restoringHistory = useRestoreHistory(
+    contentReady,
+    stream.transcript?.hasEarlier ? stream.transcript.oldestEntryId : null,
+    view.convView.loadEarlier,
+  );
+
   return (
     <AcpAssistantProvider
       messages={messages}
@@ -127,7 +166,7 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
     >
       <AssistantChatView
         messages={messages}
-        contentReady={contentReady}
+        contentReady={contentReady && !restoringHistory}
         pendingPermissions={view.permissions}
         pendingElicitations={view.elicitations}
         capabilities={view.runtimeCaps}

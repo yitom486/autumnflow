@@ -1618,17 +1618,10 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   onRewindToEntry,
   onResumeInterrupted,
 }) => {
-  const { viewportRef, contentRef, restoreTo, position, pauseFollowing, capturePrependAnchor } = useStickToBottom<HTMLDivElement>();
+  const { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending } =
+    useStickToBottom<HTMLDivElement>();
   const [dragOver, setDragOver] = React.useState(false);
-  const pendingAnchorRestoreRef = React.useRef<(() => void) | null>(null);
-  const firstMessageId = messages[0]?.id ?? null;
-
-  React.useLayoutEffect(() => {
-    const restore = pendingAnchorRestoreRef.current;
-    if (!restore) return;
-    pendingAnchorRestoreRef.current = null;
-    restore();
-  }, [firstMessageId]);
+  const firstMessageId = useAuiState((s) => s.thread.messages[0]?.id);
 
   const [messageStore] = React.useState(createChatMessageStore);
   messageStore.sync(messages, pendingPermissions, pendingElicitations);
@@ -1689,27 +1682,48 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     ],
   );
 
-  // 滚动位置是会话的：切走时记下，切回来原样放回（新会话的内容晚一两帧才铺上，
-  // 放不到位的会等内容长高再放）；没离开过的会话贴底。
   const viewKey = useStudioStore(activeKey);
-  const viewKeyRef = React.useRef(viewKey);
-  const restorePendingRef = React.useRef(true);
+  const boundKey = React.useRef<string | null>(null);
+  const boundMessages = React.useRef(messages);
+
   React.useLayoutEffect(() => {
-    const previousKey = viewKeyRef.current;
-    if (previousKey !== viewKey) {
-      useStudioStore.getState().setScroll(previousKey, position());
-      viewKeyRef.current = viewKey;
-      restorePendingRef.current = true;
-    }
-    if (!contentReady || !restorePendingRef.current) return;
+    // The next layout effect runs after React replaces the old DOM. Snapshot
+    // synchronously on navigation while the departing paragraphs still exist.
+    const save = () => {
+      const key = boundKey.current;
+      if (key === null) return;
+      boundKey.current = null;
+      const scroll = position();
+      if (scroll.anchor) {
+        const id = scroll.anchor.messageId;
+        scroll.anchor.entryId = boundMessages.current.find((message) => message.id === id)?.entryId;
+      }
+      pauseFollowing();
+      useStudioStore.getState().setScroll(key, scroll);
+    };
+    const unsubscribe = useStudioStore.subscribe((state, previous) => {
+      if (activeKey(state) !== activeKey(previous)) save();
+    });
+    return () => {
+      unsubscribe();
+      save();
+    };
+  }, [position, pauseFollowing]);
+
+  React.useLayoutEffect(() => {
+    if (!contentReady || viewKey !== activeKey(useStudioStore.getState())) return;
+    boundMessages.current = messages;
+    if (boundKey.current === viewKey) return;
     const saved = sessionOf(useStudioStore.getState(), viewKey).ui.scroll;
-    restoreTo(saved && !saved.pinned ? saved.top : null);
-    restorePendingRef.current = false;
-  }, [viewKey, contentReady, restoreTo, position]);
-  React.useLayoutEffect(
-    () => () => useStudioStore.getState().setScroll(viewKeyRef.current, position()),
-    [position],
-  );
+    restoreTo(saved && !saved.pinned ? saved.top : null, saved?.anchor);
+    boundKey.current = viewKey;
+  }, [viewKey, contentReady, messages, restoreTo]);
+
+  // assistant-ui may commit a different local slice without changing the
+  // outer transcript or the viewport height.
+  React.useLayoutEffect(() => {
+    if (contentReady) applyPending();
+  }, [firstMessageId, contentReady, applyPending]);
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -1741,6 +1755,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     <ChatViewContext.Provider value={chatViewCtx}>
     <ThreadPrimitive.Root
       className="flex-1 flex flex-col min-h-0 bg-background relative overflow-hidden"
+      aria-busy={!contentReady}
       onDragOver={handleDragOver}
       onDragEnter={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1753,6 +1768,11 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           </div>
           <span className="text-sm font-semibold text-foreground">松开以引用至 Agent 对话</span>
           <span className="text-xs text-muted-foreground mt-1">支持工作区文件、文件夹 @ 引用及外部文件附件</span>
+        </div>
+      )}
+      {!contentReady && (
+        <div role="status" className="absolute inset-0 z-30 grid place-items-center bg-background text-sm text-muted-foreground">
+          正在加载会话…
         </div>
       )}
       <MessageScroller
@@ -1839,12 +1859,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
                 </div>
               </div>
             )}
-            <ThreadLoadEarlier
-              onWillLoadEarlier={() => {
-                pauseFollowing();
-                pendingAnchorRestoreRef.current = capturePrependAnchor();
-              }}
-            />
+            <ThreadLoadEarlier onWillLoadEarlier={preserveReadingPosition} />
             <ThreadPrimitive.Messages>
               {renderThreadMessage}
             </ThreadPrimitive.Messages>

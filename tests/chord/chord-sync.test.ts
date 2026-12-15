@@ -134,6 +134,35 @@ describe("Chord multi-client real-time delta sync & WebSocket transport", () => 
     expect(status).toBe(401);
   });
 
+  it("pages past 500 entries without gaps, duplicates or a stuck earlier button", async () => {
+    const client = await createClientHost();
+    const [serverLink, clientLink] = memoryLinkPair();
+    chordHost.acceptLink(serverLink);
+    client.connect(clientLink, { principal: { kind: "server" } }, BACKGROUND_CONTEXT);
+    const list = await client.get(ConversationList, {}, BACKGROUND_CONTEXT);
+    const { conversationId } = await list.create(
+      { agentId: "mock-chord-acp", cwd: workspace, title: "Long history" },
+      BACKGROUND_CONTEXT,
+    );
+    const ids = await kernel.appendImportedEntries(conversationId, Array.from({ length: 525 }, (_, i) => ({
+      kind: "af.system" as const,
+      data: { text: String(i), kind: null, createdAt: Date.now() },
+    })));
+    const view = await client.get(ConversationView, { conversationId }, BACKGROUND_CONTEXT);
+    try {
+      expect(view.transcript.value.entries).toHaveLength(60);
+      for (const loaded of [200, 200, 65, 0]) {
+        expect((await view.loadEarlier({ limit: 200 }, BACKGROUND_CONTEXT)).loaded).toBe(loaded);
+      }
+      await waitUntil(() => !view.transcript.value.hasEarlier);
+      expect(view.transcript.value.entries.map((entry) => entry.id)).toEqual(ids);
+    } finally {
+      view.release();
+      list.release();
+      await client.close(BACKGROUND_CONTEXT);
+    }
+  }, 15000);
+
   it("syncs multi-window live turns, cross-window permission resolution, and catalog deltas over WebSocket + memoryLinkPair", async () => {
     const token = ensureGatewayToken();
 

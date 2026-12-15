@@ -574,8 +574,12 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     await rerender({ activeConversationId: 10, messages: messagesB, chatProps: { contentReady: false } });
     expect(viewport.scrollTop).toBe(0);
 
+    // Switch again before A has even loaded. B's temporary DOM must not
+    // overwrite A's last valid position.
+    await rerender({ activeConversationId: 30, messages: [], chatProps: { contentReady: false } });
+    expect(sessionOf(useStudioStore.getState(), "10").ui.scroll?.top).toBe(300);
     scrollHeight = 1600;
-    await rerender({ messages: messagesA, chatProps: { contentReady: true } });
+    await rerender({ activeConversationId: 10, messages: messagesA, chatProps: { contentReady: true } });
     expect(viewport.scrollTop).toBe(300);
   });
 

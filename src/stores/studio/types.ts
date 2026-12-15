@@ -1,3 +1,4 @@
+import type { ReadingAnchor } from "@/lib/scroll-follow";
 import type { AcpAgentQuota } from "@yitom/acp-client";
 import type { Attachment } from "@/lib/universal-api";
 import type { QueuedPrompt } from "@/lib/threads";
@@ -61,7 +62,7 @@ export interface SessionUi {
   /** 卡片 / 折叠区的展开状态，按 `${messageId}:${区块}` 记。 */
   open: Record<string, boolean>;
   /** 切走时的滚动位置；null = 还没离开过，贴底。 */
-  scroll: { top: number; pinned: boolean } | null;
+  scroll: { top: number; pinned: boolean; anchor?: ReadingAnchor } | null;
   /** 保留手动加载的历史页，切回会话时才能恢复到同一段消息。 */
   visibleMessageCount?: number;
 }
