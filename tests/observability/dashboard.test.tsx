@@ -300,7 +300,8 @@ describe("ObservabilityDashboard", () => {
     expect(onDiagnose).toHaveBeenCalledTimes(1);
     const prompt = onDiagnose.mock.calls[0][0] as string;
     expect(prompt).toContain('"netTokens": 70000');
-    expect(prompt).toContain('"snapshotOnlyAgents"');
+    expect(prompt).toContain('"snapshotOnlyAgentCount": 1');
+    expect(prompt).not.toMatch(/codex|opencode|trace-abcdef|trace-err|SESSION_TIMEOUT|127\.0\.0\.1|25920|4242|observability\.sqlite/);
 
     // Switch to Trace & Services tab: traces query now fires on demand
     const traceTab = Array.from(document.querySelectorAll('[role="tab"]')).find((el) =>

@@ -23,6 +23,7 @@ import {
   useObservabilityTrace,
   useObservabilityTraces,
 } from "@/lib/acp-queries";
+import { buildDiagnosisPrompt } from "@/lib/observability-diagnosis";
 import { cn } from "@/lib/utils";
 import {
   BarChart,
@@ -152,43 +153,6 @@ function outcomeLabel(outcome: string): string {
   if (outcome === "interrupted") return "已中断";
   if (outcome === "error") return "失败";
   return "未知";
-}
-
-function buildDiagnosisPrompt(overview: ObservabilityOverview): string {
-  const payload = {
-    generatedAt: new Date(overview.generatedAt).toISOString(),
-    windowMs: overview.windowMs,
-    truncated: overview.truncated,
-    totals: overview.totals,
-    tokens: overview.tokens ?? EMPTY_OBSERVABILITY_TOKEN_SUMMARY,
-    agents: overview.agents.slice(0, 8),
-    recentErrors: overview.recentErrors.slice(0, 6).map((trace) => ({
-      traceId: trace.traceId,
-      agentId: trace.agentId,
-      durationMs: trace.durationMs,
-      outcome: trace.outcome,
-      errorKind: trace.errorKind,
-    })),
-    slowestRecent: overview.recent
-      .slice()
-      .sort((left, right) => right.durationMs - left.durationMs)
-      .slice(0, 6)
-      .map((trace) => ({
-        traceId: trace.traceId,
-        agentId: trace.agentId,
-        durationMs: trace.durationMs,
-        outcome: trace.outcome,
-      })),
-    services: overview.services,
-  };
-  return [
-    "你是 AutumnFlow 的 SRE 诊断助手。请基于下面的聚合遥测做一次运维诊断。",
-    "数据不含提示词正文、工具输出正文或文件路径；不要臆造未提供的证据。",
-    "请严格按四段输出：结论、关键证据、风险、下一步动作。",
-    "优先判断：失败是否集中、P95 是否异常、Token 净消耗与缓存命中/上下文水位是否健康、MCP stateless 是否健康、是否存在遥测丢弃。",
-    "",
-    JSON.stringify(payload, null, 2),
-  ].join("\n");
 }
 
 const MetricCard = memo(function MetricCard({
@@ -1214,7 +1178,7 @@ export function ObservabilityDashboard({
         <DialogFooter className="shrink-0 border-t border-border bg-background px-5 py-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <Database className="size-3.5" />
-            本地 trace 保留 7 天，Token 统计源自本地 SQLite 结算记录，不会上传到云端。
+            本地 trace 保留 7 天。点击「让 AI 诊断」会向当前智能体发送健康状态和匿名汇总指标。
           </p>
           <div className="flex items-center gap-2">
             <Button size="sm" variant="outline" onClick={onClose}>

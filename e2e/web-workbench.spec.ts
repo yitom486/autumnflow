@@ -888,12 +888,24 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
       buffer: Buffer.from(tinyPngBase64, "base64"),
     });
     await expect(page.getByText("image.png")).toBeVisible({ timeout: 5_000 });
+    // A dashboard request must not take the draft or send its attachment to the agent.
+    await input.fill("私有草稿");
+    await page.getByTitle(/AI 原生运维看板/).click();
+    await page.getByRole("button", { name: "让 AI 诊断" }).click();
+    const diagnosis = page.locator('[data-from="user"]').last();
+    await expect(diagnosis).toContainText("SRE 诊断助手", { timeout: 10_000 });
+    await expect(diagnosis).not.toContainText("私有草稿");
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+    await expect(page.locator('[data-from="assistant"]').last()).not.toContainText("Verified image");
+    await expect(input).toHaveValue("私有草稿");
+    await expect(page.getByText("image.png")).toBeVisible();
     await input.fill("附带一张截图请查收");
     await input.press("Enter");
     await expect(page.locator('[data-from="user"]').last()).toContainText("附带一张截图请查收", {
       timeout: 10_000,
     });
     await expect(page.getByText("args/blocks/0/name: missing")).toHaveCount(0);
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText("Verified image", { timeout: 15_000 });
     await expect(page.locator('[data-from="assistant"]').last()).toContainText(
       "All stream segments delivered successfully.",
       { timeout: 15_000 },

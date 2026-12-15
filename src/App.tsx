@@ -564,7 +564,7 @@ export default function App() {
         onApplyModel={actions.handleApplyModel}
         onDiagnoseObservability={(prompt) => {
           setObservabilityOpen(false);
-          void actions.handleSend(prompt, { delivery: "auto" });
+          void actions.handleSend(prompt, { delivery: "auto", preserveDraft: true });
         }}
       />
     </div>

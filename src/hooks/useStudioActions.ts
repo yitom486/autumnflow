@@ -378,11 +378,11 @@ export function useStudioActions({
   const handleSend = useCallback(
     async (
       rawText?: string,
-      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string },
+      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string; preserveDraft?: boolean },
     ) => {
       const st = useStudioStore.getState();
       const text = (rawText ?? "").trim();
-      const stagedAttachments = [...attachments];
+      const stagedAttachments = opts?.preserveDraft ? [] : [...attachments];
       let draftKey = String(activeConversationId ?? "");
       if (!text && stagedAttachments.length === 0) return;
 
@@ -405,7 +405,7 @@ export function useStudioActions({
 
       const requestId = makeRequestId();
       const finishSteer = opts?.delivery === "steer" ? beginSteer(requestId, text) : undefined;
-      st.setAttachments([]);
+      if (!opts?.preserveDraft) st.setAttachments([]);
       setSessionError(null);
 
       const dispatch = async () => {
@@ -453,10 +453,12 @@ export function useStudioActions({
               );
           finishSteer?.(result.outcome);
         } catch (err) {
-          const latest = useStudioStore.getState();
-          const draft = sessionOf(latest, draftKey);
-          latest.setAttachments([...stagedAttachments, ...draft.attachments], draftKey);
-          if (text) latest.setDraft([text, draft.draft].filter(Boolean).join("\n"), draftKey);
+          if (!opts?.preserveDraft) {
+            const latest = useStudioStore.getState();
+            const draft = sessionOf(latest, draftKey);
+            latest.setAttachments([...stagedAttachments, ...draft.attachments], draftKey);
+            if (text) latest.setDraft([text, draft.draft].filter(Boolean).join("\n"), draftKey);
+          }
           finishSteer?.("restored", err);
           if (isAuthRequiredError(err)) {
             useStudioStore.getState().setAuthOk(st.activeAgentId, false);
