@@ -118,14 +118,30 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
     liveTurnId: stream.live?.turnId ?? null,
     messages,
   });
+  const refState = view.convView.refState;
+  const conversationLoadError =
+    activeConversationId !== null
+      ? refState?.kind === "failed"
+        ? refState.cause.error.message || "会话同步失败"
+        : refState?.kind === "ended"
+          ? refState.error.message || "会话连接已断开"
+          : null
+      : null;
+
   const contentReady =
     activeConversationId === null
       ? view.convView.contentReady
       : view.convView.contentReady &&
         (stream.transcript !== undefined ||
-          view.convView.refState?.kind === "failed" ||
-          view.convView.refState?.kind === "ended");
+          refState?.kind === "failed" ||
+          refState?.kind === "ended");
 
+  const recentWorkspaces = useStudioStore((st) => st.recentWorkspaces);
+  const additionalDirs = view.convView.meta?.additionalDirectories;
+  const extraRoots = useMemo(
+    () => Array.from(new Set([...(additionalDirs ?? []), ...recentWorkspaces.map((w) => w.path)])),
+    [additionalDirs, recentWorkspaces],
+  );
   const restoringHistory = useRestoreHistory(
     contentReady,
     stream.transcript?.hasEarlier ? stream.transcript.oldestEntryId : null,
@@ -186,9 +202,12 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         sessionId={resolvedSessionId}
         sessionError={sessionError}
         sessionLoading={sessionLoading}
+        conversationLoadError={conversationLoadError}
+        onRetryConversation={() => view.convView.ref?.retry()}
         onEnsureSession={() => void actions.handleEnsureSession()}
         onNewSession={() => actions.handleNewSession()}
         cwd={view.convView.meta?.cwd || view.effectiveCwd}
+        extraRoots={extraRoots}
         onGenerativeAction={actions.handleGenerativeAction}
         onForkAtEntry={(entryId) => void actions.handleForkSession(entryId)}
         onRewindToEntry={(entryId, dryRun) =>

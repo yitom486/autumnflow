@@ -1005,6 +1005,27 @@ async function createWindow(cwd?: string) {
     return { action: "deny" };
   });
 
+  // 防止任何意外跳转（如 file:// 或外域）劫持主窗口；非同源导航一律拦截
+  const appOrigin = (() => {
+    try {
+      return new URL(windowUrl(cwd)).origin;
+    } catch {
+      return null;
+    }
+  })();
+  w.webContents.on("will-navigate", (event, url) => {
+    try {
+      const targetOrigin = new URL(url).origin;
+      if (appOrigin && targetOrigin === appOrigin) return;
+    } catch {
+      // fall through and prevent invalid URL navigation
+    }
+    event.preventDefault();
+    if (/^https?:\/\//i.test(url)) {
+      void shell.openExternal(url);
+    }
+  });
+
   // 注册全局编辑上下文右键菜单（输入框、聊天框、文本选区）
   w.webContents.on("context-menu", (_event, params) => {
     const { isEditable, selectionText } = params;

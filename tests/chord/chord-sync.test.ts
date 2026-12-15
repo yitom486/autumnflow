@@ -27,6 +27,7 @@ import {
   CHORD_WS_PATH,
   StudioChordHost,
 } from "../../server/chord";
+import { projectTranscriptMessages } from "../../src/lib/durable-view-adapter";
 import { ensureGatewayToken } from "../../server/universal/security";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -283,5 +284,119 @@ describe("Chord multi-client real-time delta sync & WebSocket transport", () => 
     await clientA.close(BACKGROUND_CONTEXT);
     await clientB.close(BACKGROUND_CONTEXT);
     wsA.close();
+  }, 25000);
+
+  it("streams >18 MiB transcripts over WebSocket without hitting the 16 MiB wire limit and preserves deduplicated user images", async () => {
+    const token = ensureGatewayToken();
+    const client = await createClientHost();
+    const ws = new WebSocket(
+      `ws://127.0.0.1:${port}${CHORD_WS_PATH}?token=${encodeURIComponent(token)}`,
+    );
+    client.connect(
+      webSocketLink(ws as unknown as WebSocketLike),
+      { principal: { kind: "server" } },
+      BACKGROUND_CONTEXT,
+    );
+
+    const list = await client.get(ConversationList, {}, BACKGROUND_CONTEXT);
+    const { conversationId } = await list.create(
+      { agentId: "mock-chord-acp", cwd: workspace, title: "Large >18MiB Session" },
+      BACKGROUND_CONTEXT,
+    );
+
+    // Build >18 MiB of entries (high-entropy tool outputs + duplicated user image blocks)
+    const sampleImgB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const imported: Parameters<AutumnFlowDurableKernel["appendImportedEntries"]>[1] = [];
+    const now = Date.now();
+    // 20 turns * ~960 KB = ~19.2 MiB
+    for (let i = 0; i < 20; i++) {
+      // Mix deterministic pseudo-random hex so it cannot trivially compress away to nothing
+      const chunk = Array.from({ length: 12_000 }, (_, k) => ((i * 97 + k * 31) & 0xff).toString(16).padStart(2, "0")).join("");
+      const toolCalls = Array.from({ length: 40 }, (_, t) => ({
+        id: `tc-${i}-${t}`,
+        title: `Run step ${i}-${t}`,
+        kind: "bash",
+        name: "bash",
+        status: "completed" as const,
+        startedAt: now + i,
+        completedAt: now + i + 1,
+        rawInput: { cmd: `echo ${t}`, payload: chunk.slice(0, 8000) },
+        locations: [],
+        rawOutput: chunk.slice(0, 16000),
+        rawError: null,
+        content: [],
+        outputOverflow: null,
+        exitCode: 0,
+        subagentId: null,
+        subagentLabel: null,
+      }));
+      imported.push({
+        kind: "af.turn",
+        data: {
+          turnId: `large-turn-${i}`,
+          externalTurnId: null,
+          userEntryId: null,
+          status: "done",
+          stopReason: "end_turn",
+          errorMessage: null,
+          errorKind: null,
+          errorNextAction: null,
+          text: `Turn ${i} summary`,
+          progressText: null,
+          thought: null,
+          thoughtTiming: null,
+          toolCalls,
+          plan: [],
+          contentBlocks: [],
+          artifacts: [],
+          images: [],
+          usage: null,
+          model: null,
+          mode: null,
+          startedAt: now + i,
+          completedAt: now + i + 1,
+        },
+      });
+    }
+    // Newest entry: af.user with duplicated image in both blocks and images
+    imported.push({
+      kind: "af.user",
+      data: {
+        requestId: "large-img-req",
+        text: "Check image",
+        displayText: "Check image",
+        blocks: [
+          { type: "text", text: "Check image" },
+          { type: "image", data: sampleImgB64, mimeType: "image/png", name: "shot.png" },
+        ],
+        images: [{ src: `data:image/png;base64,${sampleImgB64}`, mimeType: "image/png", name: "shot.png" }],
+        externalMessageId: null,
+        createdAt: now + 100,
+      },
+    });
+
+    await kernel.appendImportedEntries(conversationId, imported);
+
+    const view = await client.get(ConversationView, { conversationId }, BACKGROUND_CONTEXT);
+    try {
+      expect(view.state.value.kind).toBe("live");
+      expect(view.transcript.value.entries.length).toBeGreaterThan(0);
+      expect(view.transcript.value.entries.length).toBeLessThan(imported.length);
+      expect(view.transcript.value.hasEarlier).toBe(true);
+
+      const projected = projectTranscriptMessages(view.transcript.value);
+      const lastUser = projected.find((m) => m.role === "user");
+      expect(lastUser?.images).toEqual([
+        { src: `data:image/png;base64,${sampleImgB64}`, mimeType: "image/png" },
+      ]);
+
+      const page1 = await view.loadEarlier({ limit: 60 }, BACKGROUND_CONTEXT);
+      expect(page1.loaded).toBeGreaterThan(0);
+    } finally {
+      view.release();
+      list.release();
+      await client.close(BACKGROUND_CONTEXT);
+      ws.close();
+    }
   }, 25000);
 });

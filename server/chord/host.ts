@@ -19,6 +19,7 @@ import {
   type Link,
   type Self,
 } from "@earendil-works/chord";
+import { nodeCompression } from "@earendil-works/chord/compression";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { diffRevisions } from "@earendil-works/chord/delta";
 import { copyJson, type JsonValue } from "@earendil-works/chord/json";
@@ -52,6 +53,11 @@ import {
 } from "../../shared/contracts";
 import { AutumnFlowDurableKernel, toTranscriptEntryView } from "../durable";
 import { getStudioMcpHealthSnapshot, RuntimeManager } from "../runtime";
+import {
+  appendLiveEntries,
+  buildInitialTranscriptWindow,
+  prependEarlierEntries,
+} from "./transcript-window";
 
 function followDurable<T extends JsonValue>(
   self: Self<StudioPrincipal>,
@@ -259,7 +265,7 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           kernel.observeInteractions(conversationId, observer, ctx),
         );
 
-        // Live sliding transcript window (fork-aware + synchronous incremental commit appends).
+        // Live sliding transcript window (fork-aware + byte-budgeted + synchronous incremental commit appends).
         let windowLimit = 60;
         let pendingReads = 0;
         let currentWindow: TranscriptWindowDto = {
@@ -267,6 +273,8 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           hasEarlier: false,
           oldestEntryId: null,
         };
+        let entryBytes = new Map<number, number>();
+        let totalWindowBytes = 0;
         let transcriptObserver: FollowObserver<unknown> | null = null;
 
         const publishWindow = (next: TranscriptWindowDto) => {
@@ -286,11 +294,10 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
             { limit: windowLimit },
             ctx,
           );
-          currentWindow = {
-            entries: initial.entries,
-            hasEarlier: initial.hasEarlier,
-            oldestEntryId: initial.oldestEntryId,
-          };
+          const built = buildInitialTranscriptWindow(initial.entries, initial.hasEarlier);
+          currentWindow = built.window;
+          entryBytes = built.entryBytes;
+          totalWindowBytes = built.totalBytes;
 
           const commitObs = kernel.observeCommits({
             advance: (pub) => {
@@ -305,18 +312,23 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
                 }
               }
               if (appended.length === 0) return;
-              const existingIds = new Set(currentWindow.entries.map((e) => e.id));
-              const fresh = appended.filter((e) => !existingIds.has(e.id));
-              if (fresh.length === 0) return;
-              fresh.sort((a, b) => a.id - b.id);
-              const merged = [...currentWindow.entries, ...fresh];
-              // Don't evict the cursor (and leave a gap) during a page read.
-              const dropped = !pendingReads && merged.length > windowLimit;
-              const trimmed = dropped ? merged.slice(merged.length - windowLimit) : merged;
+              const next = appendLiveEntries(
+                {
+                  entries: currentWindow.entries,
+                  entryBytes,
+                  totalBytes: totalWindowBytes,
+                  hasEarlier: currentWindow.hasEarlier,
+                },
+                appended,
+                { windowLimit, pendingReads: pendingReads > 0 },
+              );
+              if (!next.changed) return;
+              entryBytes = next.entryBytes;
+              totalWindowBytes = next.totalBytes;
               publishWindow({
-                entries: trimmed,
-                hasEarlier: currentWindow.hasEarlier || dropped,
-                oldestEntryId: trimmed.length > 0 ? trimmed[0].id : null,
+                entries: next.entries,
+                hasEarlier: next.hasEarlier,
+                oldestEntryId: next.entries.length > 0 ? next.entries[0].id : null,
               });
             },
             end: () => {},
@@ -439,11 +451,26 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
             if (currentWindow.oldestEntryId !== cursor) {
               return { loaded: 0, hasEarlier: currentWindow.hasEarlier };
             }
-            const entries = [...page.entries, ...currentWindow.entries];
-            windowLimit = Math.max(windowLimit, entries.length);
-            const hasEarlier = page.hasEarlier && page.entries.length > 0;
-            publishWindow({ entries, hasEarlier, oldestEntryId: entries[0]?.id ?? null });
-            return { loaded: page.entries.length, hasEarlier };
+            const next = prependEarlierEntries(
+              {
+                entries: currentWindow.entries,
+                entryBytes,
+                totalBytes: totalWindowBytes,
+              },
+              page.entries,
+              page.hasEarlier,
+            );
+            entryBytes = next.entryBytes;
+            totalWindowBytes = next.totalBytes;
+            windowLimit = Math.max(windowLimit, next.entries.length);
+            if (next.loaded > 0 || next.hasEarlier !== currentWindow.hasEarlier) {
+              publishWindow({
+                entries: next.entries,
+                hasEarlier: next.hasEarlier,
+                oldestEntryId: next.entries[0]?.id ?? null,
+              });
+            }
+            return { loaded: next.loaded, hasEarlier: next.hasEarlier };
           },
 
           fork: async (args) => {
@@ -645,6 +672,7 @@ export class StudioChordHost {
     const host = createHost<StudioPrincipal>({
       address: StudioServer({}),
       principal: { kind: "server" },
+      compression: nodeCompression,
       onError: (err) => {
         if (options.onError) {
           options.onError(err);

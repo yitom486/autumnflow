@@ -219,4 +219,31 @@ describe("fs routes", () => {
     const res = (await handleUniversal(new Request(`${U}/list?${q({ dir: "" })}`)))!;
     expect(res.status).toBe(401);
   });
+
+  it("serves raw binary/rich files with safe MIME headers and blocks escapes", async () => {
+    const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x01]);
+    fs.writeFileSync(path.join(root, "diagram.png"), pngBytes);
+    fs.writeFileSync(path.join(root, "report.html"), "<h1>Report</h1>");
+
+    const pngRes = (await handleUniversal(authedRequest(`${U}/raw?${q({ path: "diagram.png" })}`, { method: "GET" })))!;
+    expect(pngRes.status).toBe(200);
+    expect(pngRes.headers.get("content-type")).toBe("image/png");
+    expect(pngRes.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(pngRes.headers.get("x-file-size")).toBe(String(pngBytes.byteLength));
+    expect(Buffer.from(await pngRes.arrayBuffer())).toEqual(pngBytes);
+
+    const htmlRes = (await handleUniversal(authedRequest(`${U}/raw?${q({ path: "report.html" })}`, { method: "GET" })))!;
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-type")).toContain("text/html");
+
+    expect((await handleUniversal(authedRequest(`${U}/raw?${q({ path: "../outside/secret.txt" })}`, { method: "GET" })))!.status).toBe(403);
+    expect((await handleUniversal(authedRequest(`${U}/raw?${q({ path: path.join(outside, "secret.txt") })}`, { method: "GET" })))!.status).toBe(400);
+    if (linked) {
+      expect((await handleUniversal(authedRequest(`${U}/raw?${q({ path: "escape/secret.txt" })}`, { method: "GET" })))!.status).toBe(403);
+    }
+    expect((await handleUniversal(new Request(`${U}/raw?${q({ path: "diagram.png" })}`)))!.status).toBe(401);
+
+    fs.rmSync(path.join(root, "diagram.png"));
+    fs.rmSync(path.join(root, "report.html"));
+  });
 });

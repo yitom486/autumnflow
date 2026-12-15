@@ -17,6 +17,8 @@ import type { SessionArtifact } from "../../shared/acp-session-state";
 import type {
   ConversationCatalogRow,
   ConversationCatalogState,
+  DurableImage,
+  DurablePromptBlock,
   DurableToolCall,
   DurableUsage,
   InboxItemState,
@@ -157,12 +159,31 @@ function entryToMessageCached(entry: TranscriptEntryView): Message {
   return msg;
 }
 
+function deriveUserImages(
+  images: readonly DurableImage[],
+  blocks: readonly DurablePromptBlock[] | undefined,
+): Array<{ src: string; mimeType: string }> | undefined {
+  if (images.length > 0) {
+    return images.map((i) => ({ src: i.src, mimeType: i.mimeType }));
+  }
+  if (!blocks || blocks.length === 0) return undefined;
+  const derived: Array<{ src: string; mimeType: string }> = [];
+  for (const b of blocks) {
+    if (b.type === "image") {
+      const src = b.data.startsWith("data:") ? b.data : `data:${b.mimeType};base64,${b.data}`;
+      derived.push({ src, mimeType: b.mimeType });
+    }
+  }
+  return derived.length > 0 ? derived : undefined;
+}
+
 function entryToMessage(entry: TranscriptEntryView): Message {
   switch (entry.kind) {
     case "af.user": {
       const d = entry.data;
       const promptAttachments = (d.blocks ?? []).filter((block) => block.type !== "text");
       const terminalContexts = promptAttachments.flatMap((block) => terminalContext(block) ?? []);
+      const images = deriveUserImages(d.images, d.blocks);
       return {
         id: `entry-${entry.id}`,
         entryId: entry.id,
@@ -172,7 +193,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
         ...(promptAttachments.length ? { promptAttachments } : {}),
         ...(terminalContexts.length ? { terminalContexts } : {}),
         timestamp: formatTime(d.createdAt),
-        images: d.images.length > 0 ? d.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
+        ...(images ? { images } : {}),
         seenAt: d.createdAt,
       };
     }

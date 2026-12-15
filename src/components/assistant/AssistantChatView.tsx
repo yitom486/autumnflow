@@ -38,7 +38,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AcpMarkdownText, AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
-import { MessageAttachments, MessageWorkspace } from "./MessageFiles";
+import { MessageAttachments, MessageFileContext, MessageWorkspace } from "./MessageFiles";
 import { AcpContentBlocks, AcpSessionArtifacts } from "./AcpSessionArtifacts";
 import { AcpImagePart } from "@/components/assistant/AcpMedia";
 import {
@@ -120,10 +120,14 @@ export interface AssistantChatViewProps {
   sessionId?: string | null;
   sessionError?: string | null;
   sessionLoading?: boolean;
+  conversationLoadError?: string | null;
+  onRetryConversation?: () => void;
   onEnsureSession?: () => void;
   onNewSession?: () => void;
   /** 当前工作区（本轮改动面板定位文件状态用）。 */
   cwd?: string | null;
+  /** 附加允许的工作区目录（additionalDirectories + recentWorkspaces）。 */
+  extraRoots?: readonly string[];
   /** 生成式卡片交互回传回调 */
   onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
   /** Fork the conversation at a durable entryId (when capabilities.fork === "checkpoint"). */
@@ -593,6 +597,8 @@ const AssistantWelcome: React.FC<{
   sessionId?: string | null;
   sessionError?: string | null;
   sessionLoading?: boolean;
+  conversationLoadError?: string | null;
+  onRetryConversation?: () => void;
   onEnsureSession?: () => void;
   cwd?: string | null;
 }> = ({
@@ -605,6 +611,8 @@ const AssistantWelcome: React.FC<{
   sessionId,
   sessionError,
   sessionLoading,
+  conversationLoadError,
+  onRetryConversation,
   onEnsureSession,
   cwd,
 }) => (
@@ -1612,9 +1620,12 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   sessionId,
   sessionError,
   sessionLoading,
+  conversationLoadError,
+  onRetryConversation,
   onEnsureSession,
   onNewSession,
   cwd,
+  extraRoots,
   onGenerativeAction,
   onForkAtEntry,
   onRewindToEntry,
@@ -1753,8 +1764,14 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     });
   };
 
+  const fileContextValue = React.useMemo(
+    () => (contentReady ? { cwd: cwd ?? null, extraRoots } : null),
+    [contentReady, cwd, extraRoots],
+  );
+
   return (
     <ChatViewContext.Provider value={chatViewCtx}>
+    <MessageFileContext.Provider value={fileContextValue}>
     <MessageWorkspace.Provider value={contentReady ? cwd ?? null : null}>
     <ThreadPrimitive.Root
       className="flex-1 flex flex-col min-h-0 bg-background relative overflow-hidden"
@@ -1798,19 +1815,55 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           className="flex-1 overflow-y-auto [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           <ThreadPrimitive.Empty>
-            <AssistantWelcome
-              agentName={agentName}
-              agents={agents}
-              activeAgentId={activeAgentId}
-              onSelectAgent={onSelectAgent}
-              onSelectSuggestion={onSelectSuggestion}
-              connected={connected}
-              sessionId={sessionId}
-              sessionError={sessionError}
-              sessionLoading={sessionLoading}
-              onEnsureSession={onEnsureSession}
-              cwd={cwd}
-            />
+            {conversationLoadError ? (
+              <div className="max-w-2xl mx-auto pt-[12vh] pb-8">
+                <div
+                  role="alert"
+                  className="rounded-xl border border-destructive/40 bg-destructive/10 p-5 space-y-3 text-sm"
+                >
+                  <div className="flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="font-semibold text-foreground">会话内容加载失败</div>
+                      <p className="text-xs text-muted-foreground leading-relaxed">
+                        历史记录未能从本地服务端同步过来（数据仍保存在本地数据库中，并未丢失）。
+                      </p>
+                      <pre className="mt-2 rounded-md border border-border/60 bg-background/80 px-2.5 py-2 text-[11px] font-mono text-destructive whitespace-pre-wrap break-all">
+                        {conversationLoadError}
+                      </pre>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    {onRetryConversation && (
+                      <Button type="button" size="sm" variant="outline" onClick={onRetryConversation}>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        重试加载
+                      </Button>
+                    )}
+                    {onNewSession && (
+                      <Button type="button" size="sm" onClick={onNewSession}>
+                        <Plus className="w-3.5 h-3.5" />
+                        新建会话
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <AssistantWelcome
+                agentName={agentName}
+                agents={agents}
+                activeAgentId={activeAgentId}
+                onSelectAgent={onSelectAgent}
+                onSelectSuggestion={onSelectSuggestion}
+                connected={connected}
+                sessionId={sessionId}
+                sessionError={sessionError}
+                sessionLoading={sessionLoading}
+                onEnsureSession={onEnsureSession}
+                cwd={cwd}
+              />
+            )}
           </ThreadPrimitive.Empty>
           <div ref={contentRef} className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto space-y-6">
             {goal && (
@@ -1885,6 +1938,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
       </MessageScroller>
     </ThreadPrimitive.Root>
     </MessageWorkspace.Provider>
+    </MessageFileContext.Provider>
     </ChatViewContext.Provider>
   );
 };

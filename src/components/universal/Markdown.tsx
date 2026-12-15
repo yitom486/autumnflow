@@ -3,6 +3,9 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { isSafeLinkHref } from "@/components/assistant/AcpMedia";
+import { fileLike } from "@/lib/file-references";
+import { MessageFileLink } from "@/components/assistant/MessageFiles";
 
 function CodeBlock({ language, code }: { language: string; code: string }) {
   const [copied, setCopied] = useState(false);
@@ -54,9 +57,19 @@ const components = {
   blockquote: ({ ...props }: React.HTMLAttributes<HTMLQuoteElement>) => (
     <blockquote className="my-2 border-l-2 border-primary/50 pl-3 text-muted-foreground" {...props} />
   ),
-  a: ({ ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => (
-    <a className="text-primary underline-offset-2 hover:underline" target="_blank" rel="noreferrer" {...props} />
-  ),
+  a: ({ href, children, ...props }: React.AnchorHTMLAttributes<HTMLAnchorElement>) => {
+    if (typeof href === "string" && fileLike(href, true)) {
+      return <MessageFileLink value={href}>{children}</MessageFileLink>;
+    }
+    if (!isSafeLinkHref(href)) {
+      return <span className="text-muted-foreground">{children}</span>;
+    }
+    return (
+      <a className="text-primary underline-offset-2 hover:underline" target="_blank" rel="noopener noreferrer" href={href} {...props}>
+        {children}
+      </a>
+    );
+  },
   strong: ({ ...props }: React.HTMLAttributes<HTMLElement>) => (
     <strong className="font-semibold" {...props} />
   ),

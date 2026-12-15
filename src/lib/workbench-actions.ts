@@ -1,22 +1,55 @@
 /** 编辑器动作：打开 / 保存 / 冲突处理 / 响应文件监听。纯函数式地操作 useWorkbenchStore。 */
 import { useWorkbenchStore, isDirty, type EditorTab } from "@/stores/useWorkbenchStore";
-import { fsRead, fsWrite, changedLines, FsApiError, type FsWatchEvent } from "@/lib/fs-api";
+import { fsRead, fsReadRaw, fsWrite, changedLines, FsApiError, type FsWatchEvent } from "@/lib/fs-api";
 import { gitFile } from "@/lib/universal-api";
+import { isBinaryPreviewFile } from "@/lib/file-kinds";
 
 const st = () => useWorkbenchStore.getState();
 
-export async function openFile(cwd: string, path: string, opts: { pin?: boolean; line?: number } = {}) {
+export async function openFile(
+  cwd: string,
+  path: string,
+  opts: { pin?: boolean; line?: number; external?: boolean } = {},
+) {
   const existing = st().tabs.find((t) =>
     t.kind === "file" && t.path === path && (t.cwd === cwd || (!t.cwd && t.id === path)),
   );
   const id = existing?.id ?? JSON.stringify(["file", cwd, path]);
-  st().openTab({ id, cwd, path, kind: "file", text: existing?.text ?? "", savedText: existing?.savedText ?? "", mtimeMs: existing?.mtimeMs ?? null, loading: !existing, preview: !opts.pin });
+  const binary = isBinaryPreviewFile(path);
+  st().openTab({
+    id,
+    cwd,
+    path,
+    kind: "file",
+    text: existing?.text ?? "",
+    savedText: existing?.savedText ?? "",
+    mtimeMs: existing?.mtimeMs ?? null,
+    loading: !existing,
+    preview: !opts.pin,
+    ...(binary ? { view: "media" as const } : {}),
+    ...(opts.external ? { external: true } : {}),
+    ...(existing?.mediaUrl ? { mediaUrl: existing.mediaUrl, mimeType: existing.mimeType, fileSize: existing.fileSize } : {}),
+  });
   if (existing && !existing.error) {
     // 已打开：只定位（搜索结果跳行用），不重读
-    if (opts.line) st().patchTab(id, { view: "source", flashLines: [opts.line], flashAt: Date.now() });
+    if (opts.line && !binary) st().patchTab(id, { view: "source", flashLines: [opts.line], flashAt: Date.now() });
     return;
   }
   try {
+    if (binary) {
+      const raw = await fsReadRaw(cwd, path);
+      const mediaUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(raw.blob) : "";
+      st().patchTab(id, {
+        mediaUrl,
+        mimeType: raw.mimeType,
+        fileSize: raw.size,
+        mtimeMs: raw.mtimeMs,
+        view: "media",
+        loading: false,
+        error: mediaUrl ? undefined : "当前环境不支持本地媒体预览",
+      });
+      return;
+    }
     const f = await fsRead(cwd, path);
     const hasCrlf = f.text.includes("\r\n");
     const normalized = f.text.replace(/\r\n/g, "\n");
@@ -25,6 +58,7 @@ export async function openFile(cwd: string, path: string, opts: { pin?: boolean;
       savedText: normalized,
       eol: hasCrlf ? "\r\n" : "\n",
       mtimeMs: f.mtimeMs,
+      fileSize: f.size,
       loading: false,
       error: undefined,
       ...(opts.line ? { view: "source" as const, flashLines: [opts.line], flashAt: Date.now() } : null),
@@ -111,6 +145,21 @@ export async function applyWatchEvents(cwd: string, events: FsWatchEvent[]) {
         return;
       }
       try {
+        if (isBinaryPreviewFile(t.path)) {
+          const raw = await fsReadRaw(cwd, t.path);
+          const cur = st().tabs.find((x) => x.id === t.id);
+          if (!cur) return;
+          if (raw.mtimeMs !== null && raw.mtimeMs === cur.mtimeMs) return;
+          const mediaUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(raw.blob) : cur.mediaUrl;
+          st().patchTab(t.id, {
+            mediaUrl,
+            mimeType: raw.mimeType,
+            fileSize: raw.size,
+            mtimeMs: raw.mtimeMs,
+            error: undefined,
+          });
+          return;
+        }
         const f = await fsRead(cwd, t.path);
         const cur = st().tabs.find((x) => x.id === t.id);
         if (!cur) return;

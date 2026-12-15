@@ -300,4 +300,65 @@ describe("interaction panel", () => {
       textarea.remove();
     }
   });
+
+  it("folds long high-risk command titles and command details to 5 lines while keeping action buttons accessible", async () => {
+    const longScript = Array.from({ length: 20 }, (_, i) => `line ${i + 1}: systemctl restart svc-${i + 1}`).join("\n");
+    const longCmd = Array.from({ length: 12 }, (_, i) => `echo step-${i + 1}`).join("\n");
+    const perm = permission({
+      permissionId: "perm-long-high",
+      toolCall: {
+        title: `/usr/bin/zsh -lc "${longScript}"`,
+        kind: "execute",
+        rawInput: { command: longCmd },
+      },
+      options: [
+        { optionId: "allow_once", name: "仅允许本次", kind: "allow_once" },
+        { optionId: "reject_once", name: "拒绝执行", kind: "reject_once" },
+      ],
+    });
+
+    const view = await render({ permissions: [perm] });
+    try {
+      // Title should start clamped to 5 lines
+      const clamped = document.querySelector('[data-clamped="true"]');
+      expect(clamped).toBeTruthy();
+      expect(clamped?.className).toContain("line-clamp-5");
+
+      const titleToggle = document.querySelector('[data-testid="toggle-permission-title"]') as HTMLButtonElement;
+      expect(titleToggle).toBeTruthy();
+      expect(titleToggle.textContent).toContain("展开全部（共 20 行）");
+
+      // Expand & collapse title toggle
+      await act(async () => titleToggle.click());
+      expect(document.querySelector('[data-clamped="false"]')).toBeTruthy();
+      expect(titleToggle.textContent).toBe("收起");
+      await act(async () => titleToggle.click());
+      expect(document.querySelector('[data-clamped="true"]')).toBeTruthy();
+
+      // Parameter details should start collapsed on high-risk long commands
+      const detailsBtn = Array.from(document.querySelectorAll("button")).find((b) =>
+        (b.textContent || "").includes("查看参数详情"),
+      );
+      expect(detailsBtn).toBeTruthy();
+      expect(detailsBtn?.getAttribute("aria-expanded")).toBe("false");
+
+      // Expanding details shows command folded at 5 lines
+      await act(async () => (detailsBtn as HTMLButtonElement).click());
+      expect(detailsBtn?.getAttribute("aria-expanded")).toBe("true");
+      expect(document.body.textContent).toContain("展开全部（12 行）");
+
+      // Approve & Deny buttons remain present and wired
+      const allowBtn = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "仅允许本次",
+      );
+      const denyBtn = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "拒绝执行",
+      );
+      expect(allowBtn).toBeTruthy();
+      expect(denyBtn).toBeTruthy();
+    } finally {
+      await act(async () => view.root.unmount());
+      view.host.remove();
+    }
+  });
 });
