@@ -1178,7 +1178,7 @@ export function ObservabilityDashboard({
         <DialogFooter className="shrink-0 border-t border-border bg-background px-5 py-3 sm:flex-row sm:items-center sm:justify-between">
           <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
             <Database className="size-3.5" />
-            本地 trace 保留 7 天，Token 统计源自本地 SQLite 结算记录，不会上传到云端。
+            本地 trace 保留 7 天。点击「让 AI 诊断」会向当前智能体发送健康状态和匿名汇总指标。
           </p>
           <div className="flex items-center gap-2">
             <Button size="sm" variant="outline" onClick={onClose}>
