@@ -269,6 +269,18 @@ const ImageSchema = obj({
   name: nullableStr,
 }) as Schema<DurableImage>;
 
+const DurableTurnSpendSchema = obj({
+  uncachedInputTokens: num(),
+  cachedReadTokens: num(),
+  cachedWriteTokens: num(),
+  outputTokens: num(),
+  reasoningTokens: num(),
+  reasoningIncludedInOutput: bool(),
+  stepCount: opt(nullableNum),
+  costUsd: opt(nullableNum),
+  accounting: oneOf("turn_cumulative", "snapshot"),
+});
+
 const DurableUsageSchema = obj({
   usedTokens: nullableNum,
   maxTokens: nullableNum,
@@ -281,6 +293,7 @@ const DurableUsageSchema = obj({
   cachedWriteTokens: nullableNum,
   costUsd: nullableNum,
   currency: nullableStr,
+  turnSpend: opt(union([DurableTurnSpendSchema, nul()])),
 });
 
 const DurableRetryNoticeSchema = obj({

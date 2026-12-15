@@ -230,4 +230,112 @@ describe("observability token usage accounting", () => {
       await kernel.close();
     }
   });
+
+  it("uses cumulative turnSpend without double-counting reasoningIncludedInOutput, builds daily trend, and summarizes tool calls", () => {
+    const dayMs = 24 * 60 * 60 * 1000;
+    const now = new Date(2026, 11, 16, 12, 0, 0).getTime();
+    const samples: TurnUsageSample[] = [
+      // Yesterday: chat-only turn (should appear in daily trend, outside 24h window if 36h ago)
+      {
+        entryId: 10,
+        conversationId: 1,
+        agentId: "claude",
+        timestampMs: now - 36 * 60 * 60 * 1000,
+        usage: makeUsage({
+          usedTokens: 20_000,
+          maxTokens: 200_000,
+          turnSpend: {
+            uncachedInputTokens: 2_000,
+            cachedReadTokens: 18_000,
+            cachedWriteTokens: 500,
+            outputTokens: 600,
+            reasoningTokens: 0,
+            reasoningIncludedInOutput: true,
+            stepCount: 1,
+            costUsd: 0.03,
+            accounting: "turn_cumulative",
+          },
+        }),
+        toolCalls: [],
+      },
+      // Today: multi-step Codex tool turn with reasoning included inside output
+      {
+        entryId: 11,
+        conversationId: 2,
+        agentId: "codex",
+        timestampMs: now - 60_000,
+        usage: makeUsage({
+          usedTokens: 120_000,
+          maxTokens: 258_400,
+          turnSpend: {
+            uncachedInputTokens: 15_000,
+            cachedReadTokens: 1_200_000,
+            cachedWriteTokens: 0,
+            outputTokens: 8_000,
+            reasoningTokens: 5_000,
+            reasoningIncludedInOutput: true,
+            stepCount: 12,
+            accounting: "turn_cumulative",
+          },
+        }),
+        toolCalls: [
+          { name: "bash", kind: "execute", status: "completed", outputChars: 4200 },
+          { name: "bash", kind: "execute", status: "failed", outputChars: 800 },
+          { name: "read_file", kind: "read", status: "completed", outputChars: 12000 },
+        ],
+      },
+      // Today: chat-only turn
+      {
+        entryId: 12,
+        conversationId: 2,
+        agentId: "codex",
+        timestampMs: now - 30_000,
+        usage: makeUsage({
+          usedTokens: 125_000,
+          maxTokens: 258_400,
+          turnSpend: {
+            uncachedInputTokens: 1_000,
+            cachedReadTokens: 120_000,
+            cachedWriteTokens: 0,
+            outputTokens: 500,
+            reasoningTokens: 200,
+            reasoningIncludedInOutput: true,
+            stepCount: 1,
+            accounting: "turn_cumulative",
+          },
+        }),
+        toolCalls: [],
+      },
+    ];
+
+    const { summary, tools, byAgent } = aggregateTurnUsage(samples, now - dayMs, now, { dailyDays: 7 });
+    // Reasoning is already inside outputTokens (8000 + 500 = 8500), so netTokens = 16000 + 8500 = 24500 (NOT +5200).
+    expect(summary.uncachedInputTokens).toBe(16_000);
+    expect(summary.cachedReadTokens).toBe(1_320_000);
+    expect(summary.outputTokens).toBe(8_500);
+    expect(summary.thoughtTokens).toBe(5_200);
+    expect(summary.additiveThoughtTokens).toBe(0);
+    expect(summary.netTokens).toBe(24_500);
+    expect(summary.totalTokens).toBe(1_344_500);
+    expect(summary.stepCount).toBe(13);
+    // Cumulative Codex turns are no longer flagged as snapshot-only!
+    expect(summary.snapshotOnlyAgents).toEqual([]);
+    expect(byAgent.get("codex")?.snapshotOnly).toBe(false);
+
+    // Daily trend covers 7 days and includes the 36h-old Claude turn in its calendar day bucket.
+    expect(summary.daily).toHaveLength(7);
+    const nonEmptyDays = summary.daily.filter((d) => d.turns > 0);
+    expect(nonEmptyDays).toHaveLength(2);
+    expect(nonEmptyDays.reduce((s, d) => s + d.netTokens, 0)).toBe(24_500 + 3_100);
+
+    // Tool stats summarize calls, failures, top tools, and tool vs chat turn averages.
+    expect(tools.totalCalls).toBe(3);
+    expect(tools.succeededCalls).toBe(2);
+    expect(tools.failedCalls).toBe(1);
+    expect(tools.toolTurns).toBe(1);
+    expect(tools.chatOnlyTurns).toBe(1);
+    expect(tools.toolTurnsAvgNetTokens).toBe(23_000);
+    expect(tools.chatOnlyTurnsAvgNetTokens).toBe(1_500);
+    expect(tools.topTools[0]).toMatchObject({ name: "bash", calls: 2, failures: 1 });
+  });
 });

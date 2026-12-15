@@ -1634,7 +1634,13 @@ export class AutumnFlowDurableKernel {
       conversationId: number;
       agentId: string;
       timestampMs: number;
-      usage: NonNullable<TurnEntryData["usage"]>;
+      usage: TurnEntryData["usage"];
+      toolCalls: Array<{
+        name: string;
+        kind: string;
+        status: string;
+        outputChars: number;
+      }>;
     }>
   > {
     const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
@@ -1660,7 +1666,13 @@ export class AutumnFlowDurableKernel {
       conversationId: number;
       agentId: string;
       timestampMs: number;
-      usage: NonNullable<TurnEntryData["usage"]>;
+      usage: TurnEntryData["usage"];
+      toolCalls: Array<{
+        name: string;
+        kind: string;
+        status: string;
+        outputChars: number;
+      }>;
     }> = [];
 
     await this.session.commit(async (tx) => {
@@ -1692,14 +1704,31 @@ export class AutumnFlowDurableKernel {
                 reachedBeforeWindow = true;
                 break;
               }
-              if (rec.data.usage && !seenEntryIds.has(entryId)) {
+              const rawCalls = Array.isArray(rec.data.toolCalls) ? rec.data.toolCalls : [];
+              if ((rec.data.usage || rawCalls.length > 0) && !seenEntryIds.has(entryId)) {
                 seenEntryIds.add(entryId);
+                // Privacy boundary: keep only tool name/kind/status and numeric output length.
+                const toolCalls = rawCalls.map((call) => {
+                  const outputChars =
+                    typeof call.rawOutput === "string"
+                      ? call.rawOutput.length
+                      : call.rawOutput != null
+                        ? JSON.stringify(call.rawOutput).length
+                        : 0;
+                  return {
+                    name: call.name || call.kind || "tool",
+                    kind: call.kind || "other",
+                    status: call.status || "completed",
+                    outputChars,
+                  };
+                });
                 samples.push({
                   entryId,
                   conversationId: row.conversationId,
                   agentId: row.agentId,
                   timestampMs: turnTs,
                   usage: rec.data.usage,
+                  toolCalls,
                 });
               }
             }

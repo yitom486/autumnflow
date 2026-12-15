@@ -8,6 +8,8 @@ export interface FsEntry {
   path: string;
   type: "file" | "dir" | "other";
   symlink?: boolean;
+  /** True when matched by `.gitignore` (or `node_modules` / VCS metadata). */
+  ignored?: boolean;
 }
 export interface FsFile {
   path: string;
@@ -50,10 +52,19 @@ export interface FsListResult {
   truncated?: boolean;
 }
 
-/** 列一层目录。hidden=true 时连被 .gitignore 忽略的条目一起返回（VS Code 的开关）。 */
-export const fsList = (cwd: string, dir = "", opts: { hidden?: boolean } = {}) =>
+/** 列一层目录。默认返回被 .gitignore 忽略的条目（带 ignored=true 置灰）；hideIgnored=true 可过滤忽略项，hidden=true 连 .git 一并返回。 */
+export const fsList = (
+  cwd: string,
+  dir = "",
+  opts: { hidden?: boolean; hideIgnored?: boolean } = {},
+) =>
   call<FsListResult>(
-    `${BASE}/list?${new URLSearchParams({ cwd, dir, ...(opts.hidden ? { hidden: "1" } : {}) })}`
+    `${BASE}/list?${new URLSearchParams({
+      cwd,
+      dir,
+      ...(opts.hidden ? { hidden: "1" } : {}),
+      ...(opts.hideIgnored ? { hideIgnored: "1" } : {}),
+    })}`
   );
 export const fsRead = (cwd: string, path: string) => call<FsFile>(`${BASE}/read?${new URLSearchParams({ cwd, path })}`);
 export async function fsReadRaw(cwd: string, path: string): Promise<FsRawFile> {

@@ -558,7 +558,7 @@ describe("observability overview", () => {
 
     await buildObservabilityOverview({ ...options, windowMs: 1 });
     expect(getTurnTraceWindow).toHaveBeenLastCalledWith(60 * 60 * 1000);
-    await buildObservabilityOverview({ ...options, windowMs: 8 * 24 * 60 * 60 * 1000 });
-    expect(getTurnTraceWindow).toHaveBeenLastCalledWith(7 * 24 * 60 * 60 * 1000);
+    await buildObservabilityOverview({ ...options, windowMs: 31 * 24 * 60 * 60 * 1000 });
+    expect(getTurnTraceWindow).toHaveBeenLastCalledWith(30 * 24 * 60 * 60 * 1000);
   });
 });

@@ -26,9 +26,10 @@ const ONE_HOUR = 60 * 60 * 1000;
 const SIX_HOURS = 6 * ONE_HOUR;
 const ONE_DAY = 24 * ONE_HOUR;
 const SEVEN_DAYS = 7 * ONE_DAY;
+const THIRTY_DAYS = 30 * ONE_DAY;
 
 export function clampObservabilityWindowMs(windowMs?: number): number {
-  return Math.min(Math.max(windowMs ?? 24 * ONE_HOUR, ONE_HOUR), SEVEN_DAYS);
+  return Math.min(Math.max(windowMs ?? 24 * ONE_HOUR, ONE_HOUR), THIRTY_DAYS);
 }
 
 export interface ObservabilityWorkSnapshot {
@@ -65,7 +66,9 @@ function throughputBuckets(
       ? FIVE_MINUTES
       : windowMs <= ONE_DAY
         ? ONE_HOUR
-        : SIX_HOURS;
+        : windowMs <= SEVEN_DAYS
+          ? SIX_HOURS
+          : ONE_DAY;
   const bucketCount = Math.max(1, Math.ceil(windowMs / bucketMs));
   // Align bucket starts to clean clock boundaries so polling every 15s never
   // shifts bar labels or forces full chart re-mounts.
@@ -160,10 +163,12 @@ export async function buildObservabilityOverview(
   const windowMs = clampObservabilityWindowMs(options.windowMs);
   const { traces, truncated } = await options.service.getTurnTraceWindow(windowMs);
   const summary = summarizeTraces(traces);
+  const dailyDays = windowMs > 14 * ONE_DAY ? 30 : 14;
   const tokenAggregation = aggregateTurnUsage(
     options.usageSamples ?? [],
     now - windowMs,
     now,
+    { dailyDays },
   );
   const ordered = traces
     .slice()
@@ -196,6 +201,7 @@ export async function buildObservabilityOverview(
     },
     throughput: throughputBuckets(traces, windowMs, now),
     tokens: tokenAggregation.summary,
+    tools: tokenAggregation.tools,
     agents: agentStats(traces, tokenAggregation.byAgent),
     recent,
     recentErrors,

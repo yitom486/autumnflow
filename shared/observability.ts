@@ -64,6 +64,58 @@ export interface ObservabilityLatency {
   maxMs: number;
 }
 
+export interface ObservabilityDailyTokenPoint {
+  /** Local calendar date (`YYYY-MM-DD`). */
+  day: string;
+  turns: number;
+  uncachedInputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  /** Additive thought tokens (0 when reasoning is already included in outputTokens). */
+  additiveThoughtTokens: number;
+  netTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number | null;
+}
+
+export interface ObservabilityToolStat {
+  name: string;
+  kind: string;
+  calls: number;
+  failures: number;
+  outputChars: number;
+}
+
+export interface ObservabilityToolSummary {
+  totalCalls: number;
+  succeededCalls: number;
+  failedCalls: number;
+  avgCallsPerTurn: number;
+  toolTurns: number;
+  chatOnlyTurns: number;
+  toolTurnsAvgNetTokens: number | null;
+  chatOnlyTurnsAvgNetTokens: number | null;
+  toolTurnsAvgTotalTokens: number | null;
+  chatOnlyTurnsAvgTotalTokens: number | null;
+  topTools: ObservabilityToolStat[];
+}
+
+export const EMPTY_OBSERVABILITY_TOOL_SUMMARY: ObservabilityToolSummary = {
+  totalCalls: 0,
+  succeededCalls: 0,
+  failedCalls: 0,
+  avgCallsPerTurn: 0,
+  toolTurns: 0,
+  chatOnlyTurns: 0,
+  toolTurnsAvgNetTokens: null,
+  chatOnlyTurnsAvgNetTokens: null,
+  toolTurnsAvgTotalTokens: null,
+  chatOnlyTurnsAvgTotalTokens: null,
+  topTools: [],
+};
+
 export interface ObservabilityAgentTokenStat {
   turnsWithUsage: number;
   uncachedInputTokens: number;
@@ -71,13 +123,17 @@ export interface ObservabilityAgentTokenStat {
   cachedWriteTokens: number;
   outputTokens: number;
   thoughtTokens: number;
-  /** Net new tokens excluding cache hits (`uncachedInput + cachedWrite + output + thought`). */
+  /** Net new tokens excluding cache hits (`uncachedInput + cachedWrite + output + additiveThought`). */
   netTokens: number;
+  /** Total interactive tokens across all steps (`totalPrompt + output + additiveThought`). */
+  totalTokens: number;
+  /** Total LLM API steps recorded for this agent when available. */
+  stepCount: number;
   cacheHitRate: number | null;
   /** Peak context occupancy ratio (`usedTokens / maxTokens`) — never summed across turns. */
   contextPeakRatio: number | null;
   estimatedCostUsd: number | null;
-  /** True when the agent reports single-step snapshots rather than full multi-step turn totals. */
+  /** True when the agent only reported single-step snapshots in this window. */
   snapshotOnly: boolean;
 }
 
@@ -88,10 +144,16 @@ export interface ObservabilityTokenSummary {
   cachedWriteTokens: number;
   outputTokens: number;
   thoughtTokens: number;
-  /** Net new tokens excluding cache hits (`uncachedInput + cachedWrite + output + thought`). */
+  /** Additive thought tokens (excludes reasoning already counted inside outputTokens). */
+  additiveThoughtTokens: number;
+  /** Net new tokens excluding cache hits (`uncachedInput + cachedWrite + output + additiveThought`). */
   netTokens: number;
   /** Total prompt tokens (`uncachedInput + cachedRead + cachedWrite`). */
   totalPromptTokens: number;
+  /** Total interactive tokens (`totalPromptTokens + outputTokens + additiveThoughtTokens`). */
+  totalTokens: number;
+  /** Cumulative LLM API call steps across settled turns when reported. */
+  stepCount: number;
   /** Cache hit ratio (`cachedRead / totalPromptTokens`), or null when no prompt tokens exist. */
   cacheHitRate: number | null;
   /** Peak context occupancy ratio (`usedTokens / maxTokens`) observed in the window — never summed. */
@@ -105,6 +167,8 @@ export interface ObservabilityTokenSummary {
   currency: string | null;
   /** Agents in the window whose usage reflects single-step snapshots rather than whole-turn totals. */
   snapshotOnlyAgents: string[];
+  /** Daily token spend trend (local calendar days, zero-filled for continuous plotting). */
+  daily: ObservabilityDailyTokenPoint[];
 }
 
 export const EMPTY_OBSERVABILITY_TOKEN_SUMMARY: ObservabilityTokenSummary = {
@@ -114,8 +178,11 @@ export const EMPTY_OBSERVABILITY_TOKEN_SUMMARY: ObservabilityTokenSummary = {
   cachedWriteTokens: 0,
   outputTokens: 0,
   thoughtTokens: 0,
+  additiveThoughtTokens: 0,
   netTokens: 0,
   totalPromptTokens: 0,
+  totalTokens: 0,
+  stepCount: 0,
   cacheHitRate: null,
   contextPeakRatio: null,
   contextAvgRatio: null,
@@ -123,6 +190,7 @@ export const EMPTY_OBSERVABILITY_TOKEN_SUMMARY: ObservabilityTokenSummary = {
   estimatedCostUsd: null,
   currency: null,
   snapshotOnlyAgents: [],
+  daily: [],
 };
 
 export interface ObservabilityAgentStat {
@@ -194,6 +262,7 @@ export interface ObservabilityOverview {
   };
   throughput: ObservabilityThroughputBucket[];
   tokens: ObservabilityTokenSummary;
+  tools: ObservabilityToolSummary;
   agents: ObservabilityAgentStat[];
   recent: ObservabilityTraceSummary[];
   recentErrors: ObservabilityTraceSummary[];

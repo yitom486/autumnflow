@@ -31,6 +31,7 @@ import {
   type DurableRetryNotice,
   type DurableToolCall,
   type DurableToolLocation,
+  type DurableTurnSpend,
   type DurableUsage,
   type JsonValue,
   type LiveTurnState,
@@ -607,6 +608,52 @@ export class TurnEventProjector {
               ? rawPromptUsage.thought_tokens
               : null;
 
+        const rawTurnSpend = asRecord(
+          (event as { turnSpend?: unknown }).turnSpend ?? rawUpdate?.turnSpend,
+        );
+        const turnSpend: DurableTurnSpend | undefined =
+          rawTurnSpend &&
+          (rawTurnSpend.accounting === "turn_cumulative" || rawTurnSpend.accounting === "snapshot")
+            ? {
+                uncachedInputTokens:
+                  typeof rawTurnSpend.uncachedInputTokens === "number" &&
+                  Number.isFinite(rawTurnSpend.uncachedInputTokens)
+                    ? Math.max(0, Math.floor(rawTurnSpend.uncachedInputTokens))
+                    : 0,
+                cachedReadTokens:
+                  typeof rawTurnSpend.cachedReadTokens === "number" &&
+                  Number.isFinite(rawTurnSpend.cachedReadTokens)
+                    ? Math.max(0, Math.floor(rawTurnSpend.cachedReadTokens))
+                    : 0,
+                cachedWriteTokens:
+                  typeof rawTurnSpend.cachedWriteTokens === "number" &&
+                  Number.isFinite(rawTurnSpend.cachedWriteTokens)
+                    ? Math.max(0, Math.floor(rawTurnSpend.cachedWriteTokens))
+                    : 0,
+                outputTokens:
+                  typeof rawTurnSpend.outputTokens === "number" &&
+                  Number.isFinite(rawTurnSpend.outputTokens)
+                    ? Math.max(0, Math.floor(rawTurnSpend.outputTokens))
+                    : 0,
+                reasoningTokens:
+                  typeof rawTurnSpend.reasoningTokens === "number" &&
+                  Number.isFinite(rawTurnSpend.reasoningTokens)
+                    ? Math.max(0, Math.floor(rawTurnSpend.reasoningTokens))
+                    : 0,
+                reasoningIncludedInOutput: rawTurnSpend.reasoningIncludedInOutput === true,
+                ...(typeof rawTurnSpend.stepCount === "number" &&
+                Number.isFinite(rawTurnSpend.stepCount) &&
+                rawTurnSpend.stepCount > 0
+                  ? { stepCount: Math.floor(rawTurnSpend.stepCount) }
+                  : {}),
+                ...(typeof rawTurnSpend.costUsd === "number" &&
+                Number.isFinite(rawTurnSpend.costUsd) &&
+                rawTurnSpend.costUsd > 0
+                  ? { costUsd: rawTurnSpend.costUsd }
+                  : {}),
+                accounting: rawTurnSpend.accounting,
+              }
+            : undefined;
         const usage: Partial<DurableUsage> = {
           // Prompt response totals (e.g. OpenCode multi-step totalTokens) are per-turn
           // billing totals and must never overwrite the context-window occupancy (`used`).
@@ -620,6 +667,7 @@ export class TurnEventProjector {
           ...(event.cachedReadTokens !== undefined ? { cachedReadTokens: event.cachedReadTokens } : {}),
           ...(event.cachedWriteTokens !== undefined ? { cachedWriteTokens: event.cachedWriteTokens } : {}),
           ...(event.costUsd !== undefined ? { costUsd: event.costUsd, currency: "USD" } : {}),
+          ...(turnSpend ? { turnSpend } : {}),
         };
         this.enqueueStructural(async () => {
           await this.kernel.patchLiveTurn(

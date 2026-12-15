@@ -25,7 +25,8 @@ export const FS_READ_MAX = 2 * 1024 * 1024; // 编辑器单文件上限 2MB
 export const FS_NOTEBOOK_MAX = 20 * 1024 * 1024; // .ipynb 带图片输出，放宽到 20MB（只读查看）
 export const FS_RAW_MAX = 25 * 1024 * 1024; // 原生富媒体预览（图片 / PDF / HTML 资源）上限 25MB
 export const FS_LIST_MAX = 5000;
-const HIDDEN_DIRS = new Set(["node_modules", ".git"]);
+/** Pure VCS / OS internal metadata hidden by default (matches VS Code `files.exclude`). */
+const SYSTEM_HIDDEN_NAMES = new Set([".git", ".DS_Store", "Thumbs.db"]);
 
 /**
  * 不参与文件监听的目录：构建产物与工具缓存。
@@ -204,20 +205,33 @@ const statOf = (abs: string) => {
 // 根本不用这两个字段——几百个条目的目录就是几百次同步 I/O，把网关的事件循环卡住。
 // 同步 stat 换成异步也不划算（还是白读），索性不读。
 //
-// 被 .gitignore 忽略的条目默认不返回（VS Code 的默认行为），?hidden=1 可以全显示。
+// 默认仅隐藏 VCS / 系统内部元数据（.git / .DS_Store / Thumbs.db），
+// 被 .gitignore 忽略的条目（如 .env、.plan/、dist/、node_modules/）默认照常返回并附带 `ignored: true`
+// 由前端置灰显示（与 VS Code / Cursor / Zed 一致）；传入 ?hideIgnored=1 可按需过滤忽略项，?hidden=1 连 .git 一并显示。
 filesRouter.get("/list", handle(async (c) => {
   const root = resolveRoot(c.req.query("cwd") || "");
   const { abs, rel } = resolveInside(root, c.req.query("dir") || "", { allowRoot: true });
   const st = await fs.promises.stat(abs);
   if (!st.isDirectory()) throw new FsError(400, "dir 不是目录");
-  const showHidden = c.req.query("hidden") === "1";
+  const showSystemHidden = c.req.query("hidden") === "1";
+  const hideIgnored = c.req.query("hideIgnored") === "1";
   const dirents = await fs.promises.readdir(abs, { withFileTypes: true });
-  const entries: Array<{ name: string; path: string; type: "file" | "dir" | "other"; symlink: boolean }> = [];
+  const entries: Array<{
+    name: string;
+    path: string;
+    type: "file" | "dir" | "other";
+    symlink: boolean;
+    ignored: boolean;
+  }> = [];
   for (const e of dirents) {
-    if (!showHidden && HIDDEN_DIRS.has(e.name)) continue;
+    if (!showSystemHidden && SYSTEM_HIDDEN_NAMES.has(e.name)) continue;
     const childAbs = path.join(abs, e.name);
     const childRel = rel ? `${rel}/${e.name}` : e.name;
-    if (!showHidden && (await isIgnored(root, childRel))) continue;
+    const ignored =
+      e.name === "node_modules" ||
+      SYSTEM_HIDDEN_NAMES.has(e.name) ||
+      (await isIgnored(root, childRel));
+    if (hideIgnored && ignored) continue;
     const isLink = e.isSymbolicLink();
     let type: "file" | "dir" | "other" = e.isDirectory() ? "dir" : e.isFile() ? "file" : "other";
     if (isLink) {
@@ -230,7 +244,7 @@ filesRouter.get("/list", handle(async (c) => {
         type = "other";
       }
     }
-    entries.push({ name: e.name, path: childRel, type, symlink: isLink });
+    entries.push({ name: e.name, path: childRel, type, symlink: isLink, ignored });
   }
   entries.sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === "dir" ? -1 : b.type === "dir" ? 1 : 0));
   return json({

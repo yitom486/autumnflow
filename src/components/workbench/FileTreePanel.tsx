@@ -22,6 +22,7 @@ interface TreeNode {
   name: string;
   type: FsEntry["type"];
   symlink?: boolean;
+  ignored?: boolean;
   children?: TreeNode[] | null; // dir: 数组（未加载为空数组 + loaded=false）；file: null
   loaded?: boolean;
 }
@@ -31,6 +32,7 @@ const toNode = (e: FsEntry): TreeNode => ({
   name: e.name,
   type: e.type,
   symlink: e.symlink,
+  ignored: e.ignored,
   children: e.type === "dir" ? [] : null,
   loaded: false,
 });
@@ -189,10 +191,10 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
   const [size, setSize] = useState({ w: 240, h: 400 });
   const cwdRef = useRef(cwd);
   cwdRef.current = cwd;
-  /** 被 .gitignore 忽略的条目默认不显示（VS Code 的默认行为），这里可以临时打开。 */
-  const [showIgnored, setShowIgnored] = useState(false);
-  const showIgnoredRef = useRef(showIgnored);
-  showIgnoredRef.current = showIgnored;
+  /** 默认按主流 IDE（VS Code/Cursor）行为显示并置灰 .gitignore 条目，这里可一键收起隐藏。 */
+  const [hideIgnored, setHideIgnored] = useState(false);
+  const hideIgnoredRef = useRef(hideIgnored);
+  hideIgnoredRef.current = hideIgnored;
   /** 当前目录有多少条目被截断了（null = 没有截断）。 */
   const [truncated, setTruncated] = useState<{ total: number; shown: number } | null>(null);
   const dataRef = useRef(data);
@@ -263,7 +265,7 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
   const loadDir = useCallback(async (dir: string) => {
     if (!cwd) return;
     try {
-      const res = await fsList(cwd, dir, { hidden: showIgnoredRef.current });
+      const res = await fsList(cwd, dir, { hideIgnored: hideIgnoredRef.current });
       setData((d) => replaceChildren(d, dir, res.entries.map(toNode)));
       setTruncated(res.truncated ? { total: res.total ?? res.entries.length, shown: res.entries.length } : null);
       setError(null);
@@ -416,7 +418,8 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
             "group relative flex h-full items-center gap-1.5 pr-2 text-xs cursor-pointer select-none rounded-md transition-colors",
             node.isSelected ? "bg-accent/85 font-medium text-foreground ring-1 ring-border/50" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
             node.isFocused && !node.isSelected && "bg-accent/35",
-            d.id === activeId && !node.isSelected && "text-foreground font-medium"
+            d.id === activeId && !node.isSelected && "text-foreground font-medium",
+            d.ignored && !node.isSelected && "opacity-55",
           )}
           draggable={true}
           onDragStart={(e) => {
@@ -448,7 +451,13 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
             node.select();
             setMenu({ x: e.clientX, y: e.clientY, node: d });
           }}
-          title={st ? `${d.id} · ${STATUS_LABEL[st] || st}` : d.id}
+          title={
+            st
+              ? `${d.id} · ${STATUS_LABEL[st] || st}`
+              : d.ignored
+                ? `${d.id} · 已被 .gitignore 忽略`
+                : d.id
+          }
         >
           {/* 树枝连接线：展开时向下生长（与 beUI file-tree 同款动效） */}
           {node.level > 0 &&
@@ -533,18 +542,18 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
           <button className="rounded p-1 hover:bg-accent hover:text-foreground" title="刷新" onClick={() => { void loadDir(""); void refreshGit(); }}><RefreshCw className="h-3.5 w-3.5" /></button>
           <button className="rounded p-1 hover:bg-accent hover:text-foreground" title="全部折叠" onClick={() => treeRef.current?.closeAll()}><ChevronsDownUp className="h-3.5 w-3.5" /></button>
           <button
-            className={cn("rounded p-1 hover:bg-accent hover:text-foreground", showIgnored && "bg-accent text-foreground")}
-            title={showIgnored ? "隐藏被 .gitignore 忽略的文件" : "显示被 .gitignore 忽略的文件"}
-            aria-pressed={showIgnored}
+            className={cn("rounded p-1 hover:bg-accent hover:text-foreground", !hideIgnored && "bg-accent/70 text-foreground")}
+            title={hideIgnored ? "显示被 .gitignore 忽略的条目（置灰显示）" : "隐藏被 .gitignore 忽略的条目"}
+            aria-pressed={!hideIgnored}
             onClick={() => {
-              const next = !showIgnored;
-              setShowIgnored(next);
-              showIgnoredRef.current = next;
+              const next = !hideIgnored;
+              setHideIgnored(next);
+              hideIgnoredRef.current = next;
               setData([]);
               void loadDir("");
             }}
           >
-            <Eye className={cn("h-3.5 w-3.5", !showIgnored && "opacity-60")} />
+            <Eye className={cn("h-3.5 w-3.5", hideIgnored && "opacity-50")} />
           </button>
         </div>
       </div>

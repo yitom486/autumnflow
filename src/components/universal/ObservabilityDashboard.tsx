@@ -1,6 +1,7 @@
 import { memo, useMemo, useState } from "react";
 import {
   Activity,
+  BarChart3,
   Bot,
   CheckCircle2,
   ChevronRight,
@@ -16,6 +17,7 @@ import {
   Server,
   Sparkles,
   TriangleAlert,
+  Wrench,
   XCircle,
 } from "lucide-react";
 import {
@@ -68,11 +70,14 @@ import {
 import { Skeleton } from "@/components/ui/skeleton";
 import {
   EMPTY_OBSERVABILITY_TOKEN_SUMMARY,
+  EMPTY_OBSERVABILITY_TOOL_SUMMARY,
   type ObservabilityAgentStat,
+  type ObservabilityDailyTokenPoint,
   type ObservabilityOverview,
   type ObservabilitySpanView,
   type ObservabilityThroughputBucket,
   type ObservabilityTokenSummary,
+  type ObservabilityToolSummary,
   type ObservabilityTraceSummary,
   type ObservabilityTraceView,
 } from "../../../shared/observability";
@@ -83,6 +88,7 @@ const WINDOWS = [
   { id: "6h", label: "6 小时", value: 6 * HOUR },
   { id: "24h", label: "24 小时", value: 24 * HOUR },
   { id: "7d", label: "7 天", value: 7 * 24 * HOUR },
+  { id: "30d", label: "30 天", value: 30 * 24 * HOUR },
 ] as const;
 
 type WindowId = (typeof WINDOWS)[number]["id"];
@@ -132,8 +138,18 @@ function formatTime(ms: number): string {
   });
 }
 
+function formatCompactBytes(chars: number): string {
+  if (!Number.isFinite(chars) || chars <= 0) return "0 B";
+  if (chars >= 1_000_000) return `${(chars / 1_000_000).toFixed(1)} MB`;
+  if (chars >= 1_000) return `${(chars / 1_000).toFixed(1)} KB`;
+  return `${Math.round(chars)} B`;
+}
+
 function formatBucket(ms: number, windowMs: number): string {
   const date = new Date(ms);
+  if (windowMs > 7 * 24 * HOUR) {
+    return `${date.getMonth() + 1}/${date.getDate()}`;
+  }
   if (windowMs > 6 * HOUR) {
     return `${date.getMonth() + 1}/${date.getDate()} ${String(date.getHours()).padStart(2, "0")}:00`;
   }
@@ -204,9 +220,10 @@ const MetricStrip = memo(function MetricStrip({
   totals: ObservabilityOverview["totals"];
   tokens: ObservabilityTokenSummary;
 }) {
+  const outputTotal = tokens.outputTokens + tokens.additiveThoughtTokens;
   const tokenHint =
     tokens.turnsWithUsage > 0
-      ? `新输入 ${formatCompactTokens(tokens.uncachedInputTokens)} · 输出 ${formatCompactTokens(tokens.outputTokens + tokens.thoughtTokens)}`
+      ? `新输入 ${formatCompactTokens(tokens.uncachedInputTokens)} · 输出 ${formatCompactTokens(outputTotal)}${tokens.stepCount > 0 ? ` · ${tokens.stepCount} 步` : ""}`
       : "当前窗口暂无结算 Token";
 
   const cacheHint =
@@ -418,17 +435,19 @@ const TokenBreakdownCard = memo(function TokenBreakdownCard({
         color: "hsl(var(--warning))",
       });
     }
-    const outputTotal = tokens.outputTokens + tokens.thoughtTokens;
+    const outputTotal = tokens.outputTokens + tokens.additiveThoughtTokens;
     if (outputTotal > 0) {
       out.push({
         id: "output",
-        name: tokens.thoughtTokens > 0 ? "输出与思考" : "输出 (Output)",
+        name: tokens.thoughtTokens > 0 ? "输出（含思考）" : "输出 (Output)",
         value: outputTotal,
         color: "hsl(var(--primary))",
       });
     }
     return out;
   }, [tokens]);
+
+  const totalOutput = tokens.outputTokens + tokens.additiveThoughtTokens;
 
   return (
     <Card size="sm" className="flex min-w-0 flex-col">
@@ -440,7 +459,7 @@ const TokenBreakdownCard = memo(function TokenBreakdownCard({
           </CardDescription>
         </div>
         <Badge variant="outline" className="font-mono text-[10px]">
-          {tokens.turnsWithUsage} 轮结算
+          {tokens.turnsWithUsage} 轮结算{tokens.stepCount > 0 ? ` · ${tokens.stepCount} 步` : ""}
         </Badge>
       </CardHeader>
       <CardContent className="flex flex-1 flex-col justify-between gap-3 pt-3">
@@ -471,11 +490,32 @@ const TokenBreakdownCard = memo(function TokenBreakdownCard({
         )}
 
         <div className="space-y-2 border-t border-border/50 pt-3">
-          <div className="grid grid-cols-3 gap-2">
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             <div className="rounded-lg bg-muted/50 px-2.5 py-2">
-              <p className="text-[10px] text-muted-foreground">净新 Token</p>
+              <p className="text-[10px] text-muted-foreground">累计输入</p>
+              <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+                {formatCompactTokens(tokens.totalPromptTokens)}
+              </p>
+              <p className="truncate text-[10px] text-muted-foreground">
+                新 {formatCompactTokens(tokens.uncachedInputTokens)} · 写 {formatCompactTokens(tokens.cachedWriteTokens)}
+              </p>
+            </div>
+            <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+              <p className="text-[10px] text-muted-foreground">累计输出</p>
+              <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+                {formatCompactTokens(totalOutput)}
+              </p>
+              <p className="truncate text-[10px] text-muted-foreground">
+                {tokens.thoughtTokens > 0 ? `含思考 ${formatCompactTokens(tokens.thoughtTokens)}` : "回复与工具调用"}
+              </p>
+            </div>
+            <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+              <p className="text-[10px] text-muted-foreground">净新消耗</p>
               <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
                 {formatCompactTokens(tokens.netTokens)}
+              </p>
+              <p className="truncate text-[10px] text-muted-foreground">
+                缓存读 {formatCompactTokens(tokens.cachedReadTokens)}
               </p>
             </div>
             <div className="rounded-lg bg-muted/50 px-2.5 py-2">
@@ -485,28 +525,305 @@ const TokenBreakdownCard = memo(function TokenBreakdownCard({
               </p>
             </div>
             <div className="rounded-lg bg-muted/50 px-2.5 py-2">
-              <p className="text-[10px] text-muted-foreground">
-                {tokens.estimatedCostUsd !== null ? "估算费用" : "水位会话数"}
-              </p>
+              <p className="text-[10px] text-muted-foreground">水位会话数</p>
               <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
-                {tokens.estimatedCostUsd !== null
-                  ? formatCost(tokens.estimatedCostUsd, tokens.currency)
-                  : `${tokens.contextSessions} 会话`}
+                {tokens.contextSessions} 会话
+              </p>
+            </div>
+            <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+              <p className="text-[10px] text-muted-foreground">估算费用</p>
+              <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+                {formatCost(tokens.estimatedCostUsd, tokens.currency)}
               </p>
             </div>
           </div>
 
           <p className="text-[10px] leading-relaxed text-muted-foreground">
-            口径说明：净新 Token = 新输入 + 缓存写入 + 输出 + 思考（不含缓存读）；上下文水位取会话快照峰值/均值，绝不跨轮累加。
+            口径说明：净新消耗 = 新输入 + 缓存写 + 输出（不含缓存读，推理子项不重复计入）；上下文水位仅取会话单步快照峰值/均值，绝不跨轮累加。
             {tokens.snapshotOnlyAgents.length > 0 && (
               <>
                 {" "}
-                其中 <span className="font-mono text-foreground">{tokens.snapshotOnlyAgents.join(", ")}</span>{" "}
-                当前仅上报单步快照而非整轮多步累计。
+                历史快照 Agent：<span className="font-mono text-foreground">{tokens.snapshotOnlyAgents.join(", ")}</span>（旧轮次未记录整轮多步累计）。
               </>
             )}
           </p>
         </div>
+      </CardContent>
+    </Card>
+  );
+});
+
+const DAILY_SERIES_META = [
+  { id: "uncached", label: "新输入", color: "hsl(var(--signal))" },
+  { id: "cachedWrite", label: "缓存写", color: "hsl(var(--warning))" },
+  { id: "output", label: "输出", color: "hsl(var(--primary))" },
+  { id: "cachedRead", label: "缓存命中", color: "hsl(var(--success))" },
+] as const;
+
+type DailySeriesId = (typeof DAILY_SERIES_META)[number]["id"];
+
+const DailyTokenTrendCard = memo(function DailyTokenTrendCard({
+  daily,
+}: {
+  daily: readonly ObservabilityDailyTokenPoint[];
+}) {
+  const [hidden, setHidden] = useState<ReadonlySet<DailySeriesId>>(() => new Set());
+
+  const toggleSeries = (id: DailySeriesId) => {
+    setHidden((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) {
+        next.delete(id);
+      } else if (DAILY_SERIES_META.length - next.size > 1) {
+        next.add(id);
+      }
+      return next;
+    });
+  };
+
+  const { categories, series, activeDays, peakDay, totalNet } = useMemo(() => {
+    const cats = daily.map((d) => d.day.slice(5));
+    const built: BarChartSeries[] = [];
+    for (const meta of DAILY_SERIES_META) {
+      if (hidden.has(meta.id)) continue;
+      built.push({
+        id: meta.id,
+        name: meta.label,
+        color: meta.color,
+        values: daily.map((d) => {
+          if (meta.id === "uncached") return d.uncachedInputTokens;
+          if (meta.id === "cachedWrite") return d.cachedWriteTokens;
+          if (meta.id === "output") return d.outputTokens + d.additiveThoughtTokens;
+          return d.cachedReadTokens;
+        }),
+      });
+    }
+    let daysWithData = 0;
+    let netSum = 0;
+    let best: ObservabilityDailyTokenPoint | null = null;
+    for (const d of daily) {
+      if (d.totalTokens > 0) daysWithData += 1;
+      netSum += d.netTokens;
+      if (d.totalTokens > 0 && (!best || d.totalTokens > best.totalTokens)) {
+        best = d;
+      }
+    }
+    return {
+      categories: cats,
+      series: built,
+      activeDays: daysWithData,
+      peakDay: best,
+      totalNet: netSum,
+    };
+  }, [daily, hidden]);
+
+  return (
+    <Card size="sm" className="min-w-0">
+      <CardHeader className="flex flex-wrap items-center justify-between gap-2 border-b border-border/60">
+        <div>
+          <CardTitle className="flex items-center gap-1.5 text-sm">
+            <BarChart3 className="size-3.5 text-muted-foreground" />
+            每日 Token 消耗分析
+          </CardTitle>
+          <CardDescription className="text-[11px]">
+            按本地自然日堆叠统计 · 点击下方标签可隐藏「缓存命中」以看清净新输入与输出走势
+          </CardDescription>
+        </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <Badge variant="outline" className="font-mono text-[10px]">
+            近 {daily.length} 天 · 活跃 {activeDays} 天
+          </Badge>
+          {activeDays > 0 && (
+            <Badge variant="outline" className="font-mono text-[10px]">
+              净新累计 {formatCompactTokens(totalNet)}
+            </Badge>
+          )}
+          {peakDay && (
+            <Badge variant="outline" className="font-mono text-[10px]">
+              峰值 {peakDay.day.slice(5)} ({formatCompactTokens(peakDay.totalTokens)})
+            </Badge>
+          )}
+        </div>
+      </CardHeader>
+      <CardContent className="space-y-3 pt-3">
+        <BarChart
+          series={series}
+          categories={categories}
+          layout="stacked"
+          orientation="vertical"
+          label="每日 Token 消耗堆叠图"
+          formatValue={formatCompactTokens}
+          formatTick={formatCompactTokens}
+          labels={{
+            noData: "最近时间段暂无每日 Token 结算记录",
+            total: "当日合计",
+          }}
+        >
+          <BarChartPlot height={200} />
+          <BarChartTooltip />
+          <BarChartLegend />
+        </BarChart>
+
+        <div className="flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {DAILY_SERIES_META.map((meta) => {
+              const isHidden = hidden.has(meta.id);
+              const isLastVisible = !isHidden && DAILY_SERIES_META.length - hidden.size <= 1;
+              return (
+                <Button
+                  key={meta.id}
+                  type="button"
+                  size="sm"
+                  variant={isHidden ? "ghost" : "outline"}
+                  disabled={isLastVisible}
+                  onClick={() => toggleSeries(meta.id)}
+                  aria-pressed={!isHidden}
+                  className={cn(
+                    "h-6 gap-1.5 px-2 text-[10px]",
+                    isHidden && "opacity-50",
+                  )}
+                >
+                  <span
+                    className="size-2 rounded-full"
+                    style={{ backgroundColor: meta.color }}
+                  />
+                  {meta.label}
+                </Button>
+              );
+            })}
+          </div>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            onClick={() =>
+              setHidden((prev) =>
+                prev.has("cachedRead") ? new Set() : new Set<DailySeriesId>(["cachedRead"]),
+              )
+            }
+            className="h-6 px-2 text-[10px] text-muted-foreground"
+          >
+            {hidden.has("cachedRead") ? "恢复显示缓存命中" : "仅看净新消耗（隐藏缓存读）"}
+          </Button>
+        </div>
+      </CardContent>
+    </Card>
+  );
+});
+
+const ToolActivityCard = memo(function ToolActivityCard({
+  tools,
+}: {
+  tools: ObservabilityToolSummary;
+}) {
+  const maxToolCalls = Math.max(1, ...tools.topTools.map((item) => item.calls));
+  const failRate = tools.totalCalls > 0 ? tools.failedCalls / tools.totalCalls : null;
+
+  return (
+    <Card size="sm" className="min-w-0">
+      <CardHeader className="flex flex-row items-center justify-between gap-2 border-b border-border/60">
+        <div>
+          <CardTitle className="flex items-center gap-1.5 text-sm">
+            <Wrench className="size-3.5 text-muted-foreground" />
+            工具调用与轮次构成
+          </CardTitle>
+          <CardDescription className="text-[11px]">
+            工具频次、失败率，以及含工具轮次与纯对话轮次的真实 Token 均值对比
+          </CardDescription>
+        </div>
+        <Badge variant="outline" className="font-mono text-[10px]">
+          {tools.totalCalls} 次调用
+        </Badge>
+      </CardHeader>
+      <CardContent className="space-y-3 pt-3">
+        <div className="grid grid-cols-3 gap-2">
+          <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+            <p className="text-[10px] text-muted-foreground">总调用 / 均每轮</p>
+            <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+              {tools.totalCalls} · {tools.avgCallsPerTurn}/轮
+            </p>
+            <p className="truncate text-[10px] text-muted-foreground">
+              失败 {tools.failedCalls}
+              {failRate !== null ? ` (${formatPercent(failRate)})` : ""}
+            </p>
+          </div>
+          <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+            <p className="text-[10px] text-muted-foreground">含工具轮次均值</p>
+            <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+              {tools.toolTurnsAvgNetTokens !== null
+                ? `${formatCompactTokens(tools.toolTurnsAvgNetTokens)} 净新`
+                : "—"}
+            </p>
+            <p className="truncate text-[10px] text-muted-foreground">
+              {tools.toolTurns} 轮
+              {tools.toolTurnsAvgTotalTokens !== null
+                ? ` · 总 ${formatCompactTokens(tools.toolTurnsAvgTotalTokens)}`
+                : ""}
+            </p>
+          </div>
+          <div className="rounded-lg bg-muted/50 px-2.5 py-2">
+            <p className="text-[10px] text-muted-foreground">纯对话轮次均值</p>
+            <p className="mt-0.5 font-mono text-xs font-semibold tabular-nums text-foreground">
+              {tools.chatOnlyTurnsAvgNetTokens !== null
+                ? `${formatCompactTokens(tools.chatOnlyTurnsAvgNetTokens)} 净新`
+                : "—"}
+            </p>
+            <p className="truncate text-[10px] text-muted-foreground">
+              {tools.chatOnlyTurns} 轮
+              {tools.chatOnlyTurnsAvgTotalTokens !== null
+                ? ` · 总 ${formatCompactTokens(tools.chatOnlyTurnsAvgTotalTokens)}`
+                : ""}
+            </p>
+          </div>
+        </div>
+
+        {tools.topTools.length === 0 ? (
+          <p className="py-4 text-center text-xs text-muted-foreground">
+            当前窗口暂无工具调用记录。
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {tools.topTools.map((tool) => {
+              const pct = Math.max(4, Math.round((tool.calls / maxToolCalls) * 100));
+              return (
+                <div key={`${tool.kind}:${tool.name}`} className="space-y-1 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-1.5">
+                      <span className="truncate font-mono text-[11px] text-foreground">
+                        {tool.name}
+                      </span>
+                      <Badge variant="outline" className="h-4 px-1 text-[9px] text-muted-foreground">
+                        {tool.kind}
+                      </Badge>
+                    </div>
+                    <span className="shrink-0 font-mono text-[11px] tabular-nums text-muted-foreground">
+                      <span className="text-foreground">{tool.calls} 次</span>
+                      {tool.failures > 0 && (
+                        <span className="ml-1 text-destructive">· 失败 {tool.failures}</span>
+                      )}
+                      {tool.outputChars > 0 && (
+                        <span className="ml-1">· {formatCompactBytes(tool.outputChars)}</span>
+                      )}
+                    </span>
+                  </div>
+                  <div className="h-1.5 overflow-hidden rounded-full bg-muted">
+                    <div
+                      className={cn(
+                        "h-full rounded-full",
+                        tool.failures > 0 ? "bg-warning" : "bg-primary/80",
+                      )}
+                      style={{ width: `${pct}%` }}
+                    />
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <p className="border-t border-border/50 pt-2 text-[10px] leading-relaxed text-muted-foreground">
+          说明：模型 API 账单不按单个工具拆分 Token，此处基于本地持久化工具记录统计真实调用分布及工具轮次与纯对话轮次的 Token 均值对比。
+        </p>
       </CardContent>
     </Card>
   );
@@ -882,6 +1199,7 @@ export function ObservabilityDashboard({
 
   const overview = overviewQuery.data;
   const tokens = overview?.tokens ?? EMPTY_OBSERVABILITY_TOKEN_SUMMARY;
+  const tools = overview?.tools ?? EMPTY_OBSERVABILITY_TOOL_SUMMARY;
   const traces = tracesQuery.data ?? overview?.recent ?? [];
 
   return (
@@ -1051,7 +1369,12 @@ export function ObservabilityDashboard({
                   <TokenBreakdownCard tokens={tokens} />
                 </section>
 
-                <AgentComparisonCard agents={overview.agents} />
+                <DailyTokenTrendCard daily={tokens.daily} />
+
+                <section className="grid gap-3 xl:grid-cols-2">
+                  <AgentComparisonCard agents={overview.agents} />
+                  <ToolActivityCard tools={tools} />
+                </section>
               </TabsContent>
 
               <TabsContent value="traces" className="mt-0 space-y-4">

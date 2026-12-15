@@ -44,9 +44,11 @@ async function overviewResponse(windowMs?: number): Promise<Response> {
   const now = Date.now();
   const effectiveWindowMs = clampObservabilityWindowMs(windowMs);
   const work = core.runtimeManager.inspectActiveWork();
+  const FOURTEEN_DAYS_MS = 14 * 24 * 60 * 60 * 1000;
+  const sampleWindowStartMs = now - Math.max(effectiveWindowMs, FOURTEEN_DAYS_MS);
   const [catalog, usageSamples] = await Promise.all([
     core.kernel.listCatalog(),
-    core.kernel.readTurnUsageSamples(now - effectiveWindowMs),
+    core.kernel.readTurnUsageSamples(sampleWindowStartMs),
   ]);
   const queuedPrompts = catalog.reduce((sum, row) => sum + row.queuedCount, 0);
   const telemetry = getObservability();

@@ -59,6 +59,18 @@ export type DurablePlanEntry = {
   status: string | null;
 };
 
+export type DurableTurnSpend = {
+  uncachedInputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  reasoningIncludedInOutput: boolean;
+  stepCount?: number | null;
+  costUsd?: number | null;
+  accounting: "turn_cumulative" | "snapshot";
+};
+
 export type DurableUsage = {
   usedTokens: number | null;
   maxTokens: number | null;
@@ -71,6 +83,7 @@ export type DurableUsage = {
   cachedWriteTokens: number | null;
   costUsd: number | null;
   currency: string | null;
+  turnSpend?: DurableTurnSpend | null;
 };
 
 export type DurableRetryNotice = {
@@ -576,6 +589,9 @@ export function mergeDurableUsage(
     cachedWriteTokens: next.cachedWriteTokens ?? prev?.cachedWriteTokens ?? null,
     costUsd: next.costUsd ?? prev?.costUsd ?? null,
     currency: next.currency ?? prev?.currency ?? null,
+    ...(next.turnSpend !== undefined || prev?.turnSpend !== undefined
+      ? { turnSpend: next.turnSpend ?? prev?.turnSpend ?? null }
+      : {}),
   };
   if (
     merged.usedTokens === null &&
@@ -587,7 +603,8 @@ export function mergeDurableUsage(
     (merged.thoughtTokens ?? null) === null &&
     merged.cachedReadTokens === null &&
     merged.cachedWriteTokens === null &&
-    merged.costUsd === null
+    merged.costUsd === null &&
+    (merged.turnSpend ?? null) === null
   ) {
     return prev;
   }

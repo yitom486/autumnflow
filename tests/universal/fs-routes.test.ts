@@ -22,7 +22,7 @@ process.env.ACP_TRASH_DIR = path.join(base, "trash");
 
 afterAll(() => fs.rmSync(base, { recursive: true, force: true }));
 
-type FsEntry = { name: string; path: string; type: string };
+type FsEntry = { name: string; path: string; type: string; ignored?: boolean };
 type FsResponse = {
   entries: FsEntry[];
   text?: string;
@@ -46,15 +46,21 @@ async function post(p: string, body: Record<string, unknown>) {
 }
 
 describe("fs routes", () => {
-  it("lists one directory level, dirs first, hiding .git/node_modules", async () => {
+  it("lists one directory level, dirs first, hiding .git while flagging node_modules as ignored", async () => {
     const r = await get(`/list?${q({ dir: "" })}`);
     expect(r.status).toBe(200);
     const names = r.data.entries.map((e) => e.name);
     expect(names).not.toContain(".git");
-    expect(names).not.toContain("node_modules");
+    const nm = r.data.entries.find((e) => e.name === "node_modules");
+    expect(nm?.ignored).toBe(true);
+    expect(r.data.entries.find((e) => e.name === "src")?.ignored).toBe(false);
     expect(names.indexOf("src")).toBeLessThan(names.indexOf("README.md"));
     const sub = await get(`/list?${q({ dir: "src" })}`);
     expect(sub.data.entries.map((e) => e.path)).toEqual(["src/a.ts"]);
+
+    const withoutIgnored = (await get(`/list?${q({ dir: "", hideIgnored: "1" })}`)).data.entries.map((e) => e.name);
+    expect(withoutIgnored).not.toContain("node_modules");
+    expect(withoutIgnored).not.toContain(".git");
   });
 
   it("marks symlinks that leave the workspace as non-expandable", async () => {
@@ -181,25 +187,37 @@ describe("fs routes", () => {
     ac.abort();
   }, 20000);
 
-  it("hides .gitignore'd entries like VS Code does, and can show them again", async () => {
-    fs.writeFileSync(path.join(root, ".gitignore"), "build/\n*.log\nsecret.txt\n");
+  it("shows .gitignore'd entries dimmed by default (ignored=true), hides them on hideIgnored=1, and exposes .git on hidden=1", async () => {
+    fs.writeFileSync(path.join(root, ".gitignore"), "build/\n.plan/\n*.log\nsecret.txt\n");
     fs.mkdirSync(path.join(root, "build"), { recursive: true });
+    fs.mkdirSync(path.join(root, ".plan"), { recursive: true });
     fs.writeFileSync(path.join(root, "build", "out.js"), "x");
     fs.writeFileSync(path.join(root, "debug.log"), "x");
     fs.writeFileSync(path.join(root, "secret.txt"), "x");
     fs.writeFileSync(path.join(root, "keep.ts"), "x");
 
-    const shown = (await get(`/list?${q({ dir: "" })}`)).data.entries.map((e) => e.name);
-    expect(shown).not.toContain("build");
-    expect(shown).not.toContain("debug.log");
-    expect(shown).not.toContain("secret.txt");
-    expect(shown).toContain("keep.ts");
+    const defaultEntries = (await get(`/list?${q({ dir: "" })}`)).data.entries;
+    const byName = new Map(defaultEntries.map((e) => [e.name, e]));
+    expect(byName.get("build")?.ignored).toBe(true);
+    expect(byName.get(".plan")?.ignored).toBe(true);
+    expect(byName.get("debug.log")?.ignored).toBe(true);
+    expect(byName.get("secret.txt")?.ignored).toBe(true);
+    expect(byName.get("keep.ts")?.ignored).toBe(false);
+    expect(byName.has(".git")).toBe(false);
+
+    const filtered = (await get(`/list?${q({ dir: "", hideIgnored: "1" })}`)).data.entries.map((e) => e.name);
+    expect(filtered).not.toContain("build");
+    expect(filtered).not.toContain(".plan");
+    expect(filtered).not.toContain("debug.log");
+    expect(filtered).not.toContain("secret.txt");
+    expect(filtered).toContain("keep.ts");
 
     const all = (await get(`/list?${q({ dir: "", hidden: "1" })}`)).data.entries.map((e) => e.name);
+    expect(all).toContain(".git");
     expect(all).toContain("build");
-    expect(all).toContain("debug.log");
     fs.rmSync(path.join(root, ".gitignore"));
     fs.rmSync(path.join(root, "build"), { recursive: true, force: true });
+    fs.rmSync(path.join(root, ".plan"), { recursive: true, force: true });
     fs.rmSync(path.join(root, "debug.log"), { force: true });
     fs.rmSync(path.join(root, "secret.txt"), { force: true });
     fs.rmSync(path.join(root, "keep.ts"), { force: true });

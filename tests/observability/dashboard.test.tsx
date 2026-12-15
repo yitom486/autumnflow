@@ -55,8 +55,11 @@ function sampleOverview(): ObservabilityOverview {
       cachedWriteTokens: 2_000,
       outputTokens: 12_000,
       thoughtTokens: 8_000,
+      additiveThoughtTokens: 8_000,
       netTokens: 70_000,
       totalPromptTokens: 1_250_000,
+      totalTokens: 1_270_000,
+      stepCount: 24,
       cacheHitRate: 1_200_000 / 1_250_000,
       contextPeakRatio: 0.84,
       contextAvgRatio: 0.42,
@@ -64,6 +67,50 @@ function sampleOverview(): ObservabilityOverview {
       estimatedCostUsd: 0.35,
       currency: "USD",
       snapshotOnlyAgents: ["codex"],
+      daily: [
+        {
+          day: "2026-12-13",
+          turns: 4,
+          uncachedInputTokens: 18_000,
+          cachedReadTokens: 400_000,
+          cachedWriteTokens: 1_000,
+          outputTokens: 4_000,
+          thoughtTokens: 2_000,
+          additiveThoughtTokens: 2_000,
+          netTokens: 25_000,
+          totalTokens: 425_000,
+          estimatedCostUsd: 0.12,
+        },
+        {
+          day: "2026-12-14",
+          turns: 6,
+          uncachedInputTokens: 30_000,
+          cachedReadTokens: 800_000,
+          cachedWriteTokens: 1_000,
+          outputTokens: 8_000,
+          thoughtTokens: 6_000,
+          additiveThoughtTokens: 6_000,
+          netTokens: 45_000,
+          totalTokens: 845_000,
+          estimatedCostUsd: 0.23,
+        },
+      ],
+    },
+    tools: {
+      totalCalls: 18,
+      succeededCalls: 17,
+      failedCalls: 1,
+      avgCallsPerTurn: 1.8,
+      toolTurns: 7,
+      chatOnlyTurns: 3,
+      toolTurnsAvgNetTokens: 9_000,
+      chatOnlyTurnsAvgNetTokens: 2_333,
+      toolTurnsAvgTotalTokens: 165_000,
+      chatOnlyTurnsAvgTotalTokens: 38_000,
+      topTools: [
+        { name: "read_file", kind: "read", calls: 11, failures: 0, outputChars: 34_000 },
+        { name: "bash", kind: "execute", calls: 7, failures: 1, outputChars: 9_500 },
+      ],
     },
     agents: [
       {
@@ -79,6 +126,8 @@ function sampleOverview(): ObservabilityOverview {
           outputTokens: 11_000,
           thoughtTokens: 8_000,
           netTokens: 66_000,
+          totalTokens: 1_166_000,
+          stepCount: 20,
           cacheHitRate: 1_100_000 / 1_147_000,
           contextPeakRatio: 0.84,
           estimatedCostUsd: 0.35,
@@ -98,6 +147,8 @@ function sampleOverview(): ObservabilityOverview {
           outputTokens: 1_000,
           thoughtTokens: 0,
           netTokens: 4_000,
+          totalTokens: 104_000,
+          stepCount: 4,
           cacheHitRate: 100_000 / 103_000,
           contextPeakRatio: 0.51,
           estimatedCostUsd: null,
@@ -273,6 +324,9 @@ describe("ObservabilityDashboard", () => {
     expect(text).toContain("70.0K");
     expect(text).toContain("96.0%");
     expect(text).toContain("Token 核算与上下文水位");
+    expect(text).toContain("每日 Token 消耗分析");
+    expect(text).toContain("工具调用与轮次构成");
+    expect(text).toContain("read_file");
     expect(text).toContain("吞吐与健康走势");
     expect(text).toContain("84.0% / 42.0%");
     expect(text).toContain("快照");

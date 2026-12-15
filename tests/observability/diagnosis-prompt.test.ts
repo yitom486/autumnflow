@@ -2,7 +2,11 @@
 
 import { describe, expect, it } from "vitest";
 import { buildDiagnosisPrompt } from "../../src/lib/observability-diagnosis";
-import { EMPTY_OBSERVABILITY_TOKEN_SUMMARY, type ObservabilityOverview } from "../../shared/observability";
+import {
+  EMPTY_OBSERVABILITY_TOKEN_SUMMARY,
+  EMPTY_OBSERVABILITY_TOOL_SUMMARY,
+  type ObservabilityOverview,
+} from "../../shared/observability";
 
 describe("buildDiagnosisPrompt", () => {
   it("sends only allowlisted aggregates and never serializes local details", () => {
@@ -33,7 +37,7 @@ describe("buildDiagnosisPrompt", () => {
         successRate: 2 / 3, latency, activeTurns: 1, queuedPrompts: 0,
         pendingApprovals: 0, pendingElicitations: 0, connectedAgents: 1,
       },
-      throughput: [], tokens,
+      throughput: [], tokens, tools: EMPTY_OBSERVABILITY_TOOL_SUMMARY,
       agents: [{ agentId: "private-agent", turns: 3, errors: 1, latency }],
       recent: [trace], recentErrors: [trace],
       services: {
