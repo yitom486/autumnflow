@@ -45,6 +45,17 @@ import {
 } from "../../shared/gen-ui";
 import { errorMessage } from "./errors";
 import { getObservability } from "../observability";
+import {
+  STUDIO_CODEMODE_INSTRUCTIONS,
+  STUDIO_EXECUTE_CODE_DESCRIPTION,
+  STUDIO_SEARCH_TOOLS_DESCRIPTION,
+  getCodemodeStats,
+  recordCodemodeSchemaSizes,
+  runStudioExecuteCode,
+  runStudioSearchTools,
+  type StudioCodemodeToolDef,
+} from "./mcp-codemode";
+import type { CodemodeJsonSchema } from "@earendil-works/pi-codemode";
 
 const GEN_UI_CACHE_MAX = 120;
 const genUiRegistry = new Map<string, PresentGenUiSpecEnvelope>();
@@ -102,9 +113,13 @@ function isToolsListRequest(body: unknown): boolean {
 
 type ZodRawShapeCompat = Record<string, z.ZodType>;
 
+export type StudioMcpMode = "native" | "codemode";
+
 export interface McpServerInfo {
   port: number;
   url: string;
+  /** Streamable HTTP endpoint serving compressed Pi Code Mode (`search_tools` + `execute_code`). */
+  codemodeUrl: string;
   name: string;
   version: string;
   /** Preferred modern protocol advertised to capable clients. */
@@ -126,6 +141,8 @@ interface McpUiRuntime {
   info: McpServerInfo | null;
   handler: McpHttpHandler;
   nodeHandler: ReturnType<typeof toNodeHandler>;
+  codemodeHandler: McpHttpHandler;
+  codemodeNodeHandler: ReturnType<typeof toNodeHandler>;
   activeRequests: number;
   activeStreams: number;
   stopping: boolean;
@@ -205,29 +222,45 @@ function interactiveCardDataIssue(kind: string, data: unknown): string | null {
   return null;
 }
 
+const STUDIO_READONLY_ANNOTATIONS: ToolAnnotations = {
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+};
+
+function toCodemodeJsonSchema(schema: z.ZodType): CodemodeJsonSchema {
+  try {
+    return z.toJSONSchema(schema, { unrepresentable: "any" }) as CodemodeJsonSchema;
+  } catch {
+    return { type: "object" };
+  }
+}
+
 /**
  * Creates the McpServer instance with registered Generative UI tools.
  *
- * The registered handles are returned so a tool can be hidden or shown again
- * at runtime without restarting the server.
+ * - `"native"` (default): exposes every enabled studio-ui tool directly.
+ * - `"codemode"`: compresses all enabled studio-ui tools into 2 ultra-compact
+ *   Pi Code Mode tools (`search_tools` + `execute_code`) powered by QuickJS-WASI.
  */
-export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, RegisteredTool> } {
+export function createMcpUiServer(
+  mode: StudioMcpMode = "native",
+): { mcp: McpServer; tools: Map<string, RegisteredTool> } {
   const tools = new Map<string, RegisteredTool>();
-  const mcp = new McpServer({
-    name: "studio-ui",
-    version: "1.0.0",
-  }, { instructions: STUDIO_MCP_INSTRUCTIONS });
+  const collectedDefs: StudioCodemodeToolDef[] = [];
+  const mcp = new McpServer(
+    {
+      name: "studio-ui",
+      version: "1.0.0",
+    },
+    { instructions: mode === "codemode" ? STUDIO_CODEMODE_INSTRUCTIONS : STUDIO_MCP_INSTRUCTIONS },
+  );
+
   // All built-in studio-ui tools are strictly local, side-effect-free UI rendering
   // or bundled skill inspection helpers. Declaring MCP readOnlyHint + openWorldHint=false
   // allows runtimes such as Codex in auto mode to invoke them immediately instead of
   // blocking the turn on redundant MCP tool-call approval prompts.
-  const STUDIO_READONLY_ANNOTATIONS: ToolAnnotations = {
-    readOnlyHint: true,
-    destructiveHint: false,
-    idempotentHint: true,
-    openWorldHint: false,
-  };
-
   const registerStudioTool = <Shape extends ZodRawShapeCompat>(
     name: string,
     config: {
@@ -240,6 +273,14 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
     cb: (args: z.infer<z.ZodObject<Shape>>) => CallToolResult | Promise<CallToolResult>,
   ) => {
     const inputSchema = z.object(config.inputSchema);
+    collectedDefs.push({
+      name,
+      description: config.description ?? "",
+      inputSchema: toCodemodeJsonSchema(inputSchema),
+      zodSchema: inputSchema,
+      invoke: (parsed) => cb(parsed as z.infer<z.ZodObject<Shape>>),
+    });
+    if (mode !== "native") return undefined;
     const tool = mcp.registerTool(
       name,
       {
@@ -724,6 +765,83 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
     }
   );
 
+  if (mode === "codemode") {
+    const enabledDefs = collectedDefs.filter((def) => isToolEnabled(def.name));
+    const searchSchema = z.object({
+      query: z.string().optional().describe("BM25 关键词（如 'diagram'、'gen ui'、'terminal'、'skill'）"),
+      tool: z
+        .union([z.string(), z.array(z.string())])
+        .optional()
+        .describe("精确查询一个或多个工具名（返回完整文档与 TypeScript 参数签名）"),
+      detail: z
+        .enum(["index", "signatures", "full"])
+        .optional()
+        .describe("输出详略度：index（单行索引）、signatures（默认紧凑签名）、full（完整文档）"),
+    });
+    const executeSchema = z.object({
+      code: z
+        .string()
+        .describe("异步 JavaScript 函数体源码（无需代码围栏），使用 `await tools.<name>(args)` 调用工具并 `return` 结果"),
+      timeoutMs: z
+        .number()
+        .int()
+        .min(250)
+        .max(60_000)
+        .optional()
+        .describe("可选超时毫秒数（默认 30000，上限 60000）"),
+    });
+
+    const searchTool = mcp.registerTool(
+      "search_tools",
+      {
+        title: "检索 Studio 工具签名",
+        description: STUDIO_SEARCH_TOOLS_DESCRIPTION,
+        inputSchema: searchSchema,
+        annotations: STUDIO_READONLY_ANNOTATIONS,
+      },
+      (args) => runStudioSearchTools(enabledDefs, args),
+    );
+    const executeTool = mcp.registerTool(
+      "execute_code",
+      {
+        title: "Code Mode 沙箱执行",
+        description: STUDIO_EXECUTE_CODE_DESCRIPTION,
+        inputSchema: executeSchema,
+        annotations: STUDIO_READONLY_ANNOTATIONS,
+      },
+      async (args) =>
+        runStudioExecuteCode(enabledDefs, {
+          code: args.code,
+          timeoutMs: args.timeoutMs,
+          scopeKey: String(terminalConversation() ?? "__default__"),
+        }),
+    );
+    tools.set("search_tools", searchTool);
+    tools.set("execute_code", executeTool);
+
+    const nativeChars = JSON.stringify(
+      enabledDefs.map((d) => ({
+        name: d.name,
+        description: d.description,
+        inputSchema: d.inputSchema,
+      })),
+    ).length;
+    const codemodeChars = JSON.stringify([
+      {
+        name: "search_tools",
+        description: STUDIO_SEARCH_TOOLS_DESCRIPTION,
+        inputSchema: toCodemodeJsonSchema(searchSchema),
+      },
+      {
+        name: "execute_code",
+        description: STUDIO_EXECUTE_CODE_DESCRIPTION,
+        inputSchema: toCodemodeJsonSchema(executeSchema),
+      },
+    ]).length;
+    recordCodemodeSchemaSizes(nativeChars, codemodeChars);
+    return { mcp, tools };
+  }
+
   applyToolSwitches(tools);
   return { mcp, tools };
 }
@@ -808,12 +926,14 @@ async function handleMcpRequest(
   runtime: McpUiRuntime,
   req: http.IncomingMessage,
   res: http.ServerResponse,
+  mode: StudioMcpMode,
 ): Promise<void> {
   if (runtime.stopping) {
     rpcError(res, 503, -32000, "MCP server is stopping");
     return;
   }
 
+  const activeNodeHandler = mode === "codemode" ? runtime.codemodeNodeHandler : runtime.nodeHandler;
   const startedMs = Date.now();
   let body: unknown;
   let method = "unknown";
@@ -845,7 +965,7 @@ async function handleMcpRequest(
       finishRpcTracking();
       trackingStream = true;
       runtime.activeStreams += 1;
-      await runtime.nodeHandler(req, res, body);
+      await activeNodeHandler(req, res, body);
       if (res.statusCode >= 400) studioMcpHealth.requestFailed();
       return;
     }
@@ -854,10 +974,10 @@ async function handleMcpRequest(
       {
         "autumnflow.mcp.method": method,
         "autumnflow.mcp.transport": "streamable-http",
-        "autumnflow.mcp.mode": "stateless",
+        "autumnflow.mcp.mode": mode === "codemode" ? "stateless-codemode" : "stateless",
       },
       async () => {
-        await runtime.nodeHandler(req, res, body);
+        await activeNodeHandler(req, res, body);
       },
     );
     if (isToolsListRequest(body) && res.statusCode < 400) {
@@ -885,9 +1005,14 @@ async function handleMcpRequest(
 async function closeRuntime(runtime: McpUiRuntime): Promise<void> {
   runtime.stopping = true;
   const stopped = new Promise<void>(resolve => runtime.server.close(() => resolve()));
-  await runtime.handler.close().catch((err) => {
-    console.warn("[MCP Server] Handler close failed:", err);
-  });
+  await Promise.all([
+    runtime.handler.close().catch((err) => {
+      console.warn("[MCP Server] Handler close failed:", err);
+    }),
+    runtime.codemodeHandler.close().catch((err) => {
+      console.warn("[MCP Server] Codemode handler close failed:", err);
+    }),
+  ]);
   runtime.server.closeIdleConnections?.();
   runtime.server.closeAllConnections();
   await stopped;
@@ -895,13 +1020,22 @@ async function closeRuntime(runtime: McpUiRuntime): Promise<void> {
 
 const DEFAULT_MCP_PORT = 25920;
 
-/** One HTTP listener serving the MCP 2026-07-28 stateless protocol. */
+function resolveRequestMcpMode(req: http.IncomingMessage, url: URL): StudioMcpMode {
+  const queryMode = url.searchParams.get("mode")?.trim().toLowerCase();
+  const headerMode =
+    typeof req.headers["x-autumnflow-mcp-mode"] === "string"
+      ? req.headers["x-autumnflow-mcp-mode"].trim().toLowerCase()
+      : "";
+  return queryMode === "codemode" || headerMode === "codemode" ? "codemode" : "native";
+}
+
+/** One HTTP listener serving the MCP 2026-07-28 stateless protocol (native + codemode). */
 export function startMcpUiServer(preferredPort?: number, options: McpUiServerOptions = {}): Promise<McpServerInfo> {
   return withLifecycle(async () => {
     if (activeRuntime?.info) return activeRuntime.info;
     void options;
     const handler = createMcpHandler(
-      () => createMcpUiServer().mcp,
+      () => createMcpUiServer("native").mcp,
       {
         legacy: "stateless",
         responseMode: "auto",
@@ -911,11 +1045,24 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
     const nodeHandler = toNodeHandler(handler, {
       onerror: (err) => console.error("[MCP Server] Node adapter error:", err),
     });
+    const codemodeHandler = createMcpHandler(
+      () => createMcpUiServer("codemode").mcp,
+      {
+        legacy: "stateless",
+        responseMode: "auto",
+        onerror: (err) => console.error("[MCP Server] Codemode handler error:", err),
+      },
+    );
+    const codemodeNodeHandler = toNodeHandler(codemodeHandler, {
+      onerror: (err) => console.error("[MCP Server] Codemode node adapter error:", err),
+    });
     const runtime: McpUiRuntime = {
       server: http.createServer(),
       info: null,
       handler,
       nodeHandler,
+      codemodeHandler,
+      codemodeNodeHandler,
       activeRequests: 0,
       activeStreams: 0,
       stopping: false,
@@ -931,11 +1078,12 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
       res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
       res.setHeader(
         "Access-Control-Allow-Headers",
-        "Content-Type, Authorization, Accept, X-Requested-With, MCP-Protocol-Version, Mcp-Protocol-Version",
+        "Content-Type, Authorization, Accept, X-Requested-With, MCP-Protocol-Version, Mcp-Protocol-Version, x-autumnflow-mcp-mode",
       );
       res.setHeader("Access-Control-Expose-Headers", "MCP-Protocol-Version, Mcp-Protocol-Version");
       if (req.method === "OPTIONS") { res.writeHead(204).end(); return; }
-      const pathname = new URL(req.url || "/", "http://127.0.0.1").pathname;
+      const parsedUrl = new URL(req.url || "/", "http://127.0.0.1");
+      const pathname = parsedUrl.pathname;
       if (pathname === "/" || pathname === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({
@@ -944,6 +1092,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           version: "1.0.0",
           port: runtime.info?.port,
           endpoint: runtime.info?.url,
+          codemodeEndpoint: runtime.info?.codemodeUrl,
           protocolVersion: MODERN_PROTOCOL_VERSION,
           supportedProtocolVersions: SUPPORTED_MCP_PROTOCOL_VERSIONS,
           legacyProtocolVersions: SUPPORTED_PROTOCOL_VERSIONS,
@@ -951,11 +1100,13 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           mode: "stateless",
           activeRequests: runtime.activeRequests,
           activeStreams: runtime.activeStreams,
+          codemode: getCodemodeStats(),
         }));
       } else if (pathname === "/mcp") {
         const credential = req.headers[terminalHeader];
+        const requestMode = resolveRequestMcpMode(req, parsedUrl);
         void terminalRequest.run(typeof credential === "string" ? credential : undefined,
-          () => handleMcpRequest(runtime, req, res));
+          () => handleMcpRequest(runtime, req, res, requestMode));
       } else res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
     });
     try {
@@ -968,6 +1119,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
       runtime.info = {
         port: boundPort,
         url: `http://127.0.0.1:${boundPort}/mcp`,
+        codemodeUrl: `http://127.0.0.1:${boundPort}/mcp?mode=codemode`,
         name: "studio-ui",
         version: "1.0.0",
         protocolVersion: MODERN_PROTOCOL_VERSION,

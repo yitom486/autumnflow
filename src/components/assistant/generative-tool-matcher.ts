@@ -14,7 +14,8 @@ export type GenerativeToolName =
   | "show_interactive_card"
   | "render_editorial_diagram"
   | "render_react_sandbox"
-  | "prompt_form";
+  | "prompt_form"
+  | "codemode_presentations";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -263,8 +264,17 @@ export function resolveGenerativeToolName(tcOrName: unknown): string {
     }
   }
 
-  // 4. OpenCode PTC / MCP output metadata (`rawOutput.metadata.toolCalls[0].tool` or `rawOutput.tool`).
+  // 4. OpenCode PTC / MCP output metadata & Pi Code Mode presentations.
   const rawOutput = asRecord(record.rawOutput);
+  const structuredOutput = asRecord(rawOutput?.structuredContent) ?? rawOutput;
+  if (
+    structuredOutput?.kind === "codemode-result" &&
+    Array.isArray(structuredOutput.presentations) &&
+    structuredOutput.presentations.length > 0
+  ) {
+    return "codemode_presentations";
+  }
+
   const metadata = asRecord(rawOutput?.metadata);
   const firstCall = Array.isArray(metadata?.toolCalls)
     ? asRecord(metadata.toolCalls[0])

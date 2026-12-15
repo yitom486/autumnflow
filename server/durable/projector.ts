@@ -68,6 +68,17 @@ function isGenerativeToolName(name?: string | null, title?: string | null): bool
   return check(name) || check(title);
 }
 
+function hasCodemodePresentations(rawOutput: unknown): boolean {
+  const rec = asRecord(rawOutput);
+  if (!rec) return false;
+  const structured = asRecord(rec.structuredContent) ?? rec;
+  return (
+    structured.kind === "codemode-result" &&
+    Array.isArray(structured.presentations) &&
+    structured.presentations.length > 0
+  );
+}
+
 function segmentSeparator(hasPriorText: boolean, tailChars: string): string {
   if (!hasPriorText) return "";
   if (tailChars.endsWith("\n\n")) return "";
@@ -935,7 +946,8 @@ export class TurnEventProjector {
       const hasStatus = u.status !== undefined && u.status !== null;
       const mappedStatus = hasStatus ? mapRawToolStatus(u.status) : null;
       const locations = parseLocations(u.locations);
-      const isGenerative = isGenerativeToolName(rawName, rawTitle);
+      const isGenerative =
+        isGenerativeToolName(rawName, rawTitle) || hasCodemodePresentations(u.rawOutput);
       const rawInput =
         u.rawInput !== undefined
           ? isGenerative
@@ -1105,7 +1117,10 @@ export class TurnEventProjector {
               live.toolCalls.push(target);
             }
 
-            if (isGenerativeToolName(target.name, target.title)) {
+            if (
+              isGenerativeToolName(target.name, target.title) ||
+              hasCodemodePresentations(target.rawOutput)
+            ) {
               this.appendGenerativePlaceholderSegment(target.id);
               this.writeFullComposedText(live);
             }

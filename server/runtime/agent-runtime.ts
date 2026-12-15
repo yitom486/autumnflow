@@ -46,6 +46,7 @@ import {
 } from "@yitom/acp-client/plugin";
 import type { AcpTerminalOutputSnapshot } from "@yitom/acp-client/internal";
 import { getMcpUiServerInfo } from "../universal/mcp-ui-server";
+import { supportsCodeMode } from "../../shared/acp-code-mode";
 import { ensureStudioResources } from "../universal/studio-agent-resources";
 import { TerminalAuthentication } from "../universal/terminal-auth";
 import { whichCommand } from "../universal/platform/spawn";
@@ -564,7 +565,11 @@ export class ManagedAgentRuntime {
     return this.engine;
   }
 
-  private buildSessionMcpServers(extra?: unknown[], header?: OpenRuntimeSessionOptions["terminalAccessHeader"]): unknown[] {
+  private buildSessionMcpServers(
+    extra?: unknown[],
+    header?: OpenRuntimeSessionOptions["terminalAccessHeader"],
+    useStudioCodeMode?: boolean,
+  ): unknown[] {
     const engine = this.engine;
     const initCaps = (engine?.initializeResponse?.agentCapabilities ?? {}) as Record<string, unknown>;
     const isNative = Boolean(this.runtimePlugin.transport);
@@ -576,11 +581,16 @@ export class ManagedAgentRuntime {
     );
     const mcpInfo = getMcpUiServerInfo();
     if (supportsHttp && mcpInfo && !hasStudioUi) {
+      const headers: Array<{ name: string; value: string }> = [];
+      if (header) headers.push(header);
+      if (useStudioCodeMode) {
+        headers.push({ name: "x-autumnflow-mcp-mode", value: "codemode" });
+      }
       servers.push({
         name: "studio-ui",
         type: "http",
-        url: mcpInfo.url,
-        headers: header ? [header] : [],
+        url: useStudioCodeMode ? mcpInfo.codemodeUrl : mcpInfo.url,
+        headers,
       });
     }
     return servers;
@@ -590,7 +600,15 @@ export class ManagedAgentRuntime {
     const effectiveCwd = this.resolveDefaultWorkspaceRoot(options.cwd);
     const roots = this.hostGuard.sessionRootsFor(effectiveCwd, options.additionalDirectories);
     const engine = await this.requireEngine(effectiveCwd);
-    const mcpServers = this.buildSessionMcpServers(options.mcpServers, options.terminalAccessHeader);
+    const initCaps = (engine.initializeResponse?.agentCapabilities ?? {}) as Record<string, unknown>;
+    const nativePtc = supportsCodeMode(initCaps);
+    const useNativePtc = Boolean(options.codeMode) && nativePtc;
+    const useStudioCodeMode = Boolean(options.codeMode) && !nativePtc;
+    const mcpServers = this.buildSessionMcpServers(
+      options.mcpServers,
+      options.terminalAccessHeader,
+      useStudioCodeMode,
+    );
     const trustedMcpTools = toAcpTrustedMcpRules(options.trustedMcpTools);
 
     const createOpts: AcpCreateSessionOptions = {
@@ -599,7 +617,7 @@ export class ManagedAgentRuntime {
       mcpServers,
       mcpHealth: mcpServers.length > 0 ? studioMcpHealth : undefined,
       ...(trustedMcpTools.length > 0 ? { trustedMcpTools } : {}),
-      ...(options.codeMode ? { codeMode: "on" as const } : {}),
+      ...(useNativePtc ? { codeMode: "on" as const } : {}),
       ...(options.suppressReplayUpdates !== undefined
         ? { suppressReplayUpdates: options.suppressReplayUpdates }
         : {}),

@@ -17,9 +17,13 @@ import type { AutumnFlowDurableKernel } from "../durable";
 import type { RuntimeElicitationHandler, RuntimePermissionHandler } from "./agent-runtime";
 
 import { STUDIO_UI_TOOL_NAMES } from "../universal/studio-tools";
+import { STUDIO_CODEMODE_TOOL_NAMES } from "../universal/mcp-codemode";
 
 const READ_ONLY_TOOL_KINDS = new Set(["read", "search", "think", "fetch"]);
-const STUDIO_UI_TOOL_SET = new Set(STUDIO_UI_TOOL_NAMES);
+const STUDIO_UI_TOOL_SET = new Set<string>([
+  ...STUDIO_UI_TOOL_NAMES,
+  ...STUDIO_CODEMODE_TOOL_NAMES,
+]);
 
 function isStudioUiServerName(raw: unknown): boolean {
   if (typeof raw !== "string") return false;

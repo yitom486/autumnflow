@@ -15,7 +15,7 @@ import {
   DiagramType,
   AccentColor,
 } from "./EditorialDiagramCard";
-import { HelpCircle, SlidersHorizontal, ListChecks, BarChart3, TriangleAlert } from "lucide-react";
+import { HelpCircle, SlidersHorizontal, ListChecks, BarChart3, TriangleAlert, Sparkles } from "lucide-react";
 import type { GenerativeCardAction } from "@/lib/present-result";
 import {
   normalizeGenerativeToolName,
@@ -643,6 +643,57 @@ export const AcpGenerativeToolCard: React.FC<{
             可能是等待 MCP 审批超时或本轮被中断导致。
           </p>
         )}
+      </div>
+    );
+  }
+
+  if (normName === "codemode_presentations") {
+    const rawOut = asRecord(tool.rawOutput);
+    const structured = asRecord(rawOut?.structuredContent) ?? rawOut;
+    const rawPres = Array.isArray(structured?.presentations) ? structured.presentations : [];
+    const callsCount = Array.isArray(structured?.calls) ? structured.calls.length : rawPres.length;
+    const durationMs = typeof structured?.durationMs === "number" ? structured.durationMs : null;
+
+    const validItems = rawPres
+      .map((entry) => asRecord(entry))
+      .filter((entry): entry is JsonRecord => Boolean(entry && typeof entry.toolName === "string"));
+
+    if (validItems.length === 0) return null;
+
+    return (
+      <div className="my-3 space-y-2.5" data-testid="codemode-presentations">
+        <div className="inline-flex items-center gap-1.5 rounded-full border border-border/70 bg-muted/40 px-2.5 py-0.5 text-[11px] text-muted-foreground">
+          <Sparkles className="size-3 text-primary" />
+          <span className="font-medium text-foreground/85">Code Mode</span>
+          <span>·</span>
+          <span className="tabular-nums">{callsCount} 次工具调用</span>
+          {durationMs !== null && (
+            <>
+              <span>·</span>
+              <span className="tabular-nums">{Math.round(durationMs)}ms</span>
+            </>
+          )}
+        </div>
+        {validItems.map((item, idx) => {
+          const innerName = String(item.toolName);
+          const syntheticTool: AcpGenerativeTool = {
+            id: `${toolId ?? "codemode"}-pres-${idx}`,
+            name: innerName,
+            title: innerName,
+            status: "completed",
+            rawInput: asRecord(item.args) ?? {},
+            rawOutput: item.structuredContent
+              ? { structuredContent: item.structuredContent }
+              : undefined,
+          };
+          return (
+            <AcpGenerativeToolCard
+              key={syntheticTool.id}
+              tool={syntheticTool}
+              onAction={onAction}
+            />
+          );
+        })}
       </div>
     );
   }

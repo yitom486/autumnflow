@@ -124,5 +124,46 @@ describe("generative-tool-matcher (strict false-positive prevention)", () => {
     expect(normalizeGenerativeToolName('await tools["studio-ui"].prompt_form({ title: "Redis" })')).toBe(
       "prompt_form",
     );
+
+    // 5. AutumnFlow Pi Code Mode execute_code: promotes ONLY when presentations[] is non-empty
+    expect(
+      resolveGenerativeToolName({
+        id: "call_cm_data",
+        name: "mcp__studio-ui__execute_code",
+        title: "execute_code",
+        kind: "mcp",
+        rawInput: { code: "return await tools.list_studio_skills();" },
+        rawOutput: {
+          structuredContent: {
+            ok: true,
+            kind: "codemode-result",
+            presentations: [],
+          },
+        },
+      }),
+    ).toBe("");
+
+    expect(
+      resolveGenerativeToolName({
+        id: "call_cm_ui",
+        name: "mcp__studio-ui__execute_code",
+        title: "execute_code",
+        kind: "mcp",
+        rawInput: { code: "return await tools.present_gen_ui({ ... });" },
+        rawOutput: {
+          structuredContent: {
+            ok: true,
+            kind: "codemode-result",
+            presentations: [
+              {
+                toolName: "present_gen_ui",
+                args: { title: "Demo" },
+                structuredContent: { kind: "gen-ui", title: "Demo" },
+              },
+            ],
+          },
+        },
+      }),
+    ).toBe("codemode_presentations");
   });
 });

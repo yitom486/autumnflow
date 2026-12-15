@@ -46,4 +46,5 @@ if (!main.success || !preload.success || !host.success || !daemon.success) {
 }
 await mkdir("electron-dist/skills", { recursive: true });
 await cp("server/universal/skills", "electron-dist/skills", { recursive: true });
-console.log("electron-dist/main.cjs + preload.cjs + host.cjs + daemon.cjs ready");
+await cp("node_modules/quickjs-wasi/quickjs.wasm", "electron-dist/quickjs.wasm");
+console.log("electron-dist/main.cjs + preload.cjs + host.cjs + daemon.cjs + quickjs.wasm ready");

@@ -29,6 +29,7 @@ import { ContextMeter, type ContextSegment } from "@/components/agents/context-m
 import type { AcpAgentQuota } from "@yitom/acp-client";
 import { agentQuota, type AgentSummary } from "@/lib/universal-api";
 import { supportsCodeMode } from "../../../shared/acp-code-mode";
+import { Switch } from "@/components/motion/switch";
 import { DeepSeekCredentialsDialog } from "./DeepSeekCredentialsDialog";
 import { CapabilityPanel } from "./CapabilityPanel";
 import { WorkspaceDropdown } from "./WorkspaceDropdown";
@@ -161,7 +162,7 @@ export const AgentStatusChip: React.FC<{
   const agentInfo = agentInfoRaw !== null && typeof agentInfoRaw === "object" ? (agentInfoRaw as Record<string, unknown>) : undefined;
   const pid = active?.status?.pid;
   const isAuthed = authOk === true || (authOk !== false && quota?.status === "ok");
-  const codeModeSupported = supportsCodeMode(capsRecord);
+  const nativeCodeModeSupported = supportsCodeMode(capsRecord);
   const dot = connected ? "bg-success" : connecting ? "bg-warning animate-pulse" : "bg-muted-foreground/40";
 
   const handleRefreshQuota = useCallback(async () => {
@@ -320,20 +321,27 @@ export const AgentStatusChip: React.FC<{
               refreshing={refreshingQuota}
               onRefresh={handleRefreshQuota}
             />
-            <div className="pt-2 flex items-center gap-1.5 flex-wrap">
-              {codeModeSupported && onToggleCodeMode && (
-                <label
-                  className="flex items-center gap-1.5 text-xs text-muted-foreground cursor-pointer select-none"
-                  title="会话级：新建或恢复会话后生效；模型改为写代码调用工具（含 MCP 工具）"
+            <div className="pt-2 flex items-center gap-2 flex-wrap">
+              {onToggleCodeMode && (
+                <div
+                  className="flex items-center gap-2 rounded-lg border border-border/70 bg-muted/30 px-2.5 py-1 text-xs text-muted-foreground"
+                  title={
+                    nativeCodeModeSupported
+                      ? "会话级：新建或恢复会话后生效；启用智能体原生 PTC Code Mode，由模型写代码调用工具"
+                      : "会话级：新建会话后生效；启用 AutumnFlow 内置 Pi Code Mode 沙箱，将 studio-ui 10+ 工具压缩为 search_tools + execute_code，显著节省上下文 Token"
+                  }
                 >
-                  <input
-                    type="checkbox"
+                  <Switch
                     checked={codeModeOn}
-                    onChange={(e) => onToggleCodeMode(e.target.checked)}
-                    className="rounded border-border text-primary focus:ring-primary/20"
+                    onCheckedChange={onToggleCodeMode}
+                    ariaLabel="Code mode"
+                    className="gap-1.5"
                   />
-                  Code mode
-                </label>
+                  <span className="font-medium text-foreground/90 select-none">Code mode</span>
+                  <span className="rounded bg-background/80 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground border border-border/60">
+                    {nativeCodeModeSupported ? "原生 PTC" : "MCP 压缩"}
+                  </span>
+                </div>
               )}
               {!connected ? (
                 <Button size="sm" onClick={() => { onConnect(); }} disabled={connecting} className="h-7 px-2.5 text-xs gap-1.5">
