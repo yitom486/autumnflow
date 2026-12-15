@@ -2,7 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import { buildDiagnosisPrompt } from "../../src/lib/observability-diagnosis";
-import type { ObservabilityOverview } from "../../shared/observability";
+import { EMPTY_OBSERVABILITY_TOKEN_SUMMARY, type ObservabilityOverview } from "../../shared/observability";
 
 describe("buildDiagnosisPrompt", () => {
   it("sends only allowlisted aggregates and never serializes local details", () => {
@@ -14,6 +14,18 @@ describe("buildDiagnosisPrompt", () => {
       errorKind: "private-error",
     } as const;
 
+    const tokens = {
+      ...EMPTY_OBSERVABILITY_TOKEN_SUMMARY,
+      turnsWithUsage: 2,
+      netTokens: 156,
+      totalPromptTokens: 400,
+      cacheHitRate: 0.75,
+      contextPeakRatio: 0.8,
+      contextAvgRatio: 0.5,
+      contextSessions: 2,
+      snapshotOnlyAgents: ["private-agent"],
+      futureField: "private-token-metadata",
+    };
     const overview = {
       generatedAt: 0, windowMs: 60_000, truncated: false,
       totals: {
@@ -21,7 +33,7 @@ describe("buildDiagnosisPrompt", () => {
         successRate: 2 / 3, latency, activeTurns: 1, queuedPrompts: 0,
         pendingApprovals: 0, pendingElicitations: 0, connectedAgents: 1,
       },
-      throughput: [],
+      throughput: [], tokens,
       agents: [{ agentId: "private-agent", turns: 3, errors: 1, latency }],
       recent: [trace], recentErrors: [trace],
       services: {
@@ -44,11 +56,16 @@ describe("buildDiagnosisPrompt", () => {
     } satisfies ObservabilityOverview;
 
     const prompt = buildDiagnosisPrompt(overview);
+    expect(prompt).not.toContain("private-");
     const data = JSON.parse(prompt.slice(prompt.indexOf("\n\n") + 2));
     const safeLatency = { p50Ms: 120, p95Ms: 456, maxMs: 500 };
     expect(data).toEqual({
       windowMs: 60_000, truncated: false,
       totals: { ...overview.totals, latency: safeLatency },
+      tokens: {
+        turnsWithUsage: 2, netTokens: 156, totalPromptTokens: 400, cacheHitRate: 0.75,
+        contextPeakRatio: 0.8, contextAvgRatio: 0.5, contextSessions: 2, snapshotOnlyAgentCount: 1,
+      },
       agents: [{ group: 1, turns: 3, errors: 1, latency: safeLatency }],
       services: {
         daemon: { healthy: true, draining: false },

@@ -28,6 +28,7 @@ import type { AcpElicitationResponse, AcpPermissionOutcome } from "@yitom/acp-cl
 import { STUDIO_UI_TOOLS } from "../universal/studio-tools";
 import { listStudioSkills } from "../universal/studio-skills";
 import type {
+  BackgroundTasksState,
   CapabilitiesState,
   ConversationCatalogState,
   ConversationMetaState,
@@ -344,6 +345,17 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           return runtimeManager.getRuntime(m.agentId).computeModelVariants(m.configOptions);
         });
 
+        const backgroundTasks = followPolledOrEvented<BackgroundTasksState>(
+          self,
+          () => runtimeManager.getBackgroundTasks(conversationId),
+          (push) =>
+            runtimeManager.onBackgroundTasks((changedConvId, nextState) => {
+              if (changedConvId === conversationId) {
+                push(nextState);
+              }
+            }),
+        );
+
         return {
           meta,
           live,
@@ -351,6 +363,7 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           interactions,
           transcript,
           modelVariants,
+          backgroundTasks,
 
           ensureOpen: async () => runtimeManager.ensureSessionOpen(conversationId),
 
@@ -394,6 +407,17 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
             return { removed };
           },
 
+          prioritizeQueued: async ({ submissionId }) => {
+            const moved = await kernel.prioritizeSubmission(conversationId, submissionId);
+            return { moved };
+          },
+
+          steerQueued: async ({ submissionId }) => {
+            const steered = await runtimeManager.steerQueuedSubmission(conversationId, submissionId);
+            return { steered };
+          },
+
+          changeQueue: async (args) => ({ changed: await runtimeManager.changeQueue(conversationId, args) }),
           clearInbox: async () => {
             const removed = await kernel.clearInbox(conversationId);
             return { removed };
@@ -510,6 +534,25 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
               terminalId,
             );
             return toStrictJson(out);
+          },
+
+          setBackgroundTaskNotify: async ({ taskId, notifyOnExit }) => {
+            const ok = runtimeManager.setBackgroundTaskNotify(
+              conversationId,
+              taskId,
+              notifyOnExit,
+            );
+            return { ok };
+          },
+
+          stopBackgroundTask: async ({ taskId }) => {
+            const stopped = runtimeManager.stopBackgroundTask(conversationId, taskId);
+            return { stopped };
+          },
+
+          dismissBackgroundTask: async ({ taskId }) => {
+            const removed = runtimeManager.dismissBackgroundTask(conversationId, taskId);
+            return { removed };
           },
         };
       },

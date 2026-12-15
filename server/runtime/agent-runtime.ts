@@ -67,8 +67,12 @@ import {
   decorateTransportWithSessionCwd,
   sessionCwdStorage,
   StudioHostGuard,
+  type HostTerminalEvent,
 } from "./host-fs";
 import { getStudioMcpHealthSnapshot, studioMcpHealth, type McpHealthSnapshot } from "./mcp-health";
+
+/** Last-resort idle ceiling for a prompt; long builds/tests may be silent for minutes. */
+const PROMPT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const CLIENT_GENERATIVE_UI_HINT = [
   "【客户端交互能力与体验建议 / Client Interactive Capabilities】",
@@ -127,6 +131,7 @@ export interface ManagedRuntimeCallbacks {
   ) => Promise<AcpElicitationResponse>;
   onElicitationComplete?: (agentId: string, params: AcpElicitationCompleteNotification) => void;
   onActivity?: (agentId: string, sessionId: string, kind: string, detail?: unknown) => void;
+  onTerminalEvent?: (agentId: string, event: HostTerminalEvent) => void;
   onStderrLine?: (agentId: string, line: string) => void;
 }
 
@@ -247,9 +252,15 @@ export class ManagedAgentRuntime {
   constructor(profile: RuntimeAgentProfile, callbacks: ManagedRuntimeCallbacks = {}) {
     this.profile = profile;
     this.callbacks = callbacks;
-    this.hostGuard = new StudioHostGuard(profile.id, (sessionId, kind, detail) => {
-      this.callbacks.onActivity?.(profile.id, sessionId, kind, detail);
-    });
+    this.hostGuard = new StudioHostGuard(
+      profile.id,
+      (sessionId, kind, detail) => {
+        this.callbacks.onActivity?.(profile.id, sessionId, kind, detail);
+      },
+      (event) => {
+        this.callbacks.onTerminalEvent?.(profile.id, event);
+      },
+    );
     this.terminalAuth = new TerminalAuthentication({
       id: profile.id,
       name: profile.name,
@@ -408,6 +419,11 @@ export class ManagedAgentRuntime {
         runtime: decoratedPlugin,
         workspaceRoot,
         clientInfo: { name: "autumnflow", version: "0.2.0" },
+        // Long builds/tests can be silent for minutes, especially when a
+        // pipeline such as `cmd | tail` buffers output. The SDK's default
+        // 5-minute idle ceiling aborted those still-running turns as
+        // ACP_PROTOCOL_ERROR; keep a 30-minute last-resort ceiling instead.
+        promptIdleTimeoutMs: PROMPT_IDLE_TIMEOUT_MS,
         hostCapabilities: {
           readTextFile: true,
           writeTextFile: true,
@@ -809,6 +825,10 @@ export class ManagedAgentRuntime {
 
   terminalDisplayOutput(params: acp.TerminalOutputRequest): AcpTerminalOutputSnapshot {
     return this.hostGuard.terminalDisplayOutput(params);
+  }
+
+  killTerminalByUser(sessionId: string, terminalId: string): boolean {
+    return this.hostGuard.killTerminalByUser(sessionId, terminalId);
   }
 
   private toRuntimeError(error: AppError): Error {

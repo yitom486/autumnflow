@@ -17,7 +17,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { AgentDisclosure } from "@/components/primitives/AgentDisclosure";
+import { AgentDisclosure } from "@/components/agents/agent-disclosure";
 import { SPRING_PRESS, SPRING_SWAP } from "@/lib/motion-primitives";
 import { cn } from "@/lib/utils";
 
@@ -541,16 +541,22 @@ export function parseUnifiedDiff(diffText: string): {
   const lines: FileDiffLine[] = [];
   let oldLineCounter = 1;
   let newLineCounter = 1;
+  let inHunk = false;
 
   for (let i = 0; i < rawLines.length; i++) {
     const raw = rawLines[i];
-    if (raw.startsWith("--- ") || raw.startsWith("+++ ")) {
+    if (i === rawLines.length - 1 && !raw) break;
+    if (raw.startsWith("diff --git ")) {
+      inHunk = false;
+      continue;
+    }
+    // Inside a hunk, "+++ text" is an added line beginning with "++ ".
+    if (!inHunk && (raw.startsWith("--- ") || raw.startsWith("+++ "))) {
       const match = raw.match(/[ab]\/(.*)$/);
       if (match) file = match[1];
       continue;
     }
     if (
-      raw.startsWith("diff --git ") ||
       raw.startsWith("index ") ||
       raw.startsWith("new file mode ") ||
       raw.startsWith("deleted file mode ") ||
@@ -564,6 +570,7 @@ export function parseUnifiedDiff(diffText: string): {
       continue;
     }
     if (raw.startsWith("@@")) {
+      inHunk = true;
       lines.push({ id: `hunk-${i}`, type: "hunk", content: raw });
       const hunk = raw.match(/@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/);
       if (hunk) {

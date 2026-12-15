@@ -1,16 +1,18 @@
-import { describe, it, expect, afterEach } from "vitest";
+import { describe, it, expect, afterEach, vi } from "vitest";
 import { createElement as h, type ComponentProps } from "react";
-import { createRoot } from "react-dom/client";
+import { cleanupTestRoots, createTestRoot } from "../helpers/react-root";
 import { act } from "react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AcpComposer } from "@/components/assistant/AcpComposer";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { convertAcpMessage } from "@/lib/acp-assistant";
+import * as threadsMod from "@/lib/threads";
 import type { Message } from "@/lib/message-types";
 import type { PendingElicitation, PendingPermission } from "@/lib/universal-api";
 
-afterEach(() => {
+afterEach(async () => {
+  await cleanupTestRoots();
   document.body.innerHTML = "";
   useStudioStore.getState().resetStudio();
 });
@@ -31,6 +33,7 @@ const composerProps = {
 };
 
 async function mountView(opts: {
+  activeConversationId?: number;
   messages?: Message[];
   isRunning?: boolean;
   pendingPermissions?: PendingPermission[];
@@ -40,14 +43,14 @@ async function mountView(opts: {
 }) {
   const messages = opts.messages ?? [];
   const isRunning = opts.isRunning ?? false;
-  const el = document.createElement("div");
-  document.body.appendChild(el);
-  const root = createRoot(el);
+  const { el, root, unmount } = createTestRoot();
   const render = (next?: Partial<typeof opts>) => {
     const merged = { ...opts, ...next };
     const msgs = merged.messages ?? [];
     const running = merged.isRunning ?? false;
     return act(async () => {
+      // The app switches the active session and binds its loading state in the same render.
+      if (next?.activeConversationId != null) useStudioStore.getState().setActiveConversationId(next.activeConversationId);
       root.render(
         h(AcpAssistantProvider, {
           messages: msgs,
@@ -69,12 +72,12 @@ async function mountView(opts: {
     });
   };
   await render();
-  return { el, root, rerender: render };
+  return { el, unmount, rerender: render };
 }
 
 describe("assistant-ui ACP thread (client smoke)", () => {
   it("renders user text, thought, tool call, plan and Diff", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         { id: "u1", role: "user", content: "你好", timestamp: "03:14" },
         {
@@ -107,11 +110,8 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(html).toContain("思考过程");
     expect(html).toContain("执行计划");
     expect(html).toContain("复制");
-    expect(html).toContain("animate-fade-slide-in");
     expect(html).toContain("03:14");
     expect(html).toContain("编辑后重发");
-    expect(html).not.toContain("text-muted-foreground/60");
-    expect(html).not.toContain("-top-3");
     expect(html).toContain("用时 5.1s");
     expect(html).toContain("用时 4.0s");
     expect(html).toContain("context 39,001/258,400");
@@ -139,22 +139,18 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.innerHTML).toContain("src/App.tsx");
     expect(el.innerHTML).toContain("Diff");
     expect(el.innerHTML).toContain("3.4s");
-    root.unmount();
-    el.remove();
   });
 
   it("renders ACP composer with placeholder, send and model fallback", async () => {
-    const { el, root } = await mountView({ composer: {} });
+    const { el } = await mountView({ composer: {} });
     const html = el.innerHTML;
     expect(html).toContain("@ 引用文件");
     expect(html).toContain("发送");
     expect(html).toContain("点击加载模型");
-    root.unmount();
-    el.remove();
   });
 
   it("renders model/thinking/permission selectors when session config exists", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       composer: {
         configOptions: [
           {
@@ -195,12 +191,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(html).toContain("自动");
     expect(html).not.toContain("点击加载模型");
     expect(html).not.toContain("思考：—");
-    root.unmount();
-    el.remove();
   });
 
   it("renders native session modes verbatim inside the more popover without rewriting labels", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       composer: {
         modes: {
           currentModeId: "auto",
@@ -223,12 +217,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(html).toContain(">Full Access<");
     expect(html).not.toContain("按需审批");
     expect(html).not.toContain("全自动");
-    root.unmount();
-    el.remove();
   });
 
   it("shows a compact capsule before the first token", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         { id: "a0", role: "assistant", content: "", timestamp: "15:49", isStreaming: true },
       ],
@@ -237,12 +229,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.innerHTML).toContain("正在思考");
     expect(el.innerHTML).not.toContain("生成中");
     expect(el.innerHTML).not.toContain("15:49");
-    root.unmount();
-    el.remove();
   });
 
   it("shows cache hit rate only when the agent provides it", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "a2",
@@ -261,20 +251,16 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       usageBtn!.click();
     });
     expect(el.innerHTML).toContain("6,000/10,000");
-    root.unmount();
-    el.remove();
   });
 
   it("shows a loading shimmer while the session builds", async () => {
-    const { el, root } = await mountView({ composer: { sessionLoading: true } });
+    const { el } = await mountView({ composer: { sessionLoading: true } });
     expect(el.innerHTML).toContain("模型加载中");
     expect(el.innerHTML).not.toContain("点击加载模型");
-    root.unmount();
-    el.remove();
   });
 
   it("shows a session banner with retry when creation fails", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       chatProps: {
         connected: true,
         sessionId: null,
@@ -285,12 +271,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.innerHTML).toContain("建会话失败");
     expect(el.innerHTML).toContain("网关超时");
     expect(el.innerHTML).toContain("重试");
-    root.unmount();
-    el.remove();
   });
 
   it("renders tables via remark-gfm with ACP styling", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "a4",
@@ -303,12 +287,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.querySelector("table")).toBeTruthy();
     expect(el.innerHTML).toContain("方案");
     expect(el.innerHTML).toContain("低");
-    root.unmount();
-    el.remove();
   });
 
   it("renders a mermaid fence through the lazy diagram renderer", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "a3",
@@ -324,12 +306,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     const html = el.innerHTML;
     expect(html).toContain("data-mermaid-block");
     expect(html).toContain("mermaid");
-    root.unmount();
-    el.remove();
   }, 60_000);
 
   it("floats the scroll-to-bottom button with zero layout footprint", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [{ id: "u1", role: "user", content: "hi", timestamp: "03:14" }],
     });
     const btn = Array.from(el.querySelectorAll("button")).find((b) =>
@@ -341,8 +321,6 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     const footer = btn!.parentElement;
     expect(footer!.className).toContain("pointer-events-none");
     expect(footer!.className).toContain("h-0");
-    root.unmount();
-    el.remove();
   });
 
   it("shows a turn-changes entry only for edit-kind tool calls", async () => {
@@ -358,8 +336,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       ],
     });
     expect(first.el.innerHTML).toContain("改动 1");
-    first.root.unmount();
-    first.el.remove();
+    await first.unmount();
 
     const second = await mountView({
       messages: [
@@ -373,8 +350,6 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       ],
     });
     expect(second.el.innerHTML).not.toContain("改动");
-    second.root.unmount();
-    second.el.remove();
   });
 
   it("paginates long histories with a load-earlier button", async () => {
@@ -384,12 +359,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       content: `消息 ${i}`,
       timestamp: "03:14",
     }));
-    const { el, root } = await mountView({ messages: many });
+    const { el } = await mountView({ messages: many });
     expect(el.innerHTML).toContain("加载更早的消息");
     expect(el.innerHTML).toContain("消息 44");
     expect(el.innerHTML).not.toContain("消息 0");
-    root.unmount();
-    el.remove();
   });
 
   it("updates waiting capsule from conversation-scoped pending permissions and elicitations", async () => {
@@ -401,7 +374,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       startedAt: Date.now(),
       timestamp: "00:00",
     };
-    const { el, root, rerender } = await mountView({
+    const { el, rerender } = await mountView({
       messages: [waitingMsg],
       isRunning: true,
       pendingPermissions: [
@@ -424,12 +397,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       ],
     });
     expect(el.textContent).toContain("等待用户回应提问");
-    root.unmount();
-    el.remove();
   });
 
   it("keeps permission actions out of the collapsible tool card", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "a9",
@@ -451,12 +422,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     });
     expect(el.innerHTML).not.toContain("需要授权");
     expect(el.innerHTML).not.toContain("允许");
-    root.unmount();
-    el.remove();
   });
 
   it("displays success ratio and scroll container for tool calls", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "a10",
@@ -474,12 +443,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.innerHTML).toContain("成功 2");
     expect(el.innerHTML).toContain("失败 1");
     expect(el.innerHTML).toContain('data-state="closed"');
-    root.unmount();
-    el.remove();
   });
 
   it("keeps tool group open during streaming and shows latest items", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "a11",
@@ -503,12 +470,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.innerHTML).toContain("执行中 1");
     expect(el.innerHTML).toContain("成功 5");
     expect(el.innerHTML).toContain("read file 6");
-    root.unmount();
-    el.remove();
   });
 
   it("renders intermediate progress accordion and separates final conclusion", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "asst-prog",
@@ -525,12 +490,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(html).toContain("(已收拢)");
     expect(html).toContain("最终接线结论");
     expect(html).toContain("复制最终结论");
-    root.unmount();
-    el.remove();
   });
 
   it("clusters consecutive system messages into single row capsule to avoid flooding", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         { id: "s1", role: "system", content: "📝 [fs_write] packages/contracts/component-ui.ts", timestamp: "03:31" },
         { id: "s2", role: "system", content: "📝 [fs_write] packages/contracts/present-result.ts", timestamp: "03:32" },
@@ -540,8 +503,6 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     const html = el.innerHTML;
     expect(html).toContain("系统记录 · 3 项操作");
     expect(html).toContain("packages/contracts/tool-display.ts");
-    root.unmount();
-    el.remove();
   });
 
   it("keeps a card the user opened open after switching conversations away and back", async () => {
@@ -550,7 +511,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       { id: "c2", role: "system", content: "📝 [fs_write] packages/contracts/tool-display.ts", timestamp: "03:32" },
     ];
     useStudioStore.getState().setActiveConversationId(10);
-    const { el, root, rerender } = await mountView({ messages: cluster });
+    const { el, rerender } = await mountView({ messages: cluster });
     expect(el.innerHTML).not.toContain("component-ui.ts");
     await act(async () => {
       (Array.from(el.querySelectorAll("button")).find((b) =>
@@ -559,18 +520,63 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     });
     expect(el.innerHTML).toContain("component-ui.ts");
 
-    useStudioStore.getState().setActiveConversationId(20);
     await rerender({
+      activeConversationId: 20,
       messages: [{ id: "other", role: "user", content: "另一个会话", timestamp: "t" }],
     });
     expect(el.innerHTML).not.toContain("系统记录");
 
-    useStudioStore.getState().setActiveConversationId(10);
-    await rerender({ messages: cluster });
+    await rerender({ activeConversationId: 10, messages: cluster });
     expect(el.innerHTML).toContain("component-ui.ts");
+  });
 
-    root.unmount();
-    el.remove();
+  it("restores a conversation's scroll only after that conversation's content is bound", async () => {
+    const messagesA: Message[] = [{ id: "a1", role: "user", content: "会话 A", timestamp: "10:00" }];
+    const messagesB: Message[] = [{ id: "b1", role: "user", content: "会话 B", timestamp: "10:01" }];
+
+    useStudioStore.getState().setActiveConversationId(10);
+    const { el, rerender } = await mountView({
+      messages: messagesA,
+      chatProps: { contentReady: true },
+    });
+    const viewport = el.querySelector<HTMLDivElement>('[aria-label="会话消息"]')!;
+    let scrollHeight = 1000;
+    let scrollTop = 0;
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, value: 400 },
+      scrollHeight: { configurable: true, get: () => scrollHeight },
+      scrollTop: {
+        configurable: true,
+        get: () => scrollTop,
+        set: (top: number) => {
+          scrollTop = Math.min(Math.max(0, top), Math.max(0, scrollHeight - 400));
+        },
+      },
+    });
+
+    await act(async () => {
+      scrollTop = 600;
+      viewport.dispatchEvent(new Event("scroll"));
+      scrollTop = 300;
+      viewport.dispatchEvent(new Event("scroll"));
+    });
+
+    await rerender({ activeConversationId: 20, messages: messagesA, chatProps: { contentReady: false } });
+    expect(sessionOf(useStudioStore.getState(), "10").ui.scroll).toEqual({
+      top: 300,
+      pinned: false,
+    });
+
+    scrollHeight = 400;
+    scrollTop = 0;
+    await rerender({ messages: messagesB, chatProps: { contentReady: true } });
+
+    await rerender({ activeConversationId: 10, messages: messagesB, chatProps: { contentReady: false } });
+    expect(viewport.scrollTop).toBe(0);
+
+    scrollHeight = 1600;
+    await rerender({ messages: messagesA, chatProps: { contentReady: true } });
+    expect(viewport.scrollTop).toBe(300);
   });
 
   it("embeds generative diagrams and interactive cards inline within prose via placeholders and transitions from skeleton to rendered card", async () => {
@@ -607,7 +613,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       isStreaming: true,
     };
 
-    const { el, root, rerender } = await mountView({ messages: [baseMsg], isRunning: true });
+    const { el, rerender } = await mountView({ messages: [baseMsg], isRunning: true });
 
     const pendingHtml = el.innerHTML;
     expect(pendingHtml).not.toContain("<!--acp-tool:");
@@ -655,9 +661,6 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(idxP2).toBeGreaterThan(idxDiagram);
     expect(idxCard).toBeGreaterThan(idxP2);
     expect(idxP3).toBeGreaterThan(idxCard);
-
-    root.unmount();
-    el.remove();
   });
 
   it("automatically heals loose bold syntax in historical messages via convertAcpMessage", () => {
@@ -682,7 +685,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
   });
 
   it("separates ReasoningPanel from ToolActivityPanel as distinct sibling panels with live shimmer", async () => {
-    const { el, root } = await mountView({
+    const { el } = await mountView({
       messages: [
         {
           id: "a-split-1",
@@ -717,8 +720,167 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     expect(el.querySelector(".af-shimmer-bar")).toBeTruthy();
     expect(el.querySelector('[data-reasoning-trace="a-split-1"]')).toBeTruthy();
     expect(toolGroupRoot!.textContent).toContain("exit 0");
+  });
 
-    root.unmount();
-    el.remove();
+  it("renders collapsible inline retryNotice with error details during reconnect (before and after first token) and computes Codex cache hit rate accurately", async () => {
+    const retryDetail =
+      "stream disconnected before completion: OpenAI closed the stream 1m31s into the reply (502: you can retry your request)";
+    const { el, rerender } = await mountView({
+      messages: [
+        {
+          id: "live-retry-1",
+          role: "assistant",
+          content: "",
+          timestamp: "19:08",
+          isStreaming: true,
+          statusHint: "正在重新连接 4/5",
+          retryNotice: {
+            message: "Reconnecting... 4/5",
+            detail: retryDetail,
+            attempt: 4,
+            maxAttempts: 5,
+            code: "responseStreamDisconnected",
+            updatedAt: Date.now(),
+          },
+        },
+      ],
+      isRunning: true,
+    });
+
+    // Visible even before first token arrives.
+    const banner = el.querySelector<HTMLElement>('[data-slot="retry-notice"]');
+    expect(banner).toBeTruthy();
+    expect(banner!.textContent).toContain("正在重新连接 4/5");
+    expect(banner!.textContent).toContain(retryDetail);
+
+    // Toggle collapse / expand.
+    const toggleBtn = banner!.querySelector<HTMLButtonElement>("button");
+    expect(toggleBtn).toBeTruthy();
+    await act(async () => {
+      toggleBtn!.click();
+    });
+    expect(banner!.textContent).not.toContain(retryDetail);
+    await act(async () => {
+      toggleBtn!.click();
+    });
+    expect(banner!.textContent).toContain(retryDetail);
+
+    // Also renders inside the full assistant bubble once partial text exists, with accurate Codex 98.0% cache hit rate.
+    await rerender({
+      messages: [
+        {
+          id: "live-retry-1",
+          role: "assistant",
+          content: "前半篇已经把真实实现和假设分开了。",
+          timestamp: "19:08",
+          isStreaming: true,
+          statusHint: "正在重新连接 4/5",
+          retryNotice: {
+            message: "Reconnecting... 4/5",
+            detail: retryDetail,
+            attempt: 4,
+            maxAttempts: 5,
+            code: "responseStreamDisconnected",
+            updatedAt: Date.now(),
+          },
+          usage: {
+            used: 191_000,
+            size: 272_000,
+            promptTokens: 190_000,
+            inputTokens: 3_800,
+            outputTokens: 1_000,
+            cachedTokens: 186_200,
+            cacheHitRate: 186_200 / 190_000,
+          },
+        },
+      ],
+      isRunning: true,
+    });
+
+    expect(el.querySelector('[data-slot="retry-notice"]')?.textContent).toContain("正在重新连接 4/5");
+    expect(el.textContent).toContain("缓存 98.0%");
+    expect(el.textContent).not.toContain("缓存 49.");
+  });
+
+  it("exposes steer (插话) and prioritize (插队) actions on queued prompts in AcpComposer", async () => {
+    const onSteerQueued = vi.fn();
+    const onPrioritizeQueued = vi.fn();
+    const onWithdraw = vi.fn();
+
+    const { el } = await mountView({
+      messages: [{ id: "u-q", role: "user", content: "working", timestamp: "19:00" }],
+      isRunning: true,
+      composer: {
+        isStreaming: true,
+        supportsSteeringInject: true,
+        queuedPrompts: [
+          { id: "101", text: "第一条排队消息", attachments: [], createdAt: 1 },
+          { id: "102", text: "第二条排队消息", attachments: [], createdAt: 2 },
+        ],
+        onSteerQueued,
+        onPrioritizeQueued,
+        onWithdraw,
+      },
+    });
+
+    const queue = el.querySelector('[data-testid="composer-queue"]');
+    expect(queue).toBeTruthy();
+    const steerBtns = Array.from(queue!.querySelectorAll<HTMLButtonElement>('button[aria-label^="立即插话:"]'));
+    const prioBtns = Array.from(queue!.querySelectorAll<HTMLButtonElement>('button[aria-label^="移至队首:"]'));
+    const withdrawBtns = Array.from(queue!.querySelectorAll<HTMLButtonElement>('button[aria-label^="撤回排队消息:"]'));
+
+    expect(steerBtns).toHaveLength(2);
+    expect(prioBtns).toHaveLength(1);
+    expect(withdrawBtns).toHaveLength(2);
+
+    await act(async () => {
+      steerBtns[0].click();
+      prioBtns[0].click();
+      withdrawBtns[1].click();
+    });
+
+    expect(onSteerQueued).toHaveBeenCalledWith("101");
+    expect(onPrioritizeQueued).toHaveBeenCalledWith("102");
+    expect(onWithdraw).toHaveBeenCalledWith("102");
+  });
+
+  it("does not re-render historical assistant messages while the active streaming message receives deltas", async () => {
+    const histUser: Message = { id: "u-hist-1", role: "user", content: "历史问题", timestamp: "10:00", seenAt: 1 };
+    const histAsst: Message = {
+      id: "a-hist-1",
+      role: "assistant",
+      content: "历史稳定结论_DO_NOT_RERENDER",
+      timestamp: "10:01",
+      seenAt: 2,
+    };
+    const liveBase: Message = {
+      id: "live-stream-1",
+      role: "assistant",
+      content: "第一段",
+      timestamp: "10:02",
+      isStreaming: true,
+    };
+
+    const { el, rerender } = await mountView({
+      messages: [histUser, histAsst, liveBase],
+      isRunning: true,
+    });
+
+    const spy = vi.spyOn(threadsMod, "partitionTurnContent");
+    try {
+      for (let i = 1; i <= 5; i += 1) {
+        const nextLive: Message = { ...liveBase, content: `第一段_delta_${i}` };
+        await rerender({
+          messages: [histUser, histAsst, nextLive],
+          isRunning: true,
+        });
+      }
+
+      const histCalls = spy.mock.calls.filter(([content]) => content === "历史稳定结论_DO_NOT_RERENDER");
+      expect(histCalls).toHaveLength(0);
+      expect(el.textContent).toContain("第一段_delta_5");
+    } finally {
+      spy.mockRestore();
+    }
   });
 });

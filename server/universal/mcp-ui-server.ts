@@ -105,6 +105,7 @@ interface McpUiRuntime {
   handler: McpHttpHandler;
   nodeHandler: ReturnType<typeof toNodeHandler>;
   activeRequests: number;
+  activeStreams: number;
   stopping: boolean;
 }
 
@@ -158,6 +159,30 @@ export function setStudioSkillEnabled(name: string, enabled: boolean): boolean {
   return true;
 }
 
+/** Reject empty rich-card payloads before they reach the chat as dead cards. */
+function interactiveCardDataIssue(kind: string, data: unknown): string | null {
+  const rec =
+    data !== null && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null;
+  const list = (key: string): unknown[] =>
+    rec && Array.isArray(rec[key]) ? (rec[key] as unknown[]) : [];
+
+  if (kind === "decision" && list("options").length < 2) {
+    return "show_interactive_card/decision 至少需要 2 个 options；权限审批或简单是/否确认请走 ACP 原生 session/request_permission，不要用本工具。";
+  }
+  if (kind === "checklist" && list("items").length < 1) {
+    return "show_interactive_card/checklist 至少需要 1 个 items；数据为空时不要调用本工具。";
+  }
+  if (kind === "metrics" && list("metrics").length < 1) {
+    return "show_interactive_card/metrics 至少需要 1 个 metrics；数据为空时不要调用本工具。";
+  }
+  if (kind === "form" && list("fields").length < 1) {
+    return "show_interactive_card/form 至少需要 1 个 fields；只收集少量参数时优先用 ACP elicitation 或 prompt_form。";
+  }
+  return null;
+}
+
 /**
  * Creates the McpServer instance with registered Generative UI tools.
  *
@@ -170,6 +195,17 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
     name: "studio-ui",
     version: "1.0.0",
   }, { instructions: STUDIO_MCP_INSTRUCTIONS });
+  // All built-in studio-ui tools are strictly local, side-effect-free UI rendering
+  // or bundled skill inspection helpers. Declaring MCP readOnlyHint + openWorldHint=false
+  // allows runtimes such as Codex in auto mode to invoke them immediately instead of
+  // blocking the turn on redundant MCP tool-call approval prompts.
+  const STUDIO_READONLY_ANNOTATIONS: ToolAnnotations = {
+    readOnlyHint: true,
+    destructiveHint: false,
+    idempotentHint: true,
+    openWorldHint: false,
+  };
+
   const registerStudioTool = <Shape extends ZodRawShapeCompat>(
     name: string,
     config: {
@@ -188,7 +224,7 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
         title: config.title,
         description: config.description,
         inputSchema,
-        annotations: config.annotations,
+        annotations: { ...STUDIO_READONLY_ANNOTATIONS, ...config.annotations },
         _meta: config._meta,
       },
       cb,
@@ -211,7 +247,7 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
         data: z
           .union([z.record(z.string(), z.unknown()), z.array(z.unknown()), z.string()])
           .describe(
-            "卡片核心数据结构。规范格式（严禁留空）：\n" +
+            "卡片核心数据结构（严禁留空；空数据会直接返回工具错误）：\n" +
             "- decision: { options: [{ id: 'opt1', label: '方案名', description: '说明', recommended: true, badge: '推荐' }] }\n" +
             "- checklist: { items: [{ id: 't1', title: '任务标题', checked: false, description: '说明' }] }\n" +
             "- metrics: { metrics: [{ label: '指标名', value: '100ms', change: '+5%', status: 'good' }] }\n" +
@@ -231,6 +267,11 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
         else if (cardType === "form") normalizedData = { fields: normalizedData };
         else if (cardType === "metrics") normalizedData = { metrics: normalizedData };
         else if (cardType === "checklist") normalizedData = { items: normalizedData };
+      }
+
+      const issue = interactiveCardDataIssue(cardType, normalizedData);
+      if (issue) {
+        return { content: [{ type: "text", text: issue }], isError: true };
       }
 
       const canonical = JSON.stringify({ title, cardType, data: normalizedData });
@@ -535,6 +576,8 @@ async function readRequestBody(req: http.IncomingMessage): Promise<unknown> {
   return JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
 }
 
+const SUBSCRIPTION_LISTEN_METHOD = "subscriptions/listen";
+
 async function handleMcpRequest(
   runtime: McpUiRuntime,
   req: http.IncomingMessage,
@@ -548,8 +591,16 @@ async function handleMcpRequest(
   const startedMs = Date.now();
   let body: unknown;
   let method = "unknown";
+  let trackingRpcRequest = true;
+  let trackingStream = false;
   runtime.activeRequests += 1;
   studioMcpHealth.requestStarted();
+  const finishRpcTracking = () => {
+    if (!trackingRpcRequest) return;
+    trackingRpcRequest = false;
+    studioMcpHealth.requestFinished();
+    runtime.activeRequests = Math.max(0, runtime.activeRequests - 1);
+  };
   try {
     if (req.method === "POST") {
       try {
@@ -561,6 +612,17 @@ async function handleMcpRequest(
       }
     }
     method = requestMethod(body);
+    if (method === SUBSCRIPTION_LISTEN_METHOD) {
+      // Modern MCP 2026-07-28 `subscriptions/listen` holds an SSE stream open for
+      // the client lifetime. Release the short-lived RPC counter so idle listeners
+      // are not misreported as stuck active requests or multi-hour RPC spans.
+      finishRpcTracking();
+      trackingStream = true;
+      runtime.activeStreams += 1;
+      await runtime.nodeHandler(req, res, body);
+      if (res.statusCode >= 400) studioMcpHealth.requestFailed();
+      return;
+    }
     await getObservability().runSpan(
       "autumnflow.mcp.request",
       {
@@ -587,8 +649,10 @@ async function handleMcpRequest(
     if (!res.headersSent && !res.destroyed) rpcError(res, 500, -32603, "Internal MCP error");
     else if (!res.writableEnded) res.end();
   } finally {
-    studioMcpHealth.requestFinished();
-    runtime.activeRequests = Math.max(0, runtime.activeRequests - 1);
+    finishRpcTracking();
+    if (trackingStream) {
+      runtime.activeStreams = Math.max(0, runtime.activeStreams - 1);
+    }
   }
 }
 
@@ -627,6 +691,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
       handler,
       nodeHandler,
       activeRequests: 0,
+      activeStreams: 0,
       stopping: false,
     };
     const validateHost = localhostHostValidation();
@@ -659,6 +724,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           transport: "streamable-http",
           mode: "stateless",
           activeRequests: runtime.activeRequests,
+          activeStreams: runtime.activeStreams,
         }));
       } else if (pathname === "/mcp") {
         void handleMcpRequest(runtime, req, res);

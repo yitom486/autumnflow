@@ -1,11 +1,9 @@
 import React from "react";
-import { Check, Copy, FileDiff, Wrench } from "lucide-react";
-import { cn } from "@/lib/utils";
+import { FileDiff } from "lucide-react";
 import { useStudioStore } from "@/stores/useStudioStore";
 import {
   type WidgetTool,
   type WidgetKey,
-  isToolActive,
   fmtElapsed,
 } from "./tool-widget-utils";
 
@@ -34,44 +32,6 @@ export const LiveElapsed: React.FC<{ startedAt?: number; completedAt?: number }>
   );
 };
 
-export function StatusDot({ status }: { status: WidgetTool["status"] }) {
-  const active = isToolActive(status);
-  return (
-    <span
-      className={cn(
-        "w-2 h-2 rounded-full shrink-0",
-        active
-          ? "bg-warning animate-pulse"
-          : status === "completed"
-            ? "bg-success"
-            : status === "cancelled"
-              ? "bg-muted-foreground"
-              : "bg-destructive",
-      )}
-    />
-  );
-}
-
-export const CopyTextBtn: React.FC<{ text: string; title?: string }> = ({ text, title }) => {
-  const [copied, setCopied] = React.useState(false);
-  if (!text) return null;
-  return (
-    <button
-      type="button"
-      onClick={() => {
-        navigator.clipboard.writeText(text).catch(() => {});
-        setCopied(true);
-        setTimeout(() => setCopied(false), 1500);
-      }}
-      className="flex items-center gap-1 hover:text-foreground transition-colors shrink-0"
-      title={title || "复制"}
-    >
-      {copied ? <Check className="w-3 h-3 text-success" /> : <Copy className="w-3 h-3" />}
-      {copied ? "已复制" : "复制"}
-    </button>
-  );
-};
-
 export const DiffButton: React.FC<{ file: string | null }> = ({ file }) => {
   const onOpenDiff = useStudioStore((s) => s.setGitChangesOpen);
   if (!file) return null;
@@ -87,7 +47,3 @@ export const DiffButton: React.FC<{ file: string | null }> = ({ file }) => {
     </button>
   );
 };
-
-export function WidgetFallbackIcon() {
-  return <Wrench className="w-3.5 h-3.5 text-primary shrink-0" />;
-}

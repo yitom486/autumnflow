@@ -5,7 +5,10 @@ import { Hono } from "hono";
 import { json } from "./shared";
 import { startStudioCore } from "../../studio-core";
 import { getObservability } from "../../observability";
-import { buildObservabilityOverview } from "../../observability/overview";
+import {
+  buildObservabilityOverview,
+  clampObservabilityWindowMs,
+} from "../../observability/overview";
 import { getStudioMcpHealthSnapshot } from "../../runtime/mcp-health";
 import { getMcpUiServerInfo } from "../mcp-ui-server";
 
@@ -38,8 +41,13 @@ function windowMsFromQuery(value: string | undefined): number | undefined {
 
 async function overviewResponse(windowMs?: number): Promise<Response> {
   const core = await startStudioCore();
+  const now = Date.now();
+  const effectiveWindowMs = clampObservabilityWindowMs(windowMs);
   const work = core.runtimeManager.inspectActiveWork();
-  const catalog = await core.kernel.listCatalog();
+  const [catalog, usageSamples] = await Promise.all([
+    core.kernel.listCatalog(),
+    core.kernel.readTurnUsageSamples(now - effectiveWindowMs),
+  ]);
   const queuedPrompts = catalog.reduce((sum, row) => sum + row.queuedCount, 0);
   const telemetry = getObservability();
   await telemetry.ensureInit();
@@ -48,7 +56,9 @@ async function overviewResponse(windowMs?: number): Promise<Response> {
 
   const overview = await buildObservabilityOverview({
     service: telemetry,
-    windowMs,
+    windowMs: effectiveWindowMs,
+    now,
+    usageSamples,
     work: { ...work, queuedPrompts },
     daemon: {
       mode: hostState.mode,

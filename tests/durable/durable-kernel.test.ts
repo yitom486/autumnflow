@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AutumnFlowDurableKernel, TurnEventProjector } from "../../server/durable";
+import { durableUsageToUsageState } from "../../src/lib/durable-view-adapter";
 
 describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () => {
   const dirs: string[] = [];
@@ -140,6 +141,69 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     }
 
     await kernel2.close();
+  });
+
+  it("repairs unfiled conversations by adopting transcript cwd and pruning empty placeholders", async () => {
+    const dir = await makeTempDir();
+    let clock = 1_700_000_000_000;
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(dir, "orphans.sqlite"),
+      toolOutputsDir: path.join(dir, "spools"),
+      now: () => (clock += 100),
+    });
+    try {
+      const settleWithToolCwds = async (cwds: string[]): Promise<number> => {
+        const { conversationId } = await kernel.createConversation({
+          agentId: "codex",
+          cwd: null,
+        });
+        const turn = await kernel.beginTurn(conversationId, {
+          text: "Inspect the workspace",
+          blocks: [],
+        });
+        const projector = new TurnEventProjector({
+          kernel,
+          conversationId,
+          turnId: turn.turnId,
+          minCommitIntervalMs: 5,
+        });
+        for (const [index, cwd] of cwds.entries()) {
+          projector.handleRawUpdate({
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: `tc-${index}`,
+              title: "run command",
+              kind: "execute",
+              rawInput: { cwd },
+            },
+          });
+        }
+        await projector.flush();
+        await kernel.settleTurn(conversationId, { turnId: turn.turnId, status: "done" });
+        return conversationId;
+      };
+
+      const adoptedId = await settleWithToolCwds(["/repo/adopted"]);
+      const ambiguousId = await settleWithToolCwds(["/repo/a", "/repo/b"]);
+      const empty = await kernel.createConversation({ agentId: "codex", cwd: null });
+
+      clock += 2 * 60 * 60 * 1000;
+      const report = await kernel.repairOrphanConversations();
+      expect(report.adoptedConversations).toEqual([
+        { conversationId: adoptedId, cwd: "/repo/adopted" },
+      ]);
+      expect(report.prunedConversations).toContain(empty.conversationId);
+      expect(report.prunedConversations).not.toContain(adoptedId);
+      expect(report.prunedConversations).not.toContain(ambiguousId);
+
+      expect((await kernel.snapshotMeta(adoptedId))?.cwd).toBe("/repo/adopted");
+      expect((await kernel.snapshotMeta(ambiguousId))?.cwd).toBeNull();
+      const catalog = await kernel.listCatalog();
+      expect(catalog.find((row) => row.conversationId === empty.conversationId)).toBeUndefined();
+      expect(catalog.find((row) => row.conversationId === adoptedId)?.cwd).toBe("/repo/adopted");
+    } finally {
+      await kernel.close();
+    }
   });
 
   it("returns the original turn for a retried request after settlement and during another turn", async () => {
@@ -487,6 +551,399 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     const genTc = live?.toolCalls.find((t) => t.id === "call-gen-1");
     expect((genTc?.rawOutput as Record<string, unknown>)?.svg).toBe(diagramPayload.svg);
 
+    await kernel.close();
+  });
+
+  it("rolls back unfinished pre-retry text, surfaces expandable retryNotice without polluting transcript, and isolates multi-item segments", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "retry-isolation.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/codex-retry",
+      title: "Codex Retry",
+    });
+
+    const begun = await kernel.beginTurn(conversationId, {
+      text: "继续修改文章",
+      blocks: [{ type: "text", text: "继续修改文章" }],
+    });
+    const projector = new TurnEventProjector({
+      kernel,
+      conversationId,
+      turnId: begun.turnId,
+      minCommitIntervalMs: 5,
+    });
+
+    // 1. Completed earlier commentary before a tool call must survive a later retry.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-intro",
+        phase: "started",
+        messagePhase: "commentary",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-intro",
+        content: { type: "text", text: "我会保留原题。" },
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-intro",
+        phase: "completed",
+        messagePhase: "commentary",
+        text: "我会保留原题。",
+      },
+    });
+
+    // 2. Unfinished pre-retry fragment gets flushed to LiveTurnDoc before disconnect.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-aborted",
+        phase: "started",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-aborted",
+        content: { type: "text", text: "这个地方" },
+      },
+    });
+    await projector.flush();
+    expect((await kernel.snapshotLive(conversationId))?.text).toBe("我会保留原题。\n\n这个地方");
+
+    // 3. Upstream stream drops with willRetry=true & detailed 502 error.
+    projector.handleSessionEvent({
+      type: "provider_notice",
+      sessionId: "thr-codex",
+      raw: {
+        update: {
+          sessionUpdate: "provider_notice",
+          kind: "retry",
+          message: "Reconnecting... 4/5",
+          detail: "stream disconnected before completion: 502: you can retry your request",
+          willRetry: true,
+          retryAction: "reset_pending_message",
+          attempt: 4,
+          maxAttempts: 5,
+        },
+      },
+      kind: "retry",
+      message: "Reconnecting... 4/5",
+      detail: "stream disconnected before completion: 502: you can retry your request",
+    });
+    await projector.flush();
+
+    const duringRetry = await kernel.snapshotLive(conversationId);
+    expect(duringRetry?.text).toBe("我会保留原题。");
+    expect(duringRetry?.statusHint).toBe("正在重新连接 4/5");
+    expect(duringRetry?.retryNotice).toMatchObject({
+      message: "Reconnecting... 4/5",
+      detail: "stream disconnected before completion: 502: you can retry your request",
+      attempt: 4,
+      maxAttempts: 5,
+    });
+    // Retries stay inside the live bubble and must NOT pollute the committed transcript with af.notice rows.
+    const midWindow = await kernel.readEntriesWindow(conversationId, { limit: 20 });
+    expect(midWindow.entries.some((e) => e.kind === "af.notice")).toBe(false);
+
+    // 4. Retry succeeds with a new messageId; old fragment is never glued onto the new text.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-final",
+        phase: "started",
+        messagePhase: "final_answer",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-final",
+        content: { type: "text", text: "Natural English: Let's continue." },
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-final",
+        phase: "completed",
+        messagePhase: "final_answer",
+        text: "Natural English: Let's continue.",
+      },
+    });
+    await projector.flush();
+
+    const recovered = await kernel.snapshotLive(conversationId);
+    expect(recovered?.text).toBe("我会保留原题。\n\nNatural English: Let's continue.");
+    expect(recovered?.retryNotice).toBeNull();
+    expect(recovered?.statusHint).toBeNull();
+
+    // 5. Verify promptTokens & legacy Codex cache hit rate normalization.
+    const normalizedCodex = durableUsageToUsageState({
+      usedTokens: 191_000,
+      maxTokens: 272_000,
+      promptTokens: 190_000,
+      inputTokens: 3_800,
+      outputTokens: 1_000,
+      cachedReadTokens: 186_200,
+      cachedWriteTokens: null,
+      costUsd: null,
+      currency: null,
+    });
+    expect(normalizedCodex?.promptTokens).toBe(190_000);
+    expect(normalizedCodex?.cacheHitRate).toBeCloseTo(0.98, 4);
+
+    // Historical Codex SQLite row written before `promptTokens` existed:
+    const legacyCodex = durableUsageToUsageState({
+      usedTokens: 191_000,
+      maxTokens: 272_000,
+      inputTokens: 190_000,
+      outputTokens: 1_000,
+      cachedReadTokens: 186_200,
+      cachedWriteTokens: null,
+      costUsd: null,
+      currency: null,
+    });
+    expect(legacyCodex?.promptTokens).toBe(190_000);
+    expect(legacyCodex?.cacheHitRate).toBeCloseTo(0.98, 4);
+
+    // Claude non-cached inputTokens + cachedReadTokens:
+    const claudeUsage = durableUsageToUsageState({
+      usedTokens: 191_000,
+      maxTokens: 200_000,
+      inputTokens: 3_800,
+      outputTokens: 1_000,
+      cachedReadTokens: 186_200,
+      cachedWriteTokens: null,
+      costUsd: 0.12,
+      currency: "USD",
+    });
+    expect(claudeUsage?.promptTokens).toBe(190_000);
+    expect(claudeUsage?.cacheHitRate).toBeCloseTo(0.98, 4);
+
+    await projector.dispose();
+    await kernel.close();
+  });
+
+  it("moves a queued inbox submission to the front via prioritizeSubmission", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "prioritize-inbox.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/codex-queue",
+    });
+
+    const a = await kernel.enqueueSubmission(conversationId, { text: "first", blocks: [{ type: "text", text: "first" }] });
+    const b = await kernel.enqueueSubmission(conversationId, { text: "second", blocks: [{ type: "text", text: "second" }] });
+    const c = await kernel.enqueueSubmission(conversationId, { text: "third", blocks: [{ type: "text", text: "third" }] });
+
+    expect(await kernel.prioritizeSubmission(conversationId, c.item.submissionId)).toBe(true);
+    expect(await kernel.prioritizeSubmission(conversationId, c.item.submissionId)).toBe(false);
+    const inbox = await kernel.snapshotInbox(conversationId);
+    expect(inbox?.items.map((item) => item.submissionId)).toEqual([
+      c.item.submissionId,
+      a.item.submissionId,
+      b.item.submissionId,
+    ]);
+
+    await kernel.close();
+  });
+
+  it("keeps Codex messageId segments strictly idempotent when tool_call precedes completed or completed/chunks replay", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "codex-idempotent.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/codex-idempotent",
+    });
+
+    const begun = await kernel.beginTurn(conversationId, {
+      text: "检查文件并总结",
+      blocks: [{ type: "text", text: "检查文件并总结" }],
+    });
+    // Default dynamic pacing (0ms artificial interval)
+    const projector = new TurnEventProjector({
+      kernel,
+      conversationId,
+      turnId: begun.turnId,
+    });
+
+    // 1. Codex starts message item and streams text.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-1",
+        phase: "started",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-1",
+        content: { type: "text", text: "我先查一下配置文件。" },
+      },
+    });
+
+    // 2. tool_call arrives BEFORE agent_message_item (completed) for msg-1.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "tc-read-1",
+        title: "read config.json",
+        kind: "read",
+        status: "in_progress",
+      },
+    });
+
+    // 3. agent_message_item (completed) arrives for msg-1 (must update in place, NEVER duplicate!).
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-1",
+        phase: "completed",
+        text: "我先查一下配置文件。",
+      },
+    });
+
+    // 4. Duplicate completed & late chunk for already completed msg-1 must be ignored.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-1",
+        phase: "completed",
+        text: "我先查一下配置文件。",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-1",
+        content: { type: "text", text: "我先查一下配置文件。" },
+      },
+    });
+
+    // 5. Second message item arrives after tool call.
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-2",
+        phase: "started",
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_chunk",
+        messageId: "msg-2",
+        content: { type: "text", text: "检查完毕，一切正常。" },
+      },
+    });
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "agent_message_item",
+        messageId: "msg-2",
+        phase: "completed",
+        text: "检查完毕，一切正常。",
+      },
+    });
+
+    await projector.flush();
+    const live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("我先查一下配置文件。\n\n检查完毕，一切正常。");
+
+    await projector.dispose();
+    await kernel.close();
+  });
+
+  it("keeps incremental tail appends, newline separators, non-tail edits, and generative placeholders exact", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "incremental-append.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+    const { conversationId } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: "/tmp/proj",
+      title: "Incremental append fidelity",
+    });
+    const { turnId } = await kernel.beginTurn(conversationId, {
+      text: "test",
+      blocks: [{ type: "text", text: "test" }],
+    });
+
+    const projector = new TurnEventProjector({ kernel, conversationId, turnId });
+
+    // Segment 1 ends with single newline -> next segment adds only one `\n`
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "Line 1" } },
+    });
+    await projector.flush();
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m1", content: { type: "text", text: "\n" } },
+    });
+    await projector.flush();
+
+    // Segment 2 ends with double newline -> next segment adds no extra newline
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m2", content: { type: "text", text: "Line 2\n\n" } },
+    });
+    await projector.flush();
+
+    // Segment 3 has no trailing newline
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", messageId: "m3", content: { type: "text", text: "Line 3" } },
+    });
+    await projector.flush();
+
+    let live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("Line 1\n\nLine 2\n\nLine 3");
+
+    // Non-tail update on m1 triggers exact full recompose
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_item", messageId: "m1", phase: "completed", text: "Line 1 (edited)\n" },
+    });
+    await projector.flush();
+    live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("Line 1 (edited)\n\nLine 2\n\nLine 3");
+
+    // Generative tool call inserts placeholder and subsequent tail chunk appends cleanly
+    projector.handleRawUpdate({
+      update: {
+        sessionUpdate: "tool_call",
+        toolCallId: "gen-1",
+        name: "show_interactive_card",
+        title: "show_interactive_card",
+        status: "completed",
+      },
+    });
+    projector.handleRawUpdate({
+      update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "After card" } },
+    });
+    await projector.flush();
+
+    live = await kernel.snapshotLive(conversationId);
+    expect(live?.text).toBe("Line 1 (edited)\n\nLine 2\n\nLine 3\n\n::acp-tool[gen-1]::\n\nAfter card");
+
+    await projector.dispose();
     await kernel.close();
   });
 });

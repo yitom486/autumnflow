@@ -64,11 +64,73 @@ export interface ObservabilityLatency {
   maxMs: number;
 }
 
+export interface ObservabilityAgentTokenStat {
+  turnsWithUsage: number;
+  uncachedInputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  /** Net new tokens excluding cache hits (`uncachedInput + cachedWrite + output + thought`). */
+  netTokens: number;
+  cacheHitRate: number | null;
+  /** Peak context occupancy ratio (`usedTokens / maxTokens`) — never summed across turns. */
+  contextPeakRatio: number | null;
+  estimatedCostUsd: number | null;
+  /** True when the agent reports single-step snapshots rather than full multi-step turn totals. */
+  snapshotOnly: boolean;
+}
+
+export interface ObservabilityTokenSummary {
+  turnsWithUsage: number;
+  uncachedInputTokens: number;
+  cachedReadTokens: number;
+  cachedWriteTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  /** Net new tokens excluding cache hits (`uncachedInput + cachedWrite + output + thought`). */
+  netTokens: number;
+  /** Total prompt tokens (`uncachedInput + cachedRead + cachedWrite`). */
+  totalPromptTokens: number;
+  /** Cache hit ratio (`cachedRead / totalPromptTokens`), or null when no prompt tokens exist. */
+  cacheHitRate: number | null;
+  /** Peak context occupancy ratio (`usedTokens / maxTokens`) observed in the window — never summed. */
+  contextPeakRatio: number | null;
+  /** Average latest context occupancy ratio across active conversations in the window. */
+  contextAvgRatio: number | null;
+  /** Number of distinct conversations in the window with valid context watermarks. */
+  contextSessions: number;
+  /** Sum of positive reported `costUsd` values, or null when no turns reported cost. */
+  estimatedCostUsd: number | null;
+  currency: string | null;
+  /** Agents in the window whose usage reflects single-step snapshots rather than whole-turn totals. */
+  snapshotOnlyAgents: string[];
+}
+
+export const EMPTY_OBSERVABILITY_TOKEN_SUMMARY: ObservabilityTokenSummary = {
+  turnsWithUsage: 0,
+  uncachedInputTokens: 0,
+  cachedReadTokens: 0,
+  cachedWriteTokens: 0,
+  outputTokens: 0,
+  thoughtTokens: 0,
+  netTokens: 0,
+  totalPromptTokens: 0,
+  cacheHitRate: null,
+  contextPeakRatio: null,
+  contextAvgRatio: null,
+  contextSessions: 0,
+  estimatedCostUsd: null,
+  currency: null,
+  snapshotOnlyAgents: [],
+};
+
 export interface ObservabilityAgentStat {
   agentId: string;
   turns: number;
   errors: number;
   latency: ObservabilityLatency;
+  tokens?: ObservabilityAgentTokenStat;
 }
 
 export interface ObservabilityThroughputBucket {
@@ -131,6 +193,7 @@ export interface ObservabilityOverview {
     connectedAgents: number;
   };
   throughput: ObservabilityThroughputBucket[];
+  tokens: ObservabilityTokenSummary;
   agents: ObservabilityAgentStat[];
   recent: ObservabilityTraceSummary[];
   recentErrors: ObservabilityTraceSummary[];

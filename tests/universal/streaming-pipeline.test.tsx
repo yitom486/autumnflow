@@ -1,8 +1,8 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  COMPLEX_BLOCK_INTERVAL_MS,
+  createIncrementalComplexMarkdownScanner,
   extractOpenMermaidTail,
   getComplexMarkdownRanges,
   paceComplexMarkdown,
@@ -13,7 +13,7 @@ import {
   snapToSafeCodepointEnd,
   useSmoothStreamText,
 } from "@/hooks/useSmoothStreamText";
-import { projectTranscriptAndLiveToMessages } from "@/lib/durable-view-adapter";
+import { projectTranscriptAndLiveToMessages, coalesceBackgroundAssistantMessages } from "@/lib/durable-view-adapter";
 import { ToolActivityPanel, DEFAULT_VISIBLE_TOOL_CARDS } from "@/components/assistant/ToolActivityPanel";
 import type { LiveTurnState } from "../../shared/durable-types";
 import type { TranscriptWindowDto } from "../../shared/contracts";
@@ -31,10 +31,6 @@ import { useStudioStore } from "@/stores/useStudioStore";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { MessagePrimitive, ThreadPrimitive } from "@assistant-ui/react";
 import type { Message } from "@/lib/message-types";
-
-beforeEach(() => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-});
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -70,18 +66,63 @@ describe("streaming-markdown scanner and pacing", () => {
     expect(md.slice(ranges[2].start, ranges[2].end)).toBe("$$\nE = mc^2\n$$\n");
   });
 
-  it("paces complex blocks to 32ms batches while advancing prose normally", () => {
+  it("matches full getComplexMarkdownRanges across every character boundary and resets on contraction", () => {
+    const scan = createIncrementalComplexMarkdownScanner();
+    const md = [
+      "Intro paragraph.",
+      "",
+      "```ts",
+      "const a = 1;",
+      "const b = 2;",
+      "```",
+      "",
+      "| A | B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "| 3 | 4 |",
+      "",
+      "$$",
+      "E = mc^2",
+      "$$",
+      "",
+      "\\[",
+      "x + y = z",
+      "\\]",
+      "",
+      "> ~~~py",
+      "> print('hi')",
+      "> ~~~",
+      "",
+      "Outro line.",
+    ].join("\n");
+
+    for (let len = 0; len <= md.length; len += 1) {
+      const prefix = md.slice(0, len);
+      expect(scan(prefix)).toEqual(getComplexMarkdownRanges(prefix));
+    }
+
+    // Identical input returns cached ranges
+    const sameRef = scan(md);
+    expect(scan(md)).toBe(sameRef);
+
+    // Contraction / rewrite falls back cleanly
+    const rewritten = "Short\n\n```js\n1\n```\n";
+    expect(scan(rewritten)).toEqual(getComplexMarkdownRanges(rewritten));
+  });
+
+  it("releases complex blocks dynamically on native rAF without fixed 32ms caps and respects optional budgets", () => {
     const md = "Hello\n\n```ts\nconst a = 1;\nconst b = 2;\n```";
     const ranges = getComplexMarkdownRanges(md);
     expect(ranges).toHaveLength(1);
     const { start, end } = ranges[0];
 
     // Before entering the fence, snap cleanly to fence start
-    expect(paceComplexMarkdown(ranges, 2, start + 5, 16)).toBe(start);
-    // Inside fence with < 32ms elapsed -> hold visibleLength
-    expect(paceComplexMarkdown(ranges, start, start + 8, COMPLEX_BLOCK_INTERVAL_MS - 1)).toBe(start);
-    // Once >= 32ms elapsed -> release full received block
-    expect(paceComplexMarkdown(ranges, start, start + 8, COMPLEX_BLOCK_INTERVAL_MS)).toBe(end);
+    expect(paceComplexMarkdown(ranges, 2, start + 5, 4)).toBe(start);
+    // Default dynamic pacing (0ms floor) releases immediately on the next rAF frame (e.g. 240Hz = 4ms)
+    expect(paceComplexMarkdown(ranges, start, start + 8, 4)).toBe(end);
+    // Optional caller-provided dynamic budget still works if backpressure is supplied
+    expect(paceComplexMarkdown(ranges, start, start + 8, 5, 10)).toBe(start);
+    expect(paceComplexMarkdown(ranges, start, start + 8, 10, 10)).toBe(end);
   });
 
   it("detects unclosed trailing mermaid fences without affecting already-closed diagrams", () => {
@@ -158,13 +199,23 @@ describe("smooth stream math and surrogate safety", () => {
     expect(rendered).toBe("Existing prefix");
     expect(rafQueue.length).toBeGreaterThan(0);
 
-    // Tick 16ms frame -> partial catch-up
+    // Tick 4ms frame (240Hz display) -> commits immediately without an artificial 16ms cap
     await act(async () => {
-      now += 16;
+      now += 4;
       const cb = rafQueue.shift()!;
       cb(now);
     });
-    expect(rendered.length).toBeGreaterThan("Existing prefix".length);
+    const afterFirst4ms = rendered.length;
+    expect(afterFirst4ms).toBeGreaterThan("Existing prefix".length);
+    expect(afterFirst4ms).toBeLessThan(grown.length);
+
+    // Next 4ms frame -> advances again immediately at native 240Hz cadence
+    await act(async () => {
+      now += 4;
+      const cb = rafQueue.shift()!;
+      cb(now);
+    });
+    expect(rendered.length).toBeGreaterThan(afterFirst4ms);
     expect(rendered.length).toBeLessThan(grown.length);
 
     // Turn finishes -> immediately snaps to full text synchronously
@@ -500,6 +551,95 @@ describe("snapshot-vs-delta streaming, projection ref stability, and tool card w
     const m2 = projectTranscriptAndLiveToMessages(transcript, live2);
     const m3 = projectTranscriptAndLiveToMessages(transcript, live3);
 
+    // The live and settled projections share one stable assistant message id;
+    // otherwise assistant-ui keeps the old live message as a sibling branch
+    // and every reply shows a phantom "1 / 2" BranchPicker.
+    expect(m1[1].id).toBe("turn-t1");
+    const settledTranscript: TranscriptWindowDto = {
+      entries: [
+        transcript.entries[0],
+        {
+          id: 2,
+          conversationId: 1,
+          kind: "af.turn",
+          data: {
+            turnId: "t1",
+            externalTurnId: null,
+            userEntryId: 1,
+            status: "done",
+            stopReason: "end_turn",
+            errorMessage: null,
+            errorKind: null,
+            errorNextAction: null,
+            text: "hi",
+            progressText: null,
+            thought: null,
+            thoughtTiming: null,
+            toolCalls: [],
+            plan: [],
+            contentBlocks: [],
+            artifacts: [],
+            images: [],
+            usage: null,
+            model: null,
+            mode: null,
+            startedAt: 1000,
+            completedAt: 2000,
+          },
+        },
+      ],
+      hasEarlier: false,
+      oldestEntryId: 1,
+    };
+    expect(projectTranscriptAndLiveToMessages(settledTranscript, undefined)[1].id).toBe(m1[1].id);
+
+    // Background turns append to the preceding assistant bubble instead of
+    // creating a trail of tiny tool/thought-only cards.
+    const backgroundTranscript: TranscriptWindowDto = {
+      entries: [
+        ...settledTranscript.entries,
+        {
+          id: 3,
+          conversationId: 1,
+          kind: "af.turn",
+          data: {
+            turnId: "bg-1",
+            externalTurnId: null,
+            userEntryId: null,
+            status: "done",
+            stopReason: "background",
+            errorMessage: null,
+            errorKind: null,
+            errorNextAction: null,
+            text: "后台任务完成。",
+            progressText: null,
+            thought: "后台思考",
+            thoughtTiming: null,
+            toolCalls: [tool0],
+            plan: [],
+            contentBlocks: [],
+            artifacts: [],
+            images: [],
+            usage: null,
+            model: null,
+            mode: null,
+            startedAt: 2100,
+            completedAt: 2200,
+          },
+        },
+      ],
+      hasEarlier: false,
+      oldestEntryId: 1,
+    };
+    const coalesced = projectTranscriptAndLiveToMessages(backgroundTranscript, undefined);
+    expect(coalesced).toHaveLength(2);
+    expect(coalesced[1].id).toBe("turn-t1");
+    expect(coalesced[1].entryId).toBe(3);
+    expect(coalesced[1].content).toContain("hi");
+    expect(coalesced[1].content).toContain("后台任务完成。");
+    expect(coalesced[1].thought).toContain("后台思考");
+    expect(coalesced[1].toolCalls?.[0]?.id).toBe("tc-0");
+
     // Historical message keeps exact same object identity across every live tick
     expect(m2[0]).toBe(m1[0]);
     expect(m3[0]).toBe(m1[0]);
@@ -507,6 +647,101 @@ describe("snapshot-vs-delta streaming, projection ref stability, and tool card w
     expect(m2[1].toolCalls).toBe(m1[1].toolCalls);
     // Untouched tool item keeps exact object identity when a new tool is appended
     expect(m3[1].toolCalls![0]).toBe(m1[1].toolCalls![0]);
+  });
+
+  it("keeps a failed main turn's terminal state when a late background fragment is folded in", () => {
+    const main: Message = {
+      id: "turn-main",
+      role: "assistant",
+      entryId: 202,
+      turnId: "main",
+      turnStatus: "error",
+      stopReason: "error",
+      errorMessage: "请求超时 (300s 无活动): session/prompt",
+      content: "",
+      thought: "长思考",
+      timestamp: "12:00",
+      toolCalls: [],
+    };
+    const late: Message = {
+      ...main,
+      id: "turn-bg",
+      entryId: 203,
+      turnId: "bg",
+      turnStatus: "done",
+      stopReason: "background",
+      errorMessage: null,
+      content: "**执行失败**：请求超时 (300s 无活动): session/prompt",
+      thought: "",
+      toolCalls: [{ id: "tc-late", title: "gh run watch", status: "failed" }],
+    };
+
+    const merged = coalesceBackgroundAssistantMessages([main, late]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0].id).toBe("turn-main");
+    expect(merged[0].entryId).toBe(203);
+    expect(merged[0].turnStatus).toBe("error");
+    expect(merged[0].stopReason).toBe("error");
+    expect(merged[0].errorMessage).toContain("请求超时");
+    expect(merged[0].content).toContain("执行失败");
+    expect(merged[0].toolCalls?.[0]?.id).toBe("tc-late");
+  });
+
+  it("hides internal auto-resume prompts from the chat transcript", () => {
+    const transcript: TranscriptWindowDto = {
+      entries: [
+        {
+          id: 1,
+          conversationId: 1,
+          kind: "af.user",
+          data: {
+            requestId: "auto-resume-1-turn-x",
+            externalMessageId: null,
+            text: "内部自动恢复提示",
+            displayText: "继续执行（崩溃重启后自动恢复）",
+            blocks: [],
+            images: [],
+            createdAt: 1000,
+          },
+        },
+        {
+          id: 2,
+          conversationId: 1,
+          kind: "af.turn",
+          data: {
+            turnId: "turn-resumed",
+            externalTurnId: null,
+            userEntryId: 1,
+            status: "done",
+            stopReason: "end_turn",
+            errorMessage: null,
+            errorKind: null,
+            errorNextAction: null,
+            text: "自动恢复完成。",
+            progressText: null,
+            thought: null,
+            thoughtTiming: null,
+            toolCalls: [],
+            plan: [],
+            contentBlocks: [],
+            artifacts: [],
+            images: [],
+            usage: null,
+            model: null,
+            mode: null,
+            startedAt: 1100,
+            completedAt: 1200,
+          },
+        },
+      ],
+      hasEarlier: false,
+      oldestEntryId: 1,
+    };
+
+    const messages = projectTranscriptAndLiveToMessages(transcript, undefined);
+    expect(messages).toHaveLength(1);
+    expect(messages[0].role).toBe("assistant");
+    expect(messages[0].content).toContain("自动恢复完成");
   });
 
   it("windows ToolActivityPanel to the latest cards by default and expands earlier ones on demand", async () => {

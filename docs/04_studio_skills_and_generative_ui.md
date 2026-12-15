@@ -141,14 +141,13 @@ Studio 之前只把工具与技能「交给智能体」，用户看不到也切�
 
 ---
 
-## 六、 测试与质量门禁保障
+## 六、测试与验证
 
-全链路经由三重自动化测试矩阵验证：
-1. **单元测试与工具调用**（[mcp-generative-ui.test.ts](file:///d:/project/js/Electron/antigravity-acp/tests/universal/mcp-generative-ui.test.ts)）：
-   - 验证 5 位数端口自增绑定与 Streamable HTTP 协议握手；
-   - 验证 `list_studio_skills` 与 `get_studio_skill` 工具在 MCP 协议下的调用与文档回传。
-2. **端到端黑盒智能体集成测试**（[mcp-integration-mock-agent.test.ts](file:///d:/project/js/Electron/antigravity-acp/tests/universal/mcp-integration-mock-agent.test.ts)）：
-   - 模拟离线标准 ACP Agent，验证 `session/new`、`session/resume`、`session/load` 中 `additionalDirectories` 与 `mcpServers` 的自动对称注入；
-   - 验证首轮 Turn 0 的提示下发与后续 Turn 1 的免重复保障。
-3. **前端交互与渲染 E2E 测试**（[generative-ui-e2e.test.tsx](file:///d:/project/js/Electron/antigravity-acp/tests/universal/generative-ui-e2e.test.tsx)）：
-   - 验证矢量图表缩放、复制 SVG、以及沙箱组件的 DOM 渲染安全。
+| 层级 | 用例与验证范围 |
+| --- | --- |
+| MCP 服务 | [MCP 集成测试](../tests/universal/mcp-generative-ui.test.ts)通过本地 HTTP 服务验证握手、技能列表、技能文档和工具消息转换。 |
+| ACP 会话 | [运行时集成测试](../tests/runtime/runtime-manager.test.ts)检查模拟智能体收到的 MCP 配置和提示内容。[资源测试](../tests/universal/studio-agent-resources.test.ts)检查兼容说明的首次交付与会话恢复。 |
+| React 组件 | [卡片组件测试](../tests/universal/generative-ui-components.test.tsx)使用 happy-dom 验证选项、表单、图表和 iframe 权限。 |
+| 端到端 | [Web 工作台](../e2e/web-workbench.spec.ts)验证清单刷新和表单重试。[Electron 卡片测试](../e2e/generative-ui-electron.spec.ts)通过真实 ACP 和 MCP 验证卡片结果回传。 |
+
+运行方式见 [端到端测试说明](../e2e/README.md)。

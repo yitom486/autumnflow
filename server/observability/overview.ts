@@ -4,23 +4,32 @@
  * Traces remain diagnostic records. This module only derives read models and
  * never participates in Durable conversation state.
  */
-import type {
-  ObservabilityAgentStat,
-  ObservabilityDaemonServiceView,
-  ObservabilityMcpServiceView,
-  ObservabilityOverview,
-  ObservabilityTelemetryServiceView,
-  ObservabilityThroughputBucket,
-  ObservabilityTraceSummary,
+import {
+  type ObservabilityAgentStat,
+  type ObservabilityAgentTokenStat,
+  type ObservabilityDaemonServiceView,
+  type ObservabilityMcpServiceView,
+  type ObservabilityOverview,
+  type ObservabilityTelemetryServiceView,
+  type ObservabilityThroughputBucket,
+  type ObservabilityTraceSummary,
 } from "../../shared/observability";
 import {
   type ObservabilityService,
   latencyForDurations,
   summarizeTraces,
 } from "./telemetry";
+import { aggregateTurnUsage, type TurnUsageSample } from "./usage";
 
 const FIVE_MINUTES = 5 * 60 * 1000;
 const ONE_HOUR = 60 * 60 * 1000;
+const SIX_HOURS = 6 * ONE_HOUR;
+const ONE_DAY = 24 * ONE_HOUR;
+const SEVEN_DAYS = 7 * ONE_DAY;
+
+export function clampObservabilityWindowMs(windowMs?: number): number {
+  return Math.min(Math.max(windowMs ?? 24 * ONE_HOUR, ONE_HOUR), SEVEN_DAYS);
+}
 
 export interface ObservabilityWorkSnapshot {
   activeTurns: number;
@@ -33,6 +42,10 @@ export interface ObservabilityWorkSnapshot {
 export interface BuildObservabilityOverviewOptions {
   service: ObservabilityService;
   windowMs?: number;
+  /** Optional wall-clock override for deterministic tests and aligned bucket boundaries. */
+  now?: number;
+  /** Optional privacy-safe numeric token usage samples from Durable settled turns. */
+  usageSamples?: readonly TurnUsageSample[];
   work: ObservabilityWorkSnapshot;
   daemon: ObservabilityDaemonServiceView;
   mcp: ObservabilityMcpServiceView;
@@ -47,9 +60,17 @@ function throughputBuckets(
   windowMs: number,
   now: number,
 ): ObservabilityThroughputBucket[] {
-  const bucketMs = windowMs <= 6 * ONE_HOUR ? FIVE_MINUTES : ONE_HOUR;
-  const startMs = now - windowMs;
+  const bucketMs =
+    windowMs <= SIX_HOURS
+      ? FIVE_MINUTES
+      : windowMs <= ONE_DAY
+        ? ONE_HOUR
+        : SIX_HOURS;
   const bucketCount = Math.max(1, Math.ceil(windowMs / bucketMs));
+  // Align bucket starts to clean clock boundaries so polling every 15s never
+  // shifts bar labels or forces full chart re-mounts.
+  const currentBucketStart = Math.floor(now / bucketMs) * bucketMs;
+  const startMs = currentBucketStart - (bucketCount - 1) * bucketMs;
   const buckets: ObservabilityThroughputBucket[] = Array.from(
     { length: bucketCount },
     (_, index) => ({
@@ -73,6 +94,7 @@ function agentStats(
     outcome: string;
     durationMs: number;
   }[],
+  tokensByAgent: ReadonlyMap<string, ObservabilityAgentTokenStat>,
 ): ObservabilityAgentStat[] {
   const byAgent = new Map<
     string,
@@ -90,33 +112,69 @@ function agentStats(
     entry.durations.push(trace.durationMs);
     byAgent.set(agentId, entry);
   }
+  for (const agentId of tokensByAgent.keys()) {
+    if (!byAgent.has(agentId)) {
+      byAgent.set(agentId, { turns: 0, errors: 0, durations: [] });
+    }
+  }
   return [...byAgent.entries()]
-    .map(([agentId, entry]) => ({
-      agentId,
-      turns: entry.turns,
-      errors: entry.errors,
-      latency: latencyForDurations(entry.durations),
-    }))
-    .sort((left, right) => right.turns - left.turns);
+    .map(([agentId, entry]) => {
+      const tokens = tokensByAgent.get(agentId);
+      return {
+        agentId,
+        turns: entry.turns,
+        errors: entry.errors,
+        latency: latencyForDurations(entry.durations),
+        ...(tokens ? { tokens } : {}),
+      };
+    })
+    .sort(
+      (left, right) =>
+        right.turns - left.turns ||
+        (right.tokens?.netTokens ?? 0) - (left.tokens?.netTokens ?? 0),
+    );
+}
+
+function toTraceSummary(
+  trace: ObservabilityTraceSummary,
+): ObservabilityTraceSummary {
+  return {
+    traceId: trace.traceId,
+    startedMs: trace.startedMs,
+    durationMs: trace.durationMs,
+    rootName: trace.rootName,
+    status: trace.status,
+    outcome: trace.outcome,
+    agentId: trace.agentId,
+    conversationId: trace.conversationId,
+    turnId: trace.turnId,
+    spanCount: trace.spanCount,
+    errorKind: trace.errorKind,
+  };
 }
 
 export async function buildObservabilityOverview(
   options: BuildObservabilityOverviewOptions,
 ): Promise<ObservabilityOverview> {
-  const now = Date.now();
-  const windowMs = Math.min(
-    Math.max(options.windowMs ?? 24 * ONE_HOUR, ONE_HOUR),
-    7 * 24 * ONE_HOUR,
-  );
+  const now = options.now ?? Date.now();
+  const windowMs = clampObservabilityWindowMs(options.windowMs);
   const { traces, truncated } = await options.service.getTurnTraceWindow(windowMs);
   const summary = summarizeTraces(traces);
+  const tokenAggregation = aggregateTurnUsage(
+    options.usageSamples ?? [],
+    now - windowMs,
+    now,
+  );
   const ordered = traces
     .slice()
     .sort((left, right) => right.startedMs - left.startedMs);
-  const recent = ordered.slice(0, 12);
+  const recent: ObservabilityTraceSummary[] = ordered
+    .slice(0, 12)
+    .map(toTraceSummary);
   const recentErrors: ObservabilityTraceSummary[] = ordered
     .filter((trace) => trace.outcome === "error")
-    .slice(0, 8);
+    .slice(0, 8)
+    .map(toTraceSummary);
 
   return {
     generatedAt: now,
@@ -137,7 +195,8 @@ export async function buildObservabilityOverview(
       connectedAgents: options.work.connectedAgents.length,
     },
     throughput: throughputBuckets(traces, windowMs, now),
-    agents: agentStats(traces),
+    tokens: tokenAggregation.summary,
+    agents: agentStats(traces, tokenAggregation.byAgent),
     recent,
     recentErrors,
     services: {

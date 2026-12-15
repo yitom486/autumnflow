@@ -28,6 +28,10 @@ const inheritedRuntimeEnvKeys = [
 ] as const;
 for (const key of inheritedRuntimeEnvKeys) delete process.env[key];
 
+if (typeof document !== "undefined") {
+  Reflect.set(globalThis, "IS_REACT_ACT_ENVIRONMENT", true);
+}
+
 process.env.ACP_GATEWAY_TOKEN = TEST_GATEWAY_TOKEN;
 
 const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), "autumnflow-test-home-"));

@@ -9,8 +9,76 @@
 
 ## [Unreleased]
 
-### Added
+### Fixed
+- 运维面板的「让 AI 诊断」仅发送健康状态、聚合指标和匿名分组。Agent 名称、追踪标识、进程号、服务地址及数据库路径保留在本地。
+- Linux 系统包更新后以当前用户重新启动，避免下次更新无法申请管理员权限。受限进程可以直接定位已下载的安装包。安装失败后，退出时仍会检查运行中的任务。
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.2.10] - 2026-12-15
+
+### Added
+- 分支与工作树面板支持从已有分支检出独立工作树、检查分支占用、锁定与解锁，以及移除干净的工作树并保留分支。
+- 工作树可直接打开终端，终端分支入口可审查对应目录的 Git 变更。PTY 续接时可补回断线期间的近期输出。
+- Linux 交互式终端按标签跟踪 shell 当前目录，Git 入口随目录切换，移除工作树时也会检查已进入该目录的集成终端。
+### Changed
+- 直接插话和从队列插话时，输入框上方立即显示消息预览和发送状态。当前轮次保留最近一次插话的回执，可跳转到带「本轮插话」标记的原消息。
+- 集成终端移入会话工作区，默认收起，单终端合并工具栏，支持拖动调高。同一项目的会话独立保留终端标签、分屏、浮窗与展开状态，草稿首次发送后延续原来的 shell。
+### Fixed
+- 整文件放弃修改前重新核对审查时的文件与暂存版本。提交前核对分支、HEAD 与暂存区，避免在其他工具切换分支后误提交。
+- 修复 Git 差异将正文误判为文件头的问题，显示文件模式变化。差异超过 2,000 行时禁用分块操作和整文件放弃。
+
+## [0.2.9] - 2026-12-14
+
+### Added
+- **Git 远程与 PR**：支持在「代码变更」中添加远程、查看跟踪分支与提交差异、抓取、检出、快进拉取和非强制推送；可用 GitHub CLI 查询和创建同仓库 PR（默认草稿）。
+- **工作台消息队列、Git 审查与集成终端增强**：支持暂停/继续队列、队列项行内编辑、拖拽/键盘重排、打断当前轮次与一键清空；增强「代码变更」的暂存/取消暂存与中文路径解析；集成终端支持左右分屏、停靠/浮窗切换与主题自适应，并修复 MCP 清单交互卡片渲染。
+- **任务完成系统通知**：每轮 `done / error / cancelled / interrupted` 结束时，若所有 AutumnFlow 窗口都不在前台，通过 Electron 原生 `Notification` 弹出 Agent、会话名与结果摘要；点击通知聚焦窗口并切回对应会话。窗口在前台时不打扰，多窗口按会话 + 轮次去重。
+- **新增用户入门指南**：在 `docs/user-guide/` 补充「创建第一个会话」「回到昨天的工作」「只批准一次小修改」三篇分步教程，并在 `README.md` 顶部提供入口。
+### Fixed
+- **自动恢复不再显示为用户的「继续执行」气泡**：后台重启后的自动续跑仍会正常执行，但 `auto-resume-*` 内部提示词不再投影为用户消息；Durable transcript 仍保留该 entry，用于熔断计数、Fork/Rewind 与审计，聊天界面只显示助手的续跑结果。
+- **将 ACP 静默超时调整为 30 分钟**：v0.2.8 为长命令完全移除了 300s 静默上限；现在保留 30 分钟兜底，既能覆盖长构建、全量测试与缓冲输出的命令，也能回收真正挂死的轮次。
+
+## [0.2.8] - 2026-12-14
+
+### Added
+- **可观测性总览升级为 beUI 图表与真实 token 记账**：运维面板改用 beUI 的柱状图、环状图、状态条与 XY 图表，新增按会话与轮次聚合的真实 token 核算（区分未缓存输入、缓存读、缓存写、输出与思考 token，并按 Durable entryId 去重，避免 Fork 祖先轮次重复计数），刷新改为平滑轮询；补齐图例、悬浮提示、数据表与键盘可访问检查。
+
+### Changed
+- **合并后台碎片消息到上一条助手气泡**：`stopReason="background"` 的迟到消息不再各自生成一张 0.9s 工具卡/思考卡；投影层把它们合并进前一条 assistant 气泡，保留文本、思考、工具与最新 entryId，并按字段合并 usage，底部额度信息不再因碎片卡缺失。分组沿用首条消息 ID，后续后台片段原地更新，不产生新分支。
+- **修复助手消息下方的幽灵分支计数 `2 / 2`**：流式中的 `live-<turnId>` 与落盘后的 `entry-<id>` 曾是两个不同 message id，assistant-ui 会把旧 live 消息保留为同父分支；现在 live 与 settled 统一使用 `turn-<turnId>`，并在不支持分支切换的 external-store runtime 中隐藏 BranchPicker，避免每条回复都出现无意义的 `2 / 2`。
+
+### Fixed
+- **修复长命令静默 5 分钟被误判超时**：`session/prompt` 不再使用 SDK 默认的 300s 无活动上限。长构建、全量测试或 `cmd | tail` 这类缓冲输出的工具可能长时间没有 ACP 事件，旧逻辑会在任务仍在运行时抛出 `ACP_PROTOCOL_ERROR: 请求超时 (300s 无活动)`；现在只保留用户主动停止、进程退出与传输错误检测。
+- **修复无工作区会话被每个新项目重复展示**：侧边栏不再把 `cwd` 为空的会话归入当前工作区，而是固定放入「未归档」分组；新建项目时不会再出现「你好」「未命名会话」这类历史遗留项。
+- **启动时修复历史遗留的无工作区会话**：新增 `repairOrphanConversations`，能从工具调用中唯一确定工作区时回填 `cwd`（例如把旧的「你好」会话归回 autumnflow），并删除从未收到消息的空占位会话；有内容的真实历史不会被删除。
+
+## [0.2.7] - 2026-12-14
+
+### Changed
+- **权限/提问交互改为输入框上方内联小卡片**：`InteractionPanel` 移除全屏遮罩与居中弹窗，改为贴近 composer 的紧凑卡片（最大 640px、内部滚动），补齐自动焦点管理（打字时不抢焦、关闭归还焦点）与 `Esc` 快捷取消；原生 `request_permission` / `elicitation` 仍走系统自己的交互层。
+- **收紧 MCP 富卡片边界**：`show_interactive_card` 的 decision / checklist / metrics / form 数据为空或选项不足时直接返回工具错误；工具描述与 MCP instructions 明确权限审批、是/否确认走 ACP 原生 `request_permission` / `elicitation`，不再渲染空决策卡。
+- **高危命令权限预览默认折叠为 10 行**：终端工具卡的超长命令（Python/Shell heredoc 等）不再一次性铺满整屏；超过 10 行时显示「展开全部（N 行）」，展开后可再次收起，审批时不再需要滑过整段脚本。
+- **通过 shadcn CLI 集成 beUI `TodoList`、`ToolApproval`、`ToolResult` 与 `ContextMeter`**：消息内执行计划卡片（`acp.plan`）升级为 `@beui/todo-list`（可折叠、动态进度计数、SVG 状态形变、完成后自动收起）；标准工具权限审批升级为 `@beui/tool-approval`（语法高亮命令预览与 10 行折叠、单次/始终允许/拒绝一键操作，多题选项卡继续走 `@beui/approval-card`）；展开的工具执行详情升级为 `@beui/tool-result`（带一键复制、JSON/Bash 懒加载语法高亮与状态徽标，保留大输出溢写与 exit 1 无匹配分级）；顶栏上下文用量升级为 `@beui/context-meter`（环形占比、分段明细、预警变色与一键压缩）。
+- **清爽化工具调用列表与消息内上下文条**：`ToolActivityPanel` 折叠行移除重复的绿色 `exit 0` 边框胶囊、常驻灰框「终端打开」按钮（改为悬停/聚焦渐显）及冗余 `成功` 列，自动剥离 `/usr/bin/zsh -lc` / `/bin/bash -c` 外壳前缀；消息内 `ContextBar` 改为无边框单行微型内联进度条；抽离共享按需 Shiki 高亮器到 `src/lib/shiki-highlighter.ts` 并清理废弃 `CodeComparison` 与 `SessionControls`。
+- **会话结束后仍接收并持久化 ACP 后台事件**：`RuntimeManager` 不再只处理活跃轮次内的事件；turn settle 之后到达的 `agent_message_chunk` / `agent_message_item` / `agent_thought_chunk` / `tool_call(_update)` 会先进入短暂缓冲，再以 `userEntryId=null` 的后台 assistant turn 写入 Durable transcript（真实新一轮开始前先冲刷缓冲，并已补充真实 stdio 迟到消息与 Fork/Rewind 回归测试）。
+### Added
+- **后台任务实时状态条、SQLite 持久化与崩溃重启自动续跑**：输入框上方新增 `BackgroundTasksBar`，统一展示跨回合宿主命令、运行中子智能体、空闲期 `opencode/child-session` 子会话与后台流式消息，支持查看/刷新终端日志、手动终止、一键开启「完成后唤醒」与已完成/中断任务一键回报；后端新增 SQLite WAL 文档 `BackgroundTasksDoc` 持久化任务元信息，进程崩溃或重启后 `recoverAfterRestart` 自动结算为 `interrupted` 并在开机恢复时按 30 分钟窗口与 2 次熔断策略自动续跑。
+### Fixed
+- **修复 Codex 调用内置 `studio-ui` 富卡片触发 300s 超时**：为全部 6 个 `studio-ui` 工具补齐标准 MCP 只读/封闭世界 `annotations`（`readOnlyHint: true`、`openWorldHint: false`），并在 `InteractionBroker` 中对零输入 `studio-ui`（及 `auto_all` 下无字段 MCP 审批）elicitation 做双保险自动放行；同时修复富卡片失败降级未提取对象 `rawError.message` 的问题。
+- **收窄可观测性总览载荷并分离 MCP 长连接计数**：`/api/universal/observability/overview` 的 `recent` / `recentErrors` 不再携带完整 `spans` 明细且窗口扫描改为摘要投影；MCP v2 无状态服务将 `subscriptions/listen` 长连接 SSE 流独立计入 `activeStreams`，不再占住 `activeRequests` 或悬挂长时请求 span。
+- **优化长文本流式投影与 Markdown 复杂块增量扫描**：`TurnEventProjector` 尾部追加改为 O(delta) 增量 `appendText` 提交并同步占位生成式工具卡片顺序；`useSmoothStreamText` 接入 `createIncrementalComplexMarkdownScanner` 复用已闭合块前缀，避免每次流式增量全量重扫全文。
+
+## [0.2.6] - 2026-12-13
+
+### Added
+- **排队消息插队与立即引导（Steer / Prioritize）**：支持对排队中的提示词一键「置顶优先」或直接「立即引导（steer）」注入当前进行中的轮次，仅在引导成功后移出队列，失败不丢提示词。
+### Changed
+- **升级底层 SDK 至 `@yitom/acp-client@0.4.8` 与 `@agentclientprotocol/sdk@^2.15.0`**：完整接入 Codex `agent_message_item` / `messageId`、结构化重连通知以及 Codex / Claude / Pi 统一单步 `promptTokens` 与缓存明细。
+- **流式输出全面改为动态背压与原生高刷**：移除后端 `32ms` 与前端 `16ms`/`32ms` 固定限速硬编码，修复 `Progress` 按累计全文长度计算休眠导致长回复降速的问题，改为 Chord `appendText` 增量写入与原生 `requestAnimationFrame` 动态帧率推进。
+### Fixed
+- **Codex 重试回滚、多段隔离与 `messageId` 幂等去重**：`TurnEventProjector` 改为按 `messageId` 索引的有序段表，自动回滚重连前截断草稿并在气泡内可折叠展示重试详情（不污染历史流）；即使 `tool_call` 先于 `completed` 到达或终态重复回放也严格原地更新，杜绝正文重复渲染。
+- **桌面端黑屏全链路加固**：Windows 启动禁用 `CalculateNativeWinOcclusion` 防止锁屏/息屏/切屏丢失 DirectComposition 合成表面；新增 GPU 进程崩溃自动重绘与连续崩溃兼容模式降级、`powerMonitor` 唤醒/解锁重绘、窗口无响应检测、`did-fail-load` 主帧重连、连续 OOM 安全恢复（`?recover=oom`）、正式版 `Ctrl/Cmd+Shift+R` 强制重载入口与全根 `<ErrorBoundary>` 兜底。
+- **消除流式重渲染风暴并修正缓存命中率与内存细节**：拆分 `StudioChatPane` 隔离高频流式订阅，移除普通工具在 `assistant-ui` 中的冗余大输出引用，修复 `citations` 流式结束漏更新与 `seenMessageIds` 无界增长，归一化 Codex / Claude 单步缓存命中率口径；在 `package.json` 声明 `trustedDependencies` 确保 Linux 打包稳定构建 `node-pty`。
 
 ## [0.2.5] - 2026-12-12
 
@@ -509,7 +577,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.5...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.10...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -536,3 +604,8 @@
 [0.2.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.3
 [0.2.4]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.4
 [0.2.5]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.5
+[0.2.6]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.6
+[0.2.7]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.7
+[0.2.8]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.8
+[0.2.9]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.9
+[0.2.10]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.10

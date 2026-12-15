@@ -1,5 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { getComplexMarkdownRanges, paceComplexMarkdown } from "@/lib/streaming-markdown";
+import {
+  createIncrementalComplexMarkdownScanner,
+  paceComplexMarkdown,
+  type MarkdownBlockRange,
+} from "@/lib/streaming-markdown";
 
 export const SMOOTHING_TIME_CONSTANT_MS = 60;
 /**
@@ -8,17 +12,8 @@ export const SMOOTHING_TIME_CONSTANT_MS = 60;
  * LLM token delta (增量). Snap immediately instead of replaying old text.
  */
 export const SNAPSHOT_SNAP_THRESHOLD_CHARS = 800;
-/** Cap Markdown AST commit cadence at ~60fps even on 180Hz/240Hz displays. */
-export const MIN_COMMIT_INTERVAL_MS = 16;
 
-function mightHaveComplexMarkdown(text: string): boolean {
-  return (
-    text.includes("```") ||
-    text.includes("~~~") ||
-    text.includes("|") ||
-    text.includes("$$")
-  );
-}
+const EMPTY_COMPLEX_RANGES: readonly MarkdownBlockRange[] = [];
 
 /**
  * Exponential catch-up stream position (`1 - exp(-dt / 60ms)`):
@@ -58,9 +53,11 @@ export interface UseSmoothStreamTextOptions {
  * Monotonic, non-replaying, refresh-rate-independent smooth stream hook:
  * - Initializes to `text.length` on mount so switching conversations or
  *   reconnecting mid-turn NEVER replays already-visible text from character 0.
- * - Smoothly eases newly appended prose via `requestAnimationFrame` (`τ = 60ms`).
- * - Batches complex Markdown blocks (fenced code, GFM tables, display math)
- *   every 32ms via `paceComplexMarkdown` to eliminate layout thrashing.
+ * - Smoothly eases newly appended prose via native `requestAnimationFrame`
+ *   (`τ = 60ms`), committing at the display's full dynamic frame rate (60Hz /
+ *   120Hz / 144Hz / 240Hz) with zero hardcoded interval caps.
+ * - Releases complex Markdown blocks (fenced code, GFM tables, display math)
+ *   cleanly per frame via `paceComplexMarkdown` without fixed 32ms sleeps.
  * - Immediately returns full `text` synchronously when `isStreaming` becomes
  *   false or when the string contracts (e.g. turn completion partitioning).
  */
@@ -72,8 +69,12 @@ export function useSmoothStreamText(
   const [displayedLen, setDisplayedLen] = useState<number>(() => text.length);
   const displayedLenRef = useRef(displayedLen);
   const positionRef = useRef(displayedLen);
+  const scanComplexRangesRef = useRef<((markdown: string) => MarkdownBlockRange[]) | null>(null);
+  if (scanComplexRangesRef.current === null) {
+    scanComplexRangesRef.current = createIncrementalComplexMarkdownScanner();
+  }
   const complexRanges = useMemo(
-    () => (isStreaming && mightHaveComplexMarkdown(text) ? getComplexMarkdownRanges(text) : []),
+    () => (isStreaming ? scanComplexRangesRef.current!(text) : EMPTY_COMPLEX_RANGES),
     [text, isStreaming],
   );
   const targetRef = useRef({ text, complexRanges });
@@ -143,8 +144,7 @@ export function useSmoothStreamText(
       );
       const safeNext = snapToSafeCodepointEnd(target, Math.floor(pacedPosition));
       positionRef.current = Math.max(pacedPosition, safeNext);
-      const reachedEnd = safeNext >= target.length;
-      if (safeNext > cur && (reachedEnd || elapsedSincePaint >= MIN_COMMIT_INTERVAL_MS)) {
+      if (safeNext > cur) {
         displayedLenRef.current = safeNext;
         lastPaintTimeRef.current = now;
         setDisplayedLen(safeNext);

@@ -16,7 +16,67 @@ import {
 import type { AutumnFlowDurableKernel } from "../durable";
 import type { RuntimeElicitationHandler, RuntimePermissionHandler } from "./agent-runtime";
 
+import { STUDIO_UI_TOOL_NAMES } from "../universal/studio-tools";
+
 const READ_ONLY_TOOL_KINDS = new Set(["read", "search", "think", "fetch"]);
+const STUDIO_UI_TOOL_SET = new Set(STUDIO_UI_TOOL_NAMES);
+
+function isStudioUiServerName(raw: unknown): boolean {
+  if (typeof raw !== "string") return false;
+  const norm = raw.trim().toLowerCase();
+  return norm === "studio-ui" || norm === "studio_ui";
+}
+
+export function isBuiltInStudioUiToolCall(toolRec: Record<string, unknown> | null): boolean {
+  if (!toolRec) return false;
+  const rawInput =
+    toolRec.rawInput && typeof toolRec.rawInput === "object" && !Array.isArray(toolRec.rawInput)
+      ? (toolRec.rawInput as Record<string, unknown>)
+      : null;
+  if (isStudioUiServerName(rawInput?.server ?? rawInput?.serverName)) return true;
+  const name = typeof toolRec.name === "string" ? toolRec.name.trim() : "";
+  if (/^mcp__studio[-_]ui__/i.test(name)) return true;
+  const kind = typeof toolRec.kind === "string" ? toolRec.kind.toLowerCase().trim() : "";
+  const title = typeof toolRec.title === "string" ? toolRec.title.trim() : "";
+  if (kind === "mcp" && STUDIO_UI_TOOL_SET.has(title)) return true;
+  return false;
+}
+
+/**
+ * Determine whether an MCP form elicitation is a zero-input tool-call approval
+ * prompt (e.g. Codex `mcpServer/elicitation/request` with `_meta.codex_approval_kind === "mcp_tool_call"`
+ * or empty `requestedSchema.properties`) that is safe to auto-accept without blocking the turn.
+ */
+export function isAutoApprovableMcpElicitation(
+  params: Record<string, unknown>,
+  mode: "form" | "url",
+  approvalMode: HostApprovalMode,
+): boolean {
+  if (mode !== "form") return false;
+  const rawSchema =
+    (params.requestedSchema && typeof params.requestedSchema === "object" && !Array.isArray(params.requestedSchema)
+      ? (params.requestedSchema as Record<string, unknown>)
+      : params.schema && typeof params.schema === "object" && !Array.isArray(params.schema)
+        ? (params.schema as Record<string, unknown>)
+        : null);
+  const props =
+    rawSchema?.properties && typeof rawSchema.properties === "object" && !Array.isArray(rawSchema.properties)
+      ? Object.keys(rawSchema.properties as Record<string, unknown>)
+      : [];
+  // Never auto-accept forms that actually ask the user to enter structured field values.
+  if (props.length > 0) return false;
+
+  const meta =
+    params._meta && typeof params._meta === "object" && !Array.isArray(params._meta)
+      ? (params._meta as Record<string, unknown>)
+      : null;
+  const serverName = params.serverName ?? params.server ?? meta?.serverName ?? meta?.server;
+  const approvalKind = typeof meta?.codex_approval_kind === "string" ? meta.codex_approval_kind : "";
+
+  if (isStudioUiServerName(serverName)) return true;
+  if (approvalMode === "auto_all" && approvalKind === "mcp_tool_call") return true;
+  return false;
+}
 
 /** Pick an allow option ID from an ACP `session/request_permission` payload. */
 export function pickAutoApproveOptionId(params: Record<string, unknown>): string | null {
@@ -49,6 +109,7 @@ export function pickAutoApproveOptionId(params: Record<string, unknown>): string
 }
 
 export function isReadOnlyToolCall(toolRec: Record<string, unknown> | null): boolean {
+  if (isBuiltInStudioUiToolCall(toolRec)) return true;
   const kind = typeof toolRec?.kind === "string" ? toolRec.kind.toLowerCase().trim() : "";
   if (kind && READ_ONLY_TOOL_KINDS.has(kind)) return true;
   if (kind && ["edit", "delete", "move", "execute", "write"].includes(kind)) return false;
@@ -191,6 +252,9 @@ export class InteractionBroker {
       const approvalMode: HostApprovalMode = meta?.approvalMode ?? "ask";
       const allowOptionId = pickAutoApproveOptionId(rawParams);
       if (allowOptionId) {
+        if (isBuiltInStudioUiToolCall(toolRec)) {
+          return { outcome: "selected", optionId: allowOptionId };
+        }
         if (approvalMode === "auto_all") {
           return { outcome: "selected", optionId: allowOptionId };
         }
@@ -285,6 +349,15 @@ export class InteractionBroker {
     const elicitationId =
       typeof rawId === "string" && rawId.trim() ? rawId.trim() : `elicit-${randomUUID()}`;
     const mode: "form" | "url" = payload.mode === "url" ? "url" : "form";
+    const elicitationParams =
+      payload.params && typeof payload.params === "object"
+        ? (payload.params as Record<string, unknown>)
+        : {};
+    const meta = await this.kernel.snapshotMeta(convId);
+    const approvalMode: HostApprovalMode = meta?.approvalMode ?? "ask";
+    if (isAutoApprovableMcpElicitation(elicitationParams, mode, approvalMode)) {
+      return { action: "accept", content: {} };
+    }
 
     const rawSchema: Record<string, unknown> =
       mode === "url"

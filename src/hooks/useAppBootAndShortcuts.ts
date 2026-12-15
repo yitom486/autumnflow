@@ -17,7 +17,7 @@ export interface UseAppBootAndShortcutsOptions {
  * 1. Initialize theme on mount.
  * 2. Keep selected agent valid as the Chord StudioCatalog agent list arrives.
  * 3. Populate default workspace when empty (via gateway /workspace/default).
- * 4. Global hotkeys: Ctrl+` (Terminal), Ctrl+Shift+D (Git Diff), Ctrl+O (Open Directory).
+ * 4. Global hotkeys: Ctrl+Shift+D (Git Diff), Ctrl+O (Open Directory).
  */
 export function useAppBootAndShortcuts({
   agents,
@@ -57,12 +57,6 @@ export function useAppBootAndShortcuts({
 
   useEffect(() => {
     const handleKeyDown = async (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "`") {
-        e.preventDefault();
-        const cur = useStudioStore.getState();
-        cur.setTerminalOpen(!cur.terminalOpen);
-        return;
-      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "D" || e.key === "d")) {
         e.preventDefault();
         const cur = useStudioStore.getState();

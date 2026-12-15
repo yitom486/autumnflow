@@ -32,6 +32,7 @@ import type { Message } from "./message-types";
 import type { PendingElicitation, PendingPermission, AgentSummary } from "./universal-api";
 import type { QueuedPrompt, UsageState } from "@/stores/studio/types";
 import type { SessionItem } from "@/components/universal/SessionRow";
+import { mergeAssistantTurns } from "@/lib/threads";
 
 function formatTime(epochMs: number): string {
   try {
@@ -55,10 +56,19 @@ export function durableUsageToUsageState(usage: DurableUsage | null | undefined)
   const thoughtTokens = usage.thoughtTokens ?? undefined;
   const cachedTokens = usage.cachedReadTokens ?? undefined;
   const cachedWriteTokens = usage.cachedWriteTokens ?? undefined;
+  const explicitPromptTokens = usage.promptTokens ?? undefined;
+  // Normalize prompt token denominator across runtimes:
+  // - Prefer explicit `promptTokens` emitted by `@yitom/acp-client` (Codex, Claude, Pi).
+  // - For historical Codex SQLite rows written before `promptTokens` existed, OpenAI's
+  //   `inputTokens` already included `cachedReadTokens` (so `input + cached > used`).
   const promptTokens =
-    inputTokens !== undefined && cachedTokens !== undefined
-      ? inputTokens + cachedTokens
-      : inputTokens;
+    explicitPromptTokens !== undefined
+      ? explicitPromptTokens
+      : inputTokens !== undefined && cachedTokens !== undefined
+        ? used > 0 && inputTokens >= cachedTokens && inputTokens + cachedTokens > used
+          ? inputTokens
+          : inputTokens + cachedTokens + (cachedWriteTokens ?? 0)
+        : inputTokens;
   const cacheHitRate =
     promptTokens && promptTokens > 0 && cachedTokens !== undefined
       ? Math.min(1, Math.max(0, cachedTokens / promptTokens))
@@ -154,6 +164,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
         id: `entry-${entry.id}`,
         entryId: entry.id,
         role: "user",
+        ...(d.steerTurnId && d.requestId ? { steer: { turnId: d.steerTurnId, requestId: d.requestId } } : {}),
         content: d.displayText || d.text,
         timestamp: formatTime(d.createdAt),
         images: d.images.length > 0 ? d.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
@@ -162,6 +173,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
     }
     case "af.turn": {
       const d = entry.data;
+      const messageId = d.turnId.trim() ? `turn-${d.turnId}` : `entry-${entry.id}`;
       const content =
         d.text ||
         (d.status === "error" && d.errorMessage
@@ -172,7 +184,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
               ? "_已取消本轮响应。_"
               : "");
       return {
-        id: `entry-${entry.id}`,
+        id: messageId,
         entryId: entry.id,
         turnId: d.turnId,
         role: "assistant",
@@ -271,7 +283,14 @@ export function projectTranscriptMessages(transcript: TranscriptWindowDto | unde
   if (!transcript?.entries || transcript.entries.length === 0) return [];
   const cached = transcriptMessagesCache.get(transcript);
   if (cached) return cached;
-  const messages = transcript.entries.map(entryToMessageCached);
+  // Auto-resume prompts are internal continuation instructions. They stay in
+  // the durable transcript for circuit-breaking/forking, but must not render
+  // as user chat bubbles.
+  const messages = transcript.entries
+    .filter(
+      (entry) => !(entry.kind === "af.user" && entry.data.requestId?.startsWith("auto-resume-")),
+    )
+    .map(entryToMessageCached);
   transcriptMessagesCache.set(transcript, messages);
   return messages;
 }
@@ -292,7 +311,7 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
     (subagentHint ? `子任务运行中：${subagentHint.label || subagentHint.id}` : undefined);
 
   const msg: Message = {
-    id: `live-${live.turnId}`,
+    id: `turn-${live.turnId}`,
     turnId: live.turnId,
     role: "assistant",
     content: live.text,
@@ -325,6 +344,7 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
     startedAt: live.startedAt ?? undefined,
     isStreaming: true,
     statusHint,
+    retryNotice: live.retryNotice ?? undefined,
   };
   liveMessageCache.set(live, msg);
   return msg;
@@ -338,14 +358,121 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
  * ticks so downstream `WeakMap` caches (`convertAcpMessages`, assistant-ui's
  * external store converter, and `React.memo` on tool cards) stay O(1).
  */
+function addUsagePart(a: number | undefined, b: number | undefined): number | undefined {
+  if (a === undefined) return b;
+  if (b === undefined) return a;
+  return a + b;
+}
+
+function mergeDisplayUsage(
+  previous: Message["usage"],
+  incoming: Message["usage"],
+): Message["usage"] {
+  if (!previous) return incoming;
+  if (!incoming) return previous;
+  const previousCost = previous.cost;
+  const incomingCost = incoming.cost;
+  return {
+    ...incoming,
+    // used/size describe the context snapshot; keep the newest window.
+    used: incoming.used || previous.used,
+    size: incoming.size || previous.size,
+    cost:
+      previousCost && incomingCost && previousCost.currency === incomingCost.currency
+        ? { amount: previousCost.amount + incomingCost.amount, currency: incomingCost.currency }
+        : incomingCost ?? previousCost,
+    cachedTokens: addUsagePart(previous.cachedTokens, incoming.cachedTokens),
+    inputTokens: addUsagePart(previous.inputTokens, incoming.inputTokens),
+    outputTokens: addUsagePart(previous.outputTokens, incoming.outputTokens),
+    totalTokens: addUsagePart(previous.totalTokens, incoming.totalTokens),
+    thoughtTokens: addUsagePart(previous.thoughtTokens, incoming.thoughtTokens),
+    cachedWriteTokens: addUsagePart(previous.cachedWriteTokens, incoming.cachedWriteTokens),
+    sessionInputTokens: incoming.sessionInputTokens ?? previous.sessionInputTokens,
+    sessionOutputTokens: incoming.sessionOutputTokens ?? previous.sessionOutputTokens,
+    sessionTotalTokens: incoming.sessionTotalTokens ?? previous.sessionTotalTokens,
+  };
+}
+
+const TURN_STATUS_PRIORITY: Record<NonNullable<Message["turnStatus"]>, number> = {
+  error: 4,
+  interrupted: 3,
+  cancelled: 2,
+  done: 1,
+};
+
+/**
+ * A late background fragment often follows a failed main turn. Keep the most
+ * severe terminal state so the merged card still renders its error banner and
+ * resume action instead of being downgraded to the background turn's `done`.
+ */
+function mergeAssistantStatus(
+  previous: Message,
+  incoming: Message,
+): Pick<Message, "turnStatus" | "stopReason" | "errorMessage"> {
+  const previousRank = previous.turnStatus ? TURN_STATUS_PRIORITY[previous.turnStatus] : 0;
+  const incomingRank = incoming.turnStatus ? TURN_STATUS_PRIORITY[incoming.turnStatus] : 0;
+  const source = incomingRank >= previousRank ? incoming : previous;
+  return {
+    turnStatus: source.turnStatus ?? previous.turnStatus ?? incoming.turnStatus,
+    stopReason: source.stopReason ?? previous.stopReason ?? incoming.stopReason,
+    errorMessage: source.errorMessage ?? previous.errorMessage ?? incoming.errorMessage,
+  };
+}
+
+/**
+ * Background ACP turns are durable assistant entries, not new chat bubbles.
+ * Fold them into the preceding assistant bubble so late background work stays
+ * visible in context without leaving a trail of tiny tool-only cards.
+ *
+ * The group keeps the first message id: assistant-ui's external store updates
+ * that message in place as later background turns arrive instead of retaining
+ * each one as a sibling branch.
+ */
+export function coalesceBackgroundAssistantMessages(messages: Message[]): Message[] {
+  const out: Message[] = [];
+  let changed = false;
+  for (const msg of messages) {
+    const prev = out[out.length - 1];
+    const adjacentAssistant =
+      prev?.role === "assistant" &&
+      msg.role === "assistant" &&
+      msg.stopReason === "background";
+    if (!adjacentAssistant) {
+      out.push(msg);
+      continue;
+    }
+
+    const [merged] = mergeAssistantTurns([prev, msg]);
+    out[out.length - 1] = {
+      ...merged,
+      // Keep the group id stable while latest entry metadata stays actionable.
+      id: prev.id,
+      entryId: msg.entryId ?? prev.entryId,
+      turnId: msg.turnId ?? prev.turnId,
+      ...mergeAssistantStatus(prev, msg),
+      timestamp: msg.timestamp || prev.timestamp,
+      startedAt: prev.startedAt ?? msg.startedAt,
+      completedAt: msg.completedAt ?? prev.completedAt,
+      seenAt: msg.seenAt ?? prev.seenAt,
+      usage: mergeDisplayUsage(prev.usage, msg.usage),
+      citations: msg.citations?.length ? msg.citations : prev.citations,
+      statusHint: msg.statusHint ?? prev.statusHint,
+      model: msg.model ?? prev.model,
+      mode: msg.mode ?? prev.mode,
+    };
+    changed = true;
+  }
+  return changed ? out : messages;
+}
+
 export function projectTranscriptAndLiveToMessages(
   transcript: TranscriptWindowDto | undefined,
   live: LiveTurnState | undefined,
 ): Message[] {
   const committed = projectTranscriptMessages(transcript);
   const liveMsg = projectLiveMessage(live);
-  if (!liveMsg) return committed;
-  return committed.length === 0 ? [liveMsg] : [...committed, liveMsg];
+  const combined = !liveMsg ? committed : committed.length === 0 ? [liveMsg] : [...committed, liveMsg];
+  return coalesceBackgroundAssistantMessages(combined);
 }
 
 export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | undefined): QueuedPrompt[] {
@@ -353,7 +480,25 @@ export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | und
   return items.map((item) => ({
     id: String(item.submissionId),
     text: item.text,
-    attachments: [],
+    attachments: item.blocks.flatMap((block, i) => {
+      if (i === 0 && block.type === "text" && block.text === item.text) return [];
+      const name =
+        ("name" in block && block.name) ||
+        ("uri" in block && block.uri) ||
+        (block.type === "text" ? "引用文本" : block.type);
+      const mimeType = ("mimeType" in block && block.mimeType) || "text/plain";
+      return [
+        {
+          id: "queue-" + item.submissionId + "-" + i,
+          name,
+          mimeType,
+          block: { ...block },
+          size:
+            "data" in block ? Math.floor(block.data.length * 0.75) : "text" in block ? (block.text?.length ?? 0) : 0,
+          ...(block.type === "image" ? { preview: item.images.find((img) => img.name === block.name)?.src } : {}),
+        },
+      ];
+    }),
     createdAt: item.createdAt,
   }));
 }

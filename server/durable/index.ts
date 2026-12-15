@@ -1,4 +1,5 @@
 export {
+  BackgroundTasksDoc,
   CapabilitiesDoc,
   ConversationCatalogDoc,
   ConversationMetaDoc,
@@ -26,6 +27,7 @@ export {
   type CreateConversationInput,
   type EnqueueSubmissionInput,
   type OpenDurableKernelOptions,
+  type OrphanConversationRepairReport,
   type RestartRecoveryReport,
   type SettleTurnInput,
 } from "./kernel";
@@ -35,4 +37,4 @@ export {
   ToolOutputChannel,
   ToolOutputSpool,
 } from "./output-spool";
-export { TurnEventProjector, type TurnProjectorOptions } from "./projector";
+export { TurnEventProjector, extractTextFromContent, type TurnProjectorOptions } from "./projector";

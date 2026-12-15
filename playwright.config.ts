@@ -12,6 +12,8 @@ export default defineConfig({
   // retry absorbs the timing flakes without hiding real failures: a broken
   // behaviour fails both attempts.
   retries: process.env.CI ? 1 : 0,
+  // Shard individual tests across CI machines. Each machine still owns one desktop/clipboard.
+  fullyParallel: true,
   workers: 1,
   reporter: [["list"], ["html", { open: "never" }]],
   use: {

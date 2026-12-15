@@ -34,6 +34,7 @@ import {
   emptyLiveTurnState,
   mergeDurableUsage,
   toStrictJson,
+  type BackgroundTasksState,
   type CapabilitiesState,
   type CompactionEntryData,
   type ConversationCatalogRow,
@@ -61,6 +62,7 @@ import {
   type WorkspacesState,
 } from "../../shared/durable-types";
 import {
+  BackgroundTasksDoc,
   CapabilitiesDoc,
   ConversationCatalogDoc,
   ConversationMetaDoc,
@@ -108,6 +110,7 @@ export interface CreateConversationInput {
 }
 
 export interface EnqueueSubmissionInput {
+  interrupt?: boolean;
   requestId?: string;
   text: string;
   displayText?: string;
@@ -131,7 +134,7 @@ interface StartedTurn {
 
 type PromptAdmission =
   | ({ outcome: "started" } & StartedTurn)
-  | { outcome: "queued"; submissionId: number; duplicate: boolean };
+  | { outcome: "queued"; submissionId: number; duplicate: boolean; interruptFor?: string };
 
 interface StartedQueuedTurn {
   turn: StartedTurn;
@@ -153,6 +156,25 @@ export interface SettleTurnInput {
 export interface RestartRecoveryReport {
   recoveredConversations: number[];
   preservedInboxItems: number;
+  recoveredBackgroundTaskConversations: number[];
+}
+
+export interface OrphanConversationRepairReport {
+  adoptedConversations: Array<{ conversationId: number; cwd: string }>;
+  prunedConversations: number[];
+}
+
+/** Empty unfiled placeholders older than this are safe to remove at boot. */
+const EMPTY_ORPHAN_GRACE_MS = 60 * 60 * 1000;
+
+/** Read the workspace recorded on a tool call, when the agent provided one. */
+function toolCallCwd(rawInput: TurnEntryData["toolCalls"][number]["rawInput"]): string | null {
+  if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
+  const cwd = rawInput["cwd"];
+  if (typeof cwd !== "string") return null;
+  const trimmed = cwd.trim();
+  if (!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return null;
+  return trimmed;
 }
 
 export function asConversationId(id: number): ConversationId {
@@ -321,11 +343,12 @@ export class AutumnFlowDurableKernel {
    */
   async recoverAfterRestart(ctx: Context = BACKGROUND_CONTEXT): Promise<RestartRecoveryReport> {
     const recoveredConversations: number[] = [];
+    const recoveredBackgroundTaskConversations: number[] = [];
     let preservedInboxItems = 0;
 
     const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
     if (!catalog) {
-      return { recoveredConversations, preservedInboxItems };
+      return { recoveredConversations, preservedInboxItems, recoveredBackgroundTaskConversations };
     }
 
     for (const row of Object.values(catalog.byId)) {
@@ -333,23 +356,31 @@ export class AutumnFlowDurableKernel {
       const live = await this.session.snapshot(LiveTurnDoc, convId, ctx);
       const inbox = await this.session.snapshot(InboxDoc, convId, ctx);
       const interactions = await this.session.snapshot(PendingInteractionsDoc, convId, ctx);
+      const bgTasks = await this.session.snapshot(BackgroundTasksDoc, convId, ctx);
       preservedInboxItems += inbox?.items.length ?? 0;
 
       const needsLiveRecovery = Boolean(live?.active);
       const needsInteractionClear =
         (interactions?.permissions.length ?? 0) > 0 || (interactions?.elicitations.length ?? 0) > 0;
+      const needsBgRecovery = Boolean(
+        bgTasks?.items.some((item) => item.status === "running"),
+      );
       const needsCatalogFix = row.running || row.awaitingInteraction;
 
-      if (!needsLiveRecovery && !needsInteractionClear && !needsCatalogFix) continue;
+      if (!needsLiveRecovery && !needsInteractionClear && !needsBgRecovery && !needsCatalogFix) {
+        continue;
+      }
 
       await this.session.commit(async (tx) => {
         const ts = this.now();
         const liveDraft = await tx.doc(LiveTurnDoc, convId);
         const interDraft = await tx.doc(PendingInteractionsDoc, convId);
+        const bgDraft = await tx.doc(BackgroundTasksDoc, convId);
         const metaDraft = await tx.doc(ConversationMetaDoc, convId);
         const inboxDraft = await tx.doc(InboxDoc, convId);
         const catDraft = await tx.doc(ConversationCatalogDoc);
 
+        delete inboxDraft.interruptFor;
         if (liveDraft.active && liveDraft.turnId) {
           const turnData: TurnEntryData = {
             turnId: liveDraft.turnId,
@@ -395,6 +426,35 @@ export class AutumnFlowDurableKernel {
           recoveredConversations.push(row.conversationId);
         }
 
+        if (needsBgRecovery) {
+          const interruptedTitles: string[] = [];
+          bgDraft.items = bgDraft.items.map((item) => {
+            if (item.status !== "running") return item;
+            interruptedTitles.push(item.title);
+            return {
+              ...item,
+              status: "interrupted",
+              updatedAt: ts,
+              completedAt: ts,
+              canStop: false,
+              summary: item.summary
+                ? `${item.summary}（因进程重启或关机中断）`
+                : "因宿主进程重启或关机中断",
+            };
+          });
+          if (interruptedTitles.length > 0) {
+            recoveredBackgroundTaskConversations.push(row.conversationId);
+            await tx.appendEntry(AfSystemEntry, convId, {
+              data: {
+                kind: "background_task",
+                text: `以下后台任务因进程重启或关机中断：${interruptedTitles.join("、")}。重启后将自动接续或可手动「继续执行」。`,
+                createdAt: ts,
+              },
+            });
+            metaDraft.updatedAt = ts;
+          }
+        }
+
         interDraft.permissions = [];
         interDraft.elicitations = [];
 
@@ -411,7 +471,80 @@ export class AutumnFlowDurableKernel {
       }, ctx);
     }
 
-    return { recoveredConversations, preservedInboxItems };
+    return {
+      recoveredConversations,
+      preservedInboxItems,
+      recoveredBackgroundTaskConversations,
+    };
+  }
+
+  /**
+   * Repair conversations that predate workspace tracking.
+   *
+   * A conversation without `cwd` used to be rendered under whichever project
+   * happened to be open, so bootstrap leftovers followed every new project.
+   * Adopt a workspace when the transcript names exactly one, and prune empty
+   * untitled placeholders that never received a message.
+   */
+  async repairOrphanConversations(
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<OrphanConversationRepairReport> {
+    const report: OrphanConversationRepairReport = {
+      adoptedConversations: [],
+      prunedConversations: [],
+    };
+    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    if (!catalog) return report;
+    const now = this.now();
+
+    for (const row of Object.values(catalog.byId)) {
+      if (
+        row.cwd ||
+        row.origin === "subagent" ||
+        row.parentConversationId !== null ||
+        row.running ||
+        row.awaitingInteraction ||
+        row.queuedCount > 0
+      ) {
+        continue;
+      }
+
+      const { entries } = await this.readEntriesWindow(
+        row.conversationId,
+        { limit: 500 },
+        ctx,
+      );
+
+      if (entries.length === 0) {
+        if (!row.title && now - row.updatedAt >= EMPTY_ORPHAN_GRACE_MS) {
+          await this.deleteConversation(row.conversationId, ctx);
+          report.prunedConversations.push(row.conversationId);
+        }
+        continue;
+      }
+
+      const observedCwds = new Set<string>();
+      for (const entry of entries) {
+        if (entry.kind !== "af.turn") continue;
+        for (const call of entry.data.toolCalls) {
+          const cwd = toolCallCwd(call.rawInput);
+          if (cwd) observedCwds.add(cwd);
+        }
+      }
+
+      if (observedCwds.size !== 1) continue;
+      const [cwd] = observedCwds;
+      await this.updateMeta(
+        row.conversationId,
+        (draft) => {
+          draft.cwd = cwd;
+        },
+        ctx,
+      );
+      report.adoptedConversations.push({ conversationId: row.conversationId, cwd });
+    }
+
+    return report;
   }
 
   // ── Conversations & Catalog ──
@@ -446,6 +579,7 @@ export class AutumnFlowDurableKernel {
       await tx.doc(LiveTurnDoc, convId);
       await tx.doc(InboxDoc, convId);
       await tx.doc(PendingInteractionsDoc, convId);
+      await tx.doc(BackgroundTasksDoc, convId);
 
       const catDraft = await tx.doc(ConversationCatalogDoc);
       catDraft.byId[String(numId)] = catalogRowFromMeta(numId, metaDraft, {
@@ -505,6 +639,7 @@ export class AutumnFlowDurableKernel {
       await tx.doc(LiveTurnDoc, convId);
       await tx.doc(InboxDoc, convId);
       await tx.doc(PendingInteractionsDoc, convId);
+      await tx.doc(BackgroundTasksDoc, convId);
 
       const catDraft = await tx.doc(ConversationCatalogDoc);
       catDraft.byId[String(numId)] = catalogRowFromMeta(numId, metaDraft, {
@@ -547,6 +682,7 @@ export class AutumnFlowDurableKernel {
       await tx.retireDoc(LiveTurnDoc, convId).catch(() => {});
       await tx.retireDoc(InboxDoc, convId).catch(() => {});
       await tx.retireDoc(PendingInteractionsDoc, convId).catch(() => {});
+      await tx.retireDoc(BackgroundTasksDoc, convId).catch(() => {});
     }, ctx);
   }
 
@@ -674,7 +810,8 @@ export class AutumnFlowDurableKernel {
     return this.session.commit(async (tx) => {
       const inboxDraft = await tx.doc(InboxDoc, convId);
       const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
-      if (idx < 0) return false;
+      if (idx < 0 || inboxDraft.steeringId === submissionId) return false;
+      if (idx === 0) delete inboxDraft.interruptFor;
       inboxDraft.items.splice(idx, 1);
       tx.settleSubmission(asSubmissionId(submissionId), {
         status: "unanswered",
@@ -687,6 +824,101 @@ export class AutumnFlowDurableKernel {
     }, ctx);
   }
 
+  /** Move a queued inbox item to the front of the FIFO queue (index 0). */
+  async prioritizeSubmission(
+    conversationId: number,
+    submissionId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<boolean> {
+    const convId = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inboxDraft = await tx.doc(InboxDoc, convId);
+      const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
+      if (idx <= 0 || inboxDraft.steeringId || inboxDraft.interruptFor) return false;
+      const [item] = inboxDraft.items.splice(idx, 1);
+      inboxDraft.items.unshift(item);
+      return true;
+    }, ctx);
+  }
+
+  async updateQueue(
+    conversationId: number,
+    change: {
+      action: "pause" | "resume" | "move" | "edit" | "interrupt";
+      submissionId?: number;
+      position?: number;
+      text?: string;
+      previous?: string;
+    },
+  ) {
+    const id = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inbox = await tx.doc(InboxDoc, id);
+      const live = await tx.doc(LiveTurnDoc, id);
+      if (inbox.steeringId || inbox.interruptFor) return null;
+      if (change.action === "pause" || change.action === "resume") {
+        inbox.paused = change.action === "pause";
+        return { interruptFor: null };
+      }
+      const idx = inbox.items.findIndex((i) => i.submissionId === change.submissionId);
+      if (idx < 0) return null;
+      const item = inbox.items[idx];
+      if (change.action === "edit") {
+        const text = change.text?.trim();
+        if (!text || (change.previous !== undefined && item.text !== change.previous)) return null;
+        const first = item.blocks[0];
+        if (first?.type === "text" && first.text === item.text) first.text = text;
+        else item.blocks.unshift({ type: "text", text });
+        item.text = text;
+        item.displayText = text;
+      } else {
+        const position = change.action === "interrupt" ? 0 : change.position;
+        if (position === undefined || !Number.isInteger(position) || position < 0 || position >= inbox.items.length)
+          return null;
+        const [moved] = inbox.items.splice(idx, 1);
+        inbox.items.splice(position, 0, moved);
+        if (change.action === "interrupt") {
+          if (live.active && live.turnId) {
+            inbox.interruptFor = live.turnId;
+            return { interruptFor: live.turnId };
+          }
+          inbox.paused = false;
+        }
+      }
+      return { interruptFor: null };
+    }, BACKGROUND_CONTEXT);
+  }
+
+  // Claim before calling the remote runtime. The normal drain and other windows
+  // must never dispatch or withdraw this item while its acknowledgement is pending.
+  async claimSteer(conversationId: number, submissionId: number, turnId: string) {
+    const id = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const live = await tx.doc(LiveTurnDoc, id);
+      const inbox = await tx.doc(InboxDoc, id);
+      const item = inbox.items.find((i) => i.submissionId === submissionId);
+      if (!item || !live.active || live.turnId !== turnId || inbox.steeringId || inbox.interruptFor) return null;
+      inbox.steeringId = submissionId;
+      return copyJson(item) as InboxItemState;
+    }, BACKGROUND_CONTEXT);
+  }
+
+  async finishSteer(conversationId: number, submissionId: number, sent: boolean) {
+    const id = asConversationId(conversationId);
+    return this.session.commit(async (tx) => {
+      const inbox = await tx.doc(InboxDoc, id);
+      if (inbox.steeringId !== submissionId) return false;
+      delete inbox.steeringId;
+      const row = (await tx.doc(ConversationCatalogDoc)).byId[String(id)];
+      if (sent) {
+        inbox.items = inbox.items.filter((item) => item.submissionId !== submissionId);
+        tx.settleSubmission(asSubmissionId(submissionId), { status: "unanswered", reason: "steered" });
+        if (row) row.queuedCount = inbox.items.length;
+      } else inbox.paused = true;
+      return sent && !row?.running && row?.lastTurnStatus === "done";
+    }, BACKGROUND_CONTEXT);
+  }
+
   async popNextInboxItem(
     conversationId: number,
     ctx: Context = BACKGROUND_CONTEXT,
@@ -694,6 +926,7 @@ export class AutumnFlowDurableKernel {
     const convId = asConversationId(conversationId);
     return this.session.commit(async (tx) => {
       const inboxDraft = await tx.doc(InboxDoc, convId);
+      if (inboxDraft.steeringId || inboxDraft.paused || inboxDraft.interruptFor) return null;
       const next = inboxDraft.items.shift() ?? null;
       const catDraft = await tx.doc(ConversationCatalogDoc);
       const catRow = catDraft.byId[String(conversationId)];
@@ -706,6 +939,9 @@ export class AutumnFlowDurableKernel {
     const convId = asConversationId(conversationId);
     return this.session.commit(async (tx) => {
       const inboxDraft = await tx.doc(InboxDoc, convId);
+      if (inboxDraft.steeringId) throw new Error("插话正在提交，请稍后重试");
+      delete inboxDraft.interruptFor;
+      // Clearing messages does not change the user’s pause preference.
       const removed = inboxDraft.items.length;
       for (const item of inboxDraft.items) {
         tx.settleSubmission(asSubmissionId(item.submissionId), {
@@ -747,8 +983,20 @@ export class AutumnFlowDurableKernel {
         }
         return { outcome: "queued", submissionId: Number(existing.id), duplicate: true };
       }
-      if (live.active || shouldQueue()) {
+      const inbox = await tx.doc(InboxDoc, convId);
+      if (input.interrupt && (inbox.steeringId || inbox.interruptFor)) throw new Error("正在处理优先消息，请稍后重试");
+      if (live.active || shouldQueue() || (!input.interrupt && (inbox.paused || inbox.steeringId))) {
         const { submission } = await this.queuePrompt(tx, convId, { ...input, requestId });
+        if (input.interrupt && live.active && live.turnId) {
+          inbox.items.unshift(inbox.items.pop()!);
+          inbox.interruptFor = live.turnId;
+          return {
+            outcome: "queued",
+            submissionId: Number(submission.id),
+            duplicate: false,
+            interruptFor: live.turnId,
+          };
+        }
         return { outcome: "queued", submissionId: Number(submission.id), duplicate: false };
       }
       const turn = await this.writeTurn(tx, convId, live, { ...input, turnId, requestId });
@@ -830,8 +1078,10 @@ export class AutumnFlowDurableKernel {
     tx: Tx,
     conversationId: ConversationId,
     live: LiveTurnState,
+    force = false,
   ): Promise<StartedQueuedTurn | null> {
     const inbox = await tx.doc(InboxDoc, conversationId);
+    if ((inbox.paused && !force) || inbox.steeringId) return null;
     const head = inbox.items[0];
     if (!head) return null;
     const prompt = copyJson(head) as InboxItemState;
@@ -1032,9 +1282,12 @@ export class AutumnFlowDurableKernel {
       }
 
       // Reserve the next turn in the same commit so a new send cannot jump the inbox.
-      const nextTurn = input.status === "done" && input.shouldStartNext?.()
-        ? await this.startInboxHead(tx, convId, liveDraft)
-        : null;
+      const interrupt = inboxDraft.interruptFor === input.turnId && input.status !== "interrupted";
+      delete inboxDraft.interruptFor;
+      const nextTurn =
+        (input.status === "done" || interrupt) && input.shouldStartNext?.()
+          ? await this.startInboxHead(tx, convId, liveDraft, interrupt)
+          : null;
       return { turnEntryId: Number(entry.id), nextTurn };
     }, ctx);
   }
@@ -1349,6 +1602,103 @@ export class AutumnFlowDurableKernel {
     }, ctx);
   }
 
+  /**
+   * Read privacy-safe numeric `af.turn` usage samples updated since `windowStartMs`.
+   * Never extracts prompt text, assistant text, tool outputs, or file paths.
+   * Deduplicates by monotonic entry ID so forked conversations never double-count ancestry.
+   */
+  async readTurnUsageSamples(
+    windowStartMs: number,
+    options: { maxConversations?: number; maxEntriesPerConversation?: number } = {},
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<
+    Array<{
+      entryId: number;
+      conversationId: number;
+      agentId: string;
+      timestampMs: number;
+      usage: NonNullable<TurnEntryData["usage"]>;
+    }>
+  > {
+    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
+    if (!catalog) return [];
+
+    const maxConversations = Math.max(1, Math.min(options.maxConversations ?? 200, 500));
+    const maxEntriesPerConversation = Math.max(
+      10,
+      Math.min(options.maxEntriesPerConversation ?? 400, 1000),
+    );
+    const pageSize = 100;
+
+    const candidates = Object.values(catalog.byId)
+      .filter((row) => row.updatedAt >= windowStartMs)
+      .sort((left, right) => right.updatedAt - left.updatedAt)
+      .slice(0, maxConversations);
+
+    if (candidates.length === 0) return [];
+
+    const seenEntryIds = new Set<number>();
+    const samples: Array<{
+      entryId: number;
+      conversationId: number;
+      agentId: string;
+      timestampMs: number;
+      usage: NonNullable<TurnEntryData["usage"]>;
+    }> = [];
+
+    await this.session.commit(async (tx) => {
+      for (const row of candidates) {
+        const convId = asConversationId(row.conversationId);
+        let maxEntryId: EntryId | undefined;
+        let scanned = 0;
+
+        while (scanned < maxEntriesPerConversation) {
+          const remaining = maxEntriesPerConversation - scanned;
+          const limit = Math.min(pageSize, remaining);
+          const page = await tx.scanEntries(
+            {
+              conversationId: convId,
+              order: "descending",
+              ...(maxEntryId !== undefined ? { maxEntryId } : {}),
+            },
+            limit,
+          );
+          if (page.items.length === 0) break;
+          scanned += page.items.length;
+
+          let reachedBeforeWindow = false;
+          for (const rec of page.items) {
+            const entryId = Number(rec.id);
+            if (AfTurnEntry.is(rec)) {
+              const turnTs = rec.data.completedAt || rec.data.startedAt;
+              if (turnTs < windowStartMs && rec.data.startedAt < windowStartMs) {
+                reachedBeforeWindow = true;
+                break;
+              }
+              if (rec.data.usage && !seenEntryIds.has(entryId)) {
+                seenEntryIds.add(entryId);
+                samples.push({
+                  entryId,
+                  conversationId: row.conversationId,
+                  agentId: row.agentId,
+                  timestampMs: turnTs,
+                  usage: rec.data.usage,
+                });
+              }
+            }
+          }
+
+          if (reachedBeforeWindow || page.items.length < limit) break;
+          const lastId = Number(page.items[page.items.length - 1].id);
+          if (lastId <= 1) break;
+          maxEntryId = asEntryId(lastId - 1);
+        }
+      }
+    }, ctx);
+
+    return samples;
+  }
+
   // ── Snapshots & Live Observers (Bridge into Chord Host Facets) ──
 
   snapshotCatalog(ctx: Context = BACKGROUND_CONTEXT): Promise<Readonly<ConversationCatalogState> | undefined> {
@@ -1394,6 +1744,35 @@ export class AutumnFlowDurableKernel {
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<Readonly<PendingInteractionsState> | undefined> {
     return this.session.snapshot(PendingInteractionsDoc, asConversationId(conversationId), ctx);
+  }
+
+  snapshotBackgroundTasks(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Readonly<BackgroundTasksState> | undefined> {
+    return this.session.snapshot(BackgroundTasksDoc, asConversationId(conversationId), ctx);
+  }
+
+  async saveBackgroundTasks(
+    conversationId: number,
+    state: BackgroundTasksState,
+    persistence: "immediate" | "deferred" = "immediate",
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<void> {
+    const convId = asConversationId(conversationId);
+    await this.session.commit(
+      async (tx) => {
+        const cat = await tx.doc(ConversationCatalogDoc);
+        if (!cat.byId[String(conversationId)]) return;
+        const doc = await tx.doc(BackgroundTasksDoc, convId);
+        doc.items = state.items.map((item) => ({ ...item }));
+      },
+      ctx,
+      {
+        persistence:
+          persistence === "deferred" ? { kind: "deferred", withinMs: 250 } : { kind: "immediate" },
+      },
+    );
   }
 
   observeCatalog(

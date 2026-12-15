@@ -11,4 +11,5 @@ export const STUDIO_MCP_INSTRUCTIONS = [
   "Available tools: show_interactive_card, render_editorial_diagram, render_react_sandbox, prompt_form, list_studio_skills, get_studio_skill.",
   STUDIO_MCP_DISCOVERY_HINT,
   "Use list_studio_skills to discover skill names, then get_studio_skill({name}) to read the relevant design guidance. Discover the actual tool schemas before calling rendering tools.",
+  "Never use show_interactive_card for permission approval or simple yes/no confirmation; use the native ACP session/request_permission or elicitation flow. Never call it without non-empty options/items/metrics/fields.",
 ].join("\n");

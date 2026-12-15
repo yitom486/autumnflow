@@ -1,189 +1,393 @@
+import { executeRemote, inspectRemote, remoteCommand, remoteName } from "../git-remote";
+import { terminalUsesDirectory } from "./terminal";
+import { listWorktrees, manageWorktree } from "../git-worktrees";
+import { lstat } from "node:fs/promises";
 /**
  * /api/universal/git/* — workspace git inspection for the "view code changes" UI.
  * Same trust level as the fs/terminal client capabilities (local dev tool).
  * Guards: cwd must exist + be a git repo; file must stay inside cwd;
  * outputs are byte-capped.
  */
-import { Hono, type Context } from "hono";
-import { spawn } from "node:child_process";
-import * as fs from "node:fs";
-import * as path from "node:path";
+import { createMiddleware } from "hono/factory";
+import { Hono } from "hono";
 import { z } from "zod";
-import { json, jsonBody, optStr, type BodyEnv } from "./shared";
-import { gitSpawnForCwd, parseWslCwd, wslUncFromLinux } from "../wsl";
+import { json, jsonBody, optStr } from "./shared";
 import { errorMessage } from "../errors";
-
-const GIT_MAX_BYTES = 300_000;
-
-/**
- * 跑一条 git 命令。
- *
- * 必须是异步的：spawnSync 会把整个网关的事件循环堵住——文件树在每次文件变动
- * 后都会问一次 git status，智能体提交时会连续写文件，于是 git status 一次次
- * 同步执行，其它请求（回应提问、聊天流）全排在后面，界面就成了"提交中…"卡住。
- */
-function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; out: string }> {
-  return new Promise((resolve) => {
-    try {
-      // WSL 工作区：UNC 做不了子进程 cwd，改走 wsl.exe --cd（仓库语义不变）。
-      const plan = gitSpawnForCwd(process.platform, cwd, args, process.cwd());
-      const child = spawn(plan.shell, plan.args, {
-        cwd: plan.spawnCwd,
-        windowsHide: true,
-      });
-      let out = "";
-      let err = "";
-      let settled = false;
-      const finish = (ok: boolean) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        resolve({ ok, out: (out || err).slice(0, GIT_MAX_BYTES) });
-      };
-      const timer = setTimeout(() => {
-        try { child.kill(); } catch {}
-        finish(false);
-      }, 15_000);
-      child.stdout?.on("data", (d) => { out += String(d); });
-      child.stderr?.on("data", (d) => { err += String(d); });
-      child.on("error", () => finish(false));
-      child.on("close", (code) => finish(code === 0));
-    } catch (err) {
-      resolve({ ok: false, out: (err as Error).message });
-    }
-  });
-}
-
-async function resolveRepo(cwd: string): Promise<{ repo?: string; error?: string }> {
-  if (!cwd || !fs.existsSync(cwd)) {
-    if (process.platform === "win32" && String(cwd || "").trim().startsWith("/")) {
-      return { error: "cwd 不存在：Windows 网关不认 Linux 路径，WSL 目录请用 \\\\wsl$\\<distro>\\... 形式" };
-    }
-    return { error: "cwd 不存在" };
-  }
-  const wsl = process.platform === "win32" ? parseWslCwd(cwd) : null;
-  const top = await runGit(cwd, ["rev-parse", "--show-toplevel"]);
-  if (!top.ok || !top.out.trim()) return { error: "该目录不是 git 仓库" };
-  // WSL 下 rev-parse 吐的是 Linux 路径：映回 UNC，下游 fs 读盘与 prefix 检查才一致。
-  const root = wsl ? wslUncFromLinux(wsl.distro, top.out.trim()) : top.out.trim();
-  // Normalize Windows separators for reliable prefix checks.
-  return { repo: path.normalize(root) };
-}
-
-export interface GitFileChange {
-  path: string;
-  status: string;
-  staged: boolean;
-}
-
-function parsePorcelain(out: string): GitFileChange[] {
-  const changes: GitFileChange[] = [];
-  for (const line of out.split("\n")) {
-    if (!line.trim()) continue;
-    // Format: XY SP path (rename: "old" -> "new")
-    const x = line[0] || " ";
-    const y = line[1] || " ";
-    let p = line.slice(3).trim();
-    const arrow = p.indexOf(" -> ");
-    if (arrow >= 0) p = p.slice(arrow + 4).trim();
-    if ((p.startsWith('"') && p.endsWith('"')) || (p.startsWith("'") && p.endsWith("'"))) {
-      p = p.slice(1, -1);
-    }
-    const staged = x !== " " && x !== "?";
-    const status = x === "?" ? "?" : (x !== " " ? x : y);
-    changes.push({ path: p, status, staged });
-  }
-  return changes.slice(0, 500);
-}
-
-/** Resolve `file` inside `repo`; null when it escapes the repo. */
-function repoRelative(repo: string, file: string): { abs: string; rel: string } | null {
-  const abs = path.normalize(path.resolve(repo, file));
-  if (!file || (abs !== repo && !abs.startsWith(repo + path.sep))) return null;
-  return { abs, rel: path.relative(repo, abs).replace(/\\/g, "/") };
-}
-
+import { runGit, resolveRepo, parsePorcelain, repoRelative, readTextFile } from "../git";
+import { createHash } from "node:crypto";
+import * as path from "node:path";
+export type { GitFileChange } from "../git";
 const fileOpBody = z.looseObject({ cwd: optStr, file: optStr });
-
-/** POST stage/restore share the same shape: {cwd, file} → git <args> -- <rel>. */
-function fileOp(gitArgs: string[], label: string) {
-  return async (c: Context<BodyEnv<z.infer<typeof fileOpBody>>>) => {
-    try {
-      const body = c.get("body");
-      const resolved = await resolveRepo(String(body.cwd || ""));
-      if (!resolved.repo) return json({ ok: false, error: resolved.error }, 400);
-      const target = repoRelative(resolved.repo, String(body.file || ""));
-      if (!target) return json({ ok: false, error: "file 必须位于仓库内" }, 400);
-      const res = await runGit(resolved.repo, [...gitArgs, "--", target.rel]);
-      if (!res.ok) return json({ ok: false, error: res.out || `${label} 失败` }, 500);
-      return json({ ok: true });
-    } catch (err: unknown) {
-      return json({ ok: false, error: errorMessage(err) || `${label} 失败` }, 400);
-    }
-  };
-}
 
 export const gitRouter = new Hono();
 
-gitRouter.post("/stage", jsonBody(fileOpBody), fileOp(["add"], "git add"));
-gitRouter.post("/restore", jsonBody(fileOpBody), fileOp(["restore"], "git restore"));
+// The UI can be open in several windows. Keep branch switches, index changes
+// and network operations on one worktree mutually exclusive across those windows.
+type Worktree = { Variables: { body: { cwd?: string | null }; repo: string } };
+const gitJobs = new Set<string>();
+const reserveWorktree = createMiddleware<Worktree>(async (c, next) => {
+  const { repo, error } = await resolveRepo(c.get("body").cwd ?? "");
+  if (!repo) return json({ ok: false, error }, 400);
+  if (gitJobs.has(repo)) return json({ ok: false, error: "此工作树正在处理 Git 操作，请稍后重试。" }, 409);
+  gitJobs.add(repo);
+  c.set("repo", repo);
+  try {
+    await next();
+  } finally {
+    gitJobs.delete(repo);
+  }
+});
+
+gitRouter.get("/remote", async (c) => {
+  const { repo, error } = await resolveRepo(c.req.query("cwd") ?? "");
+  if (!repo) return json({ ok: false, error }, 400);
+  const remote = c.req.query("remote");
+  if (remote && !remoteName.safeParse(remote).success) return json({ ok: false, error: "远程名无效" }, 400);
+  try {
+    return json({ ok: true, ...(await inspectRemote(repo, remote)) });
+  } catch (err) {
+    return json({ ok: false, error: errorMessage(err) }, 409);
+  }
+});
+
+gitRouter.post("/remote", jsonBody(remoteCommand), reserveWorktree, async (c) => {
+  const command = c.get("body");
+  const repo = c.get("repo");
+  try {
+    return json({ ok: true, ...(await executeRemote(repo, command)) });
+  } catch (err) {
+    return json({ ok: false, error: errorMessage(err) }, 409);
+  }
+});
+
+gitRouter.post("/stage", jsonBody(fileOpBody), reserveWorktree, async (c) => {
+  const repo = c.get("repo");
+  const target = repoRelative(repo, c.get("body").file ?? "");
+  if (!target) return json({ ok: false, error: "file 必须位于仓库内" }, 400);
+  const stat = await lstat(target.abs).catch(() => null);
+  if (stat?.isDirectory()) return json({ ok: false, error: "请选择单个文件" }, 400);
+  const result = await runGit(repo, ["add", "--", target.rel]);
+  return result.ok ? json({ ok: true }) : json({ ok: false, error: result.out || "git add 失败" }, 500);
+});
 
 gitRouter.get("/status", async (c) => {
   const resolved = await resolveRepo(c.req.query("cwd") || "");
   if (!resolved.repo) return json({ ok: false, error: resolved.error }, 400);
   const repo = resolved.repo;
-  const branch = await runGit(repo, ["rev-parse", "--abbrev-ref", "HEAD"]);
-  const porcelain = await runGit(repo, ["status", "--porcelain=v1", "-uall"]);
+  const branch = await runGit(repo, ["symbolic-ref", "--quiet", "HEAD"]);
+  const porcelain = await runGit(repo, ["status", "--porcelain=v1", "-z", "-uall"]);
   if (!porcelain.ok) return json({ ok: false, error: porcelain.out.slice(0, 300) || "git status 失败" }, 500);
+  const files = parsePorcelain(porcelain.out);
   return json({
     ok: true,
     repo,
-    branch: branch.ok ? branch.out.trim() : "",
-    files: parsePorcelain(porcelain.out),
+    branch: branch.ok ? branch.out.trim().replace(/^refs\/heads\//, "") : "HEAD",
+    files: files.slice(0, 500),
+    truncated: !!porcelain.truncated || files.length > 500,
   });
 });
 
-// GET /file?cwd=&file= : before (HEAD) + after (worktree) texts.
-gitRouter.get("/file", async (c) => {
-  const resolved = await resolveRepo(c.req.query("cwd") || "");
-  if (!resolved.repo) return json({ ok: false, error: resolved.error }, 400);
-  const repo = resolved.repo;
-  const target = repoRelative(repo, c.req.query("file") || "");
-  if (!target) return json({ ok: false, error: "file 必须位于仓库内" }, 400);
-  const { abs, rel } = target;
-  const numstat = await runGit(repo, ["diff", "--numstat", "--", rel]);
-  const binary = numstat.ok && numstat.out.split("\n").some((l) => l.startsWith("-\t-\t"));
-  let before: string | null = null;
-  let after: string | null = null;
-  let unified: string | null = null;
-  if (!binary) {
-    const show = await runGit(repo, ["show", `HEAD:${rel}`]);
-    if (show.ok) before = show.out.slice(0, GIT_MAX_BYTES);
+gitRouter.post("/unstage", jsonBody(fileOpBody), reserveWorktree, async (c) => {
+  const { file } = c.get("body");
+  const repo = c.get("repo");
+  const t = repoRelative(repo, file || "");
+  if (!t) return json({ ok: false, error: "路径无效" }, 400);
+  const head = await runGit(repo, ["rev-parse", "--verify", "HEAD"]);
+  const status = await runGit(repo, ["status", "--porcelain=v1", "-z", "-uno"]);
+  const entry = status.ok && parsePorcelain(status.out).find((f) => f.path === t.rel);
+  if (!entry || !entry.staged) return json({ ok: false, error: "暂存区已变化，请刷新" }, 409);
+  const paths = entry.index === "R" && entry.original ? [t.rel, entry.original] : [t.rel];
+  const result = await runGit(repo, [...(head.ok ? ["restore", "--staged"] : ["rm", "--cached"]), "--", ...paths]);
+  return result.ok ? json({ ok: true }) : json({ ok: false, error: result.out }, 409);
+});
+
+const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+
+// A branch switch can leave both the commit and the staged diff unchanged.
+// --revs-only returns an empty string before the first commit.
+async function readHead(repo: string) {
+  const [ref, revision] = await Promise.all([
+    runGit(repo, ["symbolic-ref", "--quiet", "HEAD"]),
+    runGit(repo, ["rev-parse", "--revs-only", "HEAD"]),
+  ]);
+  const head = revision.out.trim();
+  if (!revision.ok || revision.truncated || ref.truncated || (!ref.ok && (ref.out || !head))) return null;
+  return { branch: ref.ok ? ref.out.trim().replace(/^refs\/heads\//, "") : "HEAD", head };
+}
+
+async function readIndex(repo: string) {
+  const [target, diff] = await Promise.all([
+    readHead(repo),
+    runGit(repo, ["diff", "--cached", "--no-ext-diff", "--no-textconv", "--raw", "--no-abbrev", "-z"]),
+  ]);
+  return {
+    branch: target?.branch ?? null,
+    index: target && diff.ok && diff.out && !diff.truncated ? digest(JSON.stringify([repo, target, diff.out])) : null,
+  };
+}
+
+async function readDiff(repo: string, rel: string, scope: string) {
+  const args = scope === "staged" ? ["--cached"] : scope === "working" ? [] : ["HEAD"];
+  const diff = await runGit(repo, [
+    "diff",
+    "--no-ext-diff",
+    "--no-color",
+    "--no-textconv",
+    "--no-renames",
+    "--full-index",
+    "-U3",
+    ...args,
+    "--",
+    rel,
+  ]);
+  const [header, ...parts] = diff.out.split(/(?=^@@ -\d)/m);
+  const hunks =
+    diff.ok && !diff.truncated && !/^(new file|deleted file|old mode|new mode)/m.test(header)
+      ? parts.map((part, i) => ({
+          id: digest(header + part),
+          label: part.split("\n")[0],
+          number: i + 1,
+          patch: header + part,
+        }))
+      : [];
+  return { diff, hunks };
+}
+
+// Only issue a restore token for a complete, readable text diff (including
+// deletions). Use the same read path for review and for the final check.
+async function inspectFile(repo: string, target: { rel: string; abs: string }, scope: string) {
+  const { rel } = target;
+  const working = scope === "working";
+  const fileState = async () => {
     try {
-      if (fs.existsSync(abs) && fs.statSync(abs).isFile()) {
-        const buf = fs.readFileSync(abs);
-        if (!buf.includes(0)) after = buf.toString("utf8").slice(0, GIT_MAX_BYTES);
-      }
+      const stat = await lstat(target.abs, { bigint: true });
+      return stat.isFile() ? [stat.ino, stat.ctimeNs, stat.mtimeNs, stat.size, stat.mode].join(":") : null;
     } catch (err) {
-      // Deleted / unreadable worktree file: the diff view shows "no after" (same as a deletion).
-      console.warn(`[Universal] git/file worktree read failed ${abs}: ${(err as Error).message}`);
-      after = null;
+      return (err as NodeJS.ErrnoException).code === "ENOENT" ? "deleted" : null;
     }
-    const diff = await runGit(repo, ["diff", "HEAD", "--no-color", "-U3", "--", rel]);
-    if (diff.ok && diff.out.trim()) unified = diff.out.slice(0, GIT_MAX_BYTES);
-  }
-  return json({
+  };
+  const start = working ? await fileState() : null;
+  const blob = async (ref: string) => {
+    const res = await runGit(repo, ["show", ref + ":" + rel]);
+    return res.ok ? res : null;
+  };
+  const [a, b, { diff, hunks }, head] = await Promise.all([
+    blob(scope === "working" ? "" : "HEAD"),
+    scope === "staged" ? blob("") : readTextFile(repo, rel),
+    readDiff(repo, rel, scope),
+    working ? readHead(repo) : null,
+  ]);
+  const before = a?.out ?? null,
+    after = typeof b === "string" ? b : (b?.out ?? null);
+  const binary = !!(before?.includes("\0") || after?.includes("\0") || /^Binary files /m.test(diff.out));
+  const omitted = scope !== "staged" && b === null ? await lstat(target.abs).catch(() => null) : null;
+  const truncated = !!(omitted || a?.truncated || (typeof b !== "string" && b?.truncated) || diff.truncated);
+  const unified = diff.ok && diff.out.trim() ? diff.out : null;
+  const restoreSnapshot =
+    head &&
+    start &&
+    a &&
+    unified &&
+    !binary &&
+    !truncated &&
+    (start === "deleted" ? after === null : after !== null) &&
+    start === (await fileState())
+      ? digest(JSON.stringify([repo, head, rel, start, before, after, unified]))
+      : null;
+  return {
     ok: true,
     repo,
     file: rel,
+    restoreSnapshot,
     binary,
-    truncated: (before?.length || 0) >= GIT_MAX_BYTES || (after?.length || 0) >= GIT_MAX_BYTES,
-    before,
-    after,
-    unified,
-  });
+    truncated,
+    before: binary ? null : before,
+    after: binary ? null : after,
+    unified: binary ? null : unified,
+    hunks: binary || truncated ? [] : hunks.map(({ id, label, number }) => ({ id, label, number })),
+  };
+}
+
+gitRouter.get("/file", async (c) => {
+  const { repo, error } = await resolveRepo(c.req.query("cwd") || "");
+  if (!repo) return json({ ok: false, error }, 400);
+  const target = repoRelative(repo, c.req.query("file") || "");
+  if (!target) return json({ ok: false, error: "路径无效" }, 400);
+  const scope = c.req.query("scope") || "all";
+  return json(await inspectFile(repo, target, scope));
 });
+
+gitRouter.post(
+  "/restore",
+  jsonBody(fileOpBody.extend({ snapshot: z.string().optional() })),
+  reserveWorktree,
+  async (c) => {
+    const { file, snapshot } = c.get("body");
+    const repo = c.get("repo");
+    const target = repoRelative(repo, file ?? "");
+    if (!target) return json({ ok: false, error: "路径无效" }, 400);
+    if (!snapshot || (await inspectFile(repo, target, "working")).restoreSnapshot !== snapshot)
+      return json({ ok: false, error: "文件、暂存区或分支已变化，请重新审查后再放弃修改" }, 409);
+    const result = await runGit(repo, ["restore", "--worktree", "--", target.rel]);
+    return result.ok ? json({ ok: true }) : json({ ok: false, error: result.out || "git restore 失败" }, 409);
+  },
+);
+
+gitRouter.post(
+  "/hunk",
+  jsonBody(
+    z.object({ cwd: z.string(), file: z.string(), id: z.string(), action: z.enum(["stage", "unstage", "restore"]) }),
+  ),
+  reserveWorktree,
+  async (c) => {
+    const { file, id, action } = c.get("body");
+    const repo = c.get("repo");
+    const t = repoRelative(repo, file);
+    if (!t) return json({ ok: false, error: "路径无效" }, 400);
+    const { hunks } = await readDiff(repo, t.rel, action === "unstage" ? "staged" : "working");
+    const hunk = hunks.find((h) => h.id === id);
+    if (!hunk) return json({ ok: false, error: "差异已变化，请刷新后重试" }, 409);
+    const res = await runGit(
+      repo,
+      [
+        "apply",
+        "--whitespace=nowarn",
+        ...(action !== "restore" ? ["--cached"] : []),
+        ...(action !== "stage" ? ["--reverse"] : []),
+        "-",
+      ],
+      hunk.patch,
+    );
+    return res.ok ? json({ ok: true }) : json({ ok: false, error: res.out }, 409);
+  },
+);
 
 // Read-only endpoints: any other method is a 405 (not a generic 404).
 gitRouter.all("/status", () => json({ ok: false, error: "method not allowed" }, 405));
 gitRouter.all("/file", () => json({ ok: false, error: "method not allowed" }, 405));
+
+gitRouter.get("/workspace", async (c) => {
+  const { repo, error } = await resolveRepo(c.req.query("cwd") || "");
+  if (!repo) return json({ ok: false, error }, 400);
+  const [index, worktrees, [branches, log, stash, remote]] = await Promise.all([
+    readIndex(repo),
+    listWorktrees(repo).catch((err: unknown) => errorMessage(err)),
+    Promise.all(
+      [
+        ["branch", "--list", "--format=%(refname:short)"],
+        ["log", "--graph", "--format=%h %s · %an", "--decorate=short", "-50", "--all"],
+        ["stash", "list", "--format=%H%x09%gs"],
+        ["remote", "get-url", "origin"],
+      ].map((args) => runGit(repo, args)),
+    ),
+  ]);
+  const github =
+    remote.ok &&
+    remote.out.trim().match(/^(?:git@github\.com:|https:\/\/github\.com\/)([\w.-]+\/[\w.-]+?)(?:\.git)?$/i);
+  return json({
+    ok: true,
+    branches: branches.ok ? branches.out.split("\n").filter(Boolean) : [],
+    worktrees: typeof worktrees === "string" ? [] : worktrees,
+    worktreeError: typeof worktrees === "string" ? worktrees : null,
+    log: log.ok ? log.out : "",
+    stashes: stash.ok
+      ? stash.out
+          .trim()
+          .split("\n")
+          .filter(Boolean)
+          .map((s) => ({ id: s.slice(0, s.indexOf("\t")), label: s.slice(s.indexOf("\t") + 1) }))
+      : [],
+    github: github ? github[1] : null,
+    ...index,
+  });
+});
+
+gitRouter.post(
+  "/worktree",
+  jsonBody(
+    z.object({
+      cwd: z.string(),
+      operation: z.enum(["lock", "unlock", "remove"]),
+      snapshot: z.string().regex(/^[a-f0-9]{64}$/),
+    }),
+  ),
+  reserveWorktree,
+  async (c) => {
+    const { operation, snapshot } = c.get("body");
+    try {
+      return json({
+        ok: true,
+        message: await manageWorktree(c.get("repo"), snapshot, operation, gitJobs, terminalUsesDirectory),
+      });
+    } catch (err) {
+      return json({ ok: false, error: errorMessage(err) }, 409);
+    }
+  },
+);
+
+gitRouter.post(
+  "/action",
+  jsonBody(
+    z.object({
+      cwd: z.string(),
+      action: z.enum(["commit", "branch", "switch", "worktree", "worktree-existing", "stash", "apply", "merge"]),
+      value: z.string().trim().max(5000),
+      index: z.string().optional(),
+    }),
+  ),
+  reserveWorktree,
+  async (c) => {
+    const { action, value, index } = c.get("body");
+    const repo = c.get("repo");
+    const invalid = (error: string) => json({ ok: false, error }, 409);
+    if (!value || value.includes("\0")) return invalid("请输入名称或提交说明");
+    let args: string[];
+    let success: string | undefined;
+    if (action === "commit") {
+      if (!index || (await readIndex(repo)).index !== index)
+        return invalid("分支、HEAD 或暂存区已变化，请刷新并重新审查");
+      args = ["commit", "-m", value];
+    } else if (action === "stash") {
+      args = ["stash", "push", "-m", value];
+    } else if (action === "apply") {
+      const list = await runGit(repo, ["stash", "list", "--format=%H"]);
+      if (!list.ok || !/^[0-9a-f]{40,64}$/.test(value) || !list.out.split("\n").includes(value))
+        return invalid("暂存记录不存在");
+      args = ["stash", "apply", value];
+    } else {
+      if (
+        value.startsWith("-") ||
+        value.startsWith("@{") ||
+        !(await runGit(repo, ["check-ref-format", "refs/heads/" + value])).ok
+      )
+        return invalid("分支名无效");
+      if (action === "worktree" || action === "worktree-existing") {
+        const existing = action === "worktree-existing";
+        const found = await runGit(repo, ["show-ref", "--verify", "--quiet", "refs/heads/" + value]);
+        if (existing !== found.ok)
+          return invalid(existing ? "本地分支不存在" : "分支已存在，请从本地分支列表创建工作树");
+        if (!(await runGit(repo, ["rev-parse", "--verify", existing ? "refs/heads/" + value : "HEAD"])).ok)
+          return invalid("请先完成首次提交");
+
+        const folder =
+          path.basename(repo) + "-" + value.replace(/[^a-zA-Z0-9_.-]/g, "-") + "-" + digest(value).slice(0, 6);
+        success = "已在独立工作树中检出 " + value + "，可打开终端或新建会话。";
+        args = existing
+          ? ["worktree", "add", "--", "../" + folder, value]
+          : ["worktree", "add", "-b", value, "--", "../" + folder, "HEAD"];
+      } else if (action === "branch") args = ["switch", "--no-overwrite-ignore", "-c", value];
+      else {
+        if (!(await runGit(repo, ["show-ref", "--verify", "--quiet", "refs/heads/" + value])).ok)
+          return invalid("请选择现有本地分支");
+        args =
+          action === "merge"
+            ? ["merge", "--ff-only", "--no-overwrite-ignore", "refs/heads/" + value]
+            : ["switch", "--no-overwrite-ignore", "--", value];
+      }
+    }
+    const result = await runGit(repo, args, undefined, args[0] === "worktree" ? 60_000 : 15_000);
+    return result.ok
+      ? json({ ok: true, message: success ?? result.out.trim() })
+      : invalid(result.out || "Git 操作未完成，请刷新后核对状态");
+  },
+);

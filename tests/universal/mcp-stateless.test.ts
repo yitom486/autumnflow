@@ -11,6 +11,10 @@ import {
   stopMcpUiServer,
 } from "../../server/universal/mcp-ui-server";
 import { getStudioMcpHealthSnapshot } from "../../server/runtime/mcp-health";
+import {
+  isAutoApprovableMcpElicitation,
+  isBuiltInStudioUiToolCall,
+} from "../../server/runtime/interaction-broker";
 
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -88,6 +92,19 @@ describe("Studio MCP 2026 stateless transport", () => {
       expect(
         (result.structuredContent as { title?: string } | undefined)?.title,
       ).toBe("无状态卡片");
+
+      const empty = await client.callTool({
+        name: "show_interactive_card",
+        arguments: {
+          title: "空选项",
+          cardType: "decision",
+          data: { options: [] },
+        },
+      });
+      expect(empty.isError).toBe(true);
+      expect(
+        (empty.content as Array<{ type: string; text?: string }>)[0]?.text,
+      ).toContain("至少需要 2 个 options");
 
       expect(responseSessionHeaders.length).toBeGreaterThan(0);
       expect(responseSessionHeaders.every((value) => value === null)).toBe(true);
@@ -336,7 +353,149 @@ describe("Studio MCP 2026 stateless transport", () => {
     expect(response.status).toBe(200);
     await response.text();
     const health = await fetch(new URL("/health", url));
-    const body = (await health.json()) as { activeRequests: number };
+    const body = (await health.json()) as { activeRequests: number; activeStreams: number };
     expect(body.activeRequests).toBe(0);
+    expect(body.activeStreams).toBe(0);
+  });
+
+  it("tracks long-lived subscriptions/listen streams separately from active RPC requests", async () => {
+    const { url } = await startMcpUiServer(0);
+    const controller = new AbortController();
+    const listenResponse = await fetch(url, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream, application/json",
+        "MCP-Protocol-Version": "2026-07-28",
+        "MCP-Method": "subscriptions/listen",
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "subscriptions/listen",
+        params: {
+          notifications: {
+            toolsListChanged: true,
+          },
+          _meta: {
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientCapabilities": {},
+          },
+        },
+      }),
+      signal: controller.signal,
+    });
+
+    try {
+      expect(listenResponse.status).toBe(200);
+      const healthOpen = (await (await fetch(new URL("/health", url))).json()) as {
+        activeRequests: number;
+        activeStreams: number;
+      };
+      expect(healthOpen.activeRequests).toBe(0);
+      expect(healthOpen.activeStreams).toBe(1);
+      expect(getStudioMcpHealthSnapshot().activeRequests).toBe(0);
+    } finally {
+      controller.abort();
+      await listenResponse.body?.cancel().catch(() => {});
+    }
+
+    await delay(50);
+    const healthClosed = (await (await fetch(new URL("/health", url))).json()) as {
+      activeRequests: number;
+      activeStreams: number;
+    };
+    expect(healthClosed.activeRequests).toBe(0);
+    expect(healthClosed.activeStreams).toBe(0);
+  });
+
+  it("annotates all built-in studio-ui tools as read-only & closed-world and auto-approves safe MCP approval elicitations", async () => {
+    const { url } = await startMcpUiServer(0);
+    const transport = new StreamableHTTPClientTransport(new URL(url));
+    const client = new Client({ name: "annotations-test", version: "1.0.0" });
+    try {
+      await client.connect(transport);
+      const listed = await client.listTools();
+      expect(listed.tools.length).toBeGreaterThanOrEqual(6);
+      for (const tool of listed.tools) {
+        expect(tool.annotations?.readOnlyHint).toBe(true);
+        expect(tool.annotations?.destructiveHint).toBe(false);
+        expect(tool.annotations?.openWorldHint).toBe(false);
+      }
+    } finally {
+      await client.close();
+    }
+
+    // InteractionBroker auto-approval guards
+    expect(
+      isBuiltInStudioUiToolCall({
+        kind: "mcp",
+        title: "show_interactive_card",
+        rawInput: { server: "studio-ui", tool: "show_interactive_card" },
+      }),
+    ).toBe(true);
+    expect(
+      isBuiltInStudioUiToolCall({
+        kind: "mcp",
+        title: "drop_table",
+        rawInput: { server: "prod-db", tool: "drop_table" },
+      }),
+    ).toBe(false);
+
+    // Zero-input studio-ui MCP approval elicitation auto-approves even in `ask` mode
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "studio-ui",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call" },
+        },
+        "form",
+        "ask",
+      ),
+    ).toBe(true);
+
+    // External MCP tool-call approval only auto-approves in `auto_all` when schema has no user inputs
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "external-mcp",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call" },
+        },
+        "form",
+        "ask",
+      ),
+    ).toBe(false);
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "external-mcp",
+          requestedSchema: { type: "object", properties: {} },
+          _meta: { codex_approval_kind: "mcp_tool_call" },
+        },
+        "form",
+        "auto_all",
+      ),
+    ).toBe(true);
+
+    // Real user-input forms and URL consent prompts are NEVER auto-approved
+    expect(
+      isAutoApprovableMcpElicitation(
+        {
+          serverName: "studio-ui",
+          requestedSchema: { type: "object", properties: { env: { type: "string" } } },
+        },
+        "form",
+        "auto_all",
+      ),
+    ).toBe(false);
+    expect(
+      isAutoApprovableMcpElicitation(
+        { serverName: "studio-ui", url: "https://example.com" },
+        "url",
+        "auto_all",
+      ),
+    ).toBe(false);
   });
 });

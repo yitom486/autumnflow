@@ -31,3 +31,6 @@ scratch/studio-resources-live*
 
 # WorkBuddy agent memory (local, per-machine)
 .workbuddy-ai/
+
+# Local bot upload cache (per-machine runtime data)
+.tele_bot_uploads/

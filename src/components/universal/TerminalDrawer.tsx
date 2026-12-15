@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -7,9 +8,12 @@ import { SerializeAddon } from "@xterm/addon-serialize";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
 import { Terminal as TerminalIcon, X, Maximize2, Minimize2, Trash2, Folder, Square, Search, ChevronUp, ChevronDown, Download, RefreshCw, Power, Plus } from "lucide-react";
+import { Textarea } from "@/components/ui/textarea";
+import { openFile } from "@/lib/workbench-actions";
 import { Button } from "@/components/ui/button";
-import { useWorkspaceDefaultQuery } from "@/lib/acp-queries";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { useQueryClient } from "@tanstack/react-query";
+import { acpKeys, useWorkspaceDefaultQuery } from "@/lib/acp-queries";
+import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { ptyStatus, ptyResize, ptyWsCandidateBases, buildPtyWsUrl } from "@/lib/universal-api";
 import { apiFetch, getGatewayBase, withTokenQuery } from "@/lib/gateway-auth";
 import { parseWslDistro } from "@/lib/wsl-distro";
@@ -22,12 +26,12 @@ export { parseWslDistro };
 /** 抽屉传输模式：pty=真交互 shell；oneshot=单次执行（PTY 不可用时回落）。 */
 export type TerminalMode = "probing" | "pty" | "oneshot";
 
-/** 终端输出写屏上限：超长只保留前 128KB 并注明，避免巨量输出卡死 xterm。 */
+/** 终端输出写屏上限：超长保留开头和退出信息，避免巨量输出卡死 xterm。 */
 export const TERMINAL_OUTPUT_CAP = 131072;
 
 /**
  * 输出截断（纯函数，可测）：决定本块写多少、是否已触顶。
- * 调用方触顶后应 cancel reader 并打印截断提示。
+ * 达到上限后继续读到结束，取消读取会停止正在执行的命令。
  */
 export function applyTerminalCap(
   written: number,
@@ -111,8 +115,17 @@ export interface TerminalDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   cwd: string | null;
+  shellCwd?: string;
+  onShellCwd?: (cwd: string | undefined) => void;
   /** Stable id for this terminal window (per-window geometry + labels). */
   windowId?: string;
+  docked?: boolean;
+  onDock?: () => void;
+  onOpenGit?: () => void;
+  toolbar?: HTMLElement | null;
+  prefill?: string;
+  onReturn?: () => void;
+  canSend?: boolean;
   /** Short visible label (#1, #2) so multiple windows are distinguishable. */
   label?: string;
   /** Stacking order when multiple terminal windows are open. */
@@ -164,13 +177,13 @@ export function defaultTerminalGeom(vw: number, vh: number): TerminalGeom {
 }
 
 export function clampTerminalGeom(g: TerminalGeom, vw: number, vh: number): TerminalGeom {
-  const w = Math.min(Math.max(Math.round(g.w), TERMINAL_MIN_W), Math.max(TERMINAL_MIN_W, vw - 16));
-  const h = Math.min(Math.max(Math.round(g.h), TERMINAL_MIN_H), Math.max(TERMINAL_MIN_H, vh - 16));
+  const w = Math.min(Math.max(Math.round(g.w), TERMINAL_MIN_W), Math.max(1, vw - 16));
+  const h = Math.min(Math.max(Math.round(g.h), TERMINAL_MIN_H), Math.max(1, vh - 16));
   return {
     w,
     h,
-    x: Math.min(Math.max(Math.round(g.x), 8 - w + 120), Math.max(8, vw - 80)),
-    y: Math.min(Math.max(Math.round(g.y), 8), Math.max(8, vh - 60)),
+    x: Math.min(Math.max(Math.round(g.x), 8), Math.max(8, vw - w - 8)),
+    y: Math.min(Math.max(Math.round(g.y), 8), Math.max(8, vh - h - 8)),
   };
 }
 
@@ -228,11 +241,20 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   isOpen,
   onClose,
   cwd,
+  shellCwd,
+  onShellCwd,
   windowId,
+  docked = false,
+  onDock,
+  canSend = true,
   label,
   zIndex = 40,
   initialGeom = null,
   onNewWindow,
+  onOpenGit,
+  toolbar,
+  prefill,
+  onReturn,
   onActivate,
   active = true,
 }) => {
@@ -254,11 +276,32 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const geomKey = windowId ? `${TERMINAL_GEOM_KEY}_${windowId}` : TERMINAL_GEOM_KEY;
   const [ptyDead, setPtyDead] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
-  const ptyIdRef = useRef<string>("");
-  // 当前 PTY 会话建连时用的 cwd（shell 内 cd 后即漂移，仅用于“卡片 cwd 与会话是否同目录”的诚实提示）。
-  const sessionCwdRef = useRef<string>("");
-  // 卡片携带的工具 cwd 暂存（探活 effect 消费 store 后放这里，供预填 effect 在注入时做 mismatch 提示）。
-  const cardCwdRef = useRef<string | null>(null);
+  const ptyKey = "af-pty-id-" + windowId;
+  const ptyIdRef = useRef(sessionStorage.getItem(ptyKey) ?? windowId ?? "");
+  const commandId = useRef("");
+  const [preview, setPreview] = useState("");
+  const [ports, setPorts] = useState<string[]>([]);
+  const [lastCommand, setLastCommand] = useState("");
+  const [hasSelection, setHasSelection] = useState(false);
+  const [ending, setEnding] = useState(false);
+  const allowed = useRef(canSend);
+  allowed.current = canSend;
+  const scanOutput = (text: string) => {
+    const urls = text.match(/https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]):\d{1,5}\b/gi);
+    if (urls)
+      setPorts((prev) => [...new Set([...prev, ...urls.map((url) => url.replace("0.0.0.0", "localhost"))])].slice(-6));
+  };
+  const sendSelection = () => {
+    const text = termRef.current?.getSelection();
+    if (!text || !canSend) return;
+    const state = useStudioStore.getState();
+    state.setDraft(
+      [sessionOf(state).draft, "请分析以下终端输出，定位问题并给出修复建议：\n" + text].filter(Boolean).join("\n"),
+    );
+    termRef.current?.clearSelection();
+  };
+  const executeRef = useRef<(cmd: string, term: Terminal) => Promise<void>>(async () => {});
+
   const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const setMode = (m: TerminalMode) => {
     modeRef.current = m;
@@ -278,8 +321,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const currentLineRef = useRef("");
   const historyRef = useRef<string[]>([]);
   const historyIdxRef = useRef(-1);
-  // 聊天卡片“在终端中打开”预填的命令（只填行、不执行，消费后清零）。
-  const prefill = useStudioStore((s) => s.terminalPrefill);
 
   // NOTE: xterm is intentionally statically imported here and nowhere else
   // (verified: only this file references @xterm/*). App.tsx lazy-loads this
@@ -318,6 +359,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   }, [workspaceDefaultQuery.data]);
 
   const activeCwd = resolvedCwd;
+  const liveDirectory = useRef<string | undefined>(undefined);
+  const queryClient = useQueryClient();
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshBranch = () => {
+    if (refreshTimer.current) clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => {
+      void queryClient.invalidateQueries({ queryKey: acpKeys.gitStatus(liveDirectory.current || activeCwd) });
+    }, 500);
+  };
   const hasCwd = activeCwd.trim().length > 0;
 
   const printPrompt = (t: Terminal) => {
@@ -327,7 +377,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     // 浅色下青色对比不足，改用蓝色；深色保持青色。
     const accent = isLightTerminalTheme() ? "\x1b[34m" : "\x1b[36m";
     const wsl = parseWslDistro(activeCwd);
-    const shellTag = wsl ? `WSL ${wsl}` : "PS";
+    const shellTag = wsl ? `WSL ${wsl}` : "Shell";
     t.write(`\r\n${accent}${shellTag} ${short}\x1b[0m\x1b[90m>\x1b[0m `);
   };
 
@@ -354,6 +404,41 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       term.loadAddon(fit);
       // 链接可点（输出里的 URL/文件路径直接打开）
       term.loadAddon(new WebLinksAddon());
+      term.onSelectionChange(() => setHasSelection(term.hasSelection()));
+      term.attachCustomKeyEventHandler((e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+          if (e.type === "keydown") {
+            e.preventDefault();
+            setSearchOpen(true);
+          }
+          return false;
+        }
+        return true;
+      });
+      term.registerLinkProvider({
+        provideLinks(line, callback) {
+          const row = term.buffer.active.getLine(line - 1)?.translateToString(true) ?? "";
+          const links = Array.from(row.matchAll(/(?:[\w.\-/\\]+\.[\w]+):(\d+)(?::\d+)?/g)).map((match) => {
+            const text = match[0],
+              start = match.index! + 1;
+            const path = text.replace(/:\d+(?::\d+)?$/, "");
+            return {
+              text,
+              range: { start: { x: start, y: line }, end: { x: start + text.length - 1, y: line } },
+              activate: () => {
+                if (!allowed.current || !activeCwd) return;
+                const base = liveDirectory.current ?? activeCwd;
+                const absolute = path.startsWith("/") ? path : base + "/" + path;
+                if (!absolute.startsWith(activeCwd + "/")) return;
+                const rel = absolute.slice(activeCwd.length + 1);
+                if (!rel.startsWith("/") && !rel.split("/").includes(".."))
+                  void openFile(activeCwd, rel, { line: Number(match[1]) });
+              },
+            };
+          });
+          callback(links);
+        },
+      });
       // CJK/emoji 列宽按 unicode11（中文输出不对齐的根治）
       const unicode11 = new Unicode11Addon();
       term.loadAddon(unicode11);
@@ -383,14 +468,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         term.writeln("\x1b[33m[未选择工作目录]\x1b[0m \x1b[90m按 Ctrl+O 选择目录，或等待默认工作区加载\x1b[0m");
       }
       term.writeln("\x1b[90mEnter 运行 · Ctrl+` 显示/隐藏\x1b[0m");
-      printPrompt(term);
 
       // Handle key input
       term.onData((data) => {
+        // While probing, never interpret early keystrokes as a one-shot command.
+        if (modeRef.current === "probing") return;
         // PTY 模式：全量透传给 shell（它自己回显；Ctrl+C 即 \x03 即 SIGINT）。
         if (modeRef.current === "pty") {
           const ws = wsRef.current;
-          if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(data);
+            if (data.includes("\r")) refreshBranch();
+          }
           return;
         }
         // 运行中只响应 Ctrl+C（取消），其余输入丢弃防交错
@@ -416,7 +505,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           historyIdxRef.current = -1;
           if (cmd) {
             historyRef.current.push(cmd);
-            executeCommand(cmd, term);
+            void executeRef.current(cmd, term);
           } else {
             printPrompt(term);
           }
@@ -594,8 +683,17 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   }, [maximized, geom, isOpen, searchOpen]);
 
   const handleCancel = () => {
-    abortRef.current?.abort();
-    readerRef.current?.cancel().catch(() => {});
+    const id = commandId.current;
+    if (!id) return;
+    void apiFetch("/api/universal/terminal/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id }),
+    })
+      .then((result) => {
+        if (!result.ok && commandId.current === id) note("尚未确认命令停止，请重试");
+      })
+      .catch(() => note("网关连接失败，命令可能仍在运行"));
   };
 
   const executeCommand = async (command: string, term: Terminal) => {
@@ -612,6 +710,9 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       return;
     }
 
+    if (runningRef.current) return;
+    commandId.current = newPtyId();
+    setLastCommand(command);
     runningRef.current = true;
     setRunning(true);
     const ctrl = new AbortController();
@@ -622,7 +723,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       const res = await apiFetch("/api/universal/terminal/exec", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd: activeCwd, command }),
+        body: JSON.stringify({ cwd: activeCwd, command, id: commandId.current }),
         signal: ctrl.signal,
       });
 
@@ -640,11 +741,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         const reader = res.body.getReader();
         readerRef.current = reader;
         const decoder = new TextDecoder();
+        let truncated = false;
+        let tail = "";
         while (true) {
           const { done, value } = await reader.read();
           if (done) break;
           if (ctrl.signal.aborted) break;
           const text = decoder.decode(value, { stream: true });
+          if (truncated) {
+            tail = (tail + text).slice(-256);
+            continue;
+          }
+          scanOutput(text);
           // Normalize newlines for xterm
           const normalized = text.replace(/\r?\n/g, "\r\n");
           const { write, capped } = applyTerminalCap(written, normalized);
@@ -653,15 +761,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             written += write.length;
           }
           if (capped) {
-            term.writeln("\r\n\x1b[33m[输出超长，已截断，只保留前 128KB]\x1b[0m");
-            try {
-              await reader.cancel();
-            } catch {
-              // ignore
-            }
-            break;
+            // Draining keeps the command alive. Cancelling the response kills the process group.
+            truncated = true;
+            tail = normalized.slice(write.length).slice(-256);
+            term.writeln("\r\n\x1b[33m[输出过长，中间内容已省略]\x1b[0m");
           }
         }
+        if (truncated && !ctrl.signal.aborted) term.write(tail);
       }
     } catch (err: unknown) {
       const errorName = err !== null && typeof err === "object" && "name" in err
@@ -674,72 +780,45 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         term.writeln(`\x1b[31m[错误: ${errorMessage(err)}]\x1b[0m`);
       }
     } finally {
+      commandId.current = "";
       readerRef.current = null;
       abortRef.current = null;
       runningRef.current = false;
       setRunning(false);
+      if (!ctrl.signal.aborted) refreshBranch();
       printPrompt(term);
     }
   };
 
-  // 聊天卡片“在终端中打开”：预填命令到当前行，绝不自动执行。
-  // 抽屉刚打开时终端可能还没建好（同一 effect 内创建），轮询等就绪；
-  // 若有命令正在跑则保留 prefill，等下一轮就绪再填（3s 上限）。
-  // 卡片 cwd 与现存活会话不同目录时只提示、不切会话（loud 原则，不悄悄杀 shell）。
+  executeRef.current = executeCommand;
   useEffect(() => {
-    if (!isOpen || !prefill || !active) return;
-    let cancelled = false;
-    let tries = 0;
-    const consumePrefill = () => {
-      useStudioStore.getState().setTerminalPrefill(null);
-      const cardCwd = cardCwdRef.current;
-      cardCwdRef.current = null;
-      const live = wsRef.current;
-      if (
-        cardCwd &&
-        modeRef.current === "pty" &&
-        live && live.readyState === WebSocket.OPEN &&
-        sessionCwdRef.current &&
-        cardCwd.toLowerCase() !== sessionCwdRef.current.toLowerCase()
-      ) {
-        note(`[工具目录与当前 shell 目录不同，仅填入命令，未切换会话]`);
+    if (!isOpen || !active || !prefill) return;
+    setPreview(prefill);
+  }, [active, isOpen, prefill]);
+
+  // Never type arbitrary tool output into a possibly busy PTY on receipt.
+  const runPreview = () => {
+    if (!preview.trim() || running || mode === "probing" || !termRef.current) return;
+    if (mode === "pty") {
+      const ws = wsRef.current;
+      if (!ws || ws.readyState !== WebSocket.OPEN) return;
+      if (/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(preview)) {
+        note("命令含控制字符，已停止发送");
+        return;
       }
-    };
-    const attempt = () => {
-      if (cancelled) return;
-      const term = termRef.current;
-      if (term && !runningRef.current) {
-        // PTY 模式：把命令“打”进 shell 行，不带回车，绝不自动执行。
-        if (modeRef.current === "pty") {
-          const ws = wsRef.current;
-          if (ws && ws.readyState === WebSocket.OPEN) {
-            ws.send(prefill);
-            consumePrefill();
-            return;
-          }
-        } else if (modeRef.current === "oneshot") {
-          while (currentLineRef.current.length > 0) {
-            term.write("\b \b");
-            currentLineRef.current = currentLineRef.current.slice(0, -1);
-          }
-          currentLineRef.current = prefill;
-          term.write(prefill);
-          consumePrefill();
-          return;
-        }
-      }
-      if (++tries < 30) setTimeout(attempt, 100);
-    };
-    attempt();
-    return () => {
-      cancelled = true;
-    };
-  }, [isOpen, prefill, active]);
+      if (!confirm("将完整内容发送给当前终端。请确认 shell 位于预期目录，当前没有其他程序等待输入。")) return;
+      ws.send(preview + "\r");
+      setLastCommand(preview);
+      refreshBranch();
+    } else void executeCommand(preview, termRef.current);
+    setPreview("");
+    termRef.current.focus();
+  };
 
   const handleClear = () => {
     if (termRef.current) {
       termRef.current.clear();
-      printPrompt(termRef.current);
+      if (modeRef.current === "oneshot") printPrompt(termRef.current);
     }
   };
 
@@ -784,22 +863,41 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     }
   };
 
-  // 显式结束会话：关 WS（服务端随连接杀 shell），置 dead 露出重连入口。
-  // 与右上 X 区分：X 只隐藏，会话保留。
-  const handleKillPty = () => {
-    closePty();
-    sessionCwdRef.current = "";
-    cardCwdRef.current = null;
-    // 轮转 id：服务端旧会话虽在保留期，但新 id 永不续接，保证下次是全新 shell。
-    ptyIdRef.current = "";
-    if (modeRef.current === "pty") {
+  const updateDirectory = (dir?: string) => {
+    if (liveDirectory.current === dir) return;
+    liveDirectory.current = dir;
+    onShellCwd?.(dir);
+    refreshBranch();
+  };
+
+  const handleKillPty = async () => {
+    if (ending || !ptyIdRef.current || !confirm("结束此 shell 及前台程序？")) return;
+    setEnding(true);
+    try {
+      const res = await apiFetch("/api/universal/terminal/pty/end", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ptyId: ptyIdRef.current }),
+      });
+      const result = await res.json();
+      if (!result.ok) throw new Error(result.error);
+      closePty();
+      updateDirectory();
+      ptyIdRef.current = "";
+      sessionStorage.removeItem(ptyKey);
       setPtyDead(true);
-      note("[PTY 会话已手动结束，点重连新建会话]");
+      setPorts([]);
+      note("[PTY 会话已结束，重连将新建 shell]");
+    } catch (err) {
+      note(errorMessage(err));
+    } finally {
+      setEnding(false);
     }
   };
 
   const enterOneshotFallback = (reason: string | null) => {
     closePty();
+    updateDirectory();
     setMode("oneshot");
     if (reason) note(`[真 PTY 不可用：${reason}，已回落单次执行模式]`);
     if (termRef.current && !runningRef.current) printPrompt(termRef.current);
@@ -807,7 +905,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
   // PTY 连接：候选基址逐个试（同源 → 回环直连），全败即回落 oneshot。
   // ptyId 稳定复用：服务端保留期内的同 id 会话直接续接；无可续接才建新 shell。
-  // cwdOverride（卡片携带的工具 cwd）优先于当前工作区；建连目录记入 sessionCwdRef。
+  // 每个终端始终使用所属窗口的启动目录。
   const connectPty = (cwdOverride?: string) => {
     const term = termRef.current;
     if (!term) return;
@@ -816,11 +914,12 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       enterOneshotFallback("未选择工作目录");
       return;
     }
-    sessionCwdRef.current = sessionCwd;
+
     // ptyId 跨开关/重连保持稳定：同 id 才能续接服务端保留期内的原 shell；
     // 显式杀会话（handleKillPty）会轮转 id，保证下次是全新 shell。
     if (!ptyIdRef.current) ptyIdRef.current = newPtyId();
     const ptyId = ptyIdRef.current;
+    sessionStorage.setItem(ptyKey, ptyId);
     const gatewayPort = import.meta.env.DEV ? Number(import.meta.env.VITE_GATEWAY_PORT) : Number(window.location.port);
     const bases = ptyWsCandidateBases(window.location.host, window.location.protocol, gatewayPort, getGatewayBase());
     setPtyDead(false);
@@ -830,8 +929,14 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         return;
       }
       let settled = false;
-      const ws = new WebSocket(withTokenQuery(buildPtyWsUrl(bases[i], ptyId, sessionCwd, 80, 24)));
+      const ws = new WebSocket(withTokenQuery(buildPtyWsUrl(bases[i], ptyId, sessionCwd, 80, 24) + "&trackCwd=1"));
+      ws.binaryType = "arraybuffer";
+      wsRef.current = ws;
       ws.onopen = () => {
+        if (wsRef.current !== ws) {
+          ws.close();
+          return;
+        }
         settled = true;
         wsRef.current = ws;
         setMode("pty");
@@ -839,9 +944,17 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         notifyPtyResize();
       };
       ws.onmessage = (ev) => {
-        if (typeof ev.data === "string") termRef.current?.write(ev.data);
+        if (wsRef.current !== ws) return;
+        if (ev.data instanceof ArrayBuffer) {
+          const dir = new TextDecoder().decode(ev.data);
+          if (!dir || (dir.startsWith("/") && !dir.includes("\0"))) updateDirectory(dir || undefined);
+        } else if (typeof ev.data === "string") {
+          scanOutput(ev.data);
+          termRef.current?.write(ev.data);
+        }
       };
       ws.onerror = () => {
+        if (wsRef.current !== ws) return;
         if (!settled) {
           settled = true;
           try {
@@ -852,7 +965,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           attempt(i + 1);
         }
       };
-      ws.onclose = () => {
+      ws.onclose = (event) => {
+        if (wsRef.current !== ws) return;
         if (!settled) {
           settled = true;
           attempt(i + 1);
@@ -862,8 +976,19 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         //（自动重生会丢 shell 状态还让人困惑，loud 原则）。
         if (wsRef.current === ws) {
           wsRef.current = null;
+          updateDirectory();
           setPtyDead(true);
-          note("[PTY 连接断开，点标题栏重连恢复]");
+          if (event.reason === "workspace mismatch") {
+            ptyIdRef.current = "";
+            sessionStorage.removeItem(ptyKey);
+            note("[终端启动目录已变化，重连将新建 shell]");
+          } else if (event.reason.startsWith("exited-")) {
+            note("[shell 已退出，重连将新建 shell]");
+          } else if (event.reason === "superseded") {
+            note("[该会话已在其他窗口打开，重连将接管会话]");
+          } else {
+            note("[PTY 连接断开，点击重连可尝试恢复]");
+          }
         }
       };
     };
@@ -890,11 +1015,12 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   };
 
   // 打开即探活，隐藏只藏不杀：WS/shell 跨开关保留，真卸载才断（见下）。
-  // 卡片 cwd 在此 single-owner 消费：有则切 resolvedCwd + 建连用它，并暂存供预填做 mismatch 提示。
+  // 工作目录在创建窗口时绑定，由 TerminalWorkspace 分发命令预览。
   useEffect(() => {
-    if (!isOpen || !active) return;
+    if (!isOpen || !activeCwd || ptyDead || runningRef.current) return;
     // 活连接仍在：只重排版，不重建（shell 状态零打扰）。
     const live = wsRef.current;
+    if (live?.readyState === WebSocket.CONNECTING) return;
     if (modeRef.current === "pty" && live && live.readyState === WebSocket.OPEN) {
       try {
         fitAddonRef.current?.fit();
@@ -907,14 +1033,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     let cancelled = false;
     setMode("probing");
     setPtyDead(false);
-    const st = useStudioStore.getState();
-    const cardCwd = (st.terminalCwd || "").trim() || null;
-    if (cardCwd) {
-      cardCwdRef.current = cardCwd;
-      setResolvedCwd(cardCwd);
-      st.setTerminalCwd(null);
-    }
-    const connectCwd = cardCwd || activeCwd;
+    const connectCwd = activeCwd;
     ptyStatus()
       .then((s) => {
         if (cancelled) return;
@@ -929,10 +1048,33 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [isOpen, active]);
+  }, [isOpen, activeCwd]);
 
   // 真卸载才断 WS（隐藏不断，会话保留）。
-  useEffect(() => () => closePty(), []);
+  useEffect(
+    () => () => {
+      closePty();
+      abortRef.current?.abort();
+      termRef.current?.dispose();
+      termRef.current = null;
+      if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+      if (refreshTimer.current) clearTimeout(refreshTimer.current);
+    },
+    [],
+  );
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el || !isOpen || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      fitAddonRef.current?.fit();
+      notifyPtyResize();
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [isOpen, docked]);
+  useEffect(() => {
+    if (isOpen && active && !preview) termRef.current?.focus();
+  }, [active, isOpen, preview]);
 
   // 藏而不杀：从未打开过才不占 DOM；打开过后关闭只 display:none，
   // xterm/WS/shell 全保留，重开零重建（兼修“二次打开白屏”：旧代码 return null
@@ -959,27 +1101,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     />
   );
 
-  return (
+  const compact = !maximized && toolbar;
+  const titleBar = (
     <div
-      className="fixed z-40 bg-card border border-border rounded-xl shadow-xl flex flex-col overflow-hidden"
-      style={{ ...panelStyle, zIndex }}
-      onPointerDownCapture={() => onActivate?.()}
-      aria-hidden={hidden}
-    >
-      {/* Terminal Title Bar（拖拽手柄；按钮区 stopPropagation 不触发拖动） */}
-      <div
-        className={`h-9 px-3 border-b border-border flex items-center justify-between text-xs bg-card select-none shrink-0 ${maximized ? "" : dragging ? "cursor-grabbing touch-none" : "cursor-move touch-none"}`}
+        className={`${compact ? "h-7 w-full px-1" : "h-8 px-2 border-b border-border"} gap-1 overflow-x-auto flex items-center justify-between text-xs bg-card select-none shrink-0 ${maximized || docked ? "" : dragging ? "cursor-grabbing touch-none" : "cursor-move touch-none"}`}
         onPointerDown={(e) => {
           if ((e.target as HTMLElement).closest("button")) return;
-          beginDrag(e, "move");
+          if (!docked) beginDrag(e, "move");
         }}
       >
-        <div className="flex items-center gap-2 font-medium text-foreground">
-          <TerminalIcon className="w-3.5 h-3.5 text-muted-foreground" />
-          <span>终端{label ? ` ${label}` : ""}</span>
+        <div className="flex min-w-10 flex-1 items-center gap-1.5 whitespace-nowrap font-medium text-foreground">
+          {!compact && <TerminalIcon className="size-3.5 shrink-0 text-muted-foreground" />}
+          {!compact && <span className="max-w-24 truncate">终端{label ? ` ${label}` : ""}</span>}
           {shellLabel && !wslDistro ? (
             <span
-              className="font-mono text-[10px] px-1.5 py-0.5 rounded border text-muted-foreground border-border bg-transparent max-w-[130px] truncate"
+              className="hidden font-mono text-[10px] px-1.5 py-0.5 rounded border text-muted-foreground border-border bg-transparent max-w-[130px] truncate @[560px]:block"
               title={`实际 shell：${shellLabel}`}
             >
               {shellLabel}
@@ -1006,15 +1142,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               WSL · {wslDistro}
             </span>
           ) : null}
-          <div className="flex items-center gap-1 text-[11px] text-muted-foreground font-mono px-1 max-w-[300px] truncate">
+          <div className="hidden @[520px]:flex min-w-16 items-center gap-1 text-[11px] text-muted-foreground font-mono px-1 max-w-[300px] truncate">
             <Folder className="w-3 h-3 shrink-0" />
-            <span className="truncate" title={hasCwd ? activeCwd : "未选择工作目录，按 Ctrl+O 选择"}>
-              {hasCwd ? activeCwd : "未选择工作目录（Ctrl+O 选择）"}
+            <span className="truncate" title={hasCwd ? (shellCwd ? "当前目录 · " + shellCwd + "\n启动目录 · " : "启动目录 · ") + activeCwd : "未选择工作目录，按 Ctrl+O 选择"}>
+              {shellCwd || (hasCwd ? "启动目录 · " + activeCwd : "未选择工作目录（Ctrl+O 选择）")}
             </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-1 text-muted-foreground">
+        <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted-foreground">
+          {onOpenGit && <Button size="xs" variant="ghost" onClick={onOpenGit} aria-label="查看终端目录的 Git 变更">Git</Button>}
+          {onReturn && <Button size="xs" variant="outline" onClick={onReturn}>返回当前项目</Button>}
+          {!docked && onDock && <Button size="xs" variant="ghost" onClick={onDock}>停靠</Button>}
           {ptyDead && mode === "pty" && (
             <Button
               size="sm"
@@ -1024,7 +1163,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               title="重连：3 分钟内续接原会话（含 shell 状态），超期或已退出则新建"
             >
               <RefreshCw className="w-3 h-3" />
-              <span className="hidden sm:inline">重连</span>
+              <span className="hidden @[780px]:inline">重连</span>
             </Button>
           )}
           {(running || (mode === "pty" && !ptyDead)) && (
@@ -1044,13 +1183,14 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               title={mode === "pty" ? "发送 Ctrl+C 中断前台程序" : "取消当前命令 (Ctrl+C)"}
             >
               <Square className="w-3 h-3 fill-current" />
-              <span className="hidden sm:inline">停止</span>
+              <span className="hidden @[780px]:inline">停止</span>
             </Button>
           )}
           {mode === "pty" && !ptyDead && (
             <Button
               size="sm"
               variant="ghost"
+              disabled={ending}
               onClick={handleKillPty}
               className="h-6 w-6 p-0 hover:text-destructive"
               title="结束 PTY 会话（立即杀 shell；只关窗口由右上 X 负责）"
@@ -1095,7 +1235,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             title="清屏 (Ctrl+L / clear)"
           >
             <Trash2 className="w-3 h-3" />
-            <span className="hidden sm:inline">清屏</span>
+            <span className="hidden @[780px]:inline">清屏</span>
           </Button>
 
           <Button
@@ -1111,7 +1251,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           <Button
             size="sm"
             variant="ghost"
-            onClick={onClose}
+            onClick={() => {
+              if (runningRef.current && !confirm("关闭终端将取消正在执行的命令，继续？")) return;
+              if (runningRef.current) handleCancel();
+              sessionStorage.removeItem(ptyKey);
+              localStorage.removeItem(geomKey);
+              onClose();
+            }}
             className="h-6 w-6 p-0 hover:text-destructive"
             title="关闭此终端窗口（其他终端窗口保留；Ctrl+` 隐藏全部）"
           >
@@ -1119,6 +1265,16 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           </Button>
         </div>
       </div>
+  );
+
+  return (
+    <div
+      className={docked && !maximized ? "@container relative flex min-w-0 flex-1 flex-col overflow-hidden border-r border-border bg-card" : "@container fixed z-40 bg-card border border-border rounded-xl shadow-xl flex flex-col overflow-hidden"}
+      style={docked && !maximized ? { display: hidden ? "none" : undefined } : { ...panelStyle, zIndex }}
+      onPointerDownCapture={() => onActivate?.()}
+      aria-hidden={hidden}
+    >
+      {compact ? createPortal(titleBar, compact) : titleBar}
 
       {/* 搜索条 */}
       {searchOpen && (
@@ -1176,11 +1332,61 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         </div>
       )}
 
+      {(preview || ports.length > 0 || hasSelection || lastCommand) && (
+        <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-2 py-1 text-xs">
+          {preview ? (
+            <>
+              <Textarea
+                aria-label="待执行命令"
+                className="min-h-10 max-h-24 flex-1 font-mono text-xs"
+                value={preview}
+                onChange={(e) => setPreview(e.target.value)}
+              />
+              <Button size="xs" disabled={running || mode === "probing" || ptyDead} onClick={runPreview}>
+                执行
+              </Button>
+              <Button variant="ghost" size="xs" onClick={() => setPreview("")}>
+                取消
+              </Button>
+            </>
+          ) : (
+            <>
+              {hasSelection && (
+                <Button
+                  size="xs"
+                  variant="secondary"
+                  disabled={!canSend}
+                  onClick={sendSelection}
+                  title="将选区添加到当前项目的对话草稿"
+                >
+                  选区发给 AI
+                </Button>
+              )}
+              {lastCommand && (
+                <Button size="xs" variant="ghost" disabled={running} onClick={() => setPreview(lastCommand)}>
+                  再次运行…
+                </Button>
+              )}
+              {ports.map((url) => (
+                <a
+                  key={url}
+                  className="shrink-0 text-primary hover:underline"
+                  href={url}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {url} ↗
+                </a>
+              ))}
+            </>
+          )}
+        </div>
+      )}
       {/* Terminal Body（底色跟主题卡片走，xterm 画布同色无接缝） */}
-      <div className="flex-1 p-2 bg-card overflow-hidden" ref={containerRef} />
+      <div className="min-h-0 flex-1 bg-card px-2 py-1 overflow-hidden" ref={containerRef} />
 
       {/* 八向缩放手柄（最大化时隐藏；拖拽中保持命中） */}
-      {!maximized && (
+      {!maximized && !docked && (
         <>
           {resizeHandle("n", "left-2 right-2 top-0 h-1.5", "ns-resize")}
           {resizeHandle("s", "left-2 right-2 bottom-0 h-1.5", "ns-resize")}

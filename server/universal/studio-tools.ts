@@ -24,7 +24,7 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
     title: "富交互卡片",
     summary: "决策 / 清单 / 指标 / 表单四类结构化卡片",
     description:
-      "【富交互卡片 - 推荐】当向用户提供方案对比与决策(decision)、任务排查或门禁核对清单(checklist)、系统核心性能或监控指标看板(metrics)或配置填报(form)时，鼓励优先调用本工具直接渲染富交互卡片，呈现清晰直观的结构化视觉交互。",
+      "【富交互卡片】仅在已经准备好完整结构化数据时使用：至少 2 个明确 options 的方案对比(decision)、至少 1 个 items 的核对清单(checklist)、至少 1 个 metrics 的指标看板，或至少 1 个 fields 的表单(form)。严禁用它询问权限审批、是/否确认或缺少选项数据的问题：权限与审批走 ACP 原生 session/request_permission，结构化输入优先走 elicitation / prompt_form。",
   },
   {
     name: "render_editorial_diagram",

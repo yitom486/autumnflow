@@ -38,10 +38,6 @@ const ALLOWLIST_BASELINE: Readonly<Record<string, AuditBaselineEntry>> = {
     max: 13,
     reason: "Sandboxed iframe HTML fallback theme styles",
   },
-  "src/components/magicui/code-comparison.tsx": {
-    max: 2,
-    reason: "Upstream Magic UI Shiki comparison wrapper",
-  },
   "src/components/ui/dialog.tsx": {
     max: 1,
     reason: "Modal backdrop scrim overlay",

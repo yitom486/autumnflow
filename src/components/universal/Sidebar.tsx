@@ -248,18 +248,17 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
           });
         }
       } else {
-        if (p.currentWorkspace && isPathMatchingEnv(p.currentWorkspace)) {
-          matchedKey = normalizeCwd(p.currentWorkspace) || p.currentWorkspace;
-        } else {
-          matchedKey = "general";
-          if (!map.has(matchedKey)) {
-            map.set(matchedKey, {
-              id: "general",
-              name: "General",
-              items: [],
-              isCurrent: false,
-            });
-          }
+        // A conversation without a cwd cannot be attributed to whichever
+        // project happens to be open. Keep legacy/unfiled sessions in their
+        // own bucket instead of duplicating them under every workspace.
+        matchedKey = "general";
+        if (!map.has(matchedKey)) {
+          map.set(matchedKey, {
+            id: "general",
+            name: "未归档",
+            items: [],
+            isCurrent: false,
+          });
         }
       }
 
@@ -722,8 +721,7 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                           onClick={() => {
                             controls.close();
                             const st = useStudioStore.getState();
-                            st.setTerminalCwd(projectPath);
-                            st.setTerminalOpen(true);
+                            st.setTerminalOpen(true, { cwd: projectPath });
                           }}
                           className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted text-foreground transition-colors text-left cursor-pointer"
                         >

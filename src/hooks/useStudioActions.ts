@@ -2,6 +2,7 @@ import { useCallback, useRef } from "react";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SessionItem } from "@/components/universal/Sidebar";
 import type { SessionSettings } from "@/components/universal/SessionSettingsModal";
+import { useSteerReceipts } from "@/hooks/useSteerReceipts";
 import { useSlashCommands } from "@/hooks/useSlashCommands";
 import type { StudioSessionView } from "@/hooks/useStudioSessionView";
 import { withChordRef } from "@/lib/chord-client";
@@ -16,11 +17,13 @@ import {
   type PendingElicitation,
   type PendingPermission,
 } from "@/lib/universal-api";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { useStudioStore, sessionOf } from "@/stores/useStudioStore";
 import { AgentRuntime, ConversationView } from "../../shared/contracts";
 import {
   normalizeDurablePromptBlock,
+  queuedSteerRequestId,
   toStrictJson,
+  type BackgroundTaskItem,
   type DurableImage,
   type DurablePromptBlock,
   type HostApprovalMode,
@@ -74,6 +77,7 @@ export function useStudioActions({
     supportsCompaction,
     supportsSteeringInject,
   } = view;
+  const { beginSteer, steerReceipts } = useSteerReceipts(activeConversationId);
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
   const formRequestIds = useRef(new WeakMap<object, string>());
 
@@ -160,7 +164,7 @@ export function useStudioActions({
       if (targetCwd) {
         handleSelectWorkspace(targetCwd);
       }
-      useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+      useStudioStore.getState().setActiveConversationId(null, { sessionId: null, newDraft: true });
     },
     [handleSelectWorkspace, autoSelectedRef, setSessionError],
   );
@@ -174,6 +178,7 @@ export function useStudioActions({
         const targetAgentId = settings.agentId?.trim() || st.activeAgentId;
         const cwd = settings.cwd?.trim() || effectiveCwd || null;
         if (cwd) handleSelectWorkspace(cwd);
+        const origin = useStudioStore.getState();
         const preferredModeId = st.agentPrefs?.[targetAgentId]?.modeId ?? null;
         const preferredApprovalMode = st.agentPrefs?.[targetAgentId]?.approvalMode;
         const created = await convList.createConversation({
@@ -187,6 +192,7 @@ export function useStudioActions({
         });
         autoSelectedRef.current = true;
         st.setActiveConversationId(created.conversationId, {
+          createdFrom: origin,
           agentId: targetAgentId,
           sessionId: created.externalSessionId,
         });
@@ -227,6 +233,7 @@ export function useStudioActions({
         });
         autoSelectedRef.current = true;
         st.setActiveConversationId(created.conversationId, {
+          createdFrom: st,
           agentId: st.activeAgentId,
           sessionId: created.externalSessionId,
         });
@@ -279,8 +286,10 @@ export function useStudioActions({
   const handleDeleteSession = useCallback(
     async (conversationId: number, deleteRemote: boolean) => {
       await convList.deleteConversation(conversationId, deleteRemote);
-      if (useStudioStore.getState().activeConversationId === conversationId) {
-        useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+      const studio = useStudioStore.getState();
+      studio.clearSessionUi(String(conversationId));
+      if (studio.activeConversationId === conversationId) {
+        studio.setActiveConversationId(null, { sessionId: null });
       }
     },
     [convList],
@@ -369,11 +378,12 @@ export function useStudioActions({
   const handleSend = useCallback(
     async (
       rawText?: string,
-      opts?: { delivery?: "auto" | "queue" | "steer"; displayText?: string },
+      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string },
     ) => {
       const st = useStudioStore.getState();
       const text = (rawText ?? "").trim();
       const stagedAttachments = [...attachments];
+      let draftKey = String(activeConversationId ?? "");
       if (!text && stagedAttachments.length === 0) return;
 
       const blocks: DurablePromptBlock[] = [];
@@ -393,13 +403,17 @@ export function useStudioActions({
         }))
         .filter((img) => Boolean(img.src));
 
+      const requestId = makeRequestId();
+      const finishSteer = opts?.delivery === "steer" ? beginSteer(requestId, text) : undefined;
       st.setAttachments([]);
       setSessionError(null);
 
       const dispatch = async () => {
         try {
           const cur = useStudioStore.getState();
-          let targetConvId = cur.activeConversationId;
+          let targetConvId = activeConversationId ?? cur.activeConversationId;
+          if (activeConversationId == null && cur.activeAgentId !== st.activeAgentId)
+            throw new Error("会话已切换，消息已保存到草稿");
           if (targetConvId == null) {
             const preferredModeId = cur.agentPrefs?.[cur.activeAgentId]?.modeId ?? null;
             const preferredApprovalMode = cur.agentPrefs?.[cur.activeAgentId]?.approvalMode;
@@ -414,13 +428,15 @@ export function useStudioActions({
             targetConvId = created.conversationId;
             autoSelectedRef.current = true;
             cur.setActiveConversationId(created.conversationId, {
+              createdFrom: cur,
               agentId: cur.activeAgentId,
               sessionId: created.externalSessionId,
             });
           }
 
+          draftKey = String(targetConvId);
           const payload = {
-            requestId: makeRequestId(),
+            requestId,
             text,
             ...(opts?.displayText ? { displayText: opts.displayText } : {}),
             blocks,
@@ -428,21 +444,24 @@ export function useStudioActions({
             delivery: opts?.delivery ?? "auto",
           };
 
-          if (targetConvId === activeConversationId && convView.ref) {
-            await convView.send(payload);
-          } else {
-            await withChordRef(
-              ConversationView,
-              { conversationId: targetConvId },
-              (ref) => ref.send(payload, BACKGROUND_CONTEXT),
-            );
-          }
+          const result = targetConvId === activeConversationId && convView.ref
+            ? await convView.send(payload)
+            : await withChordRef(
+                ConversationView,
+                { conversationId: targetConvId },
+                (ref) => ref.send(payload, BACKGROUND_CONTEXT),
+              );
+          finishSteer?.(result.outcome);
         } catch (err) {
-          useStudioStore.getState().setAttachments(stagedAttachments);
+          const latest = useStudioStore.getState();
+          const draft = sessionOf(latest, draftKey);
+          latest.setAttachments([...stagedAttachments, ...draft.attachments], draftKey);
+          if (text) latest.setDraft([text, draft.draft].filter(Boolean).join("\n"), draftKey);
+          finishSteer?.("restored", err);
           if (isAuthRequiredError(err)) {
             useStudioStore.getState().setAuthOk(st.activeAgentId, false);
             useStudioStore.getState().setAuthOpen(true);
-          } else {
+          } else if (!finishSteer) {
             reportError("SendPrompt", err);
             setSessionError(err instanceof Error ? err.message : String(err));
           }
@@ -455,7 +474,7 @@ export function useStudioActions({
       sendChainRef.current = run.catch(() => {});
       await run;
     },
-    [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError],
+    [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError, beginSteer],
   );
 
   const handleStop = useCallback(async () => {
@@ -487,11 +506,10 @@ export function useStudioActions({
       if (supportsSteeringInject) {
         await handleSend(text, { delivery: "steer" });
       } else {
-        await handleStop();
-        await handleSend(text, { delivery: "auto" });
+        await handleSend(text, { delivery: "interrupt" });
       }
     },
-    [handleSend, handleStop, supportsSteeringInject],
+    [handleSend, supportsSteeringInject],
   );
 
   const handleWithdraw = useCallback(
@@ -499,12 +517,69 @@ export function useStudioActions({
       const submissionId = Number(id);
       if (!Number.isInteger(submissionId)) return;
       try {
-        await convView.withdrawQueued(submissionId);
+        const { removed } = await convView.withdrawQueued(submissionId);
+        const item = view.queuedPrompts.find((q) => q.id === id);
+        if (removed && item && activeConversationId != null) {
+          const key = String(activeConversationId);
+          const state = useStudioStore.getState();
+          const current = sessionOf(state, key);
+          state.setDraft([current.draft, item.text].filter(Boolean).join("\n"), key);
+          state.setAttachments([...current.attachments, ...(item.attachments ?? [])], key);
+        }
+        if (!removed) setSystemBanner("未撤回，消息已开始或正在插话。");
+        return removed;
       } catch (err) {
         reportError("WithdrawQueued", err);
+        setSystemBanner(err instanceof Error ? err.message : String(err));
       }
     },
-    [convView],
+    [convView, activeConversationId, view.queuedPrompts, setSystemBanner],
+  );
+
+  const handlePrioritizeQueued = useCallback(
+    async (id: string) => {
+      const submissionId = Number(id);
+      if (!Number.isInteger(submissionId)) return;
+      try {
+        if (!(await convView.prioritizeQueued(submissionId)).moved) setSystemBanner("队列已更新或消息已在队首。");
+      } catch (err) {
+        reportError("PrioritizeQueued", err);
+        setSystemBanner(err instanceof Error ? err.message : String(err));
+      }
+    },
+    [convView, setSystemBanner],
+  );
+
+  const handleSteerQueued = useCallback(
+    async (id: string) => {
+      const submissionId = Number(id);
+      if (!Number.isInteger(submissionId)) return;
+      const item = convView.inbox?.items.find((entry) => entry.submissionId === submissionId);
+      if (!item) return;
+      const finishSteer = beginSteer(queuedSteerRequestId(item), item.displayText || item.text || "附件");
+      try {
+        const { steered } = await convView.steerQueued(submissionId);
+        finishSteer?.(steered ? "steered" : "unavailable");
+      } catch (err) {
+        finishSteer?.("unconfirmed", err);
+      }
+    },
+    [convView, beginSteer],
+  );
+
+  const handleChangeQueue = useCallback(
+    async (change: Parameters<typeof convView.changeQueue>[0] | { action: "clear" }) => {
+      try {
+        if (change.action === "clear") return (await convView.clearInbox()).removed > 0;
+        const { changed } = await convView.changeQueue(change);
+        if (!changed) setSystemBanner("消息已变更或正在处理，请核对队列后重试。");
+        return changed;
+      } catch (err) {
+        setSystemBanner(err instanceof Error ? err.message : String(err));
+        return false;
+      }
+    },
+    [convView, setSystemBanner],
   );
 
   const handlePermRespond = useCallback(
@@ -761,6 +836,114 @@ export function useStudioActions({
     }
   }, []);
 
+  const handleSetBackgroundTaskNotify = useCallback(
+    async (taskId: string, notifyOnExit: boolean) => {
+      try {
+        await convView.setBackgroundTaskNotify(taskId, notifyOnExit);
+      } catch (err) {
+        reportError("SetBackgroundTaskNotify", err);
+      }
+    },
+    [convView],
+  );
+
+  const handleStopBackgroundTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await convView.stopBackgroundTask(taskId);
+      } catch (err) {
+        reportError("StopBackgroundTask", err);
+      }
+    },
+    [convView],
+  );
+
+  const handleDismissBackgroundTask = useCallback(
+    async (taskId: string) => {
+      try {
+        await convView.dismissBackgroundTask(taskId);
+      } catch (err) {
+        reportError("DismissBackgroundTask", err);
+      }
+    },
+    [convView],
+  );
+
+  const handleInspectBackgroundTerminal = useCallback(
+    async (terminalId: string): Promise<{ output: string; truncated?: boolean } | null> => {
+      try {
+        const res = await convView.terminalDisplayOutput(terminalId);
+        if (res && typeof res === "object" && !Array.isArray(res)) {
+          const rec = res as Record<string, unknown>;
+          return {
+            output: typeof rec.output === "string" ? rec.output : "",
+            truncated: Boolean(rec.truncated),
+          };
+        }
+        return { output: "" };
+      } catch (err) {
+        reportError("InspectBackgroundTerminal", err);
+        throw err;
+      }
+    },
+    [convView],
+  );
+
+  const handleSendBackgroundTaskResult = useCallback(
+    async (task: BackgroundTaskItem) => {
+      let fullOutput = task.preview ?? "";
+      if (task.kind === "terminal" && task.terminalId) {
+        try {
+          const res = await convView.terminalDisplayOutput(task.terminalId);
+          if (res && typeof res === "object" && !Array.isArray(res)) {
+            const raw = (res as Record<string, unknown>).output;
+            if (typeof raw === "string" && raw.trim()) {
+              fullOutput = raw.trim();
+            }
+          }
+        } catch {
+          // Fall back to cached preview if terminal snapshot is no longer available.
+        }
+      }
+      const statusText =
+        task.status === "completed"
+          ? task.exitCode !== null
+            ? `exit ${task.exitCode}`
+            : "已完成"
+          : task.status === "interrupted"
+          ? "因进程重启/关机中断"
+          : task.status === "failed"
+          ? task.exitCode !== null
+            ? `失败 (exit ${task.exitCode})`
+            : "失败"
+          : "已取消";
+      const lines = [
+        task.status === "interrupted" ? `[后台任务中断恢复]` : `[后台任务结果回报]`,
+        `任务: ${task.title}`,
+        `状态: ${statusText}`,
+      ];
+      if (task.command) lines.push(`命令: ${task.command}`);
+      if (task.summary) lines.push(`摘要: ${task.summary}`);
+      if (fullOutput) {
+        const tail = fullOutput.length > 3000 ? `…\n${fullOutput.slice(-3000)}` : fullOutput;
+        lines.push(`输出:\n\`\`\`\n${tail}\n\`\`\``);
+      }
+      lines.push(
+        task.status === "interrupted"
+          ? "该后台任务在重启时被中断，请先核对外部状态并继续完成或按需重新启动。"
+          : "请基于上述结果继续处理。",
+      );
+      await handleSend(lines.join("\n"), {
+        delivery: "auto",
+        displayText:
+          task.status === "interrupted"
+            ? `[继续中断后台任务] ${task.title}`
+            : `[汇报后台任务] ${task.title} (${statusText})`,
+      });
+    },
+    [convView, handleSend],
+  );
+
   return {
     runLocal,
     handleSelectWorkspace,
@@ -779,7 +962,11 @@ export function useStudioActions({
     handleStop,
     handleResumeInterrupted,
     handleSteer,
+    steerReceipts,
     handleWithdraw,
+    handleChangeQueue,
+    handlePrioritizeQueued,
+    handleSteerQueued,
     handlePermRespond,
     handleTrustMcpTool,
     handleElicRespond,
@@ -795,5 +982,10 @@ export function useStudioActions({
     handleToggleCodeMode,
     handleAuthenticated,
     handleLogout,
+    handleSetBackgroundTaskNotify,
+    handleStopBackgroundTask,
+    handleDismissBackgroundTask,
+    handleInspectBackgroundTerminal,
+    handleSendBackgroundTaskResult,
   };
 }

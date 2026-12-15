@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { act } from "react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
+import { CommandPreview, stripShellWrapper } from "@/components/assistant/ToolActivityPanel";
 import type { Message } from "@/lib/message-types";
 import {
   firstLines,
@@ -116,6 +117,29 @@ describe("tool widget utils & Bug #1/#2 regression guards", () => {
     expect(isDiffText("just some log output")).toBe(false);
   });
 
+  it("collapses a long command preview to 10 lines and expands on demand", async () => {
+    const command = Array.from({ length: 15 }, (_, i) => `line ${i + 1}`).join("\n");
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+
+    await act(async () => {
+      root.render(h(CommandPreview, { command }));
+    });
+
+    expect(el.textContent).toContain("line 10");
+    expect(el.textContent).not.toContain("line 11");
+    const toggle = Array.from(el.querySelectorAll("button")).find((button) =>
+      button.textContent?.includes("展开全部（15 行）"));
+    expect(toggle).toBeTruthy();
+    await act(async () => (toggle as HTMLButtonElement).click());
+    expect(el.textContent).toContain("line 15");
+    expect(el.textContent).toContain("收起命令");
+
+    await act(async () => root.unmount());
+    el.remove();
+  });
+
   it("never renders open-in-terminal button for read/search tools in AssistantChatView (Bug #1 UI)", async () => {
     const messages: Message[] = [
       {
@@ -171,7 +195,15 @@ describe("tool widget utils & Bug #1/#2 regression guards", () => {
       b.textContent?.includes("终端打开"),
     );
     expect(openTermBtns).toHaveLength(1);
-    root.unmount();
+    await act(async () => root.unmount());
     el.remove();
+  });
+
+  it("strips redundant zsh/bash -lc wrappers for cleaner collapsed terminal row titles", () => {
+    expect(stripShellWrapper(`/usr/bin/zsh -lc "git status --short --branch"`)).toBe(
+      "git status --short --branch",
+    );
+    expect(stripShellWrapper(`/bin/bash -c 'echo hello'`)).toBe("echo hello");
+    expect(stripShellWrapper("bun test")).toBe("bun test");
   });
 });

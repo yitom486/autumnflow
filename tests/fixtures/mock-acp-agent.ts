@@ -224,6 +224,50 @@ const app = acp
       return { stopReason: "end_turn" };
     }
 
+    // Scenario: Real post-end_turn late background updates pushed over stdio
+    if (promptText.includes("trigger_late_background_update")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: { type: "text", text: "主轮次已结束，后台任务继续运行中。" },
+        },
+      });
+      const timer = setTimeout(() => {
+        void (async () => {
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call",
+              toolCallId: "late-stdio-tool",
+              title: "后台部署验证",
+              kind: "execute",
+              status: "in_progress",
+            },
+          });
+          await new Promise((r) => setTimeout(r, 30));
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "tool_call_update",
+              toolCallId: "late-stdio-tool",
+              status: "completed",
+              rawOutput: { ok: true },
+            },
+          });
+          await ctx.client.notify(acp.methods.client.session.update, {
+            sessionId,
+            update: {
+              sessionUpdate: "agent_message_chunk",
+              content: { type: "text", text: "REAL_STDIO_LATE_BACKGROUND_RESULT: 全部校验通过" },
+            },
+          });
+        })().catch(() => {});
+      }, 150);
+      timer.unref?.();
+      return { stopReason: "end_turn" };
+    }
+
     // Scenario: Separated Reasoning + Terminal Tool + Streamdown Markdown
     if (promptText.includes("trigger_think_and_tool")) {
       await ctx.client.notify(acp.methods.client.session.update, {
@@ -659,6 +703,45 @@ const app = acp
               '<button class="p-4" onclick="this.textContent = \'HTML clicked\'">HTML preview</button>',
               "```",
             ].join("\n"),
+          },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
+    if (promptText.includes("trigger_codex_checklist")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-codex-checklist",
+          title: "show_interactive_card",
+          kind: "other",
+          status: "completed",
+          rawInput: {
+            type: "mcpToolCall",
+            tool: "show_interactive_card",
+            server: "studio-ui",
+            arguments: {
+              title: "AutumnFlow 首轮修复验收清单",
+              cardType: "checklist",
+              data: {
+                items: [
+                  {
+                    id: "undo",
+                    title: "撤销本轮时保留手动修改",
+                    description: "检查相同文件中的手动编辑是否仍然存在",
+                    checked: false,
+                  },
+                  { id: "queue", title: "打断后，指定消息先执行", checked: false },
+                ],
+              },
+            },
+          },
+          rawOutput: {
+            type: "mcpToolCall",
+            tool: "show_interactive_card",
+            result: { content: [{ type: "text", text: "[Present: checklist] 呈现数据已生成" }] },
           },
         },
       });

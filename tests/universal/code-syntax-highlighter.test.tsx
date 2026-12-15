@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import React from "react";
 import { renderToString } from "react-dom/server";
 import { AcpSyntaxHighlighter } from "@/components/assistant/AcpMarkdown";
-import { getHighlighter, ensureLanguage } from "@/components/magicui/code-comparison";
+import { getHighlighter, ensureLanguage } from "@/lib/shiki-highlighter";
 
 describe("AcpSyntaxHighlighter", () => {
   it("renders a clean fallback pre code block during initial/SSR mount", () => {

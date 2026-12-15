@@ -68,10 +68,10 @@ export function useGitStatusQuery(cwd: string | null, enabled: boolean) {
 }
 
 /** Diff detail of one file. Disabled until a file is selected. */
-export function useGitFileQuery(cwd: string | null, file: string | null, enabled: boolean) {
+export function useGitFileQuery(cwd: string | null, file: string | null, enabled: boolean, scope = "all") {
   return useQuery({
-    queryKey: acpKeys.gitFile(cwd ?? "", file ?? ""),
-    queryFn: () => gitFile(cwd as string, file as string),
+    queryKey: [...acpKeys.gitFile(cwd ?? "", file ?? ""), scope],
+    queryFn: () => gitFile(cwd as string, file as string, scope),
     enabled: enabled && !!cwd && !!file,
     staleTime: 5000,
   });
@@ -85,14 +85,19 @@ export function invalidateGit(qc: QueryClient) {
   void qc.invalidateQueries({ queryKey: ["universal", "git"], exact: false });
 }
 
-/** Live operations overview; polls only while the dashboard is mounted. */
-export function useObservabilityOverview(windowMs: number, enabled = true) {
+/** Live operations overview; polls at a gentle cadence only while mounted and unpaused. */
+export function useObservabilityOverview(
+  windowMs: number,
+  enabled = true,
+  refetchInterval: number | false = 15_000,
+) {
   return useQuery({
     queryKey: acpKeys.observabilityOverview(windowMs),
     queryFn: () => getObservabilityOverview(windowMs),
     enabled,
-    refetchInterval: 5_000,
-    staleTime: 2_000,
+    refetchInterval: enabled ? refetchInterval : false,
+    placeholderData: (previousData) => previousData,
+    staleTime: 5_000,
     retry: 1,
   });
 }
@@ -100,13 +105,15 @@ export function useObservabilityOverview(windowMs: number, enabled = true) {
 export function useObservabilityTraces(
   query: ObservabilityTraceQuery = {},
   enabled = true,
+  refetchInterval: number | false = 15_000,
 ) {
   return useQuery({
     queryKey: acpKeys.observabilityTraces(query),
     queryFn: () => getObservabilityTraces(query),
     enabled,
-    refetchInterval: 5_000,
-    staleTime: 2_000,
+    refetchInterval: enabled ? refetchInterval : false,
+    placeholderData: (previousData) => previousData,
+    staleTime: 5_000,
     retry: 1,
   });
 }

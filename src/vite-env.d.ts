@@ -13,6 +13,14 @@ interface Window {
     maximize?: () => Promise<void>;
     close?: () => Promise<void>;
     isMaximized?: () => Promise<boolean>;
+    notifications?: {
+      taskDone: (payload: {
+        conversationId?: number | null;
+        turnId?: string;
+        title: string;
+        body: string;
+      }) => Promise<boolean>;
+    };
     updates?: {
       getInfo: () => Promise<AcpUpdateInfo>;
       getState?: () => Promise<unknown>;

@@ -4,8 +4,6 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
 import { AcpGenerativeToolCard, type AcpGenerativeTool, extractToolArgs, inferDiagramType, isGenerativeTool, resolveGenerativeToolName } from "../../src/components/assistant/toolkit";
 
-(globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
-
 // agy 1.3.5 stream-json parameters use a generic MCP router, unlike OpenCode inputs.
 const payload = { title: "Flowchart diagnostic", diagramType: "flowchart", data: {
   steps: [{ id: "start", label: "Start" }, { id: "end", label: "End" }], connections: [{ from: "start", to: "end" }],
@@ -59,11 +57,15 @@ describe("agy MCP generative UI compatibility", () => {
     });
   });
 
-  it("does not render a success card for failed or still-pending calls", () => {
-    renderTool({ ...tool, status: "failed" }, element => {
-      expect(element.textContent).toContain("工具调用未成功");
-      expect(element.querySelector("svg")).toBeNull();
-    });
+  it("does not render a success card for failed or still-pending calls and surfaces structured rawError messages", () => {
+    renderTool(
+      { ...tool, status: "failed", rawError: { message: "user cancelled MCP tool call" } },
+      element => {
+        expect(element.textContent).toContain("工具调用未成功");
+        expect(element.textContent).toContain("user cancelled MCP tool call");
+        expect(element.querySelector("svg")).toBeNull();
+      },
+    );
     renderTool({ ...tool, status: "in_progress", rawInput: { ...tool.rawInput, Arguments: {} } }, element => {
       expect(element.textContent).toContain("正在生成");
       expect(element.querySelector("svg:not(.lucide)")).toBeNull();

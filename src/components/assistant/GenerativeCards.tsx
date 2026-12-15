@@ -159,22 +159,39 @@ export const DecisionCard: React.FC<{
  * 步骤任务核对清单：带即时勾选与完成进度条
  */
 export const ChecklistCard: React.FC<{
+  storageKey?: string;
   title: string;
   description?: string;
-  items: Array<{ id: string; label: string; checked?: boolean }>;
-}> = ({ title, description, items = [] }) => {
+  items: Array<{ id: string; label: string; checked?: boolean; description?: string }>;
+}> = ({ title, description, items = [], storageKey }) => {
   const [checkedMap, setCheckedMap] = useState<Record<string, boolean>>(() => {
     const init: Record<string, boolean> = {};
-    for (const it of items) init[it.id] = !!it.checked;
+    if (storageKey)
+      try {
+        const saved = JSON.parse(sessionStorage.getItem(storageKey) ?? "{}");
+        for (const it of items) if (typeof saved?.[it.id] === "boolean") init[it.id] = saved[it.id];
+      } catch {
+        /* Local storage may be disabled. */
+      }
     return init;
   });
 
+  const checkedFor = (it: (typeof items)[number]) => checkedMap[it.id] ?? !!it.checked;
   const toggle = (id: string) => {
-    setCheckedMap((prev) => ({ ...prev, [id]: !prev[id] }));
+    const item = items.find((it) => it.id === id);
+    if (!item) return;
+    const next = { ...checkedMap, [id]: !checkedFor(item) };
+    setCheckedMap(next);
+    if (storageKey)
+      try {
+        sessionStorage.setItem(storageKey, JSON.stringify(next));
+      } catch {
+        /* still interactive */
+      }
   };
 
   const total = items.length;
-  const doneCount = Object.values(checkedMap).filter(Boolean).length;
+  const doneCount = items.filter(checkedFor).length;
   const pct = total > 0 ? Math.round((doneCount / total) * 100) : 0;
 
   return (
@@ -191,32 +208,34 @@ export const ChecklistCard: React.FC<{
         </span>
       </div>
 
-      {description && (
-        <p className="text-xs text-muted-foreground mb-3 leading-relaxed">
-          {description}
-        </p>
-      )}
+      {description && <p className="text-xs text-muted-foreground mb-3 leading-relaxed">{description}</p>}
 
       {/* Progress Bar */}
       <div className="w-full bg-muted/60 h-1.5 rounded-full overflow-hidden mb-3">
-        <div
-          className="bg-primary h-full transition-[width] duration-300 rounded-full"
-          style={{ width: `${pct}%` }}
-        />
+        <div className="bg-primary h-full transition-[width] duration-300 rounded-full" style={{ width: `${pct}%` }} />
       </div>
 
       <div className="space-y-1.5">
         {items.map((it) => {
-          const checked = !!checkedMap[it.id];
+          const checked = checkedFor(it);
           return (
             <div
               key={it.id}
+              role="checkbox"
+              aria-checked={checked}
+              tabIndex={0}
+              onKeyDown={(event) => {
+                if (event.key === " " || event.key === "Enter") {
+                  event.preventDefault();
+                  toggle(it.id);
+                }
+              }}
               onClick={() => toggle(it.id)}
               className={cn(
                 "flex items-center gap-2.5 px-2.5 py-1.5 rounded-lg border transition-colors cursor-pointer select-none text-xs",
                 checked
                   ? "bg-muted/30 border-border/50 text-muted-foreground line-through"
-                  : "bg-background/80 border-border hover:bg-muted/40 text-foreground"
+                  : "bg-background/80 border-border hover:bg-muted/40 text-foreground",
               )}
             >
               <div className="shrink-0 text-primary">
@@ -226,7 +245,12 @@ export const ChecklistCard: React.FC<{
                   <div className="w-4 h-4 rounded border border-muted-foreground/60 hover:border-primary transition-colors" />
                 )}
               </div>
-              <span className="flex-1">{it.label}</span>
+              <span className="min-w-0 flex-1 break-words">
+                {it.label}
+                {it.description && (
+                  <span className="mt-0.5 block leading-relaxed text-muted-foreground">{it.description}</span>
+                )}
+              </span>
             </div>
           );
         })}

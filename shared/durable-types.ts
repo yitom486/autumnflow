@@ -62,6 +62,7 @@ export type DurablePlanEntry = {
 export type DurableUsage = {
   usedTokens: number | null;
   maxTokens: number | null;
+  promptTokens?: number | null;
   inputTokens: number | null;
   outputTokens: number | null;
   totalTokens?: number | null;
@@ -70,6 +71,15 @@ export type DurableUsage = {
   cachedWriteTokens: number | null;
   costUsd: number | null;
   currency: string | null;
+};
+
+export type DurableRetryNotice = {
+  message: string;
+  detail: string | null;
+  attempt: number | null;
+  maxAttempts: number | null;
+  code: string | null;
+  updatedAt: number;
 };
 
 export type DurableThoughtTiming = {
@@ -171,6 +181,8 @@ export type SubagentLiveState = {
 // ── Immutable Transcript Entries ──
 
 export type UserEntryData = {
+  /** Only set after the runtime accepts a mid-turn steer. */
+  steerTurnId?: string;
   requestId: string | null;
   text: string;
   displayText: string;
@@ -330,6 +342,7 @@ export type LiveTurnState = {
   thought: string;
   thoughtTiming: DurableThoughtTiming | null;
   statusHint: string | null;
+  retryNotice?: DurableRetryNotice | null;
   toolCalls: DurableToolCall[];
   plan: DurablePlanEntry[];
   contentBlocks: JsonValue[];
@@ -351,7 +364,12 @@ export type InboxItemState = {
   createdAt: number;
 };
 
+export const queuedSteerRequestId = (item: InboxItemState) => "steer-" + item.requestId;
+
 export type InboxState = {
+  paused?: boolean;
+  steeringId?: number;
+  interruptFor?: string;
   items: InboxItemState[];
 };
 
@@ -389,6 +407,32 @@ export type PendingElicitationState = {
 export type PendingInteractionsState = {
   permissions: PendingPermissionState[];
   elicitations: PendingElicitationState[];
+};
+
+export type BackgroundTaskKind = "terminal" | "subagent" | "background_stream";
+export type BackgroundTaskStatus = "running" | "completed" | "failed" | "cancelled" | "interrupted";
+
+export type BackgroundTaskItem = {
+  id: string;
+  kind: BackgroundTaskKind;
+  title: string;
+  command: string | null;
+  status: BackgroundTaskStatus;
+  startedAt: number;
+  updatedAt: number;
+  completedAt: number | null;
+  exitCode: number | null;
+  signal: string | null;
+  summary: string | null;
+  preview: string | null;
+  notifyOnExit: boolean;
+  canStop: boolean;
+  terminalId: string | null;
+  childConversationId: number | null;
+};
+
+export type BackgroundTasksState = {
+  items: BackgroundTaskItem[];
 };
 
 export type ConversationCatalogRow = {
@@ -496,6 +540,7 @@ export function emptyLiveTurnState(): LiveTurnState {
     thought: "",
     thoughtTiming: null,
     statusHint: null,
+    retryNotice: null,
     toolCalls: [],
     plan: [],
     contentBlocks: [],
@@ -516,6 +561,9 @@ export function mergeDurableUsage(
   const merged: DurableUsage = {
     usedTokens: next.usedTokens ?? prev?.usedTokens ?? null,
     maxTokens: next.maxTokens ?? prev?.maxTokens ?? null,
+    ...(next.promptTokens !== undefined || prev?.promptTokens !== undefined
+      ? { promptTokens: next.promptTokens ?? prev?.promptTokens ?? null }
+      : {}),
     inputTokens: next.inputTokens ?? prev?.inputTokens ?? null,
     outputTokens: next.outputTokens ?? prev?.outputTokens ?? null,
     ...(next.totalTokens !== undefined || prev?.totalTokens !== undefined
@@ -532,6 +580,7 @@ export function mergeDurableUsage(
   if (
     merged.usedTokens === null &&
     merged.maxTokens === null &&
+    (merged.promptTokens ?? null) === null &&
     merged.inputTokens === null &&
     merged.outputTokens === null &&
     (merged.totalTokens ?? null) === null &&

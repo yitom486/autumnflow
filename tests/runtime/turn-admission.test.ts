@@ -63,3 +63,118 @@ it("queues simultaneous sends to the same conversation and runs each request onc
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+it("runs an interrupt before existing messages after delayed cancellation, never starts an idle steer", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "af-interrupt-"));
+  const kernel = await AutumnFlowDurableKernel.open({
+    dbPath: join(dir, "db.sqlite"),
+    toolOutputsDir: join(dir, "spools"),
+  });
+  const manager = new RuntimeManager(kernel);
+  const gate = Promise.withResolvers<void>();
+  try {
+    await manager.init();
+    vi.spyOn(manager, "ensureSessionOpen").mockResolvedValue({ externalSessionId: "fixture", restored: false });
+    const done = { ok: true, value: { stopReason: "end_turn" } } as const;
+    const prompt = vi
+      .spyOn(manager.getRuntime("codex"), "promptSession")
+      .mockImplementationOnce(async () => {
+        await gate.promise;
+        return done;
+      })
+      .mockResolvedValue(done);
+    const { conversationId: c } = await manager.createConversation({ agentId: "codex", cwd: dir });
+    await manager.sendMessage(c, { text: "A" });
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
+    await manager.sendMessage(c, { text: "B" });
+    await manager.sendMessage(c, { text: "C", delivery: "interrupt" });
+    gate.resolve();
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(3));
+    await manager.waitForTurn(c);
+    const { entries } = await kernel.readEntriesWindow(c);
+    expect(entries.filter((x) => x.kind === "af.user").map((x) => x.data.text)).toEqual(["A", "C", "B"]);
+    expect(entries.filter((x) => x.kind === "af.turn").map((x) => x.data.status)).toEqual([
+      "cancelled",
+      "done",
+      "done",
+    ]);
+    const d = await kernel.enqueueSubmission(c, { text: "D", blocks: [] });
+    expect(await manager.steerQueuedSubmission(c, d.item.submissionId)).toBe(false);
+    expect((await kernel.snapshotInbox(c))?.items).toHaveLength(1);
+    expect(prompt).toHaveBeenCalledTimes(3);
+    await manager.changeQueue(c, { action: "pause" });
+    expect(await kernel.clearInbox(c)).toBe(1);
+    expect(await kernel.snapshotInbox(c)).toMatchObject({ paused: true, items: [] });
+    expect((await manager.sendMessage(c, { text: "still waiting" })).outcome).toBe("queued");
+  } finally {
+    gate.resolve();
+    await manager.shutdown();
+    await kernel.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("reserves a queued steer exactly once across two windows and settlement", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "af-steer-"));
+  const kernel = await AutumnFlowDurableKernel.open({
+    dbPath: join(dir, "db.sqlite"),
+    toolOutputsDir: join(dir, "spools"),
+  });
+  const manager = new RuntimeManager(kernel);
+  const gate = Promise.withResolvers<void>(),
+    ack = Promise.withResolvers<void>();
+  try {
+    await manager.init();
+    const runtime = manager.getRuntime("codex");
+    const { conversationId: c } = await kernel.createConversation({
+      agentId: "codex",
+      cwd: dir,
+      externalSessionId: "fixture",
+    });
+    vi.spyOn(manager, "ensureSessionOpen").mockResolvedValue({ externalSessionId: "fixture", restored: false });
+    vi.spyOn(runtime, "capabilities", "get").mockReturnValue({ ...runtime.capabilities, steering: "inject" });
+    const done = { ok: true, value: { stopReason: "end_turn" } } as const;
+    const prompt = vi
+      .spyOn(runtime, "promptSession")
+      .mockImplementationOnce(async () => {
+        await gate.promise;
+        return done;
+      })
+      .mockResolvedValue(done);
+    const steer = vi.spyOn(runtime, "steerSession").mockImplementation(async () => {
+      await ack.promise;
+      return { ok: true, value: undefined };
+    });
+    const original = await manager.sendMessage(c, { text: "A" });
+    if (original.outcome !== "started") throw new Error("Expected active turn");
+    await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
+    const { item } = await kernel.enqueueSubmission(c, { text: "B", blocks: [] });
+    await manager.sendMessage(c, { text: "C" });
+    const first = manager.steerQueuedSubmission(c, item.submissionId);
+    await vi.waitFor(() => expect(steer).toHaveBeenCalledTimes(1));
+    expect(await manager.steerQueuedSubmission(c, item.submissionId)).toBe(false);
+    expect(await kernel.withdrawSubmission(c, item.submissionId)).toBe(false);
+    gate.resolve();
+    await manager.waitForTurn(c);
+    expect(prompt).toHaveBeenCalledTimes(1);
+    ack.resolve();
+    expect(await first).toBe(true);
+    await manager.waitForTurn(c);
+    expect(prompt).toHaveBeenCalledTimes(2);
+    expect(steer).toHaveBeenCalledTimes(1);
+    const { entries } = await kernel.readEntriesWindow(c);
+    const users = entries.filter((entry) => entry.kind === "af.user");
+    expect(users.map(({ data }) => [data.text, data.steerTurnId])).toEqual([
+      ["A", undefined],
+      ["B", original.turnId],
+      ["C", undefined],
+    ]);
+    expect((await kernel.snapshotInbox(c))?.items).toEqual([]);
+  } finally {
+    gate.resolve();
+    ack.resolve();
+    await manager.shutdown();
+    await kernel.close();
+    await rm(dir, { force: true, recursive: true });
+  }
+});

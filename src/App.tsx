@@ -1,6 +1,7 @@
-import React, { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AcpComposer } from "@/components/assistant/AcpComposer";
+import { SteerReceipts } from "@/components/assistant/SteerReceipts";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 import { StudioHeader } from "@/components/universal/StudioHeader";
 import { StatusBar } from "@/components/universal/StatusBar";
@@ -8,6 +9,8 @@ import { ExternalHistoryDialog } from "@/components/universal/SessionHistoryTool
 import { SessionDeleteDialog } from "@/components/universal/SessionDeleteDialog";
 import { Sidebar } from "@/components/universal/Sidebar";
 import { InteractionPanel } from "@/components/universal/InteractionPanel";
+import { BackgroundTasksBar } from "@/components/universal/BackgroundTasksBar";
+import { SessionWorkspace } from "@/components/workbench/SessionWorkspace";
 import { StudioModals } from "@/components/universal/StudioModals";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TitleBar } from "@/components/universal/TitleBar";
@@ -16,10 +19,13 @@ import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from "@/componen
 import { usePanelRef, useDefaultLayout, type PanelSize } from "react-resizable-panels";
 import {
   useAppBootAndShortcuts,
+  useConversationStream,
   useStudioActions,
   useStudioSessionView,
+  useTaskCompletionNotification,
   useWorkbenchCommands,
 } from "@/hooks";
+import { projectTranscriptAndLiveToMessages, projectTranscriptMessages } from "@/lib/durable-view-adapter";
 import { useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
 
 const FileTreePanel = lazy(() => import("@/components/workbench/FileTreePanel"));
@@ -33,6 +39,129 @@ function useSyncPanel(ref: ReturnType<typeof usePanelRef>, open: boolean) {
     else if (!open && !p.isCollapsed()) p.collapse();
   }, [ref, open]);
 }
+
+interface StudioChatPaneProps {
+  activeConversationId: number | null;
+  activeAgentId: string;
+  view: ReturnType<typeof useStudioSessionView>;
+  actions: ReturnType<typeof useStudioActions>;
+  resolvedSessionId: string | null;
+  sessionError: string | null;
+  sessionLoading: boolean;
+  onDeleteConversation: (id: number | null) => void;
+  onOpenDiff: (file?: string | null) => void;
+  belowChat: React.ReactNode;
+}
+
+/**
+ * Isolated streaming subscriber for the active conversation's `live` and
+ * `transcript` Chord watches. Keeps 30Hz text deltas confined to the thread
+ * while `<App />`, `<Sidebar />`, `<StudioHeader />`, `<InteractionPanel />`,
+ * and `<AcpComposer />` (passed as the stable `belowChat` slot) skip re-renders.
+ */
+const StudioChatPane: React.FC<StudioChatPaneProps> = ({
+  activeConversationId,
+  activeAgentId,
+  view,
+  actions,
+  resolvedSessionId,
+  sessionError,
+  sessionLoading,
+  onDeleteConversation,
+  onOpenDiff,
+  belowChat,
+}) => {
+  const stream = useConversationStream(view.convView.ref);
+  const messages = useMemo(
+    () => projectTranscriptAndLiveToMessages(stream.transcript, stream.live),
+    [stream.transcript, stream.live],
+  );
+  const isStreaming = stream.live ? Boolean(stream.live.active) : view.isStreaming;
+  useTaskCompletionNotification({
+    conversationId: activeConversationId,
+    conversationTitle: view.headerSessionTitle,
+    agentName: view.activeAgent?.title || view.activeAgent?.name,
+    isRunning: isStreaming,
+    liveTurnId: stream.live?.turnId ?? null,
+    messages,
+  });
+  const contentReady =
+    activeConversationId === null
+      ? view.convView.contentReady
+      : view.convView.contentReady &&
+        (stream.transcript !== undefined ||
+          view.convView.refState?.kind === "failed" ||
+          view.convView.refState?.kind === "ended");
+
+  return (
+    <AcpAssistantProvider
+      messages={messages}
+      isRunning={isStreaming}
+      hasEarlier={Boolean(stream.transcript?.hasEarlier)}
+      onLoadEarlier={async () => {
+        await view.convView.loadEarlier(60);
+      }}
+      conversationId={activeConversationId}
+      conversations={view.sessions}
+      onSend={(t) => {
+        const text = t ?? "";
+        if (!actions.runLocal(text)) void actions.handleSend(text, { delivery: "auto" });
+      }}
+      onStop={() => void actions.handleStop()}
+      onNewSession={actions.handleNewSession}
+      onOpenConversation={(convId) => {
+        const row = view.convList.catalog?.byId[String(convId)];
+        useStudioStore.getState().setActiveConversationId(convId, {
+          agentId: row?.agentId || activeAgentId,
+          sessionId: row?.externalSessionId ?? null,
+        });
+      }}
+      onDeleteConversation={onDeleteConversation}
+      onEditPrompt={async (text) => {
+        if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto" });
+      }}
+    >
+      <AssistantChatView
+        messages={messages}
+        contentReady={contentReady}
+        pendingPermissions={view.permissions}
+        pendingElicitations={view.elicitations}
+        capabilities={view.runtimeCaps}
+        goal={view.goalText}
+        planProposed={view.convView.meta?.planProposed}
+        onApprovePlanProposed={() => void actions.handleApprovePlanProposed()}
+        onDismissPlanProposed={() => void actions.handleDismissPlanProposed()}
+        onSelectSuggestion={(p) => {
+          if (!actions.runLocal(p)) void actions.handleSend(p, { delivery: "auto" });
+        }}
+        agentName={view.activeAgent?.title || view.activeAgent?.name || "Agent"}
+        agents={view.agents}
+        activeAgentId={activeAgentId}
+        onSelectAgent={(id) => actions.handleSelectAgent(id, { keepDraft: true })}
+        onOpenDiff={onOpenDiff}
+        connected={view.connected}
+        sessionId={resolvedSessionId}
+        sessionError={sessionError}
+        sessionLoading={sessionLoading}
+        onEnsureSession={() => void actions.handleEnsureSession()}
+        onNewSession={() => actions.handleNewSession()}
+        cwd={view.effectiveCwd}
+        onGenerativeAction={actions.handleGenerativeAction}
+        onForkAtEntry={(entryId) => void actions.handleForkSession(entryId)}
+        onRewindToEntry={(entryId, dryRun) =>
+          void actions.handleRewindSession({ targetEntryId: entryId, dryRun })
+        }
+        onResumeInterrupted={(msg) => void actions.handleResumeInterrupted(msg)}
+      />
+      <SteerReceipts
+        receipts={actions.steerReceipts}
+        history={projectTranscriptMessages(stream.transcript)}
+        turnId={stream.live?.active ? stream.live.turnId : null}
+      />
+      {belowChat}
+    </AcpAssistantProvider>
+  );
+};
 
 export default function App() {
   const [customOpen, setCustomOpen] = useState(false);
@@ -49,6 +178,9 @@ export default function App() {
 
   // Live Chord subscriptions & pure Durable projections
   const view = useStudioSessionView(s);
+  const terminalCwd = activeConversationId == null
+    ? view.effectiveCwd
+    : view.convList.catalog?.byId[String(activeConversationId)]?.cwd || view.convView.meta?.cwd || view.effectiveCwd;
   const deleteTarget = deleteTargetId == null ? undefined : view.convList.catalog?.byId[String(deleteTargetId)];
   const deleteAgent = view.agents.find((agent) => agent.id === deleteTarget?.agentId);
   const externalDeleteDisabledReason = !deleteAgent?.status.connected
@@ -88,6 +220,13 @@ export default function App() {
   useWorkbenchCommands({
     onNewSession: openNewSessionDialog,
     onSelectWorkspace: actions.handleSelectWorkspace,
+    onOpenConversation: (convId) => {
+      const row = view.convList.catalog?.byId[String(convId)];
+      useStudioStore.getState().setActiveConversationId(convId, {
+        agentId: row?.agentId || useStudioStore.getState().activeAgentId,
+        sessionId: row?.externalSessionId ?? null,
+      });
+    },
   });
 
   const sidebarPanel = usePanelRef();
@@ -111,6 +250,16 @@ export default function App() {
     }
   }, []);
 
+  const backgroundTasks = view.backgroundTasks.length ? (
+    <BackgroundTasksBar
+      tasks={view.backgroundTasks}
+      onToggleNotify={actions.handleSetBackgroundTaskNotify}
+      onStopTask={actions.handleStopBackgroundTask}
+      onDismissTask={actions.handleDismissBackgroundTask}
+      onSendResultToAgent={actions.handleSendBackgroundTaskResult}
+      onInspectTerminal={actions.handleInspectBackgroundTerminal}
+    />
+  ) : null;
   const effectiveCodeMode = view.convView.meta ? view.convView.meta.codeMode : draftCodeMode;
   const resolvedSessionId =
     view.convView.meta?.externalSessionId ??
@@ -209,7 +358,7 @@ export default function App() {
           defaultSize={hasTabs ? "440px" : undefined}
           className="overflow-hidden"
         >
-          <div className="h-full flex flex-col min-w-0">
+          <SessionWorkspace cwd={terminalCwd} tasks={backgroundTasks}>
             <StudioHeader
               agents={view.agents}
               activeAgentId={s.activeAgentId}
@@ -278,119 +427,82 @@ export default function App() {
               />
             )}
 
-            <AcpAssistantProvider
-              messages={view.messages}
-              isRunning={view.isStreaming}
-              hasEarlier={Boolean(view.convView.transcript?.hasEarlier)}
-              onLoadEarlier={async () => {
-                await view.convView.loadEarlier(60);
-              }}
-              conversationId={activeConversationId}
-              conversations={view.sessions}
-              onSend={(t) => {
-                const text = t ?? "";
-                if (!actions.runLocal(text)) void actions.handleSend(text, { delivery: "auto" });
-              }}
-              onStop={() => void actions.handleStop()}
-              onNewSession={actions.handleNewSession}
-              onOpenConversation={(convId) => {
-                const row = view.convList.catalog?.byId[String(convId)];
-                useStudioStore.getState().setActiveConversationId(convId, {
-                  agentId: row?.agentId || s.activeAgentId,
-                  sessionId: row?.externalSessionId ?? null,
-                });
-              }}
+            <StudioChatPane
+              activeConversationId={activeConversationId}
+              activeAgentId={s.activeAgentId}
+              view={view}
+              actions={actions}
+              resolvedSessionId={resolvedSessionId}
+              sessionError={sessionError}
+              sessionLoading={sessionLoading}
               onDeleteConversation={setDeleteTargetId}
-              onEditPrompt={async (text) => {
-                if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto" });
-              }}
-            >
-              <AssistantChatView
-                messages={view.messages}
-                pendingPermissions={view.permissions}
-                pendingElicitations={view.elicitations}
-                capabilities={view.runtimeCaps}
-                goal={view.goalText}
-                planProposed={view.convView.meta?.planProposed}
-                onApprovePlanProposed={() => void actions.handleApprovePlanProposed()}
-                onDismissPlanProposed={() => void actions.handleDismissPlanProposed()}
-                onSelectSuggestion={(p) => {
-                  if (!actions.runLocal(p)) void actions.handleSend(p, { delivery: "auto" });
-                }}
-                agentName={view.activeAgent?.title || view.activeAgent?.name || "Agent"}
-                agents={view.agents}
-                activeAgentId={s.activeAgentId}
-                onSelectAgent={(id) => actions.handleSelectAgent(id, { keepDraft: true })}
-                onOpenDiff={(file) => s.setGitChangesOpen(true, file)}
-                connected={view.connected}
-                sessionId={resolvedSessionId}
-                sessionError={sessionError}
-                sessionLoading={sessionLoading}
-                onEnsureSession={() => void actions.handleEnsureSession()}
-                onNewSession={() => actions.handleNewSession()}
-                cwd={view.effectiveCwd}
-                onGenerativeAction={actions.handleGenerativeAction}
-                onForkAtEntry={(entryId) => void actions.handleForkSession(entryId)}
-                onRewindToEntry={(entryId, dryRun) =>
-                  void actions.handleRewindSession({ targetEntryId: entryId, dryRun })
-                }
-                onResumeInterrupted={(msg) => void actions.handleResumeInterrupted(msg)}
-              />
+              onOpenDiff={(file) => s.setGitChangesOpen(true, file)}
+              belowChat={
+                <>
+                  <InteractionPanel
+                    permissions={view.permissions}
+                    elicitations={s.authOpen ? [] : view.elicitations}
+                    onRespondPermission={actions.handlePermRespond}
+                    onTrustMcpTool={actions.handleTrustMcpTool}
+                    onRespondElicitation={actions.handleElicRespond}
+                    respondingId={s.respondingId}
+                  />
 
-              <InteractionPanel
-                permissions={view.permissions}
-                elicitations={s.authOpen ? [] : view.elicitations}
-                onRespondPermission={actions.handlePermRespond}
-                onTrustMcpTool={actions.handleTrustMcpTool}
-                onRespondElicitation={actions.handleElicRespond}
-                respondingId={s.respondingId}
-              />
+                  {backgroundTasks}
 
-              <AcpComposer
-                onSendAttachmentOnly={() => void actions.handleSend("", { delivery: "auto" })}
-                onStop={actions.handleStop}
-                queuedPrompts={view.queuedPrompts}
-                onWithdraw={(id) => void actions.handleWithdraw(id)}
-                onQueue={(text) => void actions.handleSend(text, { delivery: "queue" })}
-                onSubmitPrompt={actions.handleSubmitPrompt}
-                onSteer={actions.handleSteer}
-                supportsSteeringInject={view.supportsSteeringInject}
-                onClear={() => !view.isStreaming && actions.handleNewSession()}
-                isStreaming={view.isStreaming}
-                commands={view.availableCommands}
-                supportImage={view.supportImage}
-                attachments={s.attachments}
-                setAttachments={(a) => s.setAttachments(a)}
-                agentTitle={view.activeAgent?.title || s.activeAgentId}
-                configOptions={view.configOptions}
-                onSetConfig={(configId, value) => void actions.handleSetConfig(configId, value)}
-                modes={view.modes}
-                onSetMode={(modeId) => void actions.handleSetMode(modeId)}
-                approvalMode={
-                  view.convView.meta?.approvalMode ??
-                  s.agentPrefs?.[s.activeAgentId]?.approvalMode ??
-                  "ask"
-                }
-                onSetApprovalMode={(mode) => void actions.handleSetApprovalMode(mode)}
-                approvalEnforcement={view.runtimeCaps?.approvalEnforcement}
-                modelVariants={view.convView.modelVariants ?? null}
-                onSelectModelVariant={(family, effort) => void actions.handleSelectModelVariant(family, effort)}
-                onBrowseModels={() => s.setModelsOpen(true)}
-                hasModelCatalog={Boolean(view.modelOption || view.convView.modelVariants?.supported)}
-                connected={view.connected}
-                fallbackModels={null}
-                fallbackCurrentModel={view.currentModelId || ""}
-                onFallbackModel={(modelId) => void actions.handleApplyModel(modelId)}
-                onEnsureSession={() => void actions.handleEnsureSession()}
-                sessionLoading={sessionLoading}
-                currentWorkspace={view.effectiveCwd}
-                recentWorkspaces={s.recentWorkspaces}
-                onSelectWorkspace={actions.handleSelectWorkspace}
-                onOpenChanges={() => s.setGitChangesOpen(true)}
-                onToggleTerminal={() => s.setTerminalOpen(!s.terminalOpen)}
-              />
-            </AcpAssistantProvider>
-          </div>
+                  <AcpComposer
+                    onSendAttachmentOnly={() => void actions.handleSend("", { delivery: "queue" })}
+                    onStop={actions.handleStop}
+                    queuedPrompts={view.queuedPrompts}
+                    queuePaused={view.convView.inbox?.paused}
+                    queueBusy={!!(view.convView.inbox?.steeringId || view.convView.inbox?.interruptFor)}
+                    onChangeQueue={actions.handleChangeQueue}
+                    onInterrupt={(text) => actions.handleSend(text, { delivery: "interrupt" })}
+                    onWithdraw={(id) => void actions.handleWithdraw(id)}
+                    onPrioritizeQueued={(id) => void actions.handlePrioritizeQueued(id)}
+                    onSteerQueued={(id) => void actions.handleSteerQueued(id)}
+                    onQueue={(text) => void actions.handleSend(text, { delivery: "queue" })}
+                    onSubmitPrompt={actions.handleSubmitPrompt}
+                    onSteer={actions.handleSteer}
+                    supportsSteeringInject={view.supportsSteeringInject}
+                    onClear={() => !view.isStreaming && actions.handleNewSession()}
+                    isStreaming={view.isStreaming}
+                    commands={view.availableCommands}
+                    supportImage={view.supportImage}
+                    attachments={s.attachments}
+                    setAttachments={(a) => s.setAttachments(a)}
+                    agentTitle={view.activeAgent?.title || s.activeAgentId}
+                    configOptions={view.configOptions}
+                    onSetConfig={(configId, value) => void actions.handleSetConfig(configId, value)}
+                    modes={view.modes}
+                    onSetMode={(modeId) => void actions.handleSetMode(modeId)}
+                    approvalMode={
+                      view.convView.meta?.approvalMode ??
+                      s.agentPrefs?.[s.activeAgentId]?.approvalMode ??
+                      "ask"
+                    }
+                    onSetApprovalMode={(mode) => void actions.handleSetApprovalMode(mode)}
+                    approvalEnforcement={view.runtimeCaps?.approvalEnforcement}
+                    modelVariants={view.convView.modelVariants ?? null}
+                    onSelectModelVariant={(family, effort) => void actions.handleSelectModelVariant(family, effort)}
+                    onBrowseModels={() => s.setModelsOpen(true)}
+                    hasModelCatalog={Boolean(view.modelOption || view.convView.modelVariants?.supported)}
+                    connected={view.connected}
+                    fallbackModels={null}
+                    fallbackCurrentModel={view.currentModelId || ""}
+                    onFallbackModel={(modelId) => void actions.handleApplyModel(modelId)}
+                    onEnsureSession={() => void actions.handleEnsureSession()}
+                    sessionLoading={sessionLoading}
+                    currentWorkspace={view.effectiveCwd}
+                    recentWorkspaces={s.recentWorkspaces}
+                    onSelectWorkspace={actions.handleSelectWorkspace}
+                    onOpenChanges={() => s.setGitChangesOpen(true)}
+                    onToggleTerminal={() => s.setTerminalOpen(!s.terminalOpen)}
+                  />
+                </>
+              }
+            />
+          </SessionWorkspace>
         </ResizablePanel>
       </ResizablePanelGroup>
 
@@ -427,7 +539,6 @@ export default function App() {
         customOpen={customOpen}
         gitChangesOpen={s.gitChangesOpen}
         gitDiffFile={s.gitDiffFile}
-        terminalOpen={s.terminalOpen}
         modelsOpen={s.modelsOpen}
         observabilityOpen={observabilityOpen}
         onCloseAuth={() => s.setAuthOpen(false)}
@@ -435,7 +546,6 @@ export default function App() {
         onCloseProviders={() => s.setProvidersOpen(false)}
         onCloseCustom={() => setCustomOpen(false)}
         onCloseGitChanges={() => s.setGitChangesOpen(false)}
-        onCloseTerminal={() => s.setTerminalOpen(false)}
         onCloseModels={() => s.setModelsOpen(false)}
         onCloseObservability={() => setObservabilityOpen(false)}
         onElicitationRespond={actions.handleElicRespond}

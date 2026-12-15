@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import lightTheme from "@shikijs/themes/github-light-high-contrast";
-import { patchLightThemeComments, LIGHT_COMMENT_COLOR } from "../../src/components/magicui/code-comparison";
+import { patchLightThemeComments, LIGHT_COMMENT_COLOR } from "../../src/lib/shiki-highlighter";
 import { buildConversationFixture, FIXTURE_SESSION_ID } from "../../src/dev/conversation-fixture";
 import { badgeVariants } from "../../src/components/ui/badge";
 

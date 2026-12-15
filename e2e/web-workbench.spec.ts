@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,6 +18,296 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await stack.cleanup();
     expect(errors, `Unexpected browser pageerror(s): ${errors.map((e) => e.message).join("; ")}`).toEqual([]);
     expect(serverErrors, `Unexpected 5xx responses: ${JSON.stringify(serverErrors)}`).toEqual([]);
+  });
+
+  test("keeps mid-turn steering visible during long replies and across reload", async () => {
+    const { page } = stack;
+    await page.getByTestId("welcome-runtime-picker").locator('[data-runtime-id="mock-native"]').click();
+    const input = page.locator("textarea").first();
+    await input.fill("trigger_steer");
+    await input.press("Enter");
+    await expect(page.getByText("Paragraph 42")).toBeVisible({ timeout: 12000 });
+
+    const steer = page.getByRole("button", { name: "插话", exact: true });
+    await input.fill("keep the original");
+    await steer.click();
+    const receipt = page.getByTestId("steer-receipt").filter({ hasText: "keep the original" });
+    await expect(receipt).toContainText("正在插话");
+    await expect(receipt).toBeInViewport();
+    await expect(receipt).toContainText("已送达本轮");
+    const bubbles = page.locator('[data-from="user"]').filter({ hasText: "本轮插话" });
+    await expect(bubbles).toHaveCount(1);
+    await receipt.getByRole("button", { name: "查看原消息" }).click();
+    await expect(bubbles.first()).toBeInViewport();
+
+    const sidebar = page.locator("aside").first();
+    await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
+    await expect(page.getByTestId("steer-receipt")).toHaveCount(0);
+    await sidebar.getByTitle("绑定运行时：Native Fixture").click();
+    await expect(receipt).toBeInViewport();
+    await page.reload();
+    await expect(receipt).toBeInViewport({ timeout: 12000 });
+    await expect(receipt).toContainText("已送达本轮");
+    await receipt.getByLabel("关闭插话回执").click();
+    await expect(receipt).toBeHidden();
+    await expect(bubbles).toHaveCount(1);
+
+    await input.fill("reject-me");
+    await steer.click();
+    await expect(page.getByTestId("steer-receipt").filter({ hasText: "未确认" })).toBeInViewport();
+    await expect(input).toHaveValue("reject-me");
+    await expect(page.getByTestId("steer-receipt")).toContainText("Steer rejected");
+    await input.fill("finish-turn");
+    await input.press("Enter");
+    await page.getByRole("button", { name: "立即插话: finish-turn" }).click();
+    const queuedReceipt = page.getByTestId("steer-receipt").filter({ hasText: "finish-turn" });
+    await expect(queuedReceipt).toContainText("正在插话");
+    await expect(queuedReceipt).toContainText("已送达本轮");
+    await expect(bubbles).toHaveCount(2);
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+    await page.reload();
+    await expect(bubbles).toHaveText([/keep the original/, /finish-turn/], { timeout: 12000 });
+    await expect(page.getByTestId("steer-receipt")).toHaveCount(0);
+  });
+
+  test("opens Codex checklist receipts as interactive checklists across reload", async () => {
+    const { page } = stack;
+    const input = page.locator("textarea").first();
+    await input.fill("trigger_codex_checklist");
+    await input.press("Enter");
+    const item = page.getByRole("checkbox", { name: /撤销本轮时保留手动修改/ });
+    await expect(item).toBeVisible({ timeout: 12000 });
+    await item.click();
+    await expect(item).toBeChecked();
+    await expect(page.getByText("1 / 2 (50%)")).toBeVisible();
+    await page.reload();
+    await expect(item).toBeVisible({ timeout: 12000 });
+    await expect(item).toBeChecked();
+    await expect(page.getByText(/缺少可选项/)).toHaveCount(0);
+  });
+
+  test("restores a paused queue after reload and withdraws into an existing draft", async () => {
+    const { page } = stack;
+    const composer = page.locator("textarea").first();
+    await composer.fill("trigger_cancel");
+    await composer.press("Enter");
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeVisible();
+    await composer.fill("queued-test");
+    await composer.press("Enter");
+    const queue = page.getByTestId("composer-queue");
+    await expect(queue).toContainText("queued-test");
+    await page.getByRole("button", { name: "暂停", exact: true }).click();
+    await expect(page.getByText(/已暂停 · 1/)).toBeVisible();
+    await queue.getByRole("button", { name: "编辑排队消息" }).click();
+    await queue.getByLabel("编辑消息内容").fill("saved-queue");
+    await queue.getByRole("button", { name: "保存", exact: true }).click();
+    await expect(queue.getByLabel("编辑消息内容")).toBeHidden();
+    await expect(queue.getByText("saved-queue")).toBeVisible();
+    await composer.fill("move-me");
+    await composer.press("Enter");
+    const rows = queue.getByRole("listitem");
+    await expect(rows).toHaveCount(2);
+    await rows.last().getByRole("button", { name: "调整顺序 2" }).press("ArrowUp");
+    await expect(rows.first()).toContainText("move-me");
+    await page.reload();
+    await expect(page.getByText(/已暂停 · 2/)).toBeVisible({ timeout: 12000 });
+    await expect(rows).toHaveText([/move-me/, /saved-queue/]);
+    await rows.last().getByRole("button", { name: /移至队首/ }).click();
+    await expect(rows.first()).toContainText("saved-queue");
+    await composer.fill("existing draft");
+    await rows.first().getByRole("button", { name: /撤回排队消息/ }).click();
+    await expect(rows).toHaveCount(1);
+    page.once("dialog", (d) => d.accept());
+    await page.getByRole("button", { name: "清空", exact: true }).click();
+    await expect(rows).toHaveCount(0);
+    await expect(composer).toHaveValue("existing draft\nsaved-queue");
+    await page.getByRole("button", { name: "继续队列" }).click();
+    await expect(page.getByRole("button", { name: "继续队列" })).toBeHidden();
+  });
+
+  test("keeps split terminals visible when resized, floated and docked", async () => {
+    const { page } = stack;
+    await page.locator('[title^="集成终端"]').first().click();
+    const terminal = page.getByLabel("终端工作区");
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(1);
+    const sidebar = page.locator("aside").first();
+    const bounds = await terminal.boundingBox();
+    const side = await sidebar.boundingBox();
+    expect(bounds!.x).toBeGreaterThanOrEqual(side!.x + side!.width - 1);
+    expect(bounds!.height).toBeLessThan(page.viewportSize()!.height * 0.3);
+    const handle = page.getByRole("separator", { name: "调整终端高度" });
+    const grip = (await handle.boundingBox())!;
+    await page.mouse.move(grip.x + grip.width / 2, grip.y + grip.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(grip.x + grip.width / 2, grip.y - 72, { steps: 8 });
+    await page.mouse.up();
+    await expect.poll(async () => (await terminal.boundingBox())!.height).toBeGreaterThan(bounds!.height + 50);
+    await page.keyboard.press("Control+Backquote");
+    await expect(terminal).toBeHidden();
+    await page.keyboard.press("Control+Backquote");
+    await expect.poll(async () => (await terminal.boundingBox())?.height ?? 0).toBeGreaterThan(bounds!.height + 50);
+    await terminal.getByLabel("左右分屏").click();
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+    await page.setViewportSize({ width: 900, height: 720 });
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+    for (const theme of ["dark", "oled", "dim", "light"]) {
+      await page.locator("html").evaluate((node, t) => node.setAttribute("data-theme", t), theme);
+      await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+      expect(await terminal.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+    }
+    await terminal.getByRole("button", { name: "浮窗" }).click();
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+    await terminal.getByRole("button", { name: "停靠" }).last().click();
+    await terminal.getByLabel("隐藏全部终端").click();
+  });
+
+  test("opens an existing branch in an isolated worktree terminal and reviews only its changes", async () => {
+    const { page, workspaceA } = stack;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceA, encoding: "utf8" }).trim();
+    git("init", "-q", "-b", "main");
+    git("add", "README.md");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "base");
+    git("branch", "feature/preview");
+    writeFileSync(join(workspaceA, "local-only.txt"), "keep");
+    await page.locator('[title^="查看本地代码变更"]').first().click();
+    await page.getByRole("button", { name: "分支与工作树" }).click();
+    const create = page.getByRole("button", { name: "为分支创建工作树 feature/preview" });
+    page.once("dialog", (dialog) => dialog.accept());
+    await create.click();
+    const launch = page.getByRole("button", { name: "打开终端 feature/preview" });
+    await expect(launch).toBeEnabled();
+    await expect(create).toHaveCount(0);
+    const trees = git("worktree", "list", "--porcelain", "-z").split("\0\0");
+    const target = trees.find((entry) => entry.includes("branch refs/heads/feature/preview"))!.split("\0")[0].slice(9);
+    for (const theme of ["dark", "oled", "dim", "light"]) {
+      await page.locator("html").evaluate((node, t) => node.setAttribute("data-theme", t), theme);
+      await expect(launch).toBeVisible();
+    }
+    await launch.click();
+    const terminal = page.getByLabel("终端工作区");
+    const review = terminal.getByRole("button", { name: "查看终端目录的 Git 变更" });
+    await expect(review).toContainText("feature/preview");
+    await terminal.getByLabel("重命名终端").click();
+    await terminal.getByLabel("终端名称").fill("Preview");
+    await terminal.getByLabel("终端名称").press("Enter");
+    await expect(terminal.getByRole("button", { name: "Preview", exact: true })).toBeVisible();
+    await expect(terminal.getByText("单次", { exact: true })).toBeVisible();
+    await terminal.locator(".xterm:visible").click();
+    await page.keyboard.type("git branch --show-current > branch.txt");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => existsSync(join(target, "branch.txt")) && readFileSync(join(target, "branch.txt"), "utf8").trim()).toBe("feature/preview");
+    expect(git("status", "--porcelain")).toBe("?? local-only.txt");
+    await review.click();
+    await expect(page.getByText("终端工作树", { exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "暂存 branch.txt", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "请 AI 起草" })).toBeDisabled();
+    await page.getByRole("button", { name: "返回会话项目" }).click();
+    await expect(page.getByRole("button", { name: "暂存 local-only.txt", exact: true })).toBeVisible();
+    await page.keyboard.press("Escape");
+    await terminal.getByRole("button", { name: "返回当前项目" }).click();
+    await expect(review).toContainText("main");
+    await expect(terminal.getByRole("button", { name: "Preview", exact: true })).toHaveCount(0);
+  });
+
+  test("commits only staged content, pushes locally and confirms before sharing a GitHub PR", async () => {
+    const { page, workspaceA, tmpDir } = stack;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceA, encoding: "utf8" }).trim();
+    const bare = join(tmpDir, "review.git");
+    git("init", "-q", "--bare", "-b", "main", bare);
+    git("init", "-q", "-b", "draft");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.com");
+    git("config", "commit.gpgSign", "false");
+    git("remote", "add", "origin", bare);
+
+    await page.locator('[title^="查看本地代码变更"]').first().click();
+    const stage = page.getByRole("button", { name: "暂存 README.md", exact: true });
+    await stage.click();
+    await expect(page.getByText("已暂存 · 1")).toBeVisible();
+    await page.getByRole("button", { name: "取消暂存", exact: true }).click();
+    await expect(page.getByText("工作区 · 1")).toBeVisible();
+    expect(git("ls-files")).toBe("");
+    await stage.click();
+    await expect(page.getByText("已暂存 · 1")).toBeVisible();
+    const staged = git("show", ":README.md");
+    writeFileSync(join(workspaceA, "README.md"), staged + "\nlocal edit\n");
+    const message = page.getByLabel("提交说明", { exact: true });
+    await message.fill("演示提交");
+    const commit = page.getByRole("button", { name: "提交暂存区", exact: true });
+    page.once("dialog", (dialog) => {
+      // Move the unborn branch without touching the staged tree.
+      git("symbolic-ref", "HEAD", "refs/heads/demo");
+      void dialog.accept();
+    });
+    await commit.click();
+    await expect(page.getByText(/分支、HEAD 或暂存区已变化/)).toBeVisible();
+    await expect(message).toHaveValue("演示提交");
+    expect(git("branch", "--list")).toBe("");
+    page.once("dialog", (dialog) => dialog.accept());
+    await commit.click();
+    await expect(message).toHaveValue("");
+    expect(git("show", "HEAD:README.md")).toBe(staged);
+    expect(git("diff", "--", "README.md")).toContain("+local edit");
+
+    const restore = page.getByRole("button", { name: "放弃未暂存修改 README.md" });
+    await expect(restore).toBeEnabled();
+    page.once("dialog", (dialog) => {
+      writeFileSync(join(workspaceA, "README.md"), staged + "\nnewer edit\n++ retained line\n");
+      void dialog.accept();
+    });
+    await restore.click();
+    await expect(page.getByText(/请重新审查后再放弃修改/)).toBeVisible();
+    expect(git("diff", "--", "README.md")).toContain("+newer edit");
+    await expect(page.getByText("++ retained line", { exact: true })).toBeVisible();
+    page.once("dialog", (dialog) => dialog.accept());
+    await restore.click();
+    await expect(restore).toHaveCount(0);
+    expect(git("diff")).toBe("");
+
+    const refresh = page.getByRole("heading", { name: "代码变更" }).locator("..").getByTitle("刷新");
+    writeFileSync(join(workspaceA, "README.md"), "line\n".repeat(2010));
+    await refresh.click();
+    await expect(page.getByText(/仅显示前 2000 行/)).toBeVisible();
+    await expect(restore).toBeDisabled();
+    await expect(page.getByRole("button", { name: "放弃此块" })).toHaveCount(0);
+    git("restore", "--", "README.md");
+    await refresh.click();
+    await expect(restore).toHaveCount(0);
+
+    await page.getByRole("button", { name: "远程与 PR" }).click();
+    const panel = page.getByLabel("远程同步");
+    await expect(panel).toContainText("origin/demo");
+    const push = panel.getByRole("button", { name: "推送", exact: true });
+    page.once("dialog", (d) => d.dismiss());
+    await push.click();
+    expect(git("--git-dir=" + bare, "branch", "--list")).toBe("");
+    page.once("dialog", (d) => d.accept());
+    await push.click();
+    await expect(panel).toContainText("已推送");
+    await expect(panel).toContainText("领先 0 · 落后 0");
+    expect(git("--git-dir=" + bare, "rev-parse", "demo")).toBe(git("rev-parse", "HEAD"));
+    await panel.getByRole("button", { name: "添加远程" }).click();
+    await panel.getByLabel("远程名称").fill("review");
+    await panel.getByLabel("仓库地址").fill("https://github.com/example/review.git");
+    await panel.getByRole("button", { name: "添加", exact: true }).click();
+    await expect(panel.getByLabel("PR 标题")).toHaveValue("演示提交");
+    await panel.getByLabel("目标分支").fill("main");
+    await panel.getByLabel("PR 说明").fill("测试说明");
+    await expect(panel.getByRole("button", { name: "草稿", exact: true })).toHaveAttribute("aria-pressed", "true");
+    await page.setViewportSize({ width: 720, height: 780 });
+    for (const theme of ["dark", "oled", "dim", "light"]) {
+      await page.locator("html").evaluate((node, t) => node.setAttribute("data-theme", t), theme);
+      expect(await panel.evaluate((node) => node.scrollWidth <= node.clientWidth)).toBe(true);
+    }
+    let prompt = "";
+    page.once("dialog", (d) => {
+      prompt = d.message();
+      void d.dismiss();
+    });
+    await panel.getByRole("button", { name: "创建 PR", exact: true }).click();
+    expect(prompt).toContain("demo → main");
+    await expect(panel.getByLabel("PR 说明")).toHaveValue("测试说明");
   });
 
   test("keeps a generated form editable after a dropped submission and accepts a retry", async () => {
@@ -182,7 +473,15 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(runtimeSelect).toBeVisible();
     await runtimeSelect.selectOption("mock-alpha");
     await expect(page.getByTestId("agent-chip")).toContainText("Alpha Runtime");
-    await page.getByRole("button", { name: "取消" }).click();
+    execFileSync("git", ["init", "-q", "-b", "settings-target"], { cwd: stack.workspaceB });
+    await page.getByPlaceholder(stack.workspaceA, { exact: true }).fill(stack.workspaceB);
+    await page.getByRole("button", { name: "创建会话", exact: true }).click();
+    await expect(runtimeSelect).toBeHidden();
+    await expect(page.locator('span[title^="会话 "]').first()).toBeVisible();
+    await expect(page.getByText(stack.workspaceB, { exact: true })).toBeVisible();
+    await expect(page.getByLabel("终端工作区")).toHaveCount(0);
+    await page.locator('[title^="集成终端"]').first().click();
+    await expect(page.getByRole("button", { name: "查看终端目录的 Git 变更" })).toContainText("settings-target");
   });
 
   test("streams chat across multiple runtimes, shows sidebar runtime badges, isolates workspaces, and persists across reload", async () => {
@@ -218,12 +517,29 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
       timeout: 15_000,
     });
 
+    const toggleTerminal = page.locator('[title^="集成终端"]').first();
+    const terminal = page.getByLabel("终端工作区").filter({ visible: true });
+    await toggleTerminal.click();
+    await terminal.getByLabel("重命名终端").click();
+    await terminal.getByLabel("终端名称").fill("Alpha shell");
+    await terminal.getByLabel("终端名称").press("Enter");
+    await terminal.getByLabel("左右分屏").click();
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+
     // 3. Create a second session in the SAME workspace using Beta Runtime.
     await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
     await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible({ timeout: 10_000 });
+    await expect(toggleTerminal).toHaveAttribute("aria-pressed", "false");
+    await expect(terminal).toHaveCount(0);
     await page.getByTestId("welcome-runtime-picker").locator('[data-runtime-id="mock-beta"]').click();
     await expect(page.getByTestId("agent-chip")).toContainText("Beta Runtime");
 
+    await toggleTerminal.click();
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(1);
+    await expect(terminal.getByRole("button", { name: "Alpha shell", exact: true })).toHaveCount(0);
+    await terminal.getByLabel("重命名终端").click();
+    await terminal.getByLabel("终端名称").fill("Beta shell");
+    await terminal.getByLabel("终端名称").press("Enter");
     await input.fill("trigger_inspect_session");
     await input.press("Enter");
     await expect(page.locator('[data-from="assistant"]').last()).toContainText(workspaceA, {
@@ -231,6 +547,16 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     });
     await expect(sidebar.getByTitle("绑定运行时：Beta Runtime")).toBeVisible({ timeout: 10_000 });
     await expect(sidebar.getByTitle("绑定运行时：Alpha Runtime")).toBeVisible();
+
+    await expect(terminal.getByRole("button", { name: "Beta shell", exact: true })).toBeVisible();
+    await terminal.getByLabel("隐藏全部终端").click();
+    await sidebar.getByTitle("绑定运行时：Alpha Runtime").click();
+    await expect(terminal.getByRole("button", { name: "Alpha shell", exact: true })).toBeVisible();
+    await expect(terminal.locator(".xterm:visible")).toHaveCount(2);
+    await sidebar.getByTitle("绑定运行时：Beta Runtime").click();
+    await expect(terminal).toHaveCount(0);
+    await toggleTerminal.click();
+    await expect(terminal.getByRole("button", { name: "Beta shell", exact: true })).toBeVisible();
 
     // 4. Hard browser reload restores Durable SQLite state via Chord WS intact.
     await page.reload({ waitUntil: "domcontentloaded" });
@@ -295,14 +621,13 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(page.getByText("已中断", { exact: true }).first()).toBeVisible({
       timeout: 15_000,
     });
-    await expect(page.locator('[data-from="user"]').last()).toContainText(
-      "继续执行（崩溃重启后自动恢复）",
-      { timeout: 15_000 },
-    );
     await expect(page.locator('[data-from="assistant"]').last()).toContainText(
       "Auto-resumed after crash and completed remaining work. (contextIncluded=true)",
       { timeout: 15_000 },
     );
+    // Automatic recovery remains in the durable log, never as a user-authored bubble.
+    await expect(page.locator('[data-from="user"]').last()).toContainText("trigger_cancel");
+    await expect(page.locator('[data-from="user"]')).toHaveCount(2);
     await expect(page.locator('[data-turn-status="interrupted"]')).toHaveCount(0);
 
     // 4. When auto-resume is explicitly disabled (AUTUMNFLOW_AUTO_RESUME_INTERRUPTED=0),

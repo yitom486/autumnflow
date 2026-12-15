@@ -24,6 +24,7 @@ import {
   type Schema,
 } from "@earendil-works/chord";
 import type {
+  BackgroundTasksState,
   CapabilitiesState,
   ConversationCatalogState,
   ConversationMetaState,
@@ -271,6 +272,7 @@ const ImageSchema = obj({
 const DurableUsageSchema = obj({
   usedTokens: nullableNum,
   maxTokens: nullableNum,
+  promptTokens: opt(nullableNum),
   inputTokens: nullableNum,
   outputTokens: nullableNum,
   totalTokens: opt(nullableNum),
@@ -279,6 +281,15 @@ const DurableUsageSchema = obj({
   cachedWriteTokens: nullableNum,
   costUsd: nullableNum,
   currency: nullableStr,
+});
+
+const DurableRetryNoticeSchema = obj({
+  message: str(),
+  detail: nullableStr,
+  attempt: nullableInt,
+  maxAttempts: nullableInt,
+  code: nullableStr,
+  updatedAt: num(),
 });
 
 const DurableThoughtTimingSchema = obj({
@@ -395,6 +406,7 @@ const LiveTurnSchema = obj({
   thought: str(),
   thoughtTiming: union([DurableThoughtTimingSchema, nul()]),
   statusHint: nullableStr,
+  retryNotice: opt(union([DurableRetryNoticeSchema, nul()])),
   toolCalls: arr(DurableToolCallSchema),
   plan: arr(DurablePlanEntrySchema),
   contentBlocks: arr(jsonSchema),
@@ -417,6 +429,9 @@ const InboxItemSchema = obj({
 });
 
 const InboxSchema = obj({
+  paused: opt(bool()),
+  steeringId: opt(int()),
+  interruptFor: opt(str()),
   items: arr(InboxItemSchema),
 }) as Schema<InboxState>;
 
@@ -460,7 +475,31 @@ const PendingInteractionsSchema = obj({
   elicitations: arr(PendingElicitationSchema),
 }) as Schema<PendingInteractionsState>;
 
+const BackgroundTaskItemSchema = obj({
+  id: str(),
+  kind: oneOf("terminal", "subagent", "background_stream"),
+  title: str(),
+  command: nullableStr,
+  status: oneOf("running", "completed", "failed", "cancelled", "interrupted"),
+  startedAt: num(),
+  updatedAt: num(),
+  completedAt: nullableNum,
+  exitCode: nullableInt,
+  signal: nullableStr,
+  summary: nullableStr,
+  preview: nullableStr,
+  notifyOnExit: bool(),
+  canStop: bool(),
+  terminalId: nullableStr,
+  childConversationId: nullableInt,
+});
+
+const BackgroundTasksSchema = obj({
+  items: arr(BackgroundTaskItemSchema),
+}) as Schema<BackgroundTasksState>;
+
 const UserEntryDataSchema = obj({
+  steerTurnId: opt(str()),
   requestId: nullableStr,
   text: str(),
   displayText: str(),
@@ -672,6 +711,7 @@ export const ConversationView = remote("autumnflow.conversation-view", {
     interactions: PendingInteractionsSchema,
     transcript: TranscriptWindowSchema,
     modelVariants: ModelVariantGroupSchema,
+    backgroundTasks: BackgroundTasksSchema,
   },
   methods: {
     ensureOpen: method(
@@ -688,7 +728,7 @@ export const ConversationView = remote("autumnflow.conversation-view", {
         displayText: opt(str()),
         blocks: opt(arr(PromptBlockSchema)),
         images: opt(arr(ImageSchema)),
-        delivery: opt(oneOf("auto", "queue", "steer")),
+        delivery: opt(oneOf("auto", "queue", "steer", "interrupt")),
       }),
       obj({
         outcome: oneOf("started", "queued", "steered"),
@@ -703,6 +743,18 @@ export const ConversationView = remote("autumnflow.conversation-view", {
       obj({ submissionId: int() }),
       obj({ removed: bool() }),
     ),
+    prioritizeQueued: method(
+      obj({ submissionId: int() }),
+      obj({ moved: bool() }),
+    ),
+    steerQueued: method(
+      obj({ submissionId: int() }),
+      obj({ steered: bool() }),
+    ),
+    changeQueue: method(obj({
+      action: oneOf("pause","resume","move","edit","interrupt"),
+      submissionId: opt(int()), position: opt(int()), text: opt(str()), previous: opt(str()),
+    }),obj({changed:bool()})),
     clearInbox: method(undefined, obj({ removed: int() })),
     loadEarlier: method(
       obj({ limit: opt(int()) }),
@@ -804,6 +856,18 @@ export const ConversationView = remote("autumnflow.conversation-view", {
     terminalDisplayOutput: method(
       obj({ terminalId: str() }),
       jsonSchema,
+    ),
+    setBackgroundTaskNotify: method(
+      obj({ taskId: str(), notifyOnExit: bool() }),
+      obj({ ok: bool() }),
+    ),
+    stopBackgroundTask: method(
+      obj({ taskId: str() }),
+      obj({ stopped: bool() }),
+    ),
+    dismissBackgroundTask: method(
+      obj({ taskId: str() }),
+      obj({ removed: bool() }),
     ),
   },
 });

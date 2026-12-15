@@ -4,7 +4,7 @@ import { defineConfig } from "@playwright/test";
  * Full-stack Chromium E2E config targeting the real AutumnFlow Gateway +
  * standalone Chord StudioCore Daemon + SQLite WAL + real stdio Mock ACP agents.
  *
- * Requires `dist/` to be built (`bun run build` before running, or use `bun run test:e2e:web`).
+ * Run `bun run build` before `bun run test:e2e:web` or supply the CI dist/ artifact.
  */
 export default defineConfig({
   testDir: "./e2e",

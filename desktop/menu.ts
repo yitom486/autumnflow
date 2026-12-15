@@ -101,7 +101,10 @@ export function buildAppMenu(actions: MenuActions, opts: { isDev: boolean }) {
         { role: "zoomOut", label: "缩小" },
         { type: "separator" },
         { role: "togglefullscreen", label: "全屏" },
-        ...(opts.isDev ? [{ role: "toggleDevTools", label: "开发者工具" } as MenuItemConstructorOptions, { role: "reload", label: "重新加载" } as MenuItemConstructorOptions] : []),
+        { type: "separator" },
+        { role: "reload", label: "重新加载" },
+        { role: "forceReload", label: "强制重新加载", accelerator: "CmdOrCtrl+Shift+R" },
+        ...(opts.isDev ? [{ role: "toggleDevTools", label: "开发者工具" } as MenuItemConstructorOptions] : []),
       ],
     },
     {

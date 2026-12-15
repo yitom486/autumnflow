@@ -73,12 +73,24 @@ export interface SessionUi {
  * 统一由 SQLite Durable Kernel + Chord 托管，禁止在此镜像复制。
  */
 export interface SessionState {
+  /** Created only after an explicit open, kept alive while switching conversations. */
+  terminal?: SessionTerminal;
   /** 输入框草稿。 */
   draft: string;
   /** 本地待发送附件与 @ 引用。 */
   attachments: Attachment[];
   /** 折叠状态、滚动锚点、本地分页窗口。 */
   ui: SessionUi;
+}
+
+export interface SessionTerminal {
+  id: number;
+  storageKey: string;
+  restoreFrom?: string;
+  open: boolean;
+  floating: boolean;
+  height?: number;
+  request?: { cwd: string | null; command?: string };
 }
 
 /** 会话 UI 键：Durable conversationId 字符串；未建会话的草稿视图用 `""`。 */

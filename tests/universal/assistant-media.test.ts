@@ -1,21 +1,16 @@
 import { describe, it, expect, afterEach } from "vitest";
-import { createElement as h } from "react";
-import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
+import { act, createElement as h } from "react";
+import { cleanupTestRoots, createTestRoot } from "../helpers/react-root";
 import { toChatImage } from "@/lib/universal-api";
 import { freezeMessage } from "@/lib/threads";
 import type { Message } from "@/lib/message-types";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 
-afterEach(() => {
-  document.body.innerHTML = "";
-});
+afterEach(cleanupTestRoots);
 
 async function renderChat(messages: Message[]) {
-  const el = document.createElement("div");
-  document.body.appendChild(el);
-  const root = createRoot(el);
+  const { el, root } = createTestRoot();
   await act(async () => {
     root.render(
       h(
@@ -33,9 +28,8 @@ async function renderChat(messages: Message[]) {
         },
       ),
     );
-    await new Promise((r) => setTimeout(r, 50));
   });
-  return { el, root };
+  return el;
 }
 
 describe("chat images and SVG", () => {
@@ -67,7 +61,7 @@ describe("chat images and SVG", () => {
   });
 
   it("renders agent images with a lightbox", async () => {
-    const { el, root } = await renderChat([
+    const el = await renderChat([
       {
         id: "a5",
         role: "assistant",
@@ -86,12 +80,10 @@ describe("chat images and SVG", () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
     });
     expect(document.querySelector('[role="dialog"]')).toBeNull();
-    root.unmount();
-    el.remove();
   });
 
   it("renders markdown images, blocks unsafe schemes and links", async () => {
-    const { el, root } = await renderChat([
+    const el = await renderChat([
       {
         id: "a6",
         role: "assistant",
@@ -104,7 +96,5 @@ describe("chat images and SVG", () => {
     expect(imgs.length).toBe(1);
     expect(imgs[0].getAttribute("src")).toBe("https://example.com/b.png");
     expect(el.innerHTML).not.toContain("javascript:");
-    root.unmount();
-    el.remove();
   });
 });

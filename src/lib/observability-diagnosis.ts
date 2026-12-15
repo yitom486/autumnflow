@@ -1,11 +1,16 @@
-import type { ObservabilityLatency, ObservabilityOverview } from "../../shared/observability";
+import {
+  EMPTY_OBSERVABILITY_TOKEN_SUMMARY,
+  type ObservabilityLatency,
+  type ObservabilityOverview,
+} from "../../shared/observability";
 
 function latencySummary({ p50Ms, p95Ms, maxMs }: ObservabilityLatency) {
   return { p50Ms, p95Ms, maxMs };
 }
 
 export function buildDiagnosisPrompt(overview: ObservabilityOverview): string {
-  const { totals, services: { daemon, mcp, telemetry } } = overview;
+  const { totals, tokens = EMPTY_OBSERVABILITY_TOKEN_SUMMARY, services } = overview;
+  const { daemon, mcp, telemetry } = services;
   // Local dashboard records are richer than the data sent to an Agent.
   // Select individual fields so new dashboard fields stay local by default.
   const payload = {
@@ -24,6 +29,16 @@ export function buildDiagnosisPrompt(overview: ObservabilityOverview): string {
       pendingApprovals: totals.pendingApprovals,
       pendingElicitations: totals.pendingElicitations,
       connectedAgents: totals.connectedAgents,
+    },
+    tokens: {
+      turnsWithUsage: tokens.turnsWithUsage,
+      netTokens: tokens.netTokens,
+      totalPromptTokens: tokens.totalPromptTokens,
+      cacheHitRate: tokens.cacheHitRate,
+      contextPeakRatio: tokens.contextPeakRatio,
+      contextAvgRatio: tokens.contextAvgRatio,
+      contextSessions: tokens.contextSessions,
+      snapshotOnlyAgentCount: tokens.snapshotOnlyAgents.length,
     },
     // Anonymous groups preserve failure concentration without sending Agent IDs.
     agents: overview.agents.slice(0, 8).map(({ turns, errors, latency }, index) => ({
@@ -55,9 +70,9 @@ export function buildDiagnosisPrompt(overview: ObservabilityOverview): string {
 
   return [
     "你是 AutumnFlow 的 SRE 诊断助手。请基于下面的聚合遥测做一次运维诊断。",
-    "只提供健康状态和聚合指标，不含提示词正文、工具输出正文、文件路径或原始标识；不要臆造未提供的证据。",
-    "请严格按四段输出：结论、关键证据、风险、下一步动作。",
-    "优先判断：失败是否集中、P95 是否异常、MCP stateless 是否健康、是否存在遥测丢弃。",
+    "仅依据健康状态、聚合指标和匿名分组作答。请分四段给出结论、关键证据、风险和下一步动作。",
+    "关注失败集中度、P95 延迟、Token 净消耗、缓存命中率、上下文占用率、MCP 服务健康和遥测丢弃情况。",
+    "若有 Agent 仅上报单步快照，Token 统计可能不完整。缺少证据时请说明，不要猜测。",
     "",
     JSON.stringify(payload, null, 2),
   ].join("\n");

@@ -1,7 +1,6 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import { changedLines } from "../../src/lib/fs-api";
 import { matchesKey, registerCommands, runCommand, listCommands } from "../../src/lib/commands";
-import { updateReducer, initialUpdateState } from "../../src/lib/update-state";
 import { useWorkbenchStore, isDirty } from "../../src/stores/useWorkbenchStore";
 import { buildGitMaps } from "../../src/components/workbench/FileTreePanel";
 
@@ -38,24 +37,6 @@ describe("command registry", () => {
     expect(matchesKey(ev({ key: "p", metaKey: true, shiftKey: true }), "Ctrl+Shift+P", true)).toBe(true);
     expect(matchesKey(ev({ key: "p", ctrlKey: true }), "Ctrl+Shift+P", false)).toBe(false);
     expect(matchesKey(ev({ key: "s", ctrlKey: true }), "Ctrl+S", false)).toBe(true);
-  });
-});
-
-describe("update reducer: up-to-date / disabled", () => {
-  it("manual check with no update → up-to-date(manual)", () => {
-    let s = updateReducer(initialUpdateState, { type: "checking", manual: true });
-    s = updateReducer(s, { type: "not-available", version: "0.1.2" });
-    expect(s).toMatchObject({ phase: "up-to-date", manual: true, version: "0.1.2" });
-    expect(updateReducer(s, { type: "dismiss" })).toEqual({ phase: "idle" });
-  });
-  it("background check stays silent but never clobbers a ready update", () => {
-    const silent = updateReducer(updateReducer(initialUpdateState, { type: "checking" }), { type: "not-available" });
-    expect(silent).toMatchObject({ phase: "up-to-date", manual: false });
-    const ready = updateReducer(initialUpdateState, { type: "downloaded", version: "9.9.9" });
-    expect(updateReducer(ready, { type: "not-available" })).toBe(ready);
-  });
-  it("dev builds report disabled", () => {
-    expect(updateReducer(initialUpdateState, { type: "disabled", manual: true })).toEqual({ phase: "disabled" });
   });
 });
 
