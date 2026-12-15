@@ -88,7 +88,7 @@ export function useSlashCommands({
             ? all
                 .map(
                   (c) =>
-                    `/${c.name}${c.hint ? ` <${c.hint}>` : ""}${c.local ? "（本地）" : ""} ${c.description || ""}`,
+                    `/${c.name}${c.hint ? ` <${c.hint}>` : ""}${c.local ? (c.kind === "prompt" ? "（视图）" : "（本地）") : ""} ${c.description || ""}`,
                 )
                 .join("\n")
             : "该智能体暂未提供命令。",

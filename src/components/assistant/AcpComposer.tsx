@@ -889,7 +889,16 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                         {c.hint && <span className="font-mono text-muted-foreground/70 shrink-0">&lt;{c.hint}&gt;</span>}
                         <span className="truncate flex-1 min-w-0">{c.description || ""}</span>
                         {c.local && (
-                          <span title="由 AutumnFlow 本地处理，不发送给智能体" className="shrink-0 rounded border border-border px-1 py-px text-[10px] text-muted-foreground">本地</span>
+                          <span
+                            title={
+                              c.kind === "prompt"
+                                ? "由 AutumnFlow 展开为可视化渲染指令发送给智能体"
+                                : "由 AutumnFlow 本地处理，不发送给智能体"
+                            }
+                            className="shrink-0 rounded border border-border px-1 py-px text-[10px] text-muted-foreground"
+                          >
+                            {c.kind === "prompt" ? "视图" : "本地"}
+                          </span>
                         )}
                       </div>
                     ))}

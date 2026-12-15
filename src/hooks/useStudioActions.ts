@@ -8,6 +8,7 @@ import type { StudioSessionView } from "@/hooks/useStudioSessionView";
 import { withChordRef } from "@/lib/chord-client";
 import { reportError } from "@/lib/error-bus";
 import { formatGenerativeActionPrompt, type GenerativeCardAction } from "@/lib/present-result";
+import { expandPromptCommand } from "@/lib/slash-commands";
 import { isSameCwd } from "@/lib/threads";
 import {
   findConfigOption,
@@ -404,7 +405,8 @@ export function useStudioActions({
         .filter((img) => Boolean(img.src));
 
       const requestId = makeRequestId();
-      const finishSteer = opts?.delivery === "steer" ? beginSteer(requestId, text) : undefined;
+      const visibleText = opts?.displayText ?? text;
+      const finishSteer = opts?.delivery === "steer" ? beginSteer(requestId, visibleText) : undefined;
       if (!opts?.preserveDraft) st.setAttachments([]);
       setSessionError(null);
 
@@ -457,7 +459,7 @@ export function useStudioActions({
             const latest = useStudioStore.getState();
             const draft = sessionOf(latest, draftKey);
             latest.setAttachments([...stagedAttachments, ...draft.attachments], draftKey);
-            if (text) latest.setDraft([text, draft.draft].filter(Boolean).join("\n"), draftKey);
+            if (visibleText) latest.setDraft([visibleText, draft.draft].filter(Boolean).join("\n"), draftKey);
           }
           finishSteer?.("restored", err);
           if (isAuthRequiredError(err)) {
@@ -506,13 +508,16 @@ export function useStudioActions({
   const handleSteer = useCallback(
     async (text: string) => {
       if (!text.trim()) return;
+      const expanded = expandPromptCommand(text, availableCommands);
+      const payloadText = expanded ? expanded.prompt : text;
+      const displayText = expanded ? expanded.displayText : undefined;
       if (supportsSteeringInject) {
-        await handleSend(text, { delivery: "steer" });
+        await handleSend(payloadText, { delivery: "steer", displayText });
       } else {
-        await handleSend(text, { delivery: "interrupt" });
+        await handleSend(payloadText, { delivery: "interrupt", displayText });
       }
     },
-    [handleSend, supportsSteeringInject],
+    [availableCommands, handleSend, supportsSteeringInject],
   );
 
   const handleWithdraw = useCallback(
@@ -769,11 +774,15 @@ export function useStudioActions({
 
   const handleSubmitPrompt = useCallback(
     (text: string) => {
-      if (!runLocal(text)) {
+      if (runLocal(text)) return;
+      const expanded = expandPromptCommand(text, availableCommands);
+      if (expanded) {
+        void handleSend(expanded.prompt, { delivery: "auto", displayText: expanded.displayText });
+      } else {
         void handleSend(text, { delivery: "auto" });
       }
     },
-    [runLocal, handleSend],
+    [availableCommands, runLocal, handleSend],
   );
 
   const handleGenerativeAction = useCallback(

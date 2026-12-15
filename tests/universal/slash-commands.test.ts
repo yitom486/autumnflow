@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeEach } from "vitest";
 import {
   matchSlashToken, replaceSlashToken, normalizeAgentCommands, mergeCommands,
-  filterCommands, parseLocalCommand, resolveMode, LOCAL_COMMANDS,
+  filterCommands, parseLocalCommand, expandPromptCommand, resolveMode, LOCAL_COMMANDS,
 } from "../../src/lib/slash-commands";
 import { useStudioStore } from "../../src/stores/useStudioStore";
 
@@ -46,7 +46,7 @@ describe("normalize / merge / filter", () => {
   it("filters by prefix then substring", () => {
     const list = mergeCommands(normalizeAgentCommands(raw));
     expect(filterCommands(list, "/").length).toBe(list.length);
-    expect(filterCommands(list, "/i").map((c) => c.name)).toEqual(["init", "review"]);
+    expect(filterCommands(list, "/i").map((c) => c.name)).toEqual(["init", "review", "diagram", "ui"]);
     expect(filterCommands(list, null)).toEqual([]);
   });
 });
@@ -58,7 +58,32 @@ describe("local commands", () => {
     expect(parseLocalCommand("/clear", [{ name: "clear" }])).toBeNull();
     expect(parseLocalCommand("/review x", [])).toBeNull();
     expect(parseLocalCommand("please /clear", [])).toBeNull();
+    expect(parseLocalCommand("/diagram 支付流程", [])).toBeNull();
     expect(LOCAL_COMMANDS.every((c) => c.local)).toBe(true);
+  });
+  it("expands /diagram, /ui and /sandbox prompt shortcuts while respecting agent shadowing", () => {
+    const diagram = expandPromptCommand("/diagram 订单状态机", []);
+    expect(diagram?.name).toBe("diagram");
+    expect(diagram?.displayText).toBe("/diagram 订单状态机");
+    expect(diagram?.prompt).toContain("render_editorial_diagram");
+    expect(diagram?.prompt).toContain("订单状态机");
+
+    const contextUi = expandPromptCommand("  /ui  ", []);
+    expect(contextUi?.name).toBe("ui");
+    expect(contextUi?.displayText).toBe("/ui");
+    expect(contextUi?.prompt).toContain("present_gen_ui");
+    expect(contextUi?.prompt).toContain("当前对话上下文");
+
+    const sandbox = expandPromptCommand("/sandbox 倒计时组件", []);
+    expect(sandbox?.name).toBe("sandbox");
+    expect(sandbox?.prompt).toContain("render_react_sandbox");
+    expect(sandbox?.prompt).toContain("倒计时组件");
+
+    // Agent-defined command with the same name takes precedence.
+    expect(expandPromptCommand("/diagram foo", [{ name: "diagram" }])).toBeNull();
+    // Action commands and plain messages are not expanded.
+    expect(expandPromptCommand("/clear", [])).toBeNull();
+    expect(expandPromptCommand("hello /diagram", [])).toBeNull();
   });
   it("resolves modes by id or name", () => {
     const modes = [{ id: "default", name: "Default" }, { id: "plan", name: "Plan Mode" }];

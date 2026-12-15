@@ -10,7 +10,12 @@
 ## [Unreleased]
 
 ### Added
-<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **可视化显式快捷指令（`/diagram`、`/ui`、`/sandbox`）**：输入框 `/` 菜单新增三个「视图」快捷命令，发送时自动展开为明确的 `render_editorial_diagram`、`present_gen_ui` / ```` ```gen-ui ````、`render_react_sandbox` 渲染指令（支持留空基于当前对话上下文一键生成，气泡保持简洁展示，且自动让位于智能体同名命令）。
+### Changed
+- **精简 Generative UI 与图表触发引导及内联最小 Schema**：明确区分日常代码问答（坚持简洁 Markdown）与高价值交互/图表场景，并在 `CLIENT_GENERATIVE_UI_HINT`、`present_gen_ui` 与 `render_editorial_diagram` 的工具描述中直接内嵌最小可用示例，减少首轮调用盲盒与额外 Skill 往返。
+### Fixed
+- **修复升级后旧版 `AGENTS.md` 与内置 Skill 不会自动更新**：为 `~/.autumnflow/resources/` 引入托管块标记与 `.managed-manifest.json` 哈希清单，升级时自动同步未修改的规则与内置技能（含旧版 `v0.2.x` 迁移），同时完整保留用户手动编辑与追加的自定义规则。
+- **加固 `render_editorial_diagram` 服务端校验与图表渲染字段兼容**：支持字符串 JSON 解析并拦截空数据返回可操作示例提示；修复流程图 `status: "active"` 高亮与连线标签渲染、四象限 `left/right/top/bottom` 与命名象限兼容，以及时间线 `period` 与 `active` 状态显示。
 
 ## [0.3.0] - 2026-12-15
 
