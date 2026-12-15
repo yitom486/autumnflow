@@ -92,6 +92,21 @@ describe("saveTab saving state", () => {
 });
 
 describe("openFile line jump (搜索结果定位）", () => {
+  it("keeps same-named files in different workspaces separate when opening and saving", async () => {
+    const { openFile } = await import("@/lib/workbench-actions");
+    const spy = vi.fn(async (url: string, init?: RequestInit) =>
+      Response.json({ ok: true, text: String(url), mtimeMs: 2 }));
+    globalThis.fetch = spy as unknown as typeof fetch;
+    await openFile("/one", "a.txt", { pin: true });
+    await openFile("/two", "a.txt", { line: 2 });
+    const { tabs, patchTab } = useWorkbenchStore.getState();
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0].id).not.toBe(tabs[1].id);
+    patchTab(tabs[0].id, { text: "edited" });
+    await saveTab("/two", tabs[0].id);
+    expect(JSON.parse(String(spy.mock.calls.at(-1)?.[1]?.body)).cwd).toBe("/one");
+  });
+
   it("patches flashLines on already-open files without refetching", async () => {
     const wb = useWorkbenchStore.getState();
     wb.openTab({ id: "j.txt", path: "j.txt", kind: "file", text: "a\nb\n", savedText: "a\nb\n", mtimeMs: 1, loading: false });

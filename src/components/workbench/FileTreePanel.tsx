@@ -197,7 +197,9 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
   const [truncated, setTruncated] = useState<{ total: number; shown: number } | null>(null);
   const dataRef = useRef(data);
   dataRef.current = data;
-  const activeId = useWorkbenchStore((s) => s.activeId);
+  const activeId = useWorkbenchStore((s) =>
+    s.tabs.find((t) => t.id === s.activeId && t.kind === "file" && (!t.cwd || t.cwd === cwd))?.path,
+  );
 
   useEffect(() => {
     const el = boxRef.current;
@@ -387,7 +389,7 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
           await fsDelete(cwd, node.id);
           await loadDir(parentOf(node.id));
           const st = useWorkbenchStore.getState();
-          st.tabs.filter((t) => t.path === node.id || t.path.startsWith(node.id + "/")).forEach((t) => st.closeTab(t.id));
+          st.tabs.filter((t) => (!t.cwd || t.cwd === cwd) && (t.path === node.id || t.path.startsWith(node.id + "/"))).forEach((t) => st.closeTab(t.id));
         }, "删除") },
         "sep",
       );

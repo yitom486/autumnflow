@@ -6,8 +6,9 @@
 import { create } from "zustand";
 
 export interface EditorTab {
-  /** 唯一键：文件是相对路径，diff 视图是 "diff:" + 路径 */
+  /** Include the workspace so identical relative paths cannot share an editor buffer. */
   id: string;
+  cwd?: string;
   path: string;
   kind: "file" | "diff";
   text: string;

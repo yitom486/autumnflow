@@ -1,5 +1,3 @@
-import { terminalAttachment } from "@/lib/terminal-attachments";
-import type { TerminalContext } from "../../shared/terminal-context";
 import { useCallback, useRef } from "react";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SessionItem } from "@/components/universal/Sidebar";
@@ -380,15 +378,15 @@ export function useStudioActions({
   const handleSend = useCallback(
     async (
       rawText?: string,
-      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string; preserveDraft?: boolean; contexts?: TerminalContext[] },
+      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string; preserveDraft?: boolean; parts?: DurablePromptBlock[] },
     ) => {
       const st = useStudioStore.getState();
       const text = (rawText ?? "").trim();
-      const stagedAttachments = opts?.preserveDraft ? (opts.contexts ?? []).map(terminalAttachment) : [...attachments];
+      const stagedAttachments = opts?.preserveDraft ? [] : [...attachments];
       let draftKey = String(activeConversationId ?? "");
-      if (!text && stagedAttachments.length === 0) return;
+      const blocks: DurablePromptBlock[] = [...(opts?.parts ?? [])];
+      if (!text && !blocks.length && !stagedAttachments.length) return;
 
-      const blocks: DurablePromptBlock[] = [];
       for (const att of stagedAttachments) {
         const normalized = normalizeDurablePromptBlock(att.block, {
           name: att.name,

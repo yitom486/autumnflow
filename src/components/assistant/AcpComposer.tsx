@@ -28,6 +28,7 @@ import {
   Zap,
   SlidersHorizontal,
 } from "lucide-react";
+import { MessageFileLink, MessageWorkspace } from "./MessageFiles";
 import { PromptQueue } from "./PromptQueue";
 import { Button } from "@/components/ui/button";
 import { configCurrentValue, findConfigOption, extractModelThinking, searchWorkspaceFiles, readWorkspaceFile, type Attachment, type ConfigOptionLike, type ModelCatalogEntry, type WorkspaceFileEntry } from "@/lib/universal-api";
@@ -809,7 +810,9 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                   title={`@${a.mention.path} · ${formatFileSize(a.size)}（引用的文件内容随消息发送）`}
                 >
                   <AtSign className="w-3 h-3 text-muted-foreground" />
-                  <span className="max-w-[220px] truncate">{a.mention.path}</span>
+                  <MessageWorkspace.Provider value={p.currentWorkspace ?? null}>
+                    <span className="max-w-[220px] truncate"><MessageFileLink value={a.mention.path}>{a.mention.path}</MessageFileLink></span>
+                  </MessageWorkspace.Provider>
                   <button aria-label={`移除引用 ${a.mention.path}`} onClick={() => removeAttachment(a.id)} className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-background hover:text-destructive">
                     <X className="w-3 h-3" />
                   </button>

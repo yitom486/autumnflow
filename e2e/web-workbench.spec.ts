@@ -105,6 +105,34 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(viewport.getByText(/^Paragraph 42 /)).toBeInViewport();
   });
 
+  test("keeps the sent file snapshot separate from live editor links and external citations", async () => {
+    const { page, workspaceA } = stack;
+    const input = page.getByTestId("composer-input");
+    await input.fill("trigger_file_links @README");
+    await page.getByTestId("composer-card").getByTitle("README.md", { exact: true }).click();
+    await expect(page.locator("[data-mention-chip]")).toBeVisible();
+    await input.press("Enter");
+    const user = page.locator('[data-from="user"]');
+    const reply = page.locator('[data-from="assistant"]');
+    await expect(reply.getByText("打开说明")).toBeVisible({ timeout: 12000 });
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+    writeFileSync(join(workspaceA, "README.md"), "# New version\nChanged on disk\n");
+    await page.reload();
+    await expect(user.locator('[data-file-reference="README.md"]')).toHaveText("@README.md", { timeout: 12000 });
+    await user.getByRole("button", { name: "README.md", exact: true }).click();
+    const snapshot = page.getByRole("dialog");
+    await expect(snapshot.locator("pre")).toHaveText("# Workspace A");
+    await page.keyboard.press("Escape");
+    await expect(snapshot).toBeHidden();
+    await expect(reply.locator("[data-file-reference]")).toHaveCount(2);
+    await expect(reply.locator('[data-slot="citation-badge"]')).toHaveAttribute("href", "https://example.com/docs");
+    await expect(reply.locator('a[href^="file:"], a[href*="outside.md"]')).toHaveCount(0);
+    await reply.locator('[data-file-reference="README.md:2"]').click();
+    await expect(page.locator(".cm-ai-flash")).toHaveText("Changed on disk");
+    await reply.locator('[data-file-reference="README.md:1"]').click();
+    await expect(page.locator(".cm-ai-flash")).toHaveText("# New version");
+  });
+
   test("opens Codex checklist receipts as interactive checklists across reload", async () => {
     const { page } = stack;
     const input = page.locator("textarea").first();

@@ -317,13 +317,14 @@ const DiffViewer: React.FC<{ tab: EditorTab; mode: "split" | "unified" }> = ({ t
   return <div ref={host} className="acp-merge h-full overflow-auto" />;
 };
 
-export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
+export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace }) => {
   const tabs = useWorkbenchStore((s) => s.tabs);
   const activeId = useWorkbenchStore((s) => s.activeId);
   const { setActive, closeTab, pinTab, closeOthers } = useWorkbenchStore.getState();
   // 窄屏默认统一视图，宽屏默认并排
   const [diffMode, setDiffMode] = useState<"split" | "unified">(() => (typeof window !== "undefined" && window.innerWidth < 1600 ? "unified" : "split"));
   const active = tabs.find((t) => t.id === activeId) ?? null;
+  const cwd = active?.cwd ?? workspace;
 
   useEffect(() => {
     for (const id of [...states.keys()]) if (!tabs.some((t) => t.id === id)) states.delete(id);
@@ -345,8 +346,8 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
               key={t.id}
               role="tab"
               aria-selected={t.id === activeId}
-              title={t.path}
-              draggable={t.kind === "file"}
+              title={t.cwd && t.cwd !== workspace ? t.cwd + "/" + t.path : t.path}
+              draggable={t.kind === "file" && (!t.cwd || t.cwd === workspace)}
               onDragStart={(e) => {
                 if (t.kind !== "file") return;
                 const refs: import("@/lib/composer-drop").DragRef[] = [{ path: t.path, kind: "file" }];

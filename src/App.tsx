@@ -156,9 +156,9 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         });
       }}
       onDeleteConversation={onDeleteConversation}
-      onEditPrompt={async (text, _parent, contexts) => {
-        if (contexts?.length) {
-          await actions.handleSend(text, { preserveDraft: true, contexts });
+      onEditPrompt={async (text, _parent, parts) => {
+        if (parts?.length) {
+          await actions.handleSend(text, { preserveDraft: true, parts });
           return;
         }
         if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto", preserveDraft: true });
@@ -188,7 +188,7 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         sessionLoading={sessionLoading}
         onEnsureSession={() => void actions.handleEnsureSession()}
         onNewSession={() => actions.handleNewSession()}
-        cwd={view.effectiveCwd}
+        cwd={view.convView.meta?.cwd || view.effectiveCwd}
         onGenerativeAction={actions.handleGenerativeAction}
         onForkAtEntry={(entryId) => void actions.handleForkSession(entryId)}
         onRewindToEntry={(entryId, dryRun) =>

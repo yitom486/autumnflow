@@ -19,6 +19,8 @@ export interface Message {
   /** Idempotent server turn id (assistant attempts); used for reconnect. */
   turnId?: string;
   content: string;
+  /** Original non-text prompt parts for attachment previews and resends. */
+  promptAttachments?: import("../../shared/durable-types").DurablePromptBlock[];
   terminalContexts?: import("../../shared/terminal-context").TerminalContext[];
   /** 中间阶段执行过程文本（多阶段/工具调用时自动收拢折叠，正文区仅展示最终结论）。 */
   progressContent?: string;

@@ -6,12 +6,14 @@ import { gitFile } from "@/lib/universal-api";
 const st = () => useWorkbenchStore.getState();
 
 export async function openFile(cwd: string, path: string, opts: { pin?: boolean; line?: number } = {}) {
-  const id = path;
-  const existing = st().tabs.find((t) => t.id === id);
-  st().openTab({ id, path, kind: "file", text: existing?.text ?? "", savedText: existing?.savedText ?? "", mtimeMs: existing?.mtimeMs ?? null, loading: !existing, preview: !opts.pin });
+  const existing = st().tabs.find((t) =>
+    t.kind === "file" && t.path === path && (t.cwd === cwd || (!t.cwd && t.id === path)),
+  );
+  const id = existing?.id ?? JSON.stringify(["file", cwd, path]);
+  st().openTab({ id, cwd, path, kind: "file", text: existing?.text ?? "", savedText: existing?.savedText ?? "", mtimeMs: existing?.mtimeMs ?? null, loading: !existing, preview: !opts.pin });
   if (existing && !existing.error) {
     // 已打开：只定位（搜索结果跳行用），不重读
-    if (opts.line) st().patchTab(id, { flashLines: [opts.line], flashAt: Date.now() });
+    if (opts.line) st().patchTab(id, { view: "source", flashLines: [opts.line], flashAt: Date.now() });
     return;
   }
   try {
@@ -25,7 +27,7 @@ export async function openFile(cwd: string, path: string, opts: { pin?: boolean;
       mtimeMs: f.mtimeMs,
       loading: false,
       error: undefined,
-      ...(opts.line ? { flashLines: [opts.line], flashAt: Date.now() } : null),
+      ...(opts.line ? { view: "source" as const, flashLines: [opts.line], flashAt: Date.now() } : null),
     });
   } catch (e) {
     st().patchTab(id, { loading: false, error: (e as Error).message });
@@ -33,8 +35,8 @@ export async function openFile(cwd: string, path: string, opts: { pin?: boolean;
 }
 
 export async function openDiff(cwd: string, path: string) {
-  const id = `diff:${path}`;
-  st().openTab({ id, path, kind: "diff", text: "", savedText: "", mtimeMs: null, loading: true, preview: false });
+  const id = JSON.stringify(["diff", cwd, path]);
+  st().openTab({ id, cwd, path, kind: "diff", text: "", savedText: "", mtimeMs: null, loading: true, preview: false });
   try {
     const d = await gitFile(cwd, path);
     if (d.binary) throw new Error("二进制文件不支持对比");
@@ -60,7 +62,7 @@ export async function saveTab(cwd: string, id: string, opts: { force?: boolean }
   st().patchTab(id, { saving: true, error: undefined });
   try {
     const textToWrite = tab.eol === "\r\n" ? tab.text.replace(/\r?\n/g, "\r\n") : tab.text;
-    const r = await fsWrite(cwd, tab.path, textToWrite, tab.mtimeMs, opts.force);
+    const r = await fsWrite(tab.cwd ?? cwd, tab.path, textToWrite, tab.mtimeMs, opts.force);
     st().patchTab(id, { savedText: tab.text, mtimeMs: r.mtimeMs, conflict: null, preview: false, saving: false });
     return "saved";
   } catch (e) {
@@ -101,7 +103,7 @@ export function acceptDisk(id: string) {
 export async function applyWatchEvents(cwd: string, events: FsWatchEvent[]) {
   const touched = new Set(events.map((e) => e.path));
   const removed = new Set(events.filter((e) => e.type === "unlink").map((e) => e.path));
-  const tabs = st().tabs.filter((t: EditorTab) => t.kind === "file" && touched.has(t.path) && !t.loading);
+  const tabs = st().tabs.filter((t: EditorTab) => t.kind === "file" && (!t.cwd || t.cwd === cwd) && touched.has(t.path) && !t.loading);
   await Promise.all(
     tabs.map(async (t) => {
       if (removed.has(t.path)) {

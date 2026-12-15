@@ -161,13 +161,15 @@ function entryToMessage(entry: TranscriptEntryView): Message {
   switch (entry.kind) {
     case "af.user": {
       const d = entry.data;
-      const terminalContexts = (d.blocks ?? []).flatMap((block) => terminalContext(block) ?? []);
+      const promptAttachments = (d.blocks ?? []).filter((block) => block.type !== "text");
+      const terminalContexts = promptAttachments.flatMap((block) => terminalContext(block) ?? []);
       return {
         id: `entry-${entry.id}`,
         entryId: entry.id,
         role: "user",
         ...(d.steerTurnId && d.requestId ? { steer: { turnId: d.steerTurnId, requestId: d.requestId } } : {}),
         content: d.displayText || d.text,
+        ...(promptAttachments.length ? { promptAttachments } : {}),
         ...(terminalContexts.length ? { terminalContexts } : {}),
         timestamp: formatTime(d.createdAt),
         images: d.images.length > 0 ? d.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,

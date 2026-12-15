@@ -312,6 +312,21 @@ const app = acp
       return { stopReason: "end_turn" };
     }
 
+    if (promptText.includes("trigger_file_links")) {
+      await ctx.client.notify(acp.methods.client.session.update, {
+        sessionId,
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          content: {
+            type: "text",
+            text: "[打开说明](./README.md#L2) 和 `README.md:1`，参考 [7](https://example.com/docs)。\n\n" +
+              "[越界](../outside.md) [系统文件](file:///etc/passwd)\n\n```text\nREADME.md:3\n```",
+          },
+        },
+      });
+      return { stopReason: "end_turn" };
+    }
+
     // Scenario: Inspect raw prompt blocks received by agent
     if (promptText.includes("trigger_inspect_prompt")) {
       await ctx.client.notify(acp.methods.client.session.update, {

@@ -38,6 +38,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AcpMarkdownText, AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
+import { MessageAttachments, MessageWorkspace } from "./MessageFiles";
 import { AcpContentBlocks, AcpSessionArtifacts } from "./AcpSessionArtifacts";
 import { AcpImagePart } from "@/components/assistant/AcpMedia";
 import {
@@ -808,9 +809,10 @@ const UserMessageView: React.FC = React.memo(() => {
             layout={false}
             className="rounded-2xl bg-secondary text-secondary-foreground px-3.5 py-2 break-words whitespace-pre-wrap text-sm leading-relaxed font-sans shadow-xs border border-border/40"
           >
-            {acp?.terminalContexts && (
+            {(acp?.terminalContexts || acp?.promptAttachments?.some((part) => part.type === "resource" || part.type === "resource_link")) && (
               <div className="flex flex-wrap justify-end gap-1.5">
-                {acp.terminalContexts.map((context, index) => <TerminalContextChip key={index} context={context} />)}
+                {acp.promptAttachments && <MessageAttachments parts={acp.promptAttachments} />}
+                {acp.terminalContexts?.map((context, index) => <TerminalContextChip key={index} context={context} />)}
               </div>
             )}
             <MessagePrimitive.Parts components={USER_MESSAGE_PARTS} />
@@ -1753,6 +1755,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
 
   return (
     <ChatViewContext.Provider value={chatViewCtx}>
+    <MessageWorkspace.Provider value={contentReady ? cwd ?? null : null}>
     <ThreadPrimitive.Root
       className="flex-1 flex flex-col min-h-0 bg-background relative overflow-hidden"
       aria-busy={!contentReady}
@@ -1881,6 +1884,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
         </ThreadPrimitive.Viewport>
       </MessageScroller>
     </ThreadPrimitive.Root>
+    </MessageWorkspace.Provider>
     </ChatViewContext.Provider>
   );
 };

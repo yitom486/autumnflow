@@ -171,6 +171,6 @@ export function isSafeMediaSrc(src: unknown): src is string {
 
 export function isSafeLinkHref(href: unknown): href is string {
   return (
-    typeof href === "string" && !/^\s*(javascript:|data:text\/html|vbscript:)/i.test(href)
+    typeof href === "string" && /^(?:https?:\/\/|mailto:|tel:|#)/i.test(href)
   );
 }

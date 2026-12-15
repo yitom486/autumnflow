@@ -32,7 +32,7 @@ export interface AcpAssistantProviderProps {
   onNewSession?: (targetCwd?: string) => void | Promise<void>;
   onOpenConversation?: (conversationId: number) => void | Promise<void>;
   onDeleteConversation?: (conversationId: number) => void | Promise<void>;
-  onEditPrompt?: (text: string, parentMessageId?: string | null, contexts?: Message["terminalContexts"]) => void | Promise<void>;
+  onEditPrompt?: (text: string, parentMessageId?: string | null, parts?: Message["promptAttachments"]) => void | Promise<void>;
 }
 
 /** Local render window page size so very long transcripts mount smoothly. */
@@ -149,7 +149,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
     const cur = latestRef.current;
     const lastUser = [...cur.messages].reverse().find((m) => m.role === "user");
     if (lastUser && cur.onEditPrompt)
-      await cur.onEditPrompt(lastUser.content, null, lastUser.terminalContexts);
+      await cur.onEditPrompt(lastUser.content, null, lastUser.promptAttachments);
     else if (lastUser) await cur.onSend(lastUser.content);
   }, []);
 
@@ -158,7 +158,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
     const text = extractAppendText(message);
     if (cur.onEditPrompt) {
       const original = cur.messages.find((m) => m.id === message.sourceId);
-      await cur.onEditPrompt(text, message.parentId, original?.terminalContexts);
+      await cur.onEditPrompt(text, message.parentId, original?.promptAttachments);
     } else {
       await cur.onSend(text);
     }

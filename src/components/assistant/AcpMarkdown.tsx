@@ -30,6 +30,8 @@ import { AcpImageView, isSafeLinkHref, isSafeMediaSrc } from "@/components/assis
 import { Citation } from "@/components/primitives/Citations";
 import { getHighlighter, ensureLanguage } from "@/lib/shiki-highlighter";
 import { useThemeStore } from "@/stores/useThemeStore";
+import { rehypeFileReferences } from "@/lib/file-references";
+import { MessageFileLink, MessageWorkspace } from "./MessageFiles";
 import { StableTextPart } from "./StableTextPart";
 
 const ReactArtifactCard = lazy(() =>
@@ -393,6 +395,26 @@ export function memoizeStableMarkdownComponents<T extends Record<string, React.E
   return Object.fromEntries(entries) as unknown as T;
 }
 
+function MarkdownSpan({ node: _node, children, "data-af-file": value, ...props }: MdProps & { "data-af-file"?: string }) {
+  if (typeof value === "string" && value) return <MessageFileLink value={value}>{children}</MessageFileLink>;
+  return <span {...props}>{children}</span>;
+}
+
+function MarkdownLink({ node: _node, className, href, children, ...props }: MdAnchorProps) {
+  if (!isSafeLinkHref(href)) return <span className="text-muted-foreground">{children}</span>;
+  const citation = extractNodeText(children).trim().match(/^\[?(\d+)\]?$/);
+  if (citation && /^https?:\/\//i.test(href)) {
+    // Link to the actual source even if the per-message list is collapsed,
+    // deduplicated, or does not use the model's numbering.
+    const index = Number(citation[1]);
+    return <Citation citationId={"ref-" + index} index={index} idPrefix="source" url={href} className={className} />;
+  }
+  return (
+    <a {...props} href={href} className={cn("text-primary underline underline-offset-2", className)}
+      target="_blank" rel="noopener noreferrer">{children}</a>
+  );
+}
+
 /** 结构语义 Memoized 组件映射，完整覆盖所有 GFM 标签并为表格赋予高稳定性布局 */
 const acpComponents = memoizeStableMarkdownComponents({
   h1: ({ className, ...props }: MdProps) => (
@@ -426,36 +448,7 @@ const acpComponents = memoizeStableMarkdownComponents({
     <li className={cn("leading-relaxed", className)} {...props} />
   ),
   blockquote: AcpBlockquote,
-  a: ({ className, href, children, ...props }: MdAnchorProps) => {
-    if (!isSafeLinkHref(href)) {
-      return <span className="text-muted-foreground">{children}</span>;
-    }
-    const text = typeof children === "string" ? children.trim() : Array.isArray(children) ? children.join("").trim() : "";
-    const citationMatch = text.match(/^\[?(\d+)\]?$/);
-    if (citationMatch) {
-      const idx = parseInt(citationMatch[1], 10);
-      return (
-        <Citation
-          citationId={`ref-${idx}`}
-          index={idx}
-          idPrefix="source"
-          label={`查看引用 ${idx}`}
-          className={className}
-        />
-      );
-    }
-    return (
-      <a
-        className={cn("text-primary underline-offset-2 hover:underline", className)}
-        target="_blank"
-        rel="noreferrer"
-        href={href}
-        {...props}
-      >
-        {children}
-      </a>
-    );
-  },
+  a: MarkdownLink,
   strong: ({ className, ...props }: MdProps) => (
     <strong className={cn("font-semibold", className)} {...props} />
   ),
@@ -565,7 +558,7 @@ const acpComponents = memoizeStableMarkdownComponents({
       {...props}
     />
   ),
-  span: ({ className, ...props }: MdProps) => <span className={className} {...props} />,
+  span: MarkdownSpan,
   div: ({ className, ...props }: MdProps) => <div className={className} {...props} />,
   section: ({ className, ...props }: MdProps) => <section className={className} {...props} />,
   CodeHeader: AcpCodeHeader,
@@ -686,17 +679,19 @@ const [defaultHardenFn, defaultHardenOpts] = Array.isArray(defaultRehypePlugins.
 const customSanitizePlugin = (() => {
   const rawSanitize = defaultRehypePlugins.sanitize;
   if (Array.isArray(rawSanitize) && rawSanitize.length >= 2 && rawSanitize[1] && typeof rawSanitize[1] === "object") {
-    const schema = rawSanitize[1] as { tagNames?: string[]; [key: string]: unknown };
+    const schema = rawSanitize[1] as { tagNames?: string[]; attributes?: Record<string, unknown[]> };
     const nextTags = Array.isArray(schema.tagNames)
       ? Array.from(new Set([...schema.tagNames, "mark", "abbr"]))
       : undefined;
-    return [rawSanitize[0], { ...schema, ...(nextTags ? { tagNames: nextTags } : {}) }];
+    const attributes = { ...schema.attributes, span: [...(schema.attributes?.span ?? []), "dataAfFile"] };
+    return [rawSanitize[0], { ...schema, attributes, ...(nextTags ? { tagNames: nextTags } : {}) }];
   }
   return rawSanitize;
 })();
 
 const STREAMDOWN_REHYPE_PLUGINS = [
   defaultRehypePlugins.raw,
+  rehypeFileReferences,
   customSanitizePlugin,
   ...(defaultRehypePlugins.undoubleClobberPrefix
     ? [defaultRehypePlugins.undoubleClobberPrefix]
@@ -792,36 +787,8 @@ const PreviewableStreamdownCode: React.FC<{
 
 const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>["components"]> = {
   blockquote: AcpBlockquote,
-  a: function StreamdownAcpLink({ className, href, children, ...props }: MdAnchorProps) {
-    if (!isSafeLinkHref(href)) {
-      return <span className="text-muted-foreground">{children}</span>;
-    }
-    const text = extractNodeText(children).trim();
-    const citationMatch = text.match(/^\[?(\d+)\]?$/);
-    if (citationMatch) {
-      const idx = parseInt(citationMatch[1], 10);
-      return (
-        <Citation
-          citationId={`ref-${idx}`}
-          index={idx}
-          idPrefix="source"
-          label={`查看引用 ${idx}`}
-          className={className}
-        />
-      );
-    }
-    return (
-      <a
-        className={cn("text-primary underline-offset-2 hover:underline", className)}
-        target="_blank"
-        rel="noreferrer"
-        href={href}
-        {...props}
-      >
-        {children}
-      </a>
-    );
-  },
+  a: MarkdownLink,
+  span: MarkdownSpan,
   img: function StreamdownAcpImg({ src, alt }: MdImageProps) {
     if (!isSafeMediaSrc(src)) {
       return (
@@ -1055,7 +1022,12 @@ export const AcpStandaloneMarkdown: React.FC<AcpStandaloneMarkdownProps> = memo(
   }, [needsMath, math]);
   const useMath = needsMath && !!math;
   const remarkPlugins = useMemo(() => (useMath ? [...BASE_REMARK, ...math!.remark] : BASE_REMARK), [useMath, math]);
-  const rehypePlugins = useMemo(() => (useMath ? [rehypeRaw, ...math!.rehype] : BASE_REHYPE), [useMath, math]);
+  const workspace = useContext(MessageWorkspace);
+  const rehypePlugins = useMemo(() => [
+    ...BASE_REHYPE,
+    ...(workspace ? [rehypeFileReferences] : []),
+    ...(useMath ? math!.rehype : []),
+  ], [workspace, useMath, math]);
   const processed = useMemo(() => (useMath ? preprocessMarkdown(math!.preprocess(content)) : preprocessMarkdown(content)), [useMath, math, content]);
 
   return (
