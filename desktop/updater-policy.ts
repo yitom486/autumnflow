@@ -129,13 +129,27 @@ export function shouldAutoDownload(capability: UpdateCapability, autoCheck: bool
   return capability.canAutoInstall && autoCheck;
 }
 
-/**
- * Normalizes updater error messages, translating Linux pkexec cancellation into clear guidance.
- */
+/** A setuid installer cannot elevate from a process with NoNewPrivs set. */
+export function linuxElevationBlocked(statusPath = "/proc/self/status"): boolean {
+  try {
+    return /^NoNewPrivs:[ \t]+1[ \t]*$/m.test(fs.readFileSync(statusPath, "utf8"));
+  } catch (err) {
+    // If procfs is unavailable, leave the decision to the system authorizer.
+    console.warn("[updater] Cannot read Linux privilege status", err);
+    return false;
+  }
+}
+
+export const LINUX_REOPEN_HINT =
+  "当前进程无法申请管理员权限。请等任务结束，完全退出 AutumnFlow（包括托盘），再从系统应用菜单打开并重试。";
+
 export function formatUpdateError(error: unknown, installMode: UpdateInstallMode): string {
   const raw = error instanceof Error ? error.message : String(error ?? "未知错误");
-  if (installMode === "elevated" && /pkexec/i.test(raw) && /\b126\b/.test(raw)) {
-    return "已取消系统管理员授权，更新尚未安装（可点击重试再次安装）";
+  if (installMode === "elevated" && /\bpkexec\b/i.test(raw)) {
+    if (/\b126\b/.test(raw)) return "已取消系统管理员授权，更新尚未安装。可重新检查更新后重试。";
+    if (/\b127\b/.test(raw)) {
+      return "系统授权或安装命令失败（pkexec 127）。请检查桌面授权提示，或使用系统软件安装器手动更新。";
+    }
   }
   return raw;
 }

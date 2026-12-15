@@ -1307,7 +1307,11 @@ if (!app.requestSingleInstanceLock()) {
     if (!isDev) await startGateway();
     buildAppMenu(menuActions, { isDev });
     await createWindow();
-    initUpdater({ beforeInstall: () => confirmActiveWork("install"), onOpenWindow: () => openMainWindow() });
+    initUpdater({
+      beforeInstall: () => confirmActiveWork("install"),
+      onInstallFailed: () => { activeWorkConfirmed = false; },
+      onOpenWindow: () => openMainWindow(),
+    });
   }).catch(reportStartupFailure);
 
   app.on("activate", () => {

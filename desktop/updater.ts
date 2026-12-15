@@ -7,13 +7,16 @@
  * - 手动“检查更新”一定给结果（已是最新 / 正在自动下载 / 有新版 / 出错）；自动检查与下载可在设置里关掉。
  * - 窗口不在前台时，下载完成（或仅支持手动下载的平台发现新版）发系统通知，点通知打开“设置 → 关于”。
  */
-import { app, BrowserWindow, ipcMain, Notification, shell } from "electron";
+import { app, autoUpdater as nativeUpdater, BrowserWindow, dialog, ipcMain, Notification, shell } from "electron";
 import { autoUpdater } from "electron-updater";
+import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import {
   canAutoInstall,
   formatUpdateError,
+  linuxElevationBlocked,
+  LINUX_REOPEN_HINT,
   resolveUpdateCapability,
   shouldAutoDownload,
   type LinuxPackageType,
@@ -87,8 +90,26 @@ export function checkForUpdatesFromMenu() {
 export interface UpdaterOptions {
   /** Native confirmation before quitting into an update; false cancels install. */
   beforeInstall?: () => Promise<boolean>;
+  /** A failed installation must not authorize a later, unrelated quit. */
+  onInstallFailed?: () => void;
   /** Recreate a window when an update notification is clicked while resident. */
   onOpenWindow?: () => void;
+}
+
+// Electron #55528: app.relaunch() on Linux can set NoNewPrivs on the new
+// instance. Start as the same user after the gateway and windows have closed.
+function restartLinuxOnQuit() {
+  app.once("quit", (_event, code) => {
+    if (code !== 0) return;
+    app.releaseSingleInstanceLock();
+    try {
+      const child = spawn(process.execPath, [], { detached: true, stdio: "ignore", cwd: app.getPath("home") });
+      child.on("error", (err) => console.error("[updater] Could not restart AutumnFlow", err));
+      child.unref();
+    } catch (err) {
+      console.error("[updater] Could not restart AutumnFlow", err);
+    }
+  });
 }
 
 export function initUpdater(options: UpdaterOptions = {}) {
@@ -99,6 +120,9 @@ export function initUpdater(options: UpdaterOptions = {}) {
   let activeVersion: string | undefined;
   let downloadInFlight = false;
   let downloadedVersion: string | null = null;
+  let downloadedFile: string | undefined;
+  let installing = false;
+  const elevated = capability.installMode === "elevated";
   let lastEvent: Record<string, unknown> | null = null;
 
   const autoDownloadEnabled = () => shouldAutoDownload(capability, settings.autoCheck);
@@ -128,7 +152,7 @@ export function initUpdater(options: UpdaterOptions = {}) {
       if (manual) broadcast({ type: "disabled", manual: true });
       return;
     }
-    if (downloadInFlight) {
+    if (downloadInFlight || installing) {
       return;
     }
     if (!manual && downloadedVersion) {
@@ -168,7 +192,7 @@ export function initUpdater(options: UpdaterOptions = {}) {
       await shell.openExternal(RELEASES_URL);
       return;
     }
-    if (downloadInFlight) return;
+    if (downloadInFlight || installing) return;
     downloadInFlight = true;
     let errorBroadcasted = false;
     const onError = () => {
@@ -186,20 +210,57 @@ export function initUpdater(options: UpdaterOptions = {}) {
       autoUpdater.removeListener("error", onError);
     }
   });
+  function installFailed(error: unknown) {
+    installing = false;
+    if (elevated) nativeUpdater.removeListener("before-quit-for-update", restartLinuxOnQuit);
+    options.onInstallFailed?.();
+    broadcast({ type: "error", message: formatUpdateError(error, capability.installMode), manual: true });
+  }
+
   ipcMain.handle("update:install", async () => {
-    if (!enabled) return;
-    if (options.beforeInstall) {
-      try {
-        if (!(await options.beforeInstall())) return;
-      } catch (e: unknown) {
-        broadcast({ type: "error", message: `无法检查运行中的任务: ${formatUpdateError(e, capability.installMode)}`, manual: true });
+    if (!enabled || !autoInstall || !downloadedVersion || downloadInFlight || installing) return;
+    installing = true;
+    try {
+      // Do this before prompting to interrupt work. A restricted process cannot
+      // run pkexec, and starting another child from here inherits the same flag.
+      if (elevated && linuxElevationBlocked()) {
+        const file = downloadedFile;
+        const cached = file && fs.existsSync(file);
+        const { response } = await dialog.showMessageBox({
+          type: "warning",
+          title: "需要手动更新",
+          message: "当前无法自动安装更新，运行中的任务会继续。",
+          detail: LINUX_REOPEN_HINT + (cached ? "\n也可以用系统软件安装器打开已下载的安装包。" : ""),
+          buttons: [cached ? "显示安装包" : "打开下载页", "稍后"],
+          defaultId: 0,
+          cancelId: 1,
+          noLink: true,
+        });
+        if (response === 0) {
+          if (cached && file) shell.showItemInFolder(file);
+          else await shell.openExternal(RELEASES_URL);
+        }
+        installing = false;
         return;
       }
+      if (options.beforeInstall && !(await options.beforeInstall())) {
+        installing = false;
+        return;
+      }
+    } catch (err) {
+      installFailed(err);
+      return;
     }
-    // Windows NSIS: isSilent=true 静默覆盖原安装目录并重启；
-    // Linux AppImage: 原地替换 AppImage 并重启；
-    // Linux deb/rpm/pacman: 通过 pkexec 调系统包管理器原地覆盖并重启。
-    setImmediate(() => autoUpdater.quitAndInstall(true, true));
+    setImmediate(() => {
+      if (!installing) return;
+      try {
+        // BaseUpdater emits this native event only after a successful install.
+        if (elevated) nativeUpdater.once("before-quit-for-update", restartLinuxOnQuit);
+        autoUpdater.quitAndInstall(true, !elevated);
+      } catch (err) {
+        installFailed(err);
+      }
+    });
   });
   ipcMain.handle("update:openReleases", () => shell.openExternal(RELEASES_URL));
 
@@ -241,6 +302,7 @@ export function initUpdater(options: UpdaterOptions = {}) {
   });
   autoUpdater.on("update-downloaded", (u) => {
     downloadInFlight = false;
+    downloadedFile = u.downloadedFile;
     downloadedVersion = u.version;
     activeVersion = u.version;
     broadcast({
@@ -253,6 +315,8 @@ export function initUpdater(options: UpdaterOptions = {}) {
   autoUpdater.on("error", (e) => {
     downloadInFlight = false;
     downloadedVersion = null;
+    downloadedFile = undefined;
+    if (installing) return installFailed(e);
     broadcast({
       type: "error",
       message: formatUpdateError(e, capability.installMode),

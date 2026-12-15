@@ -7,6 +7,7 @@ import { extractSection } from "../../scripts/release-notes";
 import {
   canAutoInstall,
   formatUpdateError,
+  linuxElevationBlocked,
   readLinuxPackageType,
   resolveUpdateCapability,
   shouldAutoDownload,
@@ -211,8 +212,14 @@ describe("updater capability & policy", () => {
     });
   });
 
-  it("formats pkexec cancellation clearly for elevated Linux updates", () => {
+  it("distinguishes restricted Linux launches from cancelled and failed authorization", () => {
+    const status = path.join(makeResourcesDir("deb"), "status");
+    fs.writeFileSync(status, "Uid:\t1000\nNoNewPrivs:\t1\nSeccomp:\t0\n");
+    expect(linuxElevationBlocked(status)).toBe(true);
+    fs.writeFileSync(status, "NoNewPrivs:\t0\n");
+    expect(linuxElevationBlocked(status)).toBe(false);
     expect(formatUpdateError(new Error("Command pkexec exited with code 126"), "elevated")).toContain("已取消系统管理员授权");
+    expect(formatUpdateError(new Error("Command pkexec exited with code 127"), "elevated")).toContain("手动更新");
     expect(formatUpdateError(new Error("net::ERR_CONNECTION_TIMED_OUT"), "elevated")).toBe("net::ERR_CONNECTION_TIMED_OUT");
   });
 });
