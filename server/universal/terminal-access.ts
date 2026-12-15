@@ -7,10 +7,17 @@ export const terminalHeader = "x-autumnflow-terminal";
 export const terminalRequest = new AsyncLocalStorage<string | undefined>();
 const grants = new Map<string, number>();
 
-export function issueTerminalAccess(conversationId: number) {
-  const value = randomBytes(32).toString("hex");
-  grants.set(value, conversationId);
-  return { name: terminalHeader, value };
+export function prepareTerminalAccess() {
+  const header = { name: terminalHeader, value: randomBytes(32).toString("hex") };
+  return {
+    header,
+    // Only activate after the engine opens successfully and the conversation
+    // exists. Imports don't have a durable conversation ID until that point.
+    bind(conversationId: number) {
+      revokeTerminalAccess(conversationId);
+      grants.set(header.value, conversationId);
+    },
+  };
 }
 
 export function revokeTerminalAccess(conversationId: number) {

@@ -4,7 +4,7 @@ import type { Attachment } from "./universal-api";
 
 export function terminalAttachment(context: TerminalContext): Attachment {
   return {
-    id: crypto.randomUUID(),
+    id: globalThis.crypto?.randomUUID?.() ?? "terminal-" + Date.now() + "-" + Math.random(),
     name: context.title,
     size: new TextEncoder().encode(context.text).length,
     mimeType: "text/plain",

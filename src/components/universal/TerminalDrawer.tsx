@@ -393,7 +393,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       text,
       cwd: shellCwd || activeCwd,
       shell: mode === "oneshot" ? "单次执行" : shellLabel,
-    })) termRef.current?.clearSelection();
+    })) {
+      termRef.current?.clearSelection();
+      setMaximized(false);
+    }
   };
   const liveDirectory = useRef<string | undefined>(undefined);
   const queryClient = useQueryClient();

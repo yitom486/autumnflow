@@ -216,6 +216,12 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
       (parsedA.mcpServers as Array<{ name: string }>).some((s) => s.name === "studio-ui"),
     ).toBe(true);
 
+    const header = (info: { mcpServers: Array<{ name: string; headers?: Array<{ name: string; value: string }> }> }) =>
+      info.mcpServers.find((s) => s.name === "studio-ui")?.headers?.find((h) => h.name === "x-autumnflow-terminal")?.value;
+    expect(header(parsedA)).toBeTruthy();
+    expect(header(parsedB)).toBeTruthy();
+    expect(header(parsedA)).not.toBe(header(parsedB));
+
     // Host FS write guard: allowed inside workspaceA, denied in outsideDir.
     const insideTarget = path.join(workspaceA, "allowed.txt");
     const outsideTarget = path.join(outsideDir, "blocked.txt");

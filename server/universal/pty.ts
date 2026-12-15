@@ -445,16 +445,16 @@ function trackDirectory(session: PtySession, ws: WebSocket, withStatus: boolean)
   let last: string | null = null;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const update = async () => {
+    timer = undefined;
     const status = withStatus ? await shellStatus(session) : null;
     const frame = status ? JSON.stringify({ type: "shell-status", ...status }) : await shellDirectory(session);
-    timer = undefined;
     if (attachedWs.get(session.id) !== ws || ws.readyState !== ws.OPEN) return;
     if (frame !== last) {
       ws.send(Buffer.from(frame ?? ""));
       last = frame;
     }
     // Silent foreground jobs may finish without printing a prompt.
-    if (status?.foreground === "job") timer = setTimeout(update, 1000);
+    if (status?.foreground === "job") timer ??= setTimeout(update, 1000);
   };
   scheduleDirectory.set(ws, () => {
     timer ??= setTimeout(update, 180);

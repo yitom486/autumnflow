@@ -14,7 +14,7 @@
  *   `modelVariantFamilies`, `trustedMcpTools`, `listSessions`, `importRemoteSession`)
  *   execute cleanly through `AcpClientEngine`.
  */
-import { revokeTerminalAccess } from "../universal/terminal-access";
+import { prepareTerminalAccess, revokeTerminalAccess } from "../universal/terminal-access";
 import { randomUUID } from "node:crypto";
 import {
   mergeTopLevelModelsIntoConfigOptions,
@@ -559,9 +559,9 @@ export class RuntimeManager {
 
     const desiredModeId = meta.modeId?.trim() || null;
 
-    revokeTerminalAccess(conversationId);
+    const access = prepareTerminalAccess();
     const opened = await runtime.openSession({
-      conversationId,
+      terminalAccessHeader: access.header,
       cwd: meta.cwd,
       additionalDirectories: meta.additionalDirectories,
       resumeSessionId: meta.externalSessionId,
@@ -572,6 +572,7 @@ export class RuntimeManager {
     });
 
     const sessionId = opened.sessionId;
+    access.bind(conversationId);
     this.markSessionAttached(meta.agentId, conversationId, sessionId);
 
     // Re-apply persisted conversation mode via standard ACP `session/set_mode`
@@ -696,7 +697,9 @@ export class RuntimeManager {
     this.replayCollectors.set(collectorKey, collector);
 
     try {
+      const access = prepareTerminalAccess();
       const opened = await runtime.openSession({
+        terminalAccessHeader: access.header,
         cwd: options.cwd ?? null,
         resumeSessionId: externalSessionId,
         restorePolicy: "restore-only",
@@ -711,6 +714,7 @@ export class RuntimeManager {
         origin: "imported",
       });
 
+      access.bind(conversationId);
       this.markSessionAttached(agentId, conversationId, opened.sessionId);
 
       const commands = await runtime.waitForAvailableCommands(opened.sessionId, 150);

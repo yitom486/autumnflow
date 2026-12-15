@@ -8,7 +8,6 @@
  * narrowing, trusted MCP auto-approval, MCP health recovery, steering, forking,
  * rewinding, and compaction work uniformly across every runtime.
  */
-import { issueTerminalAccess, revokeTerminalAccess } from "../universal/terminal-access";
 import { terminalContext, terminalPrompt } from "../../shared/terminal-context";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -138,7 +137,7 @@ export interface ManagedRuntimeCallbacks {
 }
 
 export interface OpenRuntimeSessionOptions {
-  conversationId?: number;
+  terminalAccessHeader?: { name: string; value: string };
   cwd?: string | null;
   additionalDirectories?: string[];
   resumeSessionId?: string | null;
@@ -564,7 +563,7 @@ export class ManagedAgentRuntime {
     return this.engine;
   }
 
-  private buildSessionMcpServers(extra?: unknown[], conversationId?: number): unknown[] {
+  private buildSessionMcpServers(extra?: unknown[], header?: OpenRuntimeSessionOptions["terminalAccessHeader"]): unknown[] {
     const engine = this.engine;
     const initCaps = (engine?.initializeResponse?.agentCapabilities ?? {}) as Record<string, unknown>;
     const isNative = Boolean(this.runtimePlugin.transport);
@@ -580,7 +579,7 @@ export class ManagedAgentRuntime {
         name: "studio-ui",
         type: "http",
         url: mcpInfo.url,
-        headers: conversationId ? [issueTerminalAccess(conversationId)] : [],
+        headers: header ? [header] : [],
       });
     }
     return servers;
@@ -590,7 +589,7 @@ export class ManagedAgentRuntime {
     const effectiveCwd = this.resolveDefaultWorkspaceRoot(options.cwd);
     const roots = this.hostGuard.sessionRootsFor(effectiveCwd, options.additionalDirectories);
     const engine = await this.requireEngine(effectiveCwd);
-    const mcpServers = this.buildSessionMcpServers(options.mcpServers, options.conversationId);
+    const mcpServers = this.buildSessionMcpServers(options.mcpServers, options.terminalAccessHeader);
     const trustedMcpTools = toAcpTrustedMcpRules(options.trustedMcpTools);
 
     const createOpts: AcpCreateSessionOptions = {
@@ -608,7 +607,6 @@ export class ManagedAgentRuntime {
 
     const result = await sessionCwdStorage.run(effectiveCwd, () => engine.createSession(createOpts));
     if (!result.ok) {
-      if (options.conversationId) revokeTerminalAccess(options.conversationId);
       throw this.toRuntimeError(result.error);
     }
     this.hostGuard.rememberSessionRoots(result.value.sessionId, roots);

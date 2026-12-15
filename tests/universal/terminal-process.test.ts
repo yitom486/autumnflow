@@ -122,17 +122,17 @@ it.skipIf(!isPtyAvailable() || process.platform !== "linux")(
   "shares live PTY metadata over MCP only for the bound conversation and only while enabled",
   async () => {
     const { createServer } = await import("node:http");
-    const { once } = await import("node:events");
+    const { EventEmitter } = await import("node:events");
     const { WebSocket } = await import("ws");
     const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
     const { attachPtyUpgrade, PTY_PATH } = await import("../../server/universal/pty");
     const { startMcpUiServer, stopMcpUiServer } = await import("../../server/universal/mcp-ui-server");
-    const { issueTerminalAccess, revokeTerminalAccess } = await import("../../server/universal/terminal-access");
+    const { prepareTerminalAccess, revokeTerminalAccess } = await import("../../server/universal/terminal-access");
     const { TEST_GATEWAY_TOKEN } = await import("../helpers/gateway-auth");
     const server = createServer();
     await attachPtyUpgrade(server);
     server.listen(0, "127.0.0.1");
-    await once(server, "listening");
+    await EventEmitter.once(server, "listening");
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("missing port");
     const id = "pty-status-test";
@@ -140,10 +140,11 @@ it.skipIf(!isPtyAvailable() || process.platform !== "linux")(
     const socket = new WebSocket(`ws://127.0.0.1:${address.port}${PTY_PATH}?${query}`);
     const clients: InstanceType<typeof Client>[] = [];
     try {
-      await once(socket, "open");
+      await EventEmitter.once(socket, "open");
       const { url } = await startMcpUiServer(0);
       const connect = async (conversation: number) => {
-        const header = issueTerminalAccess(conversation);
+        const { header, bind } = prepareTerminalAccess();
+        bind(conversation);
         const client = new Client({ name: "terminal-test", version: "1" });
         clients.push(client);
         await client.connect(new StreamableHTTPClientTransport(new URL(url), {
