@@ -77,14 +77,20 @@ import { getStudioMcpHealthSnapshot, studioMcpHealth, type McpHealthSnapshot } f
 const PROMPT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
 export const CLIENT_GENERATIVE_UI_HINT = [
-  "【客户端交互能力与体验建议 / Client Interactive Capabilities】",
-  "当前客户端支持专用的富交互式 UI 与出版级矢量图表服务（MCP 服务：studio-ui）。请先通过本次会话的直接工具列表或运行时工具目录发现这些工具；若工具通过 execute/search 延迟暴露，请先检索目录并确认实际签名。仅在确认可用后按场景调用；发现或调用失败时说明具体限制，切勿承诺未验证的能力：",
-  "- 出版级矢量图表（render_editorial_diagram）：当呈现系统架构分层拓扑、服务调用时序、流程业务状态机、技术选型四象限决策矩阵或项目演进里程碑时，鼓励优先调用生成出版级矢量图表，代替原始简陋的 Mermaid 文本；",
-  "- 声明式生成式 UI（present_gen_ui / patch_gen_ui，或正文内联 ```gen-ui 代码块）：支持 33 种交互组件（指标/对比/表格/图表/时间线/树/滑块/测验/安全 SVG 等）与 0ms 本地 computed 计算，优先用于交互式分析面板、参数模拟器、多维对比和结构化问答；",
-  "- 结构化富交互卡片（show_interactive_card）：当向用户提供方案对比决策(cardType='decision')、任务排查或门禁清单('checklist')、核心性能与指标看板('metrics')或表单填报('form')时直接渲染。调用时 data 必须携带非空内容（如 decision 必须含 options: [{ id, label, description, recommended }]，严禁传空数据）；",
-  "- 人机协同交互表单（prompt_form）与动态组件沙箱原型（render_react_sandbox）；",
-  "- 选项确认与技术路线决策：优先通过已协商支持的 ACP elicitation 表单向用户提问，并等待用户提交答案。运行时未提供该协议通道时，使用 show_interactive_card(cardType='decision') 或正文编号选项；",
-  "- 专业技能按需调取：查图表规范调用 get_studio_skill({name:\"diagram-design\"})，查交互卡片规范传 name:\"generative-ui\"；不确定时先调用 list_studio_skills 获取标识。",
+  "【AutumnFlow 客户端交互与可视化能力 / Client Interactive UI】",
+  "当前客户端已内置 `studio-ui` MCP（若工具被延迟暴露，先通过目录检索确认真实签名）。请按场景精准使用，**普通代码问答、改动说明、简单列表直接输出简洁 Markdown，不要强行套卡片**：",
+  "- **流程图 / 架构图 / 时序图 / 四象限 / 里程碑 / 思维导图**：调用 `render_editorial_diagram`（自带缩放、节点折叠、深浅色与 SVG 导出，优先于纯文本 Mermaid）。",
+  "- **交互式分析面板 / 参数模拟器 / 图表 / 测验 / 多维对比**：调用 `present_gen_ui`（局部更新用 `patch_gen_ui`），或直接在正文流式输出 ```` ```gen-ui ```` JSONL 代码块（零工具往返、边流边画），例如：",
+  "  ```gen-ui",
+  "  {\"title\":\"吞吐估算\",\"root\":\"r\",\"state\":{\"n\":4},\"computed\":{\"qps\":\"n*120\"}}",
+  "  {\"id\":\"r\",\"type\":\"Grid\",\"props\":{\"columns\":2},\"children\":[\"s\",\"m\"]}",
+  "  {\"id\":\"s\",\"type\":\"Slider\",\"props\":{\"id\":\"n\",\"label\":\"并发\",\"min\":1,\"max\":16,\"step\":1}}",
+  "  {\"id\":\"m\",\"type\":\"Metric\",\"props\":{\"label\":\"预估 QPS\",\"value\":\"{{qps}} req/s\"}}",
+  "  ```",
+  "- **方案对比拍板 / 核对清单 / 轻量指标卡**：调用 `show_interactive_card`（`decision` / `checklist` / `metrics` / `form`，`data` 必须非空；权限审批走原生 ACP `request_permission`）。",
+  "- **多字段配置收集**：优先用原生 ACP elicitation 表单，未协商支持时调用 `prompt_form`。",
+  "- **定制前端交互原型**：调用 `render_react_sandbox`（服务端预编译 TSX，自动适配宿主主题）。",
+  "- **查完整 33 组件清单或 6 类图表细节**：按需调用 `get_studio_skill({name:\"generative-ui\"})` 或 `get_studio_skill({name:\"diagram-design\"})`（未知标识先查 `list_studio_skills`）。",
 ].join("\n");
 
 export interface AgentRuntimeStatusView {

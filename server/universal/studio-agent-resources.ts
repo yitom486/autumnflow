@@ -1,3 +1,4 @@
+import * as crypto from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import {
@@ -8,6 +9,204 @@ import {
 import { getStudioResourcesDir } from "./studio-resource-path";
 import { getBundledStudioSkillsDir } from "./studio-skills";
 import { getStudioCoreOrNull } from "../studio-core";
+
+const MANAGED_MANIFEST_FILE = ".managed-manifest.json";
+const MANAGED_RULES_START = "<!-- autumnflow:managed-rules:start -->";
+const MANAGED_RULES_END = "<!-- autumnflow:managed-rules:end -->";
+
+interface ManagedManifest {
+  version: 1;
+  files: Record<string, string>;
+}
+
+function sha256Hex(content: string | Buffer): string {
+  return crypto.createHash("sha256").update(content).digest("hex");
+}
+
+function renderManagedRulesBlock(defaultRules: string): string {
+  const body = defaultRules.trim();
+  return [MANAGED_RULES_START, body, MANAGED_RULES_END].join("\n");
+}
+
+function renderManagedRulesFile(defaultRules: string): string {
+  return `# AutumnFlow 会话规则\n\n${renderManagedRulesBlock(defaultRules)}\n`;
+}
+
+function isUntouchedLegacyAgentsMd(existing: string): boolean {
+  const normalized = existing.replace(/\r\n/g, "\n").trim();
+  return (
+    normalized.startsWith("# AutumnFlow 会话规则\n\n【客户端交互能力与体验建议 / Client Interactive Capabilities】") &&
+    /(?:list_studio_skills 获取标识。|render_react_sandbox）；)$/.test(normalized)
+  );
+}
+
+function isUntouchedLegacyBundledSkill(relKey: string, existing: string): boolean {
+  const normalized = existing.replace(/\r\n/g, "\n");
+  if (relKey === "skills/generative-ui/SKILL.md") {
+    return (
+      normalized.startsWith("---\nname: generative-ui\n") &&
+      normalized.includes("Generative UI Guidelines") &&
+      !normalized.includes("present_gen_ui")
+    );
+  }
+  if (relKey === "skills/diagram-design/SKILL.md") {
+    return (
+      normalized.startsWith("---\nname: diagram-design\n") &&
+      normalized.includes("Editorial Diagram Design") &&
+      normalized.includes("严禁原始 Mermaid 纯文本")
+    );
+  }
+  return false;
+}
+
+async function readManagedManifest(directory: string): Promise<ManagedManifest> {
+  const manifestPath = path.join(directory, MANAGED_MANIFEST_FILE);
+  await rejectSymlink(manifestPath);
+  try {
+    const raw = await fs.readFile(manifestPath, "utf8");
+    const parsed = JSON.parse(raw) as Partial<ManagedManifest> | null;
+    if (parsed && parsed.version === 1 && parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files)) {
+      const files: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed.files)) {
+        if (typeof v === "string") files[k] = v;
+      }
+      return { version: 1, files };
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      // Corrupted manifest is ignored safely; user files stay untouched unless matched.
+    }
+  }
+  return { version: 1, files: {} };
+}
+
+async function writeManagedManifest(directory: string, manifest: ManagedManifest): Promise<void> {
+  const manifestPath = path.join(directory, MANAGED_MANIFEST_FILE);
+  await rejectSymlink(manifestPath);
+  await fs.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, { mode: 0o600 });
+}
+
+async function syncManagedAgentsMd(
+  directory: string,
+  defaultRules: string,
+  manifest: ManagedManifest,
+): Promise<boolean> {
+  const filePath = path.join(directory, "AGENTS.md");
+  await rejectSymlink(filePath);
+  const fullManaged = renderManagedRulesFile(defaultRules);
+  const nextBlock = renderManagedRulesBlock(defaultRules);
+
+  let existing: string | null = null;
+  try {
+    existing = await fs.readFile(filePath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  if (existing === null) {
+    await fs.writeFile(filePath, fullManaged, { mode: 0o600 });
+    manifest.files["AGENTS.md"] = sha256Hex(fullManaged);
+    return true;
+  }
+
+  const startIdx = existing.indexOf(MANAGED_RULES_START);
+  const endIdx = existing.indexOf(MANAGED_RULES_END);
+  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
+    const updated =
+      existing.slice(0, startIdx) +
+      nextBlock +
+      existing.slice(endIdx + MANAGED_RULES_END.length);
+    let manifestDirty = false;
+    if (updated !== existing) {
+      await fs.writeFile(filePath, updated, { mode: 0o600 });
+    }
+    const updatedHash = sha256Hex(updated);
+    if (updated === fullManaged && manifest.files["AGENTS.md"] !== updatedHash) {
+      manifest.files["AGENTS.md"] = updatedHash;
+      manifestDirty = true;
+    }
+    return manifestDirty;
+  }
+
+  const existingHash = sha256Hex(existing);
+  const recordedHash = manifest.files["AGENTS.md"];
+  if (recordedHash === existingHash || (!recordedHash && isUntouchedLegacyAgentsMd(existing))) {
+    if (existing !== fullManaged) {
+      await fs.writeFile(filePath, fullManaged, { mode: 0o600 });
+    }
+    const nextHash = sha256Hex(fullManaged);
+    if (manifest.files["AGENTS.md"] !== nextHash) {
+      manifest.files["AGENTS.md"] = nextHash;
+      return true;
+    }
+  }
+  return false;
+}
+
+async function syncBundledSkills(
+  source: string,
+  destination: string,
+  manifest: ManagedManifest,
+  relPrefix = "skills",
+  budget = { bytes: 0 },
+): Promise<boolean> {
+  let entries;
+  try { entries = await fs.readdir(source, { withFileTypes: true }); }
+  catch (err) { if ((err as NodeJS.ErrnoException).code === "ENOENT") return false; throw err; }
+  if ((await fs.lstat(source)).isSymbolicLink()) throw new Error("Skill directories must not be symlinks");
+  await rejectSymlink(destination);
+  await fs.mkdir(destination, { recursive: true, mode: 0o700 });
+
+  let manifestDirty = false;
+  for (const entry of entries) {
+    if (entry.isSymbolicLink()) throw new Error("Skill resources must not contain symlinks");
+    const from = path.join(source, entry.name);
+    const to = path.join(destination, entry.name);
+    const relKey = `${relPrefix}/${entry.name}`;
+    if (entry.isDirectory()) {
+      if (await syncBundledSkills(from, to, manifest, relKey, budget)) {
+        manifestDirty = true;
+      }
+    } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".md")) {
+      const content = await fs.readFile(from);
+      budget.bytes += content.byteLength;
+      if (budget.bytes > 16 * 1024 * 1024) throw new Error("Application skills exceed 16 MiB");
+      await rejectSymlink(to);
+      const srcHash = sha256Hex(content);
+
+      let existing: Buffer | null = null;
+      try { existing = await fs.readFile(to); }
+      catch (err) { if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err; }
+
+      if (existing === null) {
+        await fs.writeFile(to, content, { mode: 0o600 });
+        manifest.files[relKey] = srcHash;
+        manifestDirty = true;
+        continue;
+      }
+
+      const existingHash = sha256Hex(existing);
+      if (existingHash === srcHash) {
+        if (manifest.files[relKey] !== srcHash) {
+          manifest.files[relKey] = srcHash;
+          manifestDirty = true;
+        }
+        continue;
+      }
+
+      const recordedHash = manifest.files[relKey];
+      if (
+        recordedHash === existingHash ||
+        (!recordedHash && isUntouchedLegacyBundledSkill(relKey, existing.toString("utf8")))
+      ) {
+        await fs.writeFile(to, content, { mode: 0o600 });
+        manifest.files[relKey] = srcHash;
+        manifestDirty = true;
+      }
+    }
+  }
+  return manifestDirty;
+}
 
 async function loadDisabledSkills(): Promise<Set<string>> {
   const core = getStudioCoreOrNull();
@@ -66,11 +265,20 @@ export async function ensureStudioResources(defaultRules: string): Promise<strin
   const directory = getStudioResourcesDir();
   await rejectSymlink(directory);
   await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-  await writeDefault(path.join(directory, "AGENTS.md"), `# AutumnFlow 会话规则\n\n${defaultRules}\n`);
+  const manifest = await readManagedManifest(directory);
+  let manifestDirty = false;
+  if (await syncManagedAgentsMd(directory, defaultRules, manifest)) {
+    manifestDirty = true;
+  }
   await writeDefault(path.join(directory, "SYSTEM.md"), SYSTEM_TEMPLATE);
   await writeDefault(path.join(directory, "mcp.json"), DEFAULT_MCP);
   for (const name of ["AGENTS.md", "SYSTEM.md", "mcp.json"]) await rejectSymlink(path.join(directory, name));
-  await copyMarkdown(getBundledStudioSkillsDir(), path.join(directory, "skills"), false);
+  if (await syncBundledSkills(getBundledStudioSkillsDir(), path.join(directory, "skills"), manifest)) {
+    manifestDirty = true;
+  }
+  if (manifestDirty) {
+    await writeManagedManifest(directory, manifest);
+  }
   return directory;
 }
 

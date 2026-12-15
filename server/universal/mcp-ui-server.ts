@@ -222,6 +222,50 @@ function interactiveCardDataIssue(kind: string, data: unknown): string | null {
   return null;
 }
 
+/** Reject empty diagram payloads with an actionable schema hint before rendering blank SVGs. */
+function editorialDiagramDataIssue(
+  diagramType: "architecture" | "sequence" | "flowchart" | "quadrant" | "timeline" | "mindmap",
+  data: unknown,
+): string | null {
+  const rec =
+    data !== null && typeof data === "object" && !Array.isArray(data)
+      ? (data as Record<string, unknown>)
+      : null;
+  if (!rec) {
+    return `render_editorial_diagram/${diagramType} 的 data 必须是对象。`;
+  }
+  const list = (key: string): unknown[] =>
+    Array.isArray(rec[key]) ? (rec[key] as unknown[]) : [];
+
+  if (diagramType === "flowchart") {
+    if (list("steps").length < 1 && list("nodes").length < 1) {
+      return 'render_editorial_diagram/flowchart 至少需要 1 个 steps（或 nodes），示例：{"steps":[{"id":"s1","label":"开始","status":"completed"},{"id":"s2","label":"处理","status":"active"}],"connections":[{"from":"s1","to":"s2","label":"下一步"}]}';
+    }
+  } else if (diagramType === "architecture") {
+    if (list("layers").length < 1) {
+      return 'render_editorial_diagram/architecture 至少需要 1 个 layers，示例：{"layers":[{"id":"app","title":"应用层","nodes":[{"id":"web","label":"Web UI"}]}],"connections":[]}';
+    }
+  } else if (diagramType === "sequence") {
+    if (list("messages").length < 1 && list("steps").length < 1) {
+      return 'render_editorial_diagram/sequence 至少需要 1 个 messages，示例：{"participants":[{"id":"c","label":"客户端"},{"id":"s","label":"服务端"}],"messages":[{"from":"c","to":"s","label":"请求"}]}';
+    }
+  } else if (diagramType === "quadrant") {
+    if (list("items").length < 1) {
+      return 'render_editorial_diagram/quadrant 至少需要 1 个 items，示例：{"xAxis":{"low":"低成本","high":"高成本"},"yAxis":{"low":"低收益","high":"高收益"},"items":[{"label":"方案A","quadrant":2}]}';
+    }
+  } else if (diagramType === "timeline") {
+    if (list("milestones").length < 1) {
+      return 'render_editorial_diagram/timeline 至少需要 1 个 milestones，示例：{"milestones":[{"date":"Phase 1","title":"里程碑","status":"active"}]}';
+    }
+  } else if (diagramType === "mindmap") {
+    const root = rec.root ?? rec.tree;
+    if (!root || typeof root !== "object" || Array.isArray(root)) {
+      return 'render_editorial_diagram/mindmap 需要对象字段 root（或 tree），示例：{"root":{"label":"主题","children":[{"label":"分支1"}]}}';
+    }
+  }
+  return null;
+}
+
 const STUDIO_READONLY_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -342,7 +386,8 @@ export function createMcpUiServer(
         spec: z
           .union([z.record(z.string(), z.unknown()), z.string()])
           .describe(
-            "扁平声明式 GenUI 规格对象：{ root, elements, state?, computed?, sharedScope? }（也兼容直接传入嵌套树或 JSON 字符串）。"
+            "扁平声明式 GenUI 规格对象：{ root, elements, state?, computed?, sharedScope? }（也兼容嵌套树或 JSON 字符串）。最小示例：" +
+              '{"root":"r","state":{"n":4},"computed":{"qps":"n*120"},"elements":{"r":{"type":"Grid","props":{"columns":2},"children":["s","m"]},"s":{"type":"Slider","props":{"id":"n","label":"并发","min":1,"max":16,"step":1}},"m":{"type":"Metric","props":{"label":"吞吐","value":"{{qps}} req/s"}}}}',
           ),
       },
     },
@@ -676,14 +721,44 @@ export function createMcpUiServer(
           .default("emerald")
           .describe("单一聚焦主强调色（遵循 1-Accent 聚焦原则，仅用于凸显核心路径或高亮节点）"),
         data: z
-          .record(z.string(), z.unknown())
+          .union([z.record(z.string(), z.unknown()), z.string()])
           .describe(
-            "结构化图表数据：mindmap 使用 root: {label, description?, children: [...] } 递归树，分支支持点击折叠展开；例如 architecture 包含 layers 和 connections；sequence 包含 participants 和 messages；flowchart 包含 steps 和 connections；quadrant 包含 xAxis、yAxis 和 items；timeline 包含 milestones"
+            "结构化图表数据（对象或 JSON 字符串，严禁传空对象）：\n" +
+              '- flowchart: { steps: [{ id, label, description?, status?: "completed"|"active"|"pending" }], connections?: [{ from, to, label? }] }（也兼容 nodes/edges）\n' +
+              "- architecture: { layers: [{ id, title, nodes: [{ id, label, subtext?, highlighted? }] }], connections?: [{ from, to, label? }] }\n" +
+              "- sequence: { participants: [{ id, label }], messages: [{ from, to, label, dashed?, highlighted? }] }\n" +
+              "- quadrant: { xAxis: { low, high }, yAxis: { low, high }, items: [{ label, quadrant: 1|2|3|4, highlighted? }] }\n" +
+              '- timeline: { milestones: [{ date, title, description?, status?: "completed"|"active"|"pending" }] }\n' +
+              "- mindmap: { root: { label, description?, children?: [...] } }",
           ),
       },
     },
     async ({ title, diagramType, description, theme, accent, data }) => {
-      const canonical = JSON.stringify({ title, diagramType, data });
+      let normalizedData: unknown = data;
+      if (typeof normalizedData === "string") {
+        try {
+          normalizedData = JSON.parse(normalizedData);
+        } catch (err) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `render_editorial_diagram 参数 data 不是合法 JSON：${errorMessage(err)}`,
+              },
+            ],
+          };
+        }
+      }
+      const issue = editorialDiagramDataIssue(diagramType, normalizedData);
+      if (issue) {
+        return {
+          isError: true,
+          content: [{ type: "text", text: issue }],
+        };
+      }
+      const cleanData = normalizedData as Record<string, unknown>;
+      const canonical = JSON.stringify({ title, diagramType, data: cleanData });
       const id = presentResultId("diagram", canonical);
       const presentPayload = {
         schemaVersion: PRESENT_SCHEMA_VERSION,
@@ -694,7 +769,7 @@ export function createMcpUiServer(
         diagramType,
         theme,
         accent,
-        data,
+        data: cleanData,
       };
       return {
         content: [

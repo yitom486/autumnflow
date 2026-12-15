@@ -122,7 +122,7 @@ interface FlowConnection extends Record<string, unknown> {
 interface QuadrantItem extends Record<string, unknown> {
   label?: string;
   subtext?: string;
-  quadrant?: number;
+  quadrant?: number | string;
   x?: number;
   y?: number;
   highlighted?: boolean;
@@ -1261,18 +1261,33 @@ function FlowchartDiagramSvg({
           const x2 = s2.x + cardWidth / 2;
           const y2 = s2.y + cardHeight / 2;
 
+          const mx = (x1 + x2) / 2;
+          const my = (y1 + y2) / 2;
+
           return (
-            <line
-              key={idx}
-              data-flow-edge={`${fromIdx}:${toIdx}`}
-              x1={x1}
-              y1={y1}
-              x2={x2}
-              y2={y2}
-              stroke={isDark ? "#64748b" : "#94a3b8"}
-              strokeWidth="1"
-              markerEnd={`url(#flow-arrow-${accent})`}
-            />
+            <g key={idx}>
+              <line
+                data-flow-edge={`${fromIdx}:${toIdx}`}
+                x1={x1}
+                y1={y1}
+                x2={x2}
+                y2={y2}
+                stroke={isDark ? "#64748b" : "#94a3b8"}
+                strokeWidth="1"
+                markerEnd={`url(#flow-arrow-${accent})`}
+              />
+              {conn.label && (
+                <text
+                  x={mx}
+                  y={my - 5}
+                  textAnchor="middle"
+                  fill="currentColor"
+                  className="text-[10px] font-mono text-muted-foreground"
+                >
+                  {conn.label}
+                </text>
+              )}
+            </g>
           );
         }
         return null;
@@ -1282,7 +1297,13 @@ function FlowchartDiagramSvg({
       {steps.map((step, idx) => {
         if (!visible.has(idx)) return null;
         const { x, y } = getStepCoord(idx);
-        const isCurrent = Boolean(step.isCurrent || step.active || step.highlighted);
+        const isCurrent = Boolean(
+          step.isCurrent ||
+            step.active ||
+            step.highlighted ||
+            step.status === "active" ||
+            step.status === "in_progress",
+        );
 
         return (
           <g key={step.id || idx} transform={`translate(${x}, ${y})`}
@@ -1425,7 +1446,7 @@ function QuadrantDiagramSvg({
         fill={isDark ? "#94a3b8" : "#64748b"}
         className="text-[10px] font-mono uppercase"
       >
-        ← {xAxis.low || "Low"}
+        ← {xAxis.low || xAxis.left || "Low"}
       </text>
       <text
         x={width - 30}
@@ -1434,7 +1455,7 @@ function QuadrantDiagramSvg({
         fill={isDark ? "#94a3b8" : "#64748b"}
         className="text-[10px] font-mono uppercase"
       >
-        {xAxis.high || "High"} →
+        {xAxis.high || xAxis.right || "High"} →
       </text>
       <text
         x={midX + 6}
@@ -1442,7 +1463,7 @@ function QuadrantDiagramSvg({
         fill={isDark ? "#94a3b8" : "#64748b"}
         className="text-[10px] font-mono uppercase"
       >
-        ↑ {yAxis.high || "High"}
+        ↑ {yAxis.high || yAxis.top || "High"}
       </text>
       <text
         x={midX + 6}
@@ -1450,13 +1471,31 @@ function QuadrantDiagramSvg({
         fill={isDark ? "#94a3b8" : "#64748b"}
         className="text-[10px] font-mono uppercase"
       >
-        ↓ {yAxis.low || "Low"}
+        ↓ {yAxis.low || yAxis.bottom || "Low"}
       </text>
 
       {/* 象限内卡片元素 */}
       {items.map((item, idx) => {
         // quadrant 1: top-right, 2: top-left (quick wins), 3: bottom-left, 4: bottom-right
-        const q = Number(item.quadrant || ((item.x ?? 0) > 0.5 ? ((item.y ?? 0) > 0.5 ? 1 : 4) : (item.y ?? 0) > 0.5 ? 2 : 3));
+        const namedQuadrant =
+          typeof item.quadrant === "string"
+            ? ({
+                "top-right": 1,
+                "top-left": 2,
+                "bottom-left": 3,
+                "bottom-right": 4,
+              }[item.quadrant.trim().toLowerCase()] ?? Number(item.quadrant))
+            : Number(item.quadrant);
+        const q =
+          Number.isFinite(namedQuadrant) && namedQuadrant >= 1 && namedQuadrant <= 4
+            ? namedQuadrant
+            : (item.x ?? 0) > 0.5
+              ? (item.y ?? 0) > 0.5
+                ? 1
+                : 4
+              : (item.y ?? 0) > 0.5
+                ? 2
+                : 3;
         const baseX = q === 1 || q === 4 ? midX + 30 : 40;
         const baseY = q === 1 || q === 2 ? 40 : midY + 20;
         const isHighlighted = Boolean(item.highlighted || q === 2);
@@ -1546,7 +1585,11 @@ function TimelineDiagramSvg({
       {milestones.map((m, idx) => {
         const x = 40 + idx * stepWidth + stepWidth / 2;
         const isCompleted = m.status === "completed" || m.status === "done";
-        const isCurrent = m.status === "in_progress" || m.status === "current" || m.highlighted;
+        const isCurrent =
+          m.status === "in_progress" ||
+          m.status === "current" ||
+          m.status === "active" ||
+          m.highlighted;
 
         return (
           <g key={idx}>
@@ -1568,7 +1611,7 @@ function TimelineDiagramSvg({
               fill={isCurrent ? accentStyles.stroke : isDark ? "#94a3b8" : "#64748b"}
               className={`text-[10px] font-mono ${isCurrent ? "font-semibold" : ""}`}
             >
-              {m.date || m.phase || `P${idx + 1}`}
+              {m.date || m.period || m.phase || `P${idx + 1}`}
             </text>
 
             {/* 下方里程碑标题与描述 */}

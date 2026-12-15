@@ -137,4 +137,51 @@ describe("Studio MCP and ACP tool messages", () => {
       await client.close();
     }
   });
+
+  it("validates render_editorial_diagram payloads and parses stringified JSON data", async () => {
+    const info = await startMcpUiServer(0);
+    const transport = new StreamableHTTPClientTransport(new URL(info.url));
+    const client = new Client({ name: "diagram-validation-test", version: "1.0.0" });
+    try {
+      await client.connect(transport);
+
+      const emptyFlow = await client.callTool({
+        name: "render_editorial_diagram",
+        arguments: {
+          title: "空流程图",
+          diagramType: "flowchart",
+          data: {},
+        },
+      });
+      expect(emptyFlow.isError).toBe(true);
+      const errText = (emptyFlow.content as Array<{ text?: string }>)[0]?.text ?? "";
+      expect(errText).toContain("steps");
+
+      const validFlow = await client.callTool({
+        name: "render_editorial_diagram",
+        arguments: {
+          title: "发布流水线",
+          diagramType: "flowchart",
+          data: JSON.stringify({
+            steps: [
+              { id: "lint", label: "代码检查", status: "completed" },
+              { id: "deploy", label: "发布", status: "active" },
+            ],
+            connections: [{ from: "lint", to: "deploy", label: "通过" }],
+          }),
+        },
+      });
+      expect(validFlow.isError).not.toBe(true);
+      const structured = validFlow.structuredContent as {
+        kind?: string;
+        diagramType?: string;
+        data?: { steps?: unknown[] };
+      };
+      expect(structured.kind).toBe("diagram");
+      expect(structured.diagramType).toBe("flowchart");
+      expect(structured.data?.steps).toHaveLength(2);
+    } finally {
+      await client.close();
+    }
+  });
 });

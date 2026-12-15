@@ -51,14 +51,46 @@ describe("Structured diagram payload contracts", () => {
     expect(paths[2].getAttribute("d")).toContain("L 168");
   });
 
-  it("flowchart supports nodes/edges aliases and drops unresolved connections", () => {
+  it("flowchart supports nodes/edges aliases, active status highlight, edge labels and drops unresolved connections", () => {
     const svg = render("flowchart", {
-      nodes: [{ id: "a", name: "开始" }, { id: "b", name: "完成" }],
-      edges: [{ source: "a", target: "b" }, { source: "missing", target: "b" }],
+      nodes: [
+        { id: "a", name: "开始", status: "completed" },
+        { id: "b", name: "构建中", status: "active" },
+      ],
+      edges: [
+        { source: "a", target: "b", label: "通过" },
+        { source: "missing", target: "b" },
+      ],
     });
     expect(svg.textContent).toContain("开始");
-    expect(svg.textContent).toContain("完成");
+    expect(svg.textContent).toContain("构建中");
+    expect(svg.textContent).toContain("通过");
     expect(svg.querySelectorAll("line[marker-end]")).toHaveLength(1);
+    expect(svg.querySelectorAll('g[data-flow-node="b"] circle')).toHaveLength(1);
+  });
+
+  it("quadrant accepts left/right/top/bottom axis labels and named quadrants, and timeline accepts period/active", () => {
+    const quadrantSvg = render("quadrant", {
+      xAxis: { left: "低迁移成本", right: "高迁移成本" },
+      yAxis: { bottom: "低收益", top: "高收益" },
+      items: [{ label: "Vite 迁移", quadrant: "top-left" }],
+    });
+    expect(quadrantSvg.textContent).toContain("低迁移成本");
+    expect(quadrantSvg.textContent).toContain("高迁移成本");
+    expect(quadrantSvg.textContent).toContain("高收益");
+    expect(quadrantSvg.textContent).toContain("低收益");
+    expect(quadrantSvg.textContent).toContain("Vite 迁移");
+    expect(quadrantSvg.textContent).toContain("推荐重点");
+
+    const timelineSvg = render("timeline", {
+      milestones: [
+        { period: "Phase 1", title: "基础能力", status: "completed" },
+        { period: "Phase 2", title: "当前迭代", status: "active" },
+      ],
+    });
+    expect(timelineSvg.textContent).toContain("Phase 1");
+    expect(timelineSvg.textContent).toContain("Phase 2");
+    expect(timelineSvg.querySelector('circle[r="7"]')).not.toBeNull();
   });
 
   it("sequence supports explicit participants, self calls and dashed replies", () => {

@@ -46,6 +46,59 @@ describe("application-owned configuration", () => {
     expect(snapshot).not.toBe(root);
   });
 
+  it("auto-updates unmodified managed rules and preserves user additions outside managed markers", async () => {
+    await ensureStudioResources("Rules v1");
+    expect(await fs.readFile(path.join(root, "AGENTS.md"), "utf8")).toContain("Rules v1");
+
+    await ensureStudioResources("Rules v2");
+    const v2Text = await fs.readFile(path.join(root, "AGENTS.md"), "utf8");
+    expect(v2Text).toContain("Rules v2");
+    expect(v2Text).not.toContain("Rules v1");
+
+    // Append custom user notes outside the managed block; future upgrades must keep them intact.
+    await fs.writeFile(path.join(root, "AGENTS.md"), `${v2Text}\n## My Custom Team Rule\nAlways use pnpm.\n`);
+    await ensureStudioResources("Rules v3");
+    const v3Text = await fs.readFile(path.join(root, "AGENTS.md"), "utf8");
+    expect(v3Text).toContain("Rules v3");
+    expect(v3Text).not.toContain("Rules v2");
+    expect(v3Text).toContain("## My Custom Team Rule");
+    expect(v3Text).toContain("Always use pnpm.");
+  });
+
+  it("migrates legacy pre-manifest AGENTS.md and bundled skills while preserving user-edited skills", async () => {
+    const legacyAgents = [
+      "# AutumnFlow 会话规则",
+      "",
+      "【客户端交互能力与体验建议 / Client Interactive Capabilities】",
+      "- 专业技能按需调取：查图表规范调用 get_studio_skill({name:\"diagram-design\"})，查交互卡片规范传 name:\"generative-ui\"；不确定时先调用 list_studio_skills 获取标识。",
+    ].join("\n");
+    const legacyGenUiSkill = [
+      "---",
+      "name: generative-ui",
+      "title: 生成式富交互卡片与沙箱规范 (Generative UI Guidelines)",
+      "description: legacy skill",
+      "---",
+      "# Legacy",
+    ].join("\n");
+
+    await fs.mkdir(path.join(root, "skills", "generative-ui"), { recursive: true });
+    await fs.writeFile(path.join(root, "AGENTS.md"), legacyAgents);
+    await fs.writeFile(path.join(root, "skills", "generative-ui", "SKILL.md"), legacyGenUiSkill);
+
+    await ensureStudioResources("Upgraded GenUI rules");
+    const migratedAgents = await fs.readFile(path.join(root, "AGENTS.md"), "utf8");
+    expect(migratedAgents).toContain("Upgraded GenUI rules");
+    const migratedSkill = await fs.readFile(path.join(root, "skills", "generative-ui", "SKILL.md"), "utf8");
+    expect(migratedSkill).toContain("present_gen_ui");
+
+    // Once tracked by manifest, subsequent manual user edits to a skill must be preserved.
+    await fs.writeFile(path.join(root, "skills", "generative-ui", "SKILL.md"), "# User customized skill\n");
+    await ensureStudioResources("Upgraded GenUI rules v2");
+    expect(await fs.readFile(path.join(root, "skills", "generative-ui", "SKILL.md"), "utf8")).toBe(
+      "# User customized skill\n",
+    );
+  });
+
   it("uses the SDK agy session extension only for a verified bridge and confirmation", async () => {
     const resource = owner();
     const env = await resource.prepare("antigravity-stdio", root, "agy", {});

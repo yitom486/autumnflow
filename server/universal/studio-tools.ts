@@ -36,7 +36,7 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
     title: "声明式 GenUI 视图",
     summary: "33 种组件 + 0ms 本地计算 + 图表/对比/测验/滑块交互视图",
     description:
-      "【声明式 Generative UI - 首选】基于扁平 `{ root, elements, state?, computed?, sharedScope? }` 契约渲染富交互视图（支持 33 种组件：Stack/Grid/Card/Tabs/Accordion/Stepper/Metric/KeyValue/Compare/Matrix/Table/Chart/Timeline/Tree/CodeBlock/Select/Segmented/Switch/Slider/Input/Checklist/Quiz/Button/ActionChips/SvgVisual 等），支持 0ms 本地衍生计算与条件显隐。也可在正文中直接输出 ```gen-ui 代码块流式呈现。",
+      "【声明式 GenUI】用于交互式参数模拟器（0ms 本地 computed）、图表分析面板、多维对比矩阵或测验（普通文本/简单列表请直接用 Markdown）。spec 传扁平 `{ root, elements, state?, computed?, sharedScope? }`，常用组件：Stack/Grid/Card/Tabs/Metric/Compare/Table/Chart/Timeline/Tree/Slider/Switch/Select/Checklist/Quiz/ActionChips/SvgVisual；也可直接在正文输出 ```gen-ui JSONL 代码块边流边画。",
   },
   {
     name: "patch_gen_ui",
@@ -50,28 +50,28 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
     title: "富交互卡片",
     summary: "决策 / 清单 / 指标 / 表单四类结构化卡片",
     description:
-      "【富交互卡片】仅在已经准备好完整结构化数据时使用：至少 2 个明确 options 的方案对比(decision)、至少 1 个 items 的核对清单(checklist)、至少 1 个 metrics 的指标看板，或至少 1 个 fields 的表单(form)。严禁用它询问权限审批、是/否确认或缺少选项数据的问题：权限与审批走 ACP 原生 session/request_permission，结构化输入优先走 elicitation / prompt_form。",
+      "【轻量结构化卡片】用于已准备好完整数据的 4 类固定场景：>=2 个 options 的方案决策(decision)、>=1 个 items 的核对清单(checklist)、>=1 个 metrics 的指标看板，或 >=1 个 fields 的表单(form)。严禁用它做权限审批或空数据调用。",
   },
   {
     name: "render_editorial_diagram",
     title: "出版级图表",
-    summary: "架构 / 时序 / 流程 / 四象限 / 里程碑矢量图",
+    summary: "流程图 / 架构 / 时序 / 四象限 / 里程碑 / 思维导图矢量图",
     description:
-      "【出版级高阶图表 - 推荐】当需要向用户展示系统架构拓扑、调用交互时序、流程业务状态机、技术选型四象限或项目演进里程碑时，强烈鼓励优先调用此工具直接生成出版级矢量图表，代替原始简陋的 Mermaid 文本或生硬描述，带来卓越的视觉阅读体验。",
+      "【出版级矢量图表】用于绘制流程图/状态机(flowchart)、分层架构(architecture)、调用时序(sequence)、四象限决策(quadrant)、演进里程碑(timeline)与可折叠思维导图(mindmap)。自带缩放、节点折叠、深浅色切换与 SVG 导出，这 6 类图表优先调用本工具而非纯文本 Mermaid。",
   },
   {
     name: "render_react_sandbox",
     title: "组件沙箱",
     summary: "React / HTML 交互原型隔离预览",
     description:
-      "【动态组件沙箱原型】当设计或展示前端交互式 UI 组件、动态原型、仪表盘或交互小工具时，鼓励调用本工具渲染包含实时状态与响应式的隔离预览沙箱。",
+      "【动态组件沙箱原型】仅当声明式组件不足以表达定制交互动画、复杂前端原型或独立小工具时调用，服务端预编译 TSX 并自动注入宿主深浅主题变量。",
   },
   {
     name: "prompt_form",
     title: "交互表单",
     summary: "在会话中收集结构化用户输入",
     description:
-      "【人机协同交互表单】当需要用户提供多个参数配置、数据库凭据、多项筛选条件或填写表单时，推荐调用本工具在聊天流下发表单控件收集用户输入并等待用户填写提交。",
+      "【人机协同交互表单】需要用户一次性填写多项配置、凭据或筛选条件时调用（原生 ACP elicitation 不可用时的标准表单通道），下发控件并等待用户提交。",
   },
   {
     name: "list_studio_skills",

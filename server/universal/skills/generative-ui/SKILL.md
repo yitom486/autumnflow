@@ -6,11 +6,14 @@ description: 指导智能体使用声明式 GenUI（present_gen_ui / patch_gen_u
 
 # 生成式富交互卡片、GenUI 视图与沙箱规范 (Generative UI Guidelines)
 
-## 工具选型优先级
+## 工具选型优先级（何时用 / 何时不用）
 
-1. **声明式 GenUI（首选）**：`present_gen_ui` / `patch_gen_ui`，或在回复正文直接输出 ```` ```gen-ui ```` 代码块（零额外工具往返，边流边画）。适合指标面板、对比矩阵、图表、参数滑块模拟器、时间线、树形结构、测验、追问胶囊、安全矢量图等。
-2. **固定结构化卡片**：`show_interactive_card`（`decision` / `checklist` / `metrics` / `form`）与 `prompt_form`。
-3. **高自由度前端原型（兜底）**：`render_react_sandbox`（服务端 `sucrase` 预编译 TSX，自动同步宿主 4 套主题变量，仅支持 `react` / `react-dom/client` / `lucide-react`）。
+- **何时直接用 Markdown**：普通代码解释、改动摘要、命令排障、简单列表与两三行表格——直接写简洁 Markdown，不要为了用卡片而用卡片。
+- **何时用交互视图**：
+  1. **流程图 / 架构图 / 时序图 / 四象限 / 里程碑 / 思维导图**：优先调用 `render_editorial_diagram`（详见 `diagram-design` 技能）。
+  2. **声明式 GenUI（首选）**：`present_gen_ui` / `patch_gen_ui`，或在回复正文直接输出 ```` ```gen-ui ```` 代码块（零额外工具往返，边流边画）。适合参数滑块模拟器（0ms 本地 `computed`）、图表分析面板、多维对比矩阵、测验、可勾选排查树、追问胶囊、安全矢量图等。
+  3. **固定结构化卡片**：`show_interactive_card`（`decision` / `checklist` / `metrics` / `form`）与 `prompt_form`。
+  4. **高自由度前端原型（兜底）**：`render_react_sandbox`（服务端 `sucrase` 预编译 TSX，自动同步宿主 4 套主题变量，仅支持 `react` / `react-dom/client` / `lucide-react`）。
 
 ## 一、声明式 GenUI 契约
 
