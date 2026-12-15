@@ -43,4 +43,17 @@ export interface ShellStatus {
   /** Foreground group ownership, not a claim that the shell is idle. */
   foreground: "shell" | "job" | "unknown";
   noNewPrivs?: boolean;
+  commandRunning?: boolean;
+  lastResult?: Pick<TerminalResult, "completedAt" | "durationMs" | "exitCode" | "truncated">;
+}
+
+/** A completed command, never the command line or a replayable PTY handle. */
+export interface TerminalResult {
+  id: string;
+  completedAt: number;
+  durationMs: number;
+  exitCode: number | null;
+  error?: string;
+  output: string;
+  truncated: boolean;
 }

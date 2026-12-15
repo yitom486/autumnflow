@@ -104,12 +104,14 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
       shell: info?.shell,
       directory: (info?.cwd ? "当前目录 · " : "启动目录 · ") + (info?.cwd || w.cwd),
       restricted: info?.restricted,
+      summary: info?.summary,
+      resultShared: info?.resultShared,
       shareable: info?.shareable,
     };
   });
   const attachStatus = () => {
-    const text = rows.map(({ title, state, shell, directory, restricted }) =>
-      [title, shell, state, restricted && "NoNewPrivs 提权受限", directory].filter(Boolean).join(" · "),
+    const text = rows.map(({ title, state, shell, directory, summary, restricted }) =>
+      [title, shell, state, summary && "上次执行 · " + summary, restricted && "NoNewPrivs 提权受限", directory].filter(Boolean).join(" · "),
     ).join("\n");
     if (stageTerminalContext(terminal.id, { title: "终端状态 · " + rows.length + " 个", text })) setShowStatus(false);
   };
@@ -183,7 +185,7 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
         <DialogContent className="grid-cols-1 sm:max-w-lg">
           <DialogTitle>本会话的终端 · {rows.length}</DialogTitle>
           <DialogDescription>
-            快照只附上名称、Shell、状态和目录。终端输出需单独选中后加入对话。
+            快照包含名称、Shell、目录、运行状态和最近执行摘要，不包含命令或输出。
           </DialogDescription>
           <ul className="max-h-[42dvh] divide-y divide-border overflow-y-auto text-xs">
             {rows.map((row) => (
@@ -195,12 +197,18 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
                   {sharing && row.shareable && <span className="text-primary">共享中</span>}
                 </div>
                 <div className="select-text break-all font-mono text-muted-foreground">{row.directory}</div>
+                {row.summary && (
+                  <p className="text-muted-foreground">
+                    上次执行 · {row.summary}
+                    {row.resultShared && <span className="ml-2 text-primary">本次输出已授权</span>}
+                  </p>
+                )}
                 {row.restricted && <p className="text-warning">NoNewPrivs 限制了 sudo 提权，需要管理员权限时请使用系统终端。</p>}
               </li>
             ))}
           </ul>
           <p className="text-xs text-muted-foreground">
-            开启共享后，支持内置 MCP 的智能体可以在本会话中查询所有在线 PTY 的状态，包括之后新建的终端。收起面板后仍有效，刷新页面后关闭。
+            开启共享后，支持内置 MCP 的智能体可以在本会话中查询所有在线 PTY 的状态，包括之后新建的终端。收起面板后仍有效，刷新页面后关闭。读取输出还需点击退出码，单独授权该次结果。
           </p>
           <div className="flex flex-wrap justify-end gap-2">
             <Button size="sm" variant="outline" aria-pressed={sharing}

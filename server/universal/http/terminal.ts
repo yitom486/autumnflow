@@ -6,6 +6,7 @@
  *   no control frames mixed in (avoids user echo colliding with a protocol).
  * - exec: one-shot command, output streamed back.
  */
+import { CommandCapture } from "../shell-integration";
 import { Hono } from "hono";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -77,7 +78,7 @@ terminalRouter.post("/pty/resize", jsonBody(resizeBody), async (c) => {
 // Basic guards only (cwd required + exists + is-dir, non-empty, 8k length cap).
 // Every caller must already hold the gateway token (routes.ts auth middleware).
 const EXEC_MAX_CHARS = 8000;
-const execBody = z.looseObject({ cwd: optStr, command: optStr, id: z.string().min(1).max(96).optional() });
+const execBody = z.looseObject({ results: z.boolean().optional(), cwd: optStr, command: optStr, id: z.string().min(1).max(96).optional() });
 
 terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
   try {
@@ -105,6 +106,7 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
     const plan = execSpawnForCwd(process.platform, targetCwd, cmd, process.cwd());
     const id = body.id;
     if (id && commands.has(id)) return json({ ok: false, error: "命令正在执行" }, 409);
+    const capture = body.results ? new CommandCapture() : null;
     const proc = spawn(plan.shell, plan.args, {
       detached: process.platform !== "win32",
       cwd: plan.spawnCwd,
@@ -155,29 +157,42 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
     const stream = new ReadableStream({
       cancel: abort,
       start(controller) {
-        const write = (chunk: Buffer) => {
-          if (!closed && !disconnected) controller.enqueue(chunk);
+        const write = (chunk: Buffer | string) => {
+          if (closed || disconnected) return;
+          if (!capture) return controller.enqueue(chunk);
+          const data = chunk.toString();
+          capture.write(data);
+          controller.enqueue(Buffer.from(JSON.stringify({ data }) + "\n"));
         };
-        const finish = (message: string) => {
+        const finish = (message: string, code: number | null, error?: string) => {
           if (closed) return;
-          write(Buffer.from("\r\n\x1b[90m[" + message + "]\x1b[0m\r\n"));
+          const trailer = "\r\n\x1b[90m[" + message + "]\x1b[0m\r\n";
+          if (capture && !disconnected) {
+            const result = capture.finish(code, error);
+            controller.enqueue(Buffer.from(JSON.stringify({ data: trailer, result }) + "\n"));
+          } else write(Buffer.from(trailer));
           closed = true;
           commands.delete(key);
           signal.removeEventListener("abort", abort);
           if (!disconnected) controller.close();
         };
+        if (capture) {
+          proc.stdout.setEncoding("utf8");
+          proc.stderr.setEncoding("utf8");
+        }
         proc.stdout.on("data", write);
         proc.stderr.on("data", write);
         proc.once("close", (code, sig) =>
-          finish(cancelled ? "已取消" : "Process finished with exit code " + (code ?? sig)),
+          finish(cancelled ? "已取消" : "Process finished with exit code " + (code ?? sig),
+            code, cancelled ? "已取消" : sig ?? undefined),
         );
-        proc.once("error", (err) => finish("Process error: " + err.message));
+        proc.once("error", (err) => finish("Process error: " + err.message, null, err.message));
       },
     });
 
     return new Response(stream, {
       headers: {
-        "Content-Type": "application/octet-stream",
+        "Content-Type": capture ? "application/x-ndjson" : "application/octet-stream",
         "Cache-Control": "no-cache",
       },
     });

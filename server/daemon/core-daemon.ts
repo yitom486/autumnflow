@@ -13,6 +13,7 @@ import { serve } from "@hono/node-server";
 import type { AddressInfo } from "node:net";
 import { resolveRuntimeConfig, type RuntimeMode } from "../../shared/runtime-config";
 import { STUDIO_CONTRACTS_FINGERPRINT } from "../../shared/contracts";
+import { attachTerminalRelay } from "./terminal-relay";
 import { attachNodeChordWebSocket } from "../chord";
 import type { OpenDurableKernelOptions } from "../durable";
 import { resolveAvailablePort } from "../port-availability";
@@ -246,6 +247,7 @@ export async function startStudioDaemonServer(
   netServer.requestTimeout = 0;
   netServer.headersTimeout = 0;
 
+  const detachTerminalRelay = await attachTerminalRelay(netServer as never);
   const detachChordWs = await attachNodeChordWebSocket(netServer as never, core.chordHost);
 
   const descriptor: DaemonDescriptor = {
@@ -270,6 +272,7 @@ export async function startStudioDaemonServer(
     closing = true;
     console.log(`[Daemon] shutting down (${reason})`);
     try {
+      detachTerminalRelay();
       detachChordWs();
     } catch (err) {
       console.warn("[Daemon] detach Chord WS failed:", err);

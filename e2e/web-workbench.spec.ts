@@ -198,6 +198,18 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await page.keyboard.press("Enter");
     await expect.poll(() => existsSync(join(target, "branch.txt")) && readFileSync(join(target, "branch.txt"), "utf8").trim()).toBe("feature/preview");
     expect(git("status", "--porcelain")).toBe("?? local-only.txt");
+    const result = terminal.getByRole("button", { name: "查看最近执行结果" });
+    await expect(result).toContainText("退出 0");
+    await terminal.locator(".xterm:visible").click();
+    await page.keyboard.type("echo CHECK_ERROR >&2; exit 7");
+    await page.keyboard.press("Enter");
+    await expect(result).toContainText("退出 7");
+    await result.click();
+    const preview = page.getByRole("dialog");
+    await expect(preview.locator("pre")).toContainText("CHECK_ERROR");
+    await preview.getByRole("button", { name: "结果加入对话" }).click();
+    await expect(page.getByTestId("composer-input")).toHaveValue("");
+    await page.getByRole("button", { name: /移除 Preview · 退出 7/ }).click();
     await review.click();
     await expect(page.getByText("终端工作树", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "暂存 branch.txt", exact: true })).toBeVisible();

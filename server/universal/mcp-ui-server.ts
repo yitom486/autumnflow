@@ -11,7 +11,7 @@
  */
 import http from "node:http";
 import { terminalConversation, terminalHeader, terminalRequest } from "./terminal-access";
-import { sharedTerminalStatuses } from "./pty";
+import { querySessionTerminals } from "../daemon/terminal-relay";
 import {
   LATEST_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -243,11 +243,25 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
     },
     async () => {
       const id = terminalConversation();
-      const terminals = id && await sharedTerminalStatuses(id);
+      const terminals = id && await querySessionTerminals({ conversationId: id });
       if (!terminals || id !== terminalConversation()) {
         return { isError: true, content: [{ type: "text", text: "当前连接未绑定会话，请用户在终端状态面板附上快照。" }] };
       }
       return { content: [{ type: "text", text: JSON.stringify({ terminals }) }] };
+    },
+  );
+
+  registerStudioTool(
+    "read_terminal_result",
+    {
+      description: getStudioToolDescriptor("read_terminal_result")!.description,
+      inputSchema: { resultId: z.string().uuid().describe("list_session_terminals 返回的已授权结果 ID") },
+    },
+    async ({ resultId }) => {
+      const id = terminalConversation();
+      const result = id && await querySessionTerminals({ conversationId: id, resultId });
+      if (!result || id !== terminalConversation()) return { isError: true, content: [{ type: "text", text: "该结果未授权或已失效。" }] };
+      return { content: [{ type: "text", text: JSON.stringify(result) }] };
     },
   );
 

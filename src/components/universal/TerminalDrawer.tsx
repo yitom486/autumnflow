@@ -1,4 +1,6 @@
-import type { ShellStatus } from "../../../shared/terminal-context";
+import { readTerminalStream } from "@/lib/terminal-stream";
+import { resultSummary, TerminalResultView } from "./TerminalResultView";
+import type { ShellStatus, TerminalResult } from "../../../shared/terminal-context";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Terminal, type ITheme } from "@xterm/xterm";
@@ -119,6 +121,8 @@ export interface TerminalReport {
   restricted: boolean;
   shareable: boolean;
   busy: boolean;
+  summary?: string;
+  resultShared: boolean;
 }
 
 export interface TerminalDrawerProps {
@@ -294,21 +298,29 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const [ptyDead, setPtyDead] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
   const shareable = mode === "pty" && !ptyDead && !!status;
-  const busy = mode === "oneshot" ? running : shareable && status?.foreground === "job";
+  const [result, setResult] = useState<TerminalResult>();
+  const [approved, setApproved] = useState<string>();
+  const summary = result && resultSummary(result);
+  const resultId = shareWith && shareable && approved === result?.id ? approved : undefined;
+  const resultShared = !!resultId;
+  const busy = mode === "oneshot" ? running : shareable && (!!status?.commandRunning || status?.foreground === "job");
   const state = ptyDead ? exit : mode === "probing" ? "尚未连接"
     : mode === "oneshot" ? (running ? "单次执行中" : "单次执行 · 空闲")
     : busy ? "前台任务运行中" : status?.foreground === "shell" ? "Shell 在前台" : "PTY 已连接";
   const restricted = !!status?.noNewPrivs;
   useEffect(() => {
-    onReport(windowId, { state, shell: shellLabel, cwd: shellCwd, restricted, shareable, busy });
-  }, [onReport, windowId, state, shellLabel, shellCwd, restricted, shareable, busy]);
+    onReport(windowId, { state, shell: shellLabel, cwd: shellCwd, restricted, shareable, busy, summary, resultShared });
+  }, [onReport, windowId, state, shellLabel, shellCwd, restricted, shareable, busy, summary, resultShared]);
+  useEffect(() => {
+    if (!shareWith || !shareable) setApproved(undefined);
+  }, [shareWith, shareable]);
   // Wait for a versioned binary status frame. Older gateways forward all
   // messages to the shell and must never receive a control message.
   useEffect(() => {
     const ws = wsRef.current;
     if (shareable && ws?.readyState === WebSocket.OPEN)
-      ws.send(new TextEncoder().encode(JSON.stringify({ conversationId: shareWith, title: label })));
-  }, [shareable, shareWith, label]);
+      ws.send(new TextEncoder().encode(JSON.stringify({ conversationId: shareWith, title: label, resultId })));
+  }, [shareable, shareWith, label, resultId]);
   const ptyKey = "af-pty-id-" + windowId;
   const ptyIdRef = useRef(sessionStorage.getItem(ptyKey) ?? windowId ?? "");
   const commandId = useRef("");
@@ -342,7 +354,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   } | null>(null);
   const runningRef = useRef(false);
   const abortRef = useRef<AbortController | null>(null);
-  const readerRef = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
   const currentLineRef = useRef("");
   const historyRef = useRef<string[]>([]);
   const historyIdxRef = useRef(-1);
@@ -777,7 +788,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       const res = await apiFetch("/api/universal/terminal/exec", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ cwd: activeCwd, command, id: commandId.current }),
+        body: JSON.stringify({ cwd: activeCwd, command, id: commandId.current, results: true }),
         signal: ctrl.signal,
       });
 
@@ -792,16 +803,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           });
         term.writeln(`\x1b[31m[执行失败: HTTP ${res.status}${detail ? ` · ${detail}` : ""}]\x1b[0m`);
       } else {
-        const reader = res.body.getReader();
-        readerRef.current = reader;
-        const decoder = new TextDecoder();
         let truncated = false;
         let tail = "";
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
+        for await (const { data: text, result } of readTerminalStream(res)) {
           if (ctrl.signal.aborted) break;
-          const text = decoder.decode(value, { stream: true });
+          if (result) setResult(result);
           if (truncated) {
             tail = (tail + text).slice(-256);
             continue;
@@ -835,7 +841,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       }
     } finally {
       commandId.current = "";
-      readerRef.current = null;
       abortRef.current = null;
       runningRef.current = false;
       setRunning(false);
@@ -980,6 +985,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     const gatewayPort = import.meta.env.DEV ? Number(import.meta.env.VITE_GATEWAY_PORT) : Number(window.location.port);
     const bases = ptyWsCandidateBases(window.location.host, window.location.protocol, gatewayPort, getGatewayBase());
     setStatus(undefined);
+    setResult(undefined);
     setMode("probing");
     setPtyDead(false);
     const attempt = (i: number) => {
@@ -1009,6 +1015,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           if (dir.startsWith("{")) {
             try {
               const frame = JSON.parse(dir);
+              if (frame.type === "terminal-result") {
+                setResult(frame.result);
+                return;
+              }
               if (frame.type !== "shell-status") return;
               setStatus(frame);
               if (frame.shell) setShellLabel(frame.shell);
@@ -1227,6 +1237,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         </div>
 
         <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted-foreground">
+          {result && isOpen && (
+            <TerminalResultView
+              key={result.id}
+              result={result}
+              label={label || "终端"}
+              shell={mode === "oneshot" ? "单次执行" : shellLabel}
+              owner={owner}
+              shared={resultShared}
+              onShare={shareable && shareWith ? (enabled) => setApproved(enabled ? result.id : undefined) : undefined}
+              onAttach={() => setMaximized(false)}
+            />
+          )}
           {onStatus && <Button size="xs" variant="ghost" onClick={onStatus}>终端状态</Button>}
           {onOpenGit && <Button size="xs" variant="ghost" onClick={onOpenGit} aria-label="查看终端目录的 Git 变更">Git</Button>}
           {onReturn && <Button size="xs" variant="outline" onClick={onReturn}>返回当前项目</Button>}
