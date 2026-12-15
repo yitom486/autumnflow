@@ -9,10 +9,21 @@
 
 ## [Unreleased]
 
+### Added
+<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.2.11] - 2026-12-15
+
+### Added
+- **终端与对话联动**：支持将集成终端选中输出与单次命令结果附加到对话，并通过会话级只读 MCP 工具授权查询终端结果与活跃状态。
+- **应用内富媒体文件渲染与跨目录直达**：新增 `/api/universal/fs/raw` 原始文件流接口与原生工作台预览，点击聊天或文档中的本地文件链接（含工作区外同级文档仓、锚点与 `file://` 路径）直接在应用内渲染 Markdown（含本地图片与内部链接）、隔离沙箱 HTML、SVG、图片与 PDF，不再跳出到外部浏览器，并为 Electron 主窗口补齐 `will-navigate` 导航守卫。
+### Changed
+- **高危与长命令审批折叠至 5 行**：权限审批卡、高危运维提示与多分支提问卡片对超长标题/命令默认折叠显示最多 5 行（高危场景默认收起参数详情），确保批准/拒绝/二次确认按钮立即可见。
+- **侧栏项目按活跃度排序与长会话阅读锚点**：侧栏工作区按最近活跃会话排序；会话切换与窗口缩放时保持阅读段落锚点，历史翻页改为按游标分页。
 ### Fixed
+- **修复长会话触发 Chord 16 MiB 线缆上限导致无法加载**：为 `StudioChordHost` 启用 `nodeCompression` 传输压缩，对 `transcript` 初始加载、实时追加与 `loadEarlier` 实施字节预算切片并去除 `af.user` 重复图片存储，同时在会话同步失败时明确展示错误与重试/新建入口。
 - 运维面板的「让 AI 诊断」仅发送健康状态、聚合指标和匿名分组。Agent 名称、追踪标识、进程号、服务地址及数据库路径保留在本地。
 - Linux 系统包更新后以当前用户重新启动，避免下次更新无法申请管理员权限。受限进程可以直接定位已下载的安装包。安装失败后，退出时仍会检查运行中的任务。
-<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
 ## [0.2.10] - 2026-12-15
 
@@ -577,7 +588,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.10...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.11...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -609,3 +620,4 @@
 [0.2.8]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.8
 [0.2.9]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.9
 [0.2.10]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.10
+[0.2.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.11
