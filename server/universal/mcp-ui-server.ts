@@ -10,6 +10,8 @@
  * - `prompt_form`: Human-in-the-loop interactive form inputs.
  */
 import http from "node:http";
+import { terminalConversation, terminalHeader, terminalRequest } from "./terminal-access";
+import { sharedTerminalStatuses } from "./pty";
 import {
   LATEST_PROTOCOL_VERSION,
   SUPPORTED_PROTOCOL_VERSIONS,
@@ -232,6 +234,22 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
     tools.set(name, tool);
     return tool;
   };
+
+  registerStudioTool(
+    "list_session_terminals",
+    {
+      description: getStudioToolDescriptor("list_session_terminals")!.description,
+      inputSchema: {},
+    },
+    async () => {
+      const id = terminalConversation();
+      const terminals = id && await sharedTerminalStatuses(id);
+      if (!terminals || id !== terminalConversation()) {
+        return { isError: true, content: [{ type: "text", text: "当前连接未绑定会话，请用户在终端状态面板附上快照。" }] };
+      }
+      return { content: [{ type: "text", text: JSON.stringify({ terminals }) }] };
+    },
+  );
 
   // 1. 结构化富交互卡片（决策、指标、核对清单、表单）
   registerStudioTool(
@@ -727,7 +745,9 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           activeStreams: runtime.activeStreams,
         }));
       } else if (pathname === "/mcp") {
-        void handleMcpRequest(runtime, req, res);
+        const credential = req.headers[terminalHeader];
+        void terminalRequest.run(typeof credential === "string" ? credential : undefined,
+          () => handleMcpRequest(runtime, req, res));
       } else res.writeHead(404, { "Content-Type": "text/plain" }).end("Not found");
     });
     try {

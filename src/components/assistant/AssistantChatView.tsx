@@ -1,4 +1,5 @@
 import React from "react";
+import { TerminalContextChip } from "./TerminalContextChip";
 import {
   ActionBarPrimitive,
   BranchPickerPrimitive,
@@ -784,7 +785,7 @@ const UserMessageView: React.FC = React.memo(() => {
   const acp = useChatMessage(messageId);
   const [copied, setCopied] = React.useState(false);
   const copy = () => {
-    const text = acp?.content || "";
+    const text = [acp?.content, ...(acp?.terminalContexts ?? []).map((c) => c.text)].filter(Boolean).join("\n");
     navigator.clipboard.writeText(text).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
@@ -807,6 +808,11 @@ const UserMessageView: React.FC = React.memo(() => {
             layout={false}
             className="rounded-2xl bg-secondary text-secondary-foreground px-3.5 py-2 break-words whitespace-pre-wrap text-sm leading-relaxed font-sans shadow-xs border border-border/40"
           >
+            {acp?.terminalContexts && (
+              <div className="flex flex-wrap justify-end gap-1.5">
+                {acp.terminalContexts.map((context, index) => <TerminalContextChip key={index} context={context} />)}
+              </div>
+            )}
             <MessagePrimitive.Parts components={USER_MESSAGE_PARTS} />
             {/* 底部 meta 单行：常驻挂载，只换透明度，宽高恒定不挤布局 */}
             <div className="flex items-center justify-end gap-0.5 pt-1.5">

@@ -11,6 +11,7 @@ import {
   RuntimeManager,
   studioMcpHealth,
 } from "../../server/runtime";
+import { terminalBlock, terminalContext } from "../../shared/terminal-context";
 import { startMcpUiServer, stopMcpUiServer } from "../../server/universal/mcp-ui-server";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -592,6 +593,8 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
     const first = await AutumnFlowDurableKernel.open(db);
     const sender = new RuntimeManager(first);
     const edited = "trigger_inspect_prompt edited";
+    const selection = { title: "Build · 3 行", cwd: workspaceA, shell: "sh", text: "第一行\n```\n  last line  " };
+    const reference = terminalBlock(selection);
     const last = "trigger_inspect_prompt last";
     const image = { type: "image", data: "AAAA", mimeType: "image/png" } as const;
     let id: number;
@@ -602,7 +605,7 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
       await sender.changeQueue(id, { action: "pause" });
       await sender.sendMessage(id, { text: last, blocks: [{ type: "text", text: last }] });
       const drop = await sender.sendMessage(id, { text: "withdraw me" });
-      const draft = await sender.sendMessage(id, { text: "draft", blocks: [{ ...image, name: "a.png" }] });
+      const draft = await sender.sendMessage(id, { text: "draft", blocks: [{ ...image, name: "a.png" }, reference] });
       if (drop.outcome !== "queued" || draft.outcome !== "queued") throw new Error("Paused queue dispatched early");
       expect(await first.withdrawSubmission(id, drop.submissionId)).toBe(true);
       const change = { action: "edit", submissionId: draft.submissionId, previous: "draft" } as const;
@@ -622,7 +625,7 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
       expect((await receiver.resumePersistedWork()).drainedConversations).toEqual([]);
       expect(await reopened.snapshotInbox(id)).toMatchObject({
         paused: true,
-        items: [{ text: edited, blocks: [{ type: "text", text: edited }, { ...image, name: "a.png" }] }, { text: last }],
+        items: [{ text: edited, blocks: [{ type: "text", text: edited }, { ...image, name: "a.png" }, reference] }, { text: last }],
       });
       expect((await reopened.readEntriesWindow(id)).entries).toHaveLength(0);
 
@@ -642,9 +645,11 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
         return promptBlocks.filter((block) => !block.text?.startsWith("<acp-compat-context"));
       });
       expect(payloads).toEqual([
-        [{ type: "text", text: edited }, image],
+        [{ type: "text", text: edited }, image, { type: "text", text: expect.stringContaining(selection.text) }],
         [{ type: "text", text: last }],
       ]);
+      const user = entries.find((e) => e.kind === "af.user");
+      expect(user?.kind === "af.user" && terminalContext(user.data.blocks[2])).toEqual(selection);
       expect((await reopened.snapshotInbox(id))?.items).toEqual([]);
     } finally {
       await receiver.shutdown();

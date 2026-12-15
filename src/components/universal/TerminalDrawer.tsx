@@ -1,3 +1,4 @@
+import type { ShellStatus } from "../../../shared/terminal-context";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Terminal, type ITheme } from "@xterm/xterm";
@@ -13,7 +14,7 @@ import { openFile } from "@/lib/workbench-actions";
 import { Button } from "@/components/ui/button";
 import { useQueryClient } from "@tanstack/react-query";
 import { acpKeys, useWorkspaceDefaultQuery } from "@/lib/acp-queries";
-import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
+import { stageTerminalContext } from "@/lib/terminal-attachments";
 import { ptyStatus, ptyResize, ptyWsCandidateBases, buildPtyWsUrl } from "@/lib/universal-api";
 import { apiFetch, getGatewayBase, withTokenQuery } from "@/lib/gateway-auth";
 import { parseWslDistro } from "@/lib/wsl-distro";
@@ -111,14 +112,24 @@ export function buildXtermTheme(vars: TerminalCssVars, light: boolean): ITheme {
   };
 }
 
+export interface TerminalReport {
+  state: string;
+  shell: string;
+  cwd?: string;
+  restricted: boolean;
+  shareable: boolean;
+  busy: boolean;
+}
+
 export interface TerminalDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   cwd: string | null;
-  shellCwd?: string;
-  onShellCwd?: (cwd: string | undefined) => void;
+  shareWith?: number;
+  onReport: (id: string, report: TerminalReport) => void;
+  onStatus?: () => void;
   /** Stable id for this terminal window (per-window geometry + labels). */
-  windowId?: string;
+  windowId: string;
   docked?: boolean;
   onDock?: () => void;
   onOpenGit?: () => void;
@@ -126,6 +137,7 @@ export interface TerminalDrawerProps {
   prefill?: string;
   onReturn?: () => void;
   canSend?: boolean;
+  owner: number;
   /** Short visible label (#1, #2) so multiple windows are distinguishable. */
   label?: string;
   /** Stacking order when multiple terminal windows are open. */
@@ -241,12 +253,14 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   isOpen,
   onClose,
   cwd,
-  shellCwd,
-  onShellCwd,
+  shareWith,
+  onReport,
+  onStatus,
   windowId,
   docked = false,
   onDock,
   canSend = true,
+  owner,
   label,
   zIndex = 40,
   initialGeom = null,
@@ -273,9 +287,28 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const [mode, setModeState] = useState<TerminalMode>("probing");
   const modeRef = useRef<TerminalMode>("probing");
   const [shellLabel, setShellLabel] = useState("");
+  const [shellCwd, setShellCwd] = useState<string>();
+  const [status, setStatus] = useState<ShellStatus>();
+  const [exit, setExit] = useState("已断开");
   const geomKey = windowId ? `${TERMINAL_GEOM_KEY}_${windowId}` : TERMINAL_GEOM_KEY;
   const [ptyDead, setPtyDead] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const shareable = mode === "pty" && !ptyDead && !!status;
+  const busy = mode === "oneshot" ? running : shareable && status?.foreground === "job";
+  const state = ptyDead ? exit : mode === "probing" ? "尚未连接"
+    : mode === "oneshot" ? (running ? "单次执行中" : "单次执行 · 空闲")
+    : busy ? "前台任务运行中" : status?.foreground === "shell" ? "Shell 在前台" : "PTY 已连接";
+  const restricted = !!status?.noNewPrivs;
+  useEffect(() => {
+    onReport(windowId, { state, shell: shellLabel, cwd: shellCwd, restricted, shareable, busy });
+  }, [onReport, windowId, state, shellLabel, shellCwd, restricted, shareable, busy]);
+  // Wait for a versioned binary status frame. Older gateways forward all
+  // messages to the shell and must never receive a control message.
+  useEffect(() => {
+    const ws = wsRef.current;
+    if (shareable && ws?.readyState === WebSocket.OPEN)
+      ws.send(new TextEncoder().encode(JSON.stringify({ conversationId: shareWith, title: label })));
+  }, [shareable, shareWith, label]);
   const ptyKey = "af-pty-id-" + windowId;
   const ptyIdRef = useRef(sessionStorage.getItem(ptyKey) ?? windowId ?? "");
   const commandId = useRef("");
@@ -291,15 +324,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     if (urls)
       setPorts((prev) => [...new Set([...prev, ...urls.map((url) => url.replace("0.0.0.0", "localhost"))])].slice(-6));
   };
-  const sendSelection = () => {
-    const text = termRef.current?.getSelection();
-    if (!text || !canSend) return;
-    const state = useStudioStore.getState();
-    state.setDraft(
-      [sessionOf(state).draft, "请分析以下终端输出，定位问题并给出修复建议：\n" + text].filter(Boolean).join("\n"),
-    );
-    termRef.current?.clearSelection();
-  };
+  const sendSelection = useRef<() => void>(() => {});
   const executeRef = useRef<(cmd: string, term: Terminal) => Promise<void>>(async () => {});
 
   const resizeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -359,6 +384,17 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   }, [workspaceDefaultQuery.data]);
 
   const activeCwd = resolvedCwd;
+  sendSelection.current = () => {
+    const text = termRef.current?.getSelection();
+    if (!text || !isOpen) return;
+    const lines = text.split(/\r\n|\r|\n/).length;
+    if (stageTerminalContext(owner, {
+      title: (label || "终端") + " · " + lines + " 行",
+      text,
+      cwd: shellCwd || activeCwd,
+      shell: mode === "oneshot" ? "单次执行" : shellLabel,
+    })) termRef.current?.clearSelection();
+  };
   const liveDirectory = useRef<string | undefined>(undefined);
   const queryClient = useQueryClient();
   const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -406,6 +442,21 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       term.loadAddon(new WebLinksAddon());
       term.onSelectionChange(() => setHasSelection(term.hasSelection()));
       term.attachCustomKeyEventHandler((e) => {
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "a") {
+          if (e.type === "keydown") {
+            e.preventDefault();
+            term.selectAll();
+          }
+          return false;
+        }
+        if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === "Enter" && term.hasSelection()) {
+          if (e.type === "keydown") {
+            e.preventDefault();
+            e.stopPropagation();
+            sendSelection.current();
+          }
+          return false;
+        }
         if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
           if (e.type === "keydown") {
             e.preventDefault();
@@ -866,7 +917,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const updateDirectory = (dir?: string) => {
     if (liveDirectory.current === dir) return;
     liveDirectory.current = dir;
-    onShellCwd?.(dir);
+    setShellCwd(dir);
     refreshBranch();
   };
 
@@ -885,6 +936,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       updateDirectory();
       ptyIdRef.current = "";
       sessionStorage.removeItem(ptyKey);
+      setStatus(undefined);
+      setExit("已结束");
       setPtyDead(true);
       setPorts([]);
       note("[PTY 会话已结束，重连将新建 shell]");
@@ -898,6 +951,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const enterOneshotFallback = (reason: string | null) => {
     closePty();
     updateDirectory();
+    setStatus(undefined);
     setMode("oneshot");
     if (reason) note(`[真 PTY 不可用：${reason}，已回落单次执行模式]`);
     if (termRef.current && !runningRef.current) printPrompt(termRef.current);
@@ -922,6 +976,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     sessionStorage.setItem(ptyKey, ptyId);
     const gatewayPort = import.meta.env.DEV ? Number(import.meta.env.VITE_GATEWAY_PORT) : Number(window.location.port);
     const bases = ptyWsCandidateBases(window.location.host, window.location.protocol, gatewayPort, getGatewayBase());
+    setStatus(undefined);
+    setMode("probing");
     setPtyDead(false);
     const attempt = (i: number) => {
       if (i >= bases.length) {
@@ -929,7 +985,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         return;
       }
       let settled = false;
-      const ws = new WebSocket(withTokenQuery(buildPtyWsUrl(bases[i], ptyId, sessionCwd, 80, 24) + "&trackCwd=1"));
+      const ws = new WebSocket(withTokenQuery(buildPtyWsUrl(bases[i], ptyId, sessionCwd, 80, 24) + "&trackCwd=status"));
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
       ws.onopen = () => {
@@ -947,6 +1003,16 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         if (wsRef.current !== ws) return;
         if (ev.data instanceof ArrayBuffer) {
           const dir = new TextDecoder().decode(ev.data);
+          if (dir.startsWith("{")) {
+            try {
+              const frame = JSON.parse(dir);
+              if (frame.type !== "shell-status") return;
+              setStatus(frame);
+              if (frame.shell) setShellLabel(frame.shell);
+              updateDirectory(frame.cwd ?? undefined);
+            } catch { /* ignore invalid metadata */ }
+            return;
+          }
           if (!dir || (dir.startsWith("/") && !dir.includes("\0"))) updateDirectory(dir || undefined);
         } else if (typeof ev.data === "string") {
           scanOutput(ev.data);
@@ -977,6 +1043,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         if (wsRef.current === ws) {
           wsRef.current = null;
           updateDirectory();
+          setStatus(undefined);
+          setExit(event.reason.startsWith("exited-") ? "已退出 · " + event.reason.slice(7) : "已断开");
           setPtyDead(true);
           if (event.reason === "workspace mismatch") {
             ptyIdRef.current = "";
@@ -1134,6 +1202,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           >
             {mode === "pty" ? "PTY" : mode === "oneshot" ? "单次" : "…"}
           </span>
+          {restricted && (
+            <span className="text-xs text-warning" title="当前进程继承了 NoNewPrivs 限制，sudo 无法提权。需要管理员权限时请使用系统终端。">
+              提权受限
+            </span>
+          )}
           {wslDistro ? (
             <span
               className="font-mono text-[10px] px-1.5 py-0.5 rounded border text-muted-foreground border-border bg-transparent"
@@ -1151,6 +1224,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         </div>
 
         <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted-foreground">
+          {onStatus && <Button size="xs" variant="ghost" onClick={onStatus}>终端状态</Button>}
           {onOpenGit && <Button size="xs" variant="ghost" onClick={onOpenGit} aria-label="查看终端目录的 Git 变更">Git</Button>}
           {onReturn && <Button size="xs" variant="outline" onClick={onReturn}>返回当前项目</Button>}
           {!docked && onDock && <Button size="xs" variant="ghost" onClick={onDock}>停靠</Button>}
@@ -1332,7 +1406,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         </div>
       )}
 
-      {(preview || ports.length > 0 || hasSelection || lastCommand) && (
+      {(preview || ports.length > 0 || lastCommand) && (
         <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-2 py-1 text-xs">
           {preview ? (
             <>
@@ -1351,17 +1425,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             </>
           ) : (
             <>
-              {hasSelection && (
-                <Button
-                  size="xs"
-                  variant="secondary"
-                  disabled={!canSend}
-                  onClick={sendSelection}
-                  title="将选区添加到当前项目的对话草稿"
-                >
-                  选区发给 AI
-                </Button>
-              )}
               {lastCommand && (
                 <Button size="xs" variant="ghost" disabled={running} onClick={() => setPreview(lastCommand)}>
                   再次运行…
@@ -1383,7 +1446,20 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         </div>
       )}
       {/* Terminal Body（底色跟主题卡片走，xterm 画布同色无接缝） */}
-      <div className="min-h-0 flex-1 bg-card px-2 py-1 overflow-hidden" ref={containerRef} />
+      <div className="relative min-h-0 flex-1">
+        <div className="h-full overflow-hidden bg-card px-2 py-1" ref={containerRef} />
+        {hasSelection && (
+          <Button
+            size="xs"
+            className="absolute right-5 top-1 z-10 shadow-sm"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => sendSelection.current()}
+            title="附上完整选区，发送前可预览和移除（Ctrl / ⌘ + Shift + Enter）"
+          >
+            加入对话
+          </Button>
+        )}
+      </div>
 
       {/* 八向缩放手柄（最大化时隐藏；拖拽中保持命中） */}
       {!maximized && !docked && (

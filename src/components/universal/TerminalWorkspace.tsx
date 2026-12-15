@@ -1,5 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
-import { ChevronDown, Columns2, GitBranch, PanelBottom, Pencil, Plus } from "lucide-react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { stageTerminalContext } from "@/lib/terminal-attachments";
+import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/components/ui/dialog";
+import { Activity, ChevronDown, Columns2, GitBranch, PanelBottom, Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudioStore, type SessionTerminal } from "@/stores/useStudioStore";
 import { Input } from "@/components/ui/input";
@@ -7,7 +9,7 @@ import { parseWslDistro } from "@/lib/wsl-distro";
 import { getGatewayBase } from "@/lib/gateway-auth";
 import { normalizeCwd } from "@/lib/threads";
 import { useGitStatusQuery } from "@/lib/acp-queries";
-import { TerminalDrawer, clampTerminalGeom, defaultTerminalGeom, newPtyId, type TerminalGeom } from "./TerminalDrawer";
+import { TerminalDrawer, clampTerminalGeom, defaultTerminalGeom, newPtyId, type TerminalGeom, type TerminalReport } from "./TerminalDrawer";
 
 export interface TerminalWorkspaceProps {
   isOpen: boolean;
@@ -70,7 +72,17 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
   const update = useStudioStore((s) => s.updateTerminal);
   const onClose = () => update(terminal.id, { open: false });
   // Only the connected shell knows this value. Never persist it as a launch directory.
-  const [shellDirs, setShellDirs] = useState<Record<string, string | undefined>>({});
+  const [reports, setReports] = useState<Record<string, TerminalReport>>({});
+  const [showStatus, setShowStatus] = useState(false);
+  const [sharing, setSharing] = useState(false);
+  const conversationId = Number(terminal.storageKey);
+  const report = useCallback((id: string, value: TerminalReport) => {
+    setReports((prev) => ({ ...prev, [id]: value }));
+  }, []);
+  useEffect(() => {
+    if (!isOpen) setShowStatus(false);
+    if (!windows.length) setSharing(false);
+  }, [isOpen, windows.length]);
   const [renaming, rename] = useState<{ id: string; title: string } | null>(null);
   const docked = !terminal.floating;
   const [showTasks, setShowTasks] = useState(false);
@@ -82,7 +94,25 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
   const tabs = windows.filter((w) => projectKey(w.cwd) === project);
   const current = tabs.find((w) => w.selected) ?? tabs[0];
   const partner = tabs.find((w) => w.paired && w !== current);
-  const shellDir = current && shellDirs[current.id];
+  const shellDir = current && reports[current.id]?.cwd;
+  const rows = windows.map((w, i) => {
+    const info = reports[w.id];
+    return {
+      id: w.id,
+      title: w.title || "Shell " + (i + 1),
+      state: info?.state ?? "尚未连接",
+      shell: info?.shell,
+      directory: (info?.cwd ? "当前目录 · " : "启动目录 · ") + (info?.cwd || w.cwd),
+      restricted: info?.restricted,
+      shareable: info?.shareable,
+    };
+  });
+  const attachStatus = () => {
+    const text = rows.map(({ title, state, shell, directory, restricted }) =>
+      [title, shell, state, restricted && "NoNewPrivs 提权受限", directory].filter(Boolean).join(" · "),
+    ).join("\n");
+    if (stageTerminalContext(terminal.id, { title: "终端状态 · " + rows.length + " 个", text })) setShowStatus(false);
+  };
   const gitDir = shellDir || dir;
   const git = useGitStatusQuery(gitDir, isOpen);
   const openGit = () => {
@@ -130,7 +160,7 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
     }
   }, [isOpen, request, terminal.id, update, dir, project, current]);
   const close = (id: string) => {
-    setShellDirs((prev) => {
+    setReports((prev) => {
       const next = { ...prev };
       delete next[id];
       return next;
@@ -149,6 +179,39 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
       aria-label={isOpen ? "终端工作区" : undefined}
       className={!isOpen ? "hidden" : docked ? "@container relative flex h-full min-w-0 flex-col bg-card" : "contents"}
     >
+      <Dialog open={isOpen && showStatus} onOpenChange={setShowStatus}>
+        <DialogContent className="grid-cols-1 sm:max-w-lg">
+          <DialogTitle>本会话的终端 · {rows.length}</DialogTitle>
+          <DialogDescription>
+            快照只附上名称、Shell、状态和目录。终端输出需单独选中后加入对话。
+          </DialogDescription>
+          <ul className="max-h-[42dvh] divide-y divide-border overflow-y-auto text-xs">
+            {rows.map((row) => (
+              <li key={row.id} className="space-y-1 py-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="font-medium">{row.title}</span>
+                  <span className="font-mono text-muted-foreground">{row.shell}</span>
+                  <span className="ml-auto">{row.state}</span>
+                  {sharing && row.shareable && <span className="text-primary">共享中</span>}
+                </div>
+                <div className="select-text break-all font-mono text-muted-foreground">{row.directory}</div>
+                {row.restricted && <p className="text-warning">NoNewPrivs 限制了 sudo 提权，需要管理员权限时请使用系统终端。</p>}
+              </li>
+            ))}
+          </ul>
+          <p className="text-xs text-muted-foreground">
+            开启共享后，支持内置 MCP 的智能体可以在本会话中查询所有在线 PTY 的状态，包括之后新建的终端。收起面板后仍有效，刷新页面后关闭。
+          </p>
+          <div className="flex flex-wrap justify-end gap-2">
+            <Button size="sm" variant="outline" aria-pressed={sharing}
+              disabled={!sharing && (!conversationId || !rows.some((r) => r.shareable))}
+              onClick={() => setSharing((value) => !value)}>
+              {sharing ? "停止共享" : !conversationId ? "发送首条消息后可共享" : "共享实时状态"}
+            </Button>
+            <Button size="sm" disabled={!rows.length} onClick={attachStatus}>快照加入对话</Button>
+          </div>
+        </DialogContent>
+      </Dialog>
       {docked && (
         <div className="flex h-8 shrink-0 items-center gap-0.5 border-b border-border px-1.5 text-xs">
           <div className="flex min-w-0 shrink items-center gap-0.5 overflow-x-auto">
@@ -197,9 +260,10 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
                   variant={w === current ? "secondary" : "ghost"}
                   onClick={() => activate(w.id)}
                   onDoubleClick={() => rename({ id: w.id, title: w.title ?? "" })}
-                  title={shellDirs[w.id] || w.cwd}
+                  title={[reports[w.id]?.state, reports[w.id]?.cwd || w.cwd].filter(Boolean).join(" · ")}
                 >
-                  <span className="max-w-36 truncate">{w.title || "Shell " + (i + 1)}</span>
+                  {reports[w.id]?.busy && <Activity className="text-primary" aria-hidden />}
+                  <span className="max-w-36 truncate">{rows[windows.indexOf(w)].title}</span>
                 </Button>
               ),
             )}
@@ -235,6 +299,11 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
             </Button>
           </div>
           <div ref={setToolbar} className="@container flex min-w-24 flex-1 items-center overflow-x-auto" />
+          <Button size="xs" variant={sharing ? "secondary" : "ghost"} title="查看本会话全部终端，附上状态快照或管理共享"
+            aria-label="终端状态" onClick={() => setShowStatus(true)}>
+            <Activity className={sharing ? "text-primary" : ""} />
+            <span className="hidden @[640px]:inline">{sharing ? "共享中" : "状态"}</span>
+          </Button>
           {!local && cwd && (
             <Button size="xs" variant="outline" onClick={() => setOverride(null)}>
               返回当前项目
@@ -264,24 +333,24 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
         <div className="max-h-32 overflow-auto border-b border-border">{tasks}</div>
       )}
       <div className={docked ? "flex min-h-0 flex-1 overflow-hidden" : "contents"}>
-        {windows.map((win) => {
+        {windows.map((win, i) => {
           const index = tabs.indexOf(win);
           const active = current === win;
           return (
             <TerminalDrawer
               key={win.id}
               windowId={win.id}
-              label={win.title || "#" + (index + 1)}
+              label={rows[i].title}
+              owner={terminal.id}
+              onReport={report}
+              onStatus={docked ? undefined : () => setShowStatus(true)}
+              shareWith={sharing ? conversationId : undefined}
               active={active}
               prefill={active && isOpen ? request?.command : undefined}
               toolbar={docked && !partner && active ? toolbar : null}
               isOpen={isOpen && index >= 0 && (!docked || active || win === partner)}
               onClose={() => close(win.id)}
               cwd={win.cwd || null}
-              shellCwd={shellDirs[win.id]}
-              onShellCwd={(path) =>
-                setShellDirs((prev) => (prev[win.id] === path ? prev : { ...prev, [win.id]: path }))
-              }
               docked={docked}
               onDock={toggleDock}
               zIndex={active ? 48 : 40 + Math.min(index, 5)}

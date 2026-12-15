@@ -14,6 +14,7 @@
  *   `modelVariantFamilies`, `trustedMcpTools`, `listSessions`, `importRemoteSession`)
  *   execute cleanly through `AcpClientEngine`.
  */
+import { revokeTerminalAccess } from "../universal/terminal-access";
 import { randomUUID } from "node:crypto";
 import {
   mergeTopLevelModelsIntoConfigOptions,
@@ -406,6 +407,7 @@ export class RuntimeManager {
     for (const [key, convId] of [...this.sessionToConversation.entries()]) {
       if (key.startsWith(`${agentId}:`)) {
         this.sessionToConversation.delete(key);
+        revokeTerminalAccess(convId);
         this.openedSessions.delete(convId);
         this.openedSessionAgents.delete(convId);
         if (this.shuttingDown) continue;
@@ -557,7 +559,9 @@ export class RuntimeManager {
 
     const desiredModeId = meta.modeId?.trim() || null;
 
+    revokeTerminalAccess(conversationId);
     const opened = await runtime.openSession({
+      conversationId,
       cwd: meta.cwd,
       additionalDirectories: meta.additionalDirectories,
       resumeSessionId: meta.externalSessionId,
@@ -662,6 +666,7 @@ export class RuntimeManager {
       if (meta?.externalSessionId) {
         this.sessionToConversation.delete(`${meta.agentId}:${meta.externalSessionId}`);
       }
+      revokeTerminalAccess(conversationId);
       this.openedSessions.delete(conversationId);
       this.openedSessionAgents.delete(conversationId);
       this.emitAttachedSessions();
@@ -2358,6 +2363,7 @@ export class RuntimeManager {
       [...this.runtimes.values()].map((rt) => rt.disconnect("Gateway shutting down")),
     );
     this.sessionToConversation.clear();
+    for (const id of this.openedSessions.keys()) revokeTerminalAccess(id);
     this.openedSessions.clear();
     this.openedSessionAgents.clear();
     this.idleChildConversations.clear();

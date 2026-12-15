@@ -117,3 +117,62 @@ it.skipIf(!isPtyAvailable() || process.platform !== "linux")(
     }
   },
 );
+
+it.skipIf(!isPtyAvailable() || process.platform !== "linux")(
+  "shares live PTY metadata over MCP only for the bound conversation and only while enabled",
+  async () => {
+    const { createServer } = await import("node:http");
+    const { once } = await import("node:events");
+    const { WebSocket } = await import("ws");
+    const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
+    const { attachPtyUpgrade, PTY_PATH } = await import("../../server/universal/pty");
+    const { startMcpUiServer, stopMcpUiServer } = await import("../../server/universal/mcp-ui-server");
+    const { issueTerminalAccess, revokeTerminalAccess } = await import("../../server/universal/terminal-access");
+    const { TEST_GATEWAY_TOKEN } = await import("../helpers/gateway-auth");
+    const server = createServer();
+    await attachPtyUpgrade(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = server.address();
+    if (!address || typeof address === "string") throw new Error("missing port");
+    const id = "pty-status-test";
+    const query = new URLSearchParams({ ptyId: id, cwd: tmpdir(), token: TEST_GATEWAY_TOKEN, trackCwd: "status" });
+    const socket = new WebSocket(`ws://127.0.0.1:${address.port}${PTY_PATH}?${query}`);
+    const clients: InstanceType<typeof Client>[] = [];
+    try {
+      await once(socket, "open");
+      const { url } = await startMcpUiServer(0);
+      const connect = async (conversation: number) => {
+        const header = issueTerminalAccess(conversation);
+        const client = new Client({ name: "terminal-test", version: "1" });
+        clients.push(client);
+        await client.connect(new StreamableHTTPClientTransport(new URL(url), {
+          requestInit: { headers: { [header.name]: header.value } },
+        }));
+        return () => client.callTool({ name: "list_session_terminals", arguments: {} });
+      };
+      const a = await connect(41);
+      const b = await connect(42);
+      const empty = { content: [{ type: "text", text: '{"terminals":[]}' }] };
+      expect(await a()).toMatchObject(empty);
+      socket.send(Buffer.from(JSON.stringify({ conversationId: 41, title: "Build" })));
+      socket.send("echo PRIVATE_OUTPUT\r");
+      await expect.poll(async () => JSON.stringify(await a())).toContain("Build");
+      const [visible, hidden] = await Promise.all([a(), b()]);
+      expect(JSON.stringify(visible)).not.toContain("PRIVATE_OUTPUT");
+      expect(hidden).toMatchObject(empty);
+      socket.send(Buffer.from("{}"));
+      await expect.poll(a).toMatchObject(empty);
+      revokeTerminalAccess(41);
+      expect(await a()).toMatchObject({ isError: true });
+    } finally {
+      socket.terminate();
+      destroyPtySession(id);
+      server.close();
+      await Promise.all(clients.map((client) => client.close()));
+      revokeTerminalAccess(41);
+      revokeTerminalAccess(42);
+      await stopMcpUiServer();
+    }
+  },
+);

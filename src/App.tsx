@@ -117,8 +117,12 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         });
       }}
       onDeleteConversation={onDeleteConversation}
-      onEditPrompt={async (text) => {
-        if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto" });
+      onEditPrompt={async (text, _parent, contexts) => {
+        if (contexts?.length) {
+          await actions.handleSend(text, { preserveDraft: true, contexts });
+          return;
+        }
+        if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto", preserveDraft: true });
       }}
     >
       <AssistantChatView
@@ -132,7 +136,7 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         onApprovePlanProposed={() => void actions.handleApprovePlanProposed()}
         onDismissPlanProposed={() => void actions.handleDismissPlanProposed()}
         onSelectSuggestion={(p) => {
-          if (!actions.runLocal(p)) void actions.handleSend(p, { delivery: "auto" });
+          if (!actions.runLocal(p)) void actions.handleSend(p, { delivery: "auto", preserveDraft: true });
         }}
         agentName={view.activeAgent?.title || view.activeAgent?.name || "Agent"}
         agents={view.agents}

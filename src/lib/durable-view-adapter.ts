@@ -28,6 +28,7 @@ import type {
   AgentRuntimeStatusDto,
   TranscriptWindowDto,
 } from "../../shared/contracts";
+import { terminalContext } from "../../shared/terminal-context";
 import type { Message } from "./message-types";
 import type { PendingElicitation, PendingPermission, AgentSummary } from "./universal-api";
 import type { QueuedPrompt, UsageState } from "@/stores/studio/types";
@@ -160,12 +161,14 @@ function entryToMessage(entry: TranscriptEntryView): Message {
   switch (entry.kind) {
     case "af.user": {
       const d = entry.data;
+      const terminalContexts = (d.blocks ?? []).flatMap((block) => terminalContext(block) ?? []);
       return {
         id: `entry-${entry.id}`,
         entryId: entry.id,
         role: "user",
         ...(d.steerTurnId && d.requestId ? { steer: { turnId: d.steerTurnId, requestId: d.requestId } } : {}),
         content: d.displayText || d.text,
+        ...(terminalContexts.length ? { terminalContexts } : {}),
         timestamp: formatTime(d.createdAt),
         images: d.images.length > 0 ? d.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
         seenAt: d.createdAt,
@@ -483,6 +486,7 @@ export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | und
     attachments: item.blocks.flatMap((block, i) => {
       if (i === 0 && block.type === "text" && block.text === item.text) return [];
       const name =
+        terminalContext(block)?.title ||
         ("name" in block && block.name) ||
         ("uri" in block && block.uri) ||
         (block.type === "text" ? "引用文本" : block.type);
