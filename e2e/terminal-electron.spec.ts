@@ -46,15 +46,30 @@ test("reload restores the selected terminal and resumes the shell in its changed
       await expect(review).toContainText("inner");
     }
     // Promote the draft with a live PTY, then open another shell in the same workspace.
-    const input = page.locator("textarea").first();
+    const input = page.getByTestId("composer-input");
     await input.fill("E2E_TERMINAL_OWNER");
+    await terminal.locator(".xterm:visible").click();
+    await page.keyboard.press("Control+Shift+a");
+    await terminal.getByRole("button", { name: "加入对话" }).click();
+    await expect(input).toHaveValue("E2E_TERMINAL_OWNER");
+    const chip = page.locator("[data-terminal-context]").filter({ hasText: "Build" });
+    await chip.getByRole("button", { name: /Build · \d+ 行/ }).first().click();
+    await expect(page.getByRole("dialog").locator("pre")).toContainText("before.txt");
+    await page.keyboard.press("Escape");
     await input.press("Enter");
     const owner = page.locator("aside").first().locator("[data-session-liveness]").first();
     await expect(owner).toBeVisible();
+    await expect(page.locator('[data-from="user"] [data-terminal-context]')).toHaveCount(1);
+    await terminal.getByRole("button", { name: "终端状态" }).click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.getByRole("listitem")).toHaveCount(2);
+    await dialog.getByRole("button", { name: "快照加入对话" }).click();
+    await expect(page.getByRole("button", { name: "移除 终端状态 · 2 个" })).toBeVisible();
     await expect(terminal.getByRole("button", { name: "Build", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "在 workspace 中新建会话" }).click();
     await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
     await expect(terminal).toHaveCount(0);
+    await expect(page.locator("[data-terminal-context]")).toHaveCount(0);
     await open();
     await expect(review).toContainText("outer");
     await expect(terminal.getByRole("button", { name: "Build", exact: true })).toHaveCount(0);
@@ -67,6 +82,9 @@ test("reload restores the selected terminal and resumes the shell in its changed
     await run("echo returned > returned.txt", "returned.txt");
     await page.reload();
     await expect(page.locator('[data-from="user"]').first()).toBeVisible();
+    await chip.getByRole("button").click();
+    await expect(dialog.locator("pre")).toContainText("before.txt");
+    await page.keyboard.press("Escape");
     await open();
     await expect(terminal.getByRole("button", { name: "Build", exact: true })).toHaveAttribute("aria-pressed", "true");
     await run("echo resumed > after.txt", "after.txt");

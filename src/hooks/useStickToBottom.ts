@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from "react";
-import { computeAnchorScrollDelta, getNextFollowScrollTop } from "@/lib/scroll-follow";
+import { captureReadingAnchor, getNextFollowScrollTop, readingAnchorTop, type ReadingAnchor } from "@/lib/scroll-follow";
 
 /** 距底部小于该值视为“在底部”（与“回到底部”按钮隐藏的状态一致）。 */
 export const STICK_THRESHOLD_PX = 80;
@@ -48,6 +48,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const lastTop = useRef(0);
   /** 要放回的位置：内容还没长到那么高时先记着，长高了再放（用户一动就作废）。 */
   const pendingTop = useRef<number | null>(null);
+  const readingAnchor = useRef<ReadingAnchor | undefined>(undefined);
   const followRaf = useRef<number | null>(null);
   const followLastTs = useRef<number>(0);
 
@@ -120,18 +121,23 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
   const applyPending = useCallback(() => {
     const el = viewportRef.current;
-    const top = pendingTop.current;
-    if (!el || top === null) return;
+    if (!el) return;
+    const anchor = readingAnchor.current;
+    const content = contentRef.current;
+    const target = anchor && content ? readingAnchorTop(el, content, anchor) : null;
+    const top = target ?? pendingTop.current;
+    if (top === null) return;
     cancelFollowEase();
-    el.scrollTop = top;
+    if (Math.abs(el.scrollTop - top) > 0.5) el.scrollTop = top;
     lastTop.current = el.scrollTop;
-    if (Math.abs(el.scrollTop - top) < 1) pendingTop.current = null;
+    if (target !== null || Math.abs(el.scrollTop - top) < 1) pendingTop.current = null;
   }, [cancelFollowEase]);
 
   /** 放回某个位置；null = 立即贴底。 */
   const restoreTo = useCallback(
-    (top: number | null) => {
+    (top: number | null, anchor?: ReadingAnchor) => {
       cancelFollowEase();
+      readingAnchor.current = top === null ? undefined : anchor;
       pinned.current = top === null;
       pendingTop.current = top;
       if (top === null) snapToBottom();
@@ -140,39 +146,31 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     [cancelFollowEase, snapToBottom, applyPending]
   );
 
-  /** 现在的位置（还没放到位的，按要放的位置算）。 */
-  const position = useCallback(
-    () => ({ top: pendingTop.current ?? lastTop.current, pinned: pinned.current }),
-    []
-  );
+  // Read geometry only when leaving a session or prepending a page, never
+  // on every scroll event. lastTop still works for a temporarily hidden view.
+  const position = useCallback(() => {
+    const el = viewportRef.current;
+    const content = contentRef.current;
+    const anchor = !pinned.current && el && content ? captureReadingAnchor(el, content) : undefined;
+    return {
+      top: pendingTop.current ?? lastTop.current,
+      pinned: pinned.current,
+      ...(anchor ? { anchor } : {}),
+    };
+  }, []);
 
   const pauseFollowing = useCallback(() => {
     cancelFollowEase();
     pinned.current = false;
     pendingTop.current = null;
+    readingAnchor.current = undefined;
     if (viewportRef.current) lastTop.current = viewportRef.current.scrollTop;
   }, [cancelFollowEase]);
 
-  /** 历史消息向顶部追加前记录锚点，渲染完成后无跳动补偿 scrollTop。 */
-  const capturePrependAnchor = useCallback((): (() => void) => {
-    const el = viewportRef.current;
-    const content = contentRef.current;
-    if (!el || !content) return () => {};
-    const firstMsg = content.querySelector<HTMLElement>("[data-message-id]");
-    if (!firstMsg) return () => {};
-    const beforeTop = firstMsg.getBoundingClientRect().top;
-    return () => {
-      const node = viewportRef.current;
-      if (!node || !firstMsg.isConnected) return;
-      const afterTop = firstMsg.getBoundingClientRect().top;
-      const delta = computeAnchorScrollDelta(beforeTop, afterTop);
-      if (Math.abs(delta) > 0.5) {
-        cancelFollowEase();
-        node.scrollTop += delta;
-        lastTop.current = node.scrollTop;
-      }
-    };
-  }, [cancelFollowEase]);
+  const preserveReadingPosition = useCallback(() => {
+    pauseFollowing();
+    readingAnchor.current = position().anchor;
+  }, [pauseFollowing, position]);
 
   useEffect(() => {
     const el = viewportRef.current;
@@ -182,6 +180,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     const onScroll = () => {
       const delta = el.scrollTop - lastTop.current;
       lastTop.current = el.scrollTop;
+      if (Math.abs(delta) > 1 && readingAnchor.current) pauseFollowing();
       if (pendingTop.current !== null) return;
       const remaining = distanceFromBottom(el);
       // Layout-only scroll events must not reattach a paused reader near the bottom.
@@ -190,6 +189,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     };
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || nestedScrollHandles(e.target, el, e.deltaY)) return;
+      if (e.deltaY !== 0 && readingAnchor.current) pauseFollowing();
       if (e.deltaY < 0 && (el.scrollTop > 0 || pendingTop.current !== null)) pauseFollowing();
       if (e.deltaY > 0 && distanceFromBottom(el) <= 1) restoreTo(null);
     };
@@ -197,9 +197,12 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       if (e.defaultPrevented || !(e.target instanceof Element) ||
           e.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
       const up = ["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey);
-      const down = ["ArrowDown", "PageDown", "End"].includes(e.key);
+      const down = ["ArrowDown", "PageDown", "End"].includes(e.key) || (e.key === " " && !e.shiftKey);
       if (up && !nestedScrollHandles(e.target, el, -1)) pauseFollowing();
-      if (down && !nestedScrollHandles(e.target, el, 1) && distanceFromBottom(el) <= 1) restoreTo(null);
+      if (down && !nestedScrollHandles(e.target, el, 1)) {
+        if (distanceFromBottom(el) <= 1) restoreTo(null);
+        else if (readingAnchor.current) pauseFollowing();
+      }
     };
     const onTouchMove = (e: TouchEvent) => {
       if (!nestedScrollHandles(e.target, el, 0)) pauseFollowing();
@@ -247,5 +250,5 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     };
   }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase]);
 
-  return { viewportRef, contentRef, restoreTo, position, pauseFollowing, capturePrependAnchor };
+  return { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending };
 }

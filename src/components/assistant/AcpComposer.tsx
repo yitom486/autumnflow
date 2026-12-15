@@ -28,6 +28,7 @@ import {
   Zap,
   SlidersHorizontal,
 } from "lucide-react";
+import { MessageFileLink, MessageWorkspace } from "./MessageFiles";
 import { PromptQueue } from "./PromptQueue";
 import { Button } from "@/components/ui/button";
 import { configCurrentValue, findConfigOption, extractModelThinking, searchWorkspaceFiles, readWorkspaceFile, type Attachment, type ConfigOptionLike, type ModelCatalogEntry, type WorkspaceFileEntry } from "@/lib/universal-api";
@@ -36,6 +37,8 @@ import { matchMentionToken, applyMentionInsert, buildMentionAttachment, formatFi
 import { ACP_PATH_MIME, decodeDragRefs, getActiveDragRefs, relativeToWorkspace, classifyOutsideFile, collectFolderFiles, stripMentionText, FOLDER_FILE_CAP, OUTSIDE_FILE_MAX, type DragRef } from "@/lib/composer-drop";
 import { fsList } from "@/lib/fs-api";
 import { matchSlashToken, replaceSlashToken, mergeCommands, filterCommands, type SlashCommand } from "@/lib/slash-commands";
+import { TerminalContextChip } from "./TerminalContextChip";
+import { terminalContext } from "../../../shared/terminal-context";
 import { ACP_INSERT_SNIPPET_EVENT, ACP_COMPOSER_DROP_EVENT, formatSnippetPrompt, type CodeSnippetPayload, type ComposerDropPayload } from "@/lib/composer-bridge";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { getWorkspaceEnv, useActiveSession, useStudioStore, type QueuedPrompt } from "@/stores/useStudioStore";
@@ -796,8 +799,10 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
         )}
         {p.attachments.length > 0 && (
           <div className="flex flex-wrap gap-1.5 px-1">
-            {p.attachments.map((a) =>
-              a.mention ? (
+            {p.attachments.map((a) => {
+              const context = terminalContext(a.block);
+              if (context) return <TerminalContextChip key={a.id} context={context} onRemove={() => removeAttachment(a.id)} />;
+              return a.mention ? (
                 <span
                   key={a.id}
                   data-mention-chip
@@ -805,7 +810,9 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                   title={`@${a.mention.path} · ${formatFileSize(a.size)}（引用的文件内容随消息发送）`}
                 >
                   <AtSign className="w-3 h-3 text-muted-foreground" />
-                  <span className="max-w-[220px] truncate">{a.mention.path}</span>
+                  <MessageWorkspace.Provider value={p.currentWorkspace ?? null}>
+                    <span className="max-w-[220px] truncate"><MessageFileLink value={a.mention.path}>{a.mention.path}</MessageFileLink></span>
+                  </MessageWorkspace.Provider>
                   <button aria-label={`移除引用 ${a.mention.path}`} onClick={() => removeAttachment(a.id)} className="ml-0.5 rounded-full p-0.5 text-muted-foreground hover:bg-background hover:text-destructive">
                     <X className="w-3 h-3" />
                   </button>
@@ -824,8 +831,8 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                   <X className="w-3 h-3" />
                 </button>
               </span>
-              ),
-            )}
+              );
+            })}
           </div>
         )}
 
@@ -924,6 +931,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
               </div>
             )}
             <ComposerPrimitive.Input
+              data-testid="composer-input"
               minRows={2}
               maxRows={8}
               // 文本以 store 里的按会话草稿为准：切会话、发送失败还回提示词、

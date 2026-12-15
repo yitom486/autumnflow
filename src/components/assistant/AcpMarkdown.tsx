@@ -30,6 +30,9 @@ import { AcpImageView, isSafeLinkHref, isSafeMediaSrc } from "@/components/assis
 import { Citation } from "@/components/primitives/Citations";
 import { getHighlighter, ensureLanguage } from "@/lib/shiki-highlighter";
 import { useThemeStore } from "@/stores/useThemeStore";
+import { rehypeFileReferences, fileLike, resolveFileReference } from "@/lib/file-references";
+import { fsReadRaw } from "@/lib/fs-api";
+import { MessageFileLink, useMessageFileContext } from "./MessageFiles";
 import { StableTextPart } from "./StableTextPart";
 
 const ReactArtifactCard = lazy(() =>
@@ -393,6 +396,140 @@ export function memoizeStableMarkdownComponents<T extends Record<string, React.E
   return Object.fromEntries(entries) as unknown as T;
 }
 
+function scrollToHeadingAnchor(anchorEl: HTMLElement, rawId: string): void {
+  let decoded = rawId;
+  try {
+    decoded = decodeURIComponent(rawId);
+  } catch {
+    // keep rawId
+  }
+  const targetId = decoded.trim();
+  if (!targetId) return;
+  const container = anchorEl.closest(".acp-md") ?? document;
+  const withIds = container.querySelectorAll<HTMLElement>("[id]");
+  for (const el of withIds) {
+    if (el.id === targetId || el.id === rawId) {
+      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+  }
+  const slug = (s: string) =>
+    s
+      .trim()
+      .toLowerCase()
+      .replace(/[^\p{L}\p{N}\s-]/gu, "")
+      .replace(/\s+/g, "-");
+  const wantedSlug = slug(targetId);
+  const headings = container.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6");
+  for (const h of headings) {
+    const text = h.textContent || "";
+    if (text.trim().toLowerCase() === targetId.toLowerCase() || (wantedSlug && slug(text) === wantedSlug)) {
+      h.scrollIntoView({ behavior: "smooth", block: "start" });
+      return;
+    }
+  }
+}
+
+const LOCAL_IMAGE_RE = /\.(png|jpe?g|gif|webp|svg|ico|avif|bmp)$/i;
+
+const LocalMarkdownImage: React.FC<{ src?: string; alt?: string }> = memo(({ src, alt }) => {
+  const ctx = useMessageFileContext();
+  const [blobUrl, setBlobUrl] = useState<string | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  const safeExternal = isSafeMediaSrc(src);
+  const localTarget = useMemo(() => {
+    if (safeExternal || typeof src !== "string" || !ctx.cwd) return null;
+    const resolved = resolveFileReference(src, {
+      cwd: ctx.cwd,
+      currentFilePath: ctx.currentFilePath,
+      extraRoots: ctx.extraRoots,
+    });
+    if (!resolved || !LOCAL_IMAGE_RE.test(resolved.path)) return null;
+    return resolved;
+  }, [safeExternal, src, ctx.cwd, ctx.currentFilePath, ctx.extraRoots]);
+
+  useEffect(() => {
+    if (!localTarget) {
+      setBlobUrl(null);
+      setFailed(false);
+      return;
+    }
+    let cancelled = false;
+    let created: string | null = null;
+    setFailed(false);
+    void fsReadRaw(localTarget.cwd, localTarget.path)
+      .then((res) => {
+        if (cancelled) return;
+        if (typeof URL.createObjectURL !== "function") {
+          setFailed(true);
+          return;
+        }
+        created = URL.createObjectURL(res.blob);
+        setBlobUrl(created);
+      })
+      .catch(() => {
+        if (!cancelled) setFailed(true);
+      });
+    return () => {
+      cancelled = true;
+      if (created && typeof URL.revokeObjectURL === "function") {
+        URL.revokeObjectURL(created);
+      }
+    };
+  }, [localTarget]);
+
+  if (safeExternal && src) {
+    return <AcpImageView src={src} alt={alt} />;
+  }
+  if (localTarget && blobUrl && !failed) {
+    return <AcpImageView src={blobUrl} alt={alt} />;
+  }
+  return (
+    <span className="text-muted-foreground text-xs">
+      {alt || "（已拦截不安全图片地址）"}
+    </span>
+  );
+});
+
+function MarkdownSpan({ node: _node, children, "data-af-file": value, ...props }: MdProps & { "data-af-file"?: string }) {
+  if (typeof value === "string" && value) return <MessageFileLink value={value}>{children}</MessageFileLink>;
+  return <span {...props}>{children}</span>;
+}
+
+function MarkdownLink({ node: _node, className, href, children, ...props }: MdAnchorProps) {
+  if (typeof href === "string" && href.startsWith("#")) {
+    return (
+      <a
+        {...props}
+        href={href}
+        onClick={(e) => {
+          e.preventDefault();
+          scrollToHeadingAnchor(e.currentTarget, href.slice(1));
+        }}
+        className={cn("text-primary underline underline-offset-2 cursor-pointer", className)}
+      >
+        {children}
+      </a>
+    );
+  }
+  if (typeof href === "string" && fileLike(href, true)) {
+    return <MessageFileLink value={href}>{children}</MessageFileLink>;
+  }
+  if (!isSafeLinkHref(href)) return <span className="text-muted-foreground">{children}</span>;
+  const citation = extractNodeText(children).trim().match(/^\[?(\d+)\]?$/);
+  if (citation && /^https?:\/\//i.test(href)) {
+    // Link to the actual source even if the per-message list is collapsed,
+    // deduplicated, or does not use the model's numbering.
+    const index = Number(citation[1]);
+    return <Citation citationId={"ref-" + index} index={index} idPrefix="source" url={href} className={className} />;
+  }
+  return (
+    <a {...props} href={href} className={cn("text-primary underline underline-offset-2", className)}
+      target="_blank" rel="noopener noreferrer">{children}</a>
+  );
+}
+
 /** 结构语义 Memoized 组件映射，完整覆盖所有 GFM 标签并为表格赋予高稳定性布局 */
 const acpComponents = memoizeStableMarkdownComponents({
   h1: ({ className, ...props }: MdProps) => (
@@ -426,36 +563,7 @@ const acpComponents = memoizeStableMarkdownComponents({
     <li className={cn("leading-relaxed", className)} {...props} />
   ),
   blockquote: AcpBlockquote,
-  a: ({ className, href, children, ...props }: MdAnchorProps) => {
-    if (!isSafeLinkHref(href)) {
-      return <span className="text-muted-foreground">{children}</span>;
-    }
-    const text = typeof children === "string" ? children.trim() : Array.isArray(children) ? children.join("").trim() : "";
-    const citationMatch = text.match(/^\[?(\d+)\]?$/);
-    if (citationMatch) {
-      const idx = parseInt(citationMatch[1], 10);
-      return (
-        <Citation
-          citationId={`ref-${idx}`}
-          index={idx}
-          idPrefix="source"
-          label={`查看引用 ${idx}`}
-          className={className}
-        />
-      );
-    }
-    return (
-      <a
-        className={cn("text-primary underline-offset-2 hover:underline", className)}
-        target="_blank"
-        rel="noreferrer"
-        href={href}
-        {...props}
-      >
-        {children}
-      </a>
-    );
-  },
+  a: MarkdownLink,
   strong: ({ className, ...props }: MdProps) => (
     <strong className={cn("font-semibold", className)} {...props} />
   ),
@@ -502,14 +610,7 @@ const acpComponents = memoizeStableMarkdownComponents({
     return <code className={className} {...props} />;
   },
   img: function AcpImg({ src, alt }: MdImageProps) {
-    if (!isSafeMediaSrc(src)) {
-      return (
-        <span className="text-muted-foreground text-xs">
-          {typeof alt === "string" && alt ? alt : "（已拦截不安全图片地址）"}
-        </span>
-      );
-    }
-    return <AcpImageView src={src} alt={typeof alt === "string" ? alt : undefined} />;
+    return <LocalMarkdownImage src={typeof src === "string" ? src : undefined} alt={typeof alt === "string" ? alt : undefined} />;
   },
   kbd: ({ className, ...props }: MdProps) => (
     <kbd
@@ -565,7 +666,7 @@ const acpComponents = memoizeStableMarkdownComponents({
       {...props}
     />
   ),
-  span: ({ className, ...props }: MdProps) => <span className={className} {...props} />,
+  span: MarkdownSpan,
   div: ({ className, ...props }: MdProps) => <div className={className} {...props} />,
   section: ({ className, ...props }: MdProps) => <section className={className} {...props} />,
   CodeHeader: AcpCodeHeader,
@@ -686,17 +787,19 @@ const [defaultHardenFn, defaultHardenOpts] = Array.isArray(defaultRehypePlugins.
 const customSanitizePlugin = (() => {
   const rawSanitize = defaultRehypePlugins.sanitize;
   if (Array.isArray(rawSanitize) && rawSanitize.length >= 2 && rawSanitize[1] && typeof rawSanitize[1] === "object") {
-    const schema = rawSanitize[1] as { tagNames?: string[]; [key: string]: unknown };
+    const schema = rawSanitize[1] as { tagNames?: string[]; attributes?: Record<string, unknown[]> };
     const nextTags = Array.isArray(schema.tagNames)
       ? Array.from(new Set([...schema.tagNames, "mark", "abbr"]))
       : undefined;
-    return [rawSanitize[0], { ...schema, ...(nextTags ? { tagNames: nextTags } : {}) }];
+    const attributes = { ...schema.attributes, span: [...(schema.attributes?.span ?? []), "dataAfFile"] };
+    return [rawSanitize[0], { ...schema, attributes, ...(nextTags ? { tagNames: nextTags } : {}) }];
   }
   return rawSanitize;
 })();
 
 const STREAMDOWN_REHYPE_PLUGINS = [
   defaultRehypePlugins.raw,
+  rehypeFileReferences,
   customSanitizePlugin,
   ...(defaultRehypePlugins.undoubleClobberPrefix
     ? [defaultRehypePlugins.undoubleClobberPrefix]
@@ -792,45 +895,10 @@ const PreviewableStreamdownCode: React.FC<{
 
 const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>["components"]> = {
   blockquote: AcpBlockquote,
-  a: function StreamdownAcpLink({ className, href, children, ...props }: MdAnchorProps) {
-    if (!isSafeLinkHref(href)) {
-      return <span className="text-muted-foreground">{children}</span>;
-    }
-    const text = extractNodeText(children).trim();
-    const citationMatch = text.match(/^\[?(\d+)\]?$/);
-    if (citationMatch) {
-      const idx = parseInt(citationMatch[1], 10);
-      return (
-        <Citation
-          citationId={`ref-${idx}`}
-          index={idx}
-          idPrefix="source"
-          label={`查看引用 ${idx}`}
-          className={className}
-        />
-      );
-    }
-    return (
-      <a
-        className={cn("text-primary underline-offset-2 hover:underline", className)}
-        target="_blank"
-        rel="noreferrer"
-        href={href}
-        {...props}
-      >
-        {children}
-      </a>
-    );
-  },
+  a: MarkdownLink,
+  span: MarkdownSpan,
   img: function StreamdownAcpImg({ src, alt }: MdImageProps) {
-    if (!isSafeMediaSrc(src)) {
-      return (
-        <span className="text-muted-foreground text-xs">
-          {typeof alt === "string" && alt ? alt : "（已拦截不安全图片地址）"}
-        </span>
-      );
-    }
-    return <AcpImageView src={src} alt={typeof alt === "string" ? alt : undefined} />;
+    return <LocalMarkdownImage src={typeof src === "string" ? src : undefined} alt={typeof alt === "string" ? alt : undefined} />;
   },
   code: function StreamdownAcpCode(props: React.ComponentProps<typeof defaultComponents.code>) {
     const incomplete = useIsCodeFenceIncomplete();
@@ -1055,7 +1123,12 @@ export const AcpStandaloneMarkdown: React.FC<AcpStandaloneMarkdownProps> = memo(
   }, [needsMath, math]);
   const useMath = needsMath && !!math;
   const remarkPlugins = useMemo(() => (useMath ? [...BASE_REMARK, ...math!.remark] : BASE_REMARK), [useMath, math]);
-  const rehypePlugins = useMemo(() => (useMath ? [rehypeRaw, ...math!.rehype] : BASE_REHYPE), [useMath, math]);
+  const fileCtx = useMessageFileContext();
+  const rehypePlugins = useMemo(() => [
+    ...BASE_REHYPE,
+    ...(fileCtx.cwd ? [rehypeFileReferences] : []),
+    ...(useMath ? math!.rehype : []),
+  ], [fileCtx.cwd, useMath, math]);
   const processed = useMemo(() => (useMath ? preprocessMarkdown(math!.preprocess(content)) : preprocessMarkdown(content)), [useMath, math, content]);
 
   return (

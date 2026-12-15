@@ -359,10 +359,22 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       content: `消息 ${i}`,
       timestamp: "03:14",
     }));
-    const { el } = await mountView({ messages: many });
+    const { el, rerender } = await mountView({ messages: many });
     expect(el.innerHTML).toContain("加载更早的消息");
     expect(el.innerHTML).toContain("消息 44");
     expect(el.innerHTML).not.toContain("消息 0");
+
+    // Background messages pushed the bookmark beyond the default 40.
+    await rerender({ activeConversationId: 10, messages: [], chatProps: { contentReady: false } });
+    await act(async () => useStudioStore.getState().setScroll("10", {
+      top: 120, pinned: false, anchor: { messageId: "m-2", offset: -20 },
+    }));
+    await rerender({ messages: many, chatProps: { contentReady: true } });
+    expect(el.querySelector('[data-message-id="m-2"]')).not.toBeNull();
+    expect(el.querySelector('[data-message-id="m-0"]')).toBeNull();
+    const earlier = Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.includes("加载更早的消息"));
+    await act(async () => earlier!.click());
+    expect(el.querySelector('[data-message-id="m-0"]')).not.toBeNull();
   });
 
   it("updates waiting capsule from conversation-scoped pending permissions and elicitations", async () => {
@@ -574,8 +586,12 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     await rerender({ activeConversationId: 10, messages: messagesB, chatProps: { contentReady: false } });
     expect(viewport.scrollTop).toBe(0);
 
+    // Switch again before A has even loaded. B's temporary DOM must not
+    // overwrite A's last valid position.
+    await rerender({ activeConversationId: 30, messages: [], chatProps: { contentReady: false } });
+    expect(sessionOf(useStudioStore.getState(), "10").ui.scroll?.top).toBe(300);
     scrollHeight = 1600;
-    await rerender({ messages: messagesA, chatProps: { contentReady: true } });
+    await rerender({ activeConversationId: 10, messages: messagesA, chatProps: { contentReady: true } });
     expect(viewport.scrollTop).toBe(300);
   });
 

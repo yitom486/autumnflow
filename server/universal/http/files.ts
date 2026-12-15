@@ -23,6 +23,7 @@ export const filesRouter = new Hono();
 
 export const FS_READ_MAX = 2 * 1024 * 1024; // 编辑器单文件上限 2MB
 export const FS_NOTEBOOK_MAX = 20 * 1024 * 1024; // .ipynb 带图片输出，放宽到 20MB（只读查看）
+export const FS_RAW_MAX = 25 * 1024 * 1024; // 原生富媒体预览（图片 / PDF / HTML 资源）上限 25MB
 export const FS_LIST_MAX = 5000;
 const HIDDEN_DIRS = new Set(["node_modules", ".git"]);
 
@@ -253,6 +254,62 @@ filesRouter.get("/read", handle(async (c) => {
   const buf = await fs.promises.readFile(abs);
   if (buf.subarray(0, 8000).includes(0)) return json({ ok: false, error: "二进制文件不支持在编辑器中打开", binary: true }, 415);
   return json({ ok: true, path: rel, text: buf.toString("utf8"), size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+}));
+
+const RAW_MIME_MAP: Record<string, string> = {
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  svg: "image/svg+xml; charset=utf-8",
+  ico: "image/x-icon",
+  avif: "image/avif",
+  bmp: "image/bmp",
+  pdf: "application/pdf",
+  html: "text/html; charset=utf-8",
+  htm: "text/html; charset=utf-8",
+  md: "text/markdown; charset=utf-8",
+  markdown: "text/markdown; charset=utf-8",
+  css: "text/css; charset=utf-8",
+  js: "text/javascript; charset=utf-8",
+  mjs: "text/javascript; charset=utf-8",
+  json: "application/json; charset=utf-8",
+  xml: "application/xml; charset=utf-8",
+  txt: "text/plain; charset=utf-8",
+  woff2: "font/woff2",
+  woff: "font/woff",
+  ttf: "font/ttf",
+  otf: "font/otf",
+};
+
+function mimeTypeForPath(rel: string): string {
+  const ext = rel.split(".").pop()?.toLowerCase() ?? "";
+  return RAW_MIME_MAP[ext] ?? "application/octet-stream";
+}
+
+// GET /raw?cwd=&path= : 二进制/富媒体原始文件流（本地图片、PDF、HTML 内联资源）
+filesRouter.get("/raw", handle(async (c) => {
+  const root = resolveRoot(c.req.query("cwd") || "");
+  const { abs, rel } = resolveInside(root, c.req.query("path") || "");
+  const st = await fs.promises.stat(abs);
+  if (!st.isFile()) throw new FsError(400, "不是文件");
+  if (st.size > FS_RAW_MAX) {
+    return json({ ok: false, error: `文件超过 ${FS_RAW_MAX / 1024 / 1024}MB，暂不支持在应用内预览`, size: st.size }, 413);
+  }
+  const buf = await fs.promises.readFile(abs);
+  const mime = mimeTypeForPath(rel);
+  return new Response(new Uint8Array(buf), {
+    status: 200,
+    headers: {
+      "Content-Type": mime,
+      "Content-Disposition": "inline",
+      "X-Content-Type-Options": "nosniff",
+      "Cache-Control": "no-store",
+      "X-File-Size": String(st.size),
+      "X-File-Mtime": String(Math.round(st.mtimeMs)),
+    },
+  });
 }));
 
 const writeBody = z.object({

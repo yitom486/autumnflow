@@ -269,7 +269,7 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
     }
 
     // 4. 确保当前正在活跃会话（即使尚未在 sessions 列表里）自动并入当前激活的项目组中
-    if (p.activeSessionId) {
+    if (p.activeSessionId && !query) {
       const allSessionIds = new Set<string>();
       for (const grp of map.values()) {
         for (const item of grp.items) allSessionIds.add(item.sessionId);
@@ -300,13 +300,16 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
       }
     }
 
-    // Sort: 当前激活工作区置顶，其余按名称字母排序
+    // Current project first, then the latest conversation activity. Sort
+    // before taking the five-row preview, without mutating the catalog.
+    const activity = (item?: SessionItem) => Date.parse(item?.updatedAt ?? "") || 0;
     const list = Array.from(map.values());
-    list.sort((a, b) => {
-      if (a.isCurrent && !b.isCurrent) return -1;
-      if (!a.isCurrent && b.isCurrent) return 1;
-      return a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
-    });
+    for (const group of list) group.items.sort((a, b) => activity(b) - activity(a));
+    list.sort((a, b) =>
+      Number(b.isCurrent) - Number(a.isCurrent) ||
+      activity(b.items[0]) - activity(a.items[0]) ||
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+    );
 
     // 容底保护：若所有工程过滤后为空，自动展示当前工作区，防止侧边栏出现空洞
     if (list.length === 0) {
@@ -322,7 +325,7 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
     }
 
     return list;
-  }, [p.sessions, searchQuery, p.recentWorkspaces, p.currentWorkspace]);
+  }, [p.sessions, searchQuery, p.recentWorkspaces, p.currentWorkspace, p.activeSessionId]);
 
   const expandedIds = useMemo(() => {
     return projectGroups

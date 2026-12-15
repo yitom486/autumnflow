@@ -8,22 +8,35 @@ import { EditorState, Compartment } from "@codemirror/state";
 import { MergeView, unifiedMergeView } from "@codemirror/merge";
 import { X, Circle, GitCompare, Columns2, Rows2, AlertTriangle, Loader2, Sparkles, Check, MessageSquareShare } from "lucide-react";
 import { useWorkbenchStore, isDirty, type EditorTab } from "@/stores/useWorkbenchStore";
-import { saveTab, acceptDisk, openDiff } from "@/lib/workbench-actions";
+import { useStudioStore } from "@/stores/useStudioStore";
+import { saveTab, acceptDisk, openDiff, openFile } from "@/lib/workbench-actions";
 import { baseExtensions, languageFor, setFlashLines } from "./codemirror-setup";
 import { cn } from "@/lib/utils";
 import { AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
+import { MessageFileContext, MessageWorkspace } from "@/components/assistant/MessageFiles";
+import { fileLike, resolveFileReference } from "@/lib/file-references";
+import {
+  isBinaryPreviewFile,
+  isHtmlFile,
+  isMarkdownFile,
+  isNotebookFile,
+  isSvgFile,
+} from "@/lib/file-kinds";
 import { sendSnippetToComposer } from "@/lib/composer-bridge";
 import { ACP_PATH_MIME, encodeDragRefs, setActiveDragRefs } from "@/lib/composer-drop";
 
 const NotebookViewer = lazy(() => import("./NotebookViewer"));
 const MarkdownWysiwyg = lazy(() => import("./MarkdownWysiwyg"));
+const HtmlFilePreview = lazy(() => import("./HtmlFilePreview"));
+const MediaFilePreview = lazy(() => import("./MediaFilePreview"));
 
-export const isNotebook = (p: string) => /\.ipynb$/i.test(p);
-export const isMarkdown = (p: string) => /\.(md|markdown)$/i.test(p);
-export function viewOf(t: EditorTab): "preview" | "wysiwyg" | "source" | "notebook" {
+export const isNotebook = isNotebookFile;
+export const isMarkdown = isMarkdownFile;
+export function viewOf(t: EditorTab): "preview" | "wysiwyg" | "source" | "notebook" | "media" {
   if (t.view) return t.view;
+  if (isBinaryPreviewFile(t.path)) return "media";
   if (isNotebook(t.path)) return "notebook";
-  if (isMarkdown(t.path)) return "preview";
+  if (isMarkdown(t.path) || isHtmlFile(t.path) || isSvgFile(t.path)) return "preview";
   return "source";
 }
 
@@ -317,13 +330,18 @@ const DiffViewer: React.FC<{ tab: EditorTab; mode: "split" | "unified" }> = ({ t
   return <div ref={host} className="acp-merge h-full overflow-auto" />;
 };
 
-export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
+export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace }) => {
   const tabs = useWorkbenchStore((s) => s.tabs);
   const activeId = useWorkbenchStore((s) => s.activeId);
+  const recentWorkspaces = useStudioStore((s) => s.recentWorkspaces);
+  const extraRoots = React.useMemo(() => recentWorkspaces.map((w) => w.path), [recentWorkspaces]);
   const { setActive, closeTab, pinTab, closeOthers } = useWorkbenchStore.getState();
   // 窄屏默认统一视图，宽屏默认并排
   const [diffMode, setDiffMode] = useState<"split" | "unified">(() => (typeof window !== "undefined" && window.innerWidth < 1600 ? "unified" : "split"));
   const active = tabs.find((t) => t.id === activeId) ?? null;
+  const cwd = active?.cwd ?? workspace;
+  const isExternalTab = Boolean(active && (active.external || (active.cwd && workspace && active.cwd !== workspace)));
+  const activeBinary = Boolean(active && isBinaryPreviewFile(active.path));
 
   useEffect(() => {
     for (const id of [...states.keys()]) if (!tabs.some((t) => t.id === id)) states.delete(id);
@@ -345,8 +363,8 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
               key={t.id}
               role="tab"
               aria-selected={t.id === activeId}
-              title={t.path}
-              draggable={t.kind === "file"}
+              title={t.cwd && t.cwd !== workspace ? t.cwd + "/" + t.path : t.path}
+              draggable={t.kind === "file" && (!t.cwd || t.cwd === workspace)}
               onDragStart={(e) => {
                 if (t.kind !== "file") return;
                 const refs: import("@/lib/composer-drop").DragRef[] = [{ path: t.path, kind: "file" }];
@@ -372,6 +390,9 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
             >
               {t.kind === "diff" && <GitCompare className="h-3.5 w-3.5 shrink-0" />}
               <span className={cn("truncate", t.preview && "italic")}>{name}{t.kind === "diff" ? " (对比)" : ""}</span>
+              {(t.external || (t.cwd && workspace && t.cwd !== workspace)) && (
+                <span className="rounded bg-muted px-1 py-0 text-[9px] text-muted-foreground shrink-0">外部</span>
+              )}
               <button
                 aria-label={dirty ? "未保存，点击关闭" : "关闭"}
                 onClick={(e) => { e.stopPropagation(); requestClose(t); }}
@@ -396,20 +417,33 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
             <button title="统一对比" onClick={() => setDiffMode("unified")} className={cn("rounded p-1 hover:bg-accent", diffMode === "unified" && "text-foreground bg-accent")}><Rows2 className="h-3.5 w-3.5" /></button>
           </div>
         )}
-        {active?.kind === "file" && (isMarkdown(active.path) || isNotebook(active.path)) && (
+        {active?.kind === "file" && (isMarkdown(active.path) || isNotebook(active.path) || isHtmlFile(active.path) || isSvgFile(active.path)) && (
           <div className="mr-1 flex h-6 items-center rounded-md border border-border p-0.5 text-[11px]" role="group" aria-label="视图">
-            {(isNotebook(active.path) ? (["notebook", "source"] as const) : (["preview", "wysiwyg", "source"] as const)).map((v) => (
+            {(isNotebook(active.path)
+              ? (["notebook", "source"] as const)
+              : isMarkdown(active.path)
+                ? (["preview", "wysiwyg", "source"] as const)
+                : (["preview", "source"] as const)
+            ).map((v) => (
               <button
                 key={v}
                 onClick={() => useWorkbenchStore.getState().patchTab(active.id, { view: v })}
                 className={cn("rounded px-2 py-0.5", viewOf(active) === v ? "bg-accent text-foreground" : "text-muted-foreground hover:text-foreground")}
               >
-                {v === "preview" ? "阅读" : v === "wysiwyg" ? "编辑" : v === "notebook" ? "笔记本" : "源码"}
+                {v === "preview"
+                  ? isMarkdown(active.path)
+                    ? "阅读"
+                    : "预览"
+                  : v === "wysiwyg"
+                    ? "编辑"
+                    : v === "notebook"
+                      ? "笔记本"
+                      : "源码"}
               </button>
             ))}
           </div>
         )}
-        {active?.kind === "file" && cwd && (
+        {active?.kind === "file" && cwd && !activeBinary && (
           <div className="flex h-full items-center gap-1 px-2 text-[11px] text-muted-foreground">
             <button
               className="rounded px-1.5 py-0.5 hover:bg-accent hover:text-foreground flex items-center gap-1"
@@ -448,18 +482,36 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">在文件树里单击预览、双击固定打开文件</div>
         ) : active.loading ? (
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" />正在打开…</div>
-        ) : active.error && active.kind === "file" && !active.text ? (
+        ) : active.error && active.kind === "file" && !active.text && !active.mediaUrl ? (
           <div className="flex h-full items-center justify-center text-xs text-destructive">{active.error}</div>
         ) : active.kind === "diff" ? (
           <DiffViewer key={active.id + diffMode} tab={active} mode={diffMode} />
+        ) : viewOf(active) === "media" ? (
+          <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载预览…</div>}>
+            <MediaFilePreview tab={active} cwd={cwd} />
+          </Suspense>
         ) : viewOf(active) === "notebook" ? (
           <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载笔记本查看器…</div>}>
             <NotebookViewer text={active.text} />
           </Suspense>
+        ) : viewOf(active) === "preview" && isHtmlFile(active.path) ? (
+          <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载 HTML 预览…</div>}>
+            <HtmlFilePreview code={active.text} cwd={cwd} path={active.path} extraRoots={extraRoots} />
+          </Suspense>
+        ) : viewOf(active) === "preview" && isSvgFile(active.path) ? (
+          <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载 SVG 预览…</div>}>
+            <MediaFilePreview tab={active} cwd={cwd} />
+          </Suspense>
         ) : viewOf(active) === "preview" ? (
           <div className="h-full overflow-y-auto px-8 py-6 select-text">
             <div className="max-w-4xl mx-auto">
-              <AcpStandaloneMarkdown content={active.text} className="text-sm leading-relaxed" />
+              <MessageFileContext.Provider
+                value={cwd ? { cwd, currentFilePath: active.path, extraRoots } : null}
+              >
+                <MessageWorkspace.Provider value={cwd ?? null}>
+                  <AcpStandaloneMarkdown content={active.text} className="text-sm leading-relaxed" />
+                </MessageWorkspace.Provider>
+              </MessageFileContext.Provider>
             </div>
           </div>
         ) : viewOf(active) === "wysiwyg" ? (
@@ -468,6 +520,25 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
               key={active.id + ":wysiwyg"}
               value={active.text}
               original={active.savedText}
+              onOpenLink={(href) => {
+                if (/^(?:https?:\/\/|mailto:|tel:)/i.test(href)) {
+                  window.open(href, "_blank", "noopener,noreferrer");
+                  return;
+                }
+                if (cwd && fileLike(href, true)) {
+                  const target = resolveFileReference(href, {
+                    cwd,
+                    currentFilePath: active.path,
+                    extraRoots,
+                  });
+                  if (target) {
+                    void openFile(target.cwd, target.path, {
+                      line: target.line,
+                      external: target.kind === "external",
+                    });
+                  }
+                }
+              }}
               onChange={(text) => {
                 const cur = useWorkbenchStore.getState().tabs.find((t) => t.id === active.id);
                 if (cur) {
@@ -485,9 +556,14 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd }) => {
 
       {active && (
         <div className="flex h-6 shrink-0 items-center gap-3 border-t border-border px-3 font-mono text-[11px] text-muted-foreground">
-          <span className="truncate">{active.path}</span>
+          <span className="truncate" title={isExternalTab && cwd ? `${cwd}/${active.path}` : active.path}>
+            {isExternalTab && cwd ? `${cwd}/${active.path}` : active.path}
+          </span>
           <span className="flex-1" />
-          {active.kind === "file" && (active.saving ? <span className="text-primary animate-pulse">保存中…</span> : isDirty(active) ? <span className="text-warning">● 未保存 · Ctrl/⌘+S 保存</span> : <span>已保存</span>)}
+          {active.kind === "file" && activeBinary && (
+            <span>{active.mimeType || "只读预览"}</span>
+          )}
+          {active.kind === "file" && !activeBinary && (active.saving ? <span className="text-primary animate-pulse">保存中…</span> : isDirty(active) ? <span className="text-warning">● 未保存 · Ctrl/⌘+S 保存</span> : <span>已保存</span>)}
           {active.kind === "diff" && <span>HEAD ↔ 工作区（只读）</span>}
         </div>
       )}

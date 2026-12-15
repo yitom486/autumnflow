@@ -14,6 +14,7 @@
  *   `modelVariantFamilies`, `trustedMcpTools`, `listSessions`, `importRemoteSession`)
  *   execute cleanly through `AcpClientEngine`.
  */
+import { prepareTerminalAccess, revokeTerminalAccess } from "../universal/terminal-access";
 import { randomUUID } from "node:crypto";
 import {
   mergeTopLevelModelsIntoConfigOptions,
@@ -406,6 +407,7 @@ export class RuntimeManager {
     for (const [key, convId] of [...this.sessionToConversation.entries()]) {
       if (key.startsWith(`${agentId}:`)) {
         this.sessionToConversation.delete(key);
+        revokeTerminalAccess(convId);
         this.openedSessions.delete(convId);
         this.openedSessionAgents.delete(convId);
         if (this.shuttingDown) continue;
@@ -557,7 +559,9 @@ export class RuntimeManager {
 
     const desiredModeId = meta.modeId?.trim() || null;
 
+    const access = prepareTerminalAccess();
     const opened = await runtime.openSession({
+      terminalAccessHeader: access.header,
       cwd: meta.cwd,
       additionalDirectories: meta.additionalDirectories,
       resumeSessionId: meta.externalSessionId,
@@ -568,6 +572,7 @@ export class RuntimeManager {
     });
 
     const sessionId = opened.sessionId;
+    access.bind(conversationId);
     this.markSessionAttached(meta.agentId, conversationId, sessionId);
 
     // Re-apply persisted conversation mode via standard ACP `session/set_mode`
@@ -662,6 +667,7 @@ export class RuntimeManager {
       if (meta?.externalSessionId) {
         this.sessionToConversation.delete(`${meta.agentId}:${meta.externalSessionId}`);
       }
+      revokeTerminalAccess(conversationId);
       this.openedSessions.delete(conversationId);
       this.openedSessionAgents.delete(conversationId);
       this.emitAttachedSessions();
@@ -691,7 +697,9 @@ export class RuntimeManager {
     this.replayCollectors.set(collectorKey, collector);
 
     try {
+      const access = prepareTerminalAccess();
       const opened = await runtime.openSession({
+        terminalAccessHeader: access.header,
         cwd: options.cwd ?? null,
         resumeSessionId: externalSessionId,
         restorePolicy: "restore-only",
@@ -706,6 +714,7 @@ export class RuntimeManager {
         origin: "imported",
       });
 
+      access.bind(conversationId);
       this.markSessionAttached(agentId, conversationId, opened.sessionId);
 
       const commands = await runtime.waitForAvailableCommands(opened.sessionId, 150);
@@ -2358,6 +2367,7 @@ export class RuntimeManager {
       [...this.runtimes.values()].map((rt) => rt.disconnect("Gateway shutting down")),
     );
     this.sessionToConversation.clear();
+    for (const id of this.openedSessions.keys()) revokeTerminalAccess(id);
     this.openedSessions.clear();
     this.openedSessionAgents.clear();
     this.idleChildConversations.clear();

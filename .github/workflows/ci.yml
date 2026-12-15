@@ -119,6 +119,10 @@ jobs:
           ELECTRON_CACHE: ${{ runner.temp }}/electron-cache
           electron_config_cache: ${{ runner.temp }}/electron-cache
 
+      - name: Ensure interactive Zsh is available for PTY integration tests
+        if: runner.os == 'Linux'
+        run: command -v zsh || (sudo apt-get update -qq && sudo apt-get install -y zsh)
+
       - name: Unit & integration tests
         run: bunx vitest run
 

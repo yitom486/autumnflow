@@ -255,7 +255,66 @@ function isRejectChoice(optionId: string | null, optionKind?: string): boolean {
   return /^(?:reject|deny|cancel|refuse|decline)/i.test(optionId);
 }
 
-const COMMAND_PREVIEW_MAX_LINES = 10;
+const COMMAND_PREVIEW_MAX_LINES = 5;
+const COMMAND_PREVIEW_MAX_CHARS = 260;
+const PERMISSION_TEXT_MAX_LINES = 5;
+const PERMISSION_TEXT_COLLAPSE_CHARS = 220;
+
+function isLongPreviewText(
+  text: string,
+  maxLines = PERMISSION_TEXT_MAX_LINES,
+  maxChars = PERMISSION_TEXT_COLLAPSE_CHARS,
+): { isLong: boolean; lineCount: number } {
+  const lines = text.split(/\r?\n/);
+  return {
+    isLong: lines.length > maxLines || text.length > maxChars,
+    lineCount: lines.length,
+  };
+}
+
+function CollapsiblePermissionText({
+  text,
+  maxLines = PERMISSION_TEXT_MAX_LINES,
+  maxChars = PERMISSION_TEXT_COLLAPSE_CHARS,
+  testId,
+}: {
+  text: string;
+  maxLines?: number;
+  maxChars?: number;
+  testId?: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const { isLong, lineCount } = isLongPreviewText(text, maxLines, maxChars);
+  if (!isLong) return <>{text}</>;
+
+  return (
+    <div className="space-y-1">
+      {expanded ? (
+        <div
+          data-clamped="false"
+          className="max-h-56 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-md border border-border/50 bg-muted/25 px-2.5 py-2 font-mono text-xs leading-relaxed"
+        >
+          {text}
+        </div>
+      ) : (
+        <div
+          data-clamped="true"
+          className="line-clamp-5 whitespace-pre-wrap break-words [overflow-wrap:anywhere]"
+        >
+          {text}
+        </div>
+      )}
+      <button
+        type="button"
+        data-testid={testId}
+        onClick={() => setExpanded((prev) => !prev)}
+        className="text-[11px] font-medium text-primary/90 transition-colors hover:text-primary cursor-pointer"
+      >
+        {expanded ? "收起" : lineCount > maxLines ? `展开全部（共 ${lineCount} 行）` : "展开完整内容"}
+      </button>
+    </div>
+  );
+}
 
 interface ToolPermissionOptionSet {
   allowOnce: { optionId: string; name: string; kind?: string } | null;
@@ -317,19 +376,34 @@ function resolveToolApprovalOptions(
 function CommandPreviewValue({ command }: { command: string }) {
   const [expanded, setExpanded] = useState(false);
   const lines = command.split(/\r?\n/);
-  const isLong = lines.length > COMMAND_PREVIEW_MAX_LINES;
-  const visible = isLong && !expanded ? lines.slice(0, COMMAND_PREVIEW_MAX_LINES).join("\n") : command;
+  const isLong = lines.length > COMMAND_PREVIEW_MAX_LINES || command.length > COMMAND_PREVIEW_MAX_CHARS;
+  const visible =
+    isLong && !expanded ? lines.slice(0, COMMAND_PREVIEW_MAX_LINES).join("\n") : command;
 
   return (
     <div className="space-y-1">
-      <ToolApprovalCode code={visible} language="bash" />
+      {expanded ? (
+        <div className="max-h-56 overflow-y-auto">
+          <ToolApprovalCode code={visible} language="bash" />
+        </div>
+      ) : (
+        <ToolApprovalCode
+          code={visible}
+          language="bash"
+          className={isLong ? "line-clamp-5" : undefined}
+        />
+      )}
       {isLong && (
         <button
           type="button"
           onClick={() => setExpanded((prev) => !prev)}
-          className="text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground"
+          className="text-[11px] font-medium text-muted-foreground transition-colors hover:text-foreground cursor-pointer"
         >
-          {expanded ? "收起命令" : `展开全部（${lines.length} 行）`}
+          {expanded
+            ? "收起命令"
+            : lines.length > COMMAND_PREVIEW_MAX_LINES
+              ? `展开全部（${lines.length} 行）`
+              : "展开全部命令"}
         </button>
       )}
     </div>
@@ -427,6 +501,9 @@ function PermissionPrompt({
     return params;
   }, [commandText, pathText]);
 
+  const fullTitle = `【安全授权】执行 ${kindPrefix}${toolTitle}`;
+  const titleIsLong = isLongPreviewText(fullTitle).isLong;
+
   const handlePermissionDecision = (
     optionId: string | null,
     label: string,
@@ -470,8 +547,8 @@ function PermissionPrompt({
           data-ops-risk={opsRisk.level}
           className={
             isHighRisk
-              ? "space-y-1.5 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
-              : "space-y-1.5 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2.5 text-xs text-warning"
+              ? "space-y-1 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+              : "space-y-1 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
           }
         >
           <div className="flex flex-wrap items-center gap-1.5">
@@ -510,7 +587,9 @@ function PermissionPrompt({
               <div className="font-semibold">{p.securityWarning.title}</div>
             )}
             {p.securityWarning.message && (
-              <div className="leading-relaxed">{p.securityWarning.message}</div>
+              <div className="leading-relaxed">
+                <CollapsiblePermissionText text={p.securityWarning.message} />
+              </div>
             )}
           </div>
         </div>
@@ -519,10 +598,10 @@ function PermissionPrompt({
       {toolApprovalOptions ? (
         <ToolApproval
           tool={toolName || (toolKind ? `${toolKind}` : toolTitle)}
-          title={`【安全授权】执行 ${kindPrefix}${toolTitle}`}
-          description={descriptionText}
+          title={<CollapsiblePermissionText text={fullTitle} testId="toggle-permission-title" />}
+          description={descriptionText ? <CollapsiblePermissionText text={descriptionText} /> : undefined}
           parameters={toolApprovalParameters}
-          defaultOpen={toolApprovalParameters.length > 0}
+          defaultOpen={toolApprovalParameters.length > 0 && !isHighRisk && !titleIsLong}
           status={busy ? "approving" : "pending"}
           cancelLabel="拒绝"
           labels={{

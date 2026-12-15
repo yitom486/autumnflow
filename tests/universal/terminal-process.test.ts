@@ -1,7 +1,8 @@
 // @vitest-environment node
-import { it, expect } from "vitest";
+import { it, expect, vi } from "vitest";
 import { tmpdir } from "node:os";
-import { mkdtempSync, rmdirSync } from "node:fs";
+import type { TerminalResult } from "../../shared/terminal-context";
+import { existsSync, mkdtempSync, rmdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { terminalUsesDirectory } from "../../server/universal/http/terminal";
 import { authedRequest } from "../helpers/gateway-auth";
@@ -117,3 +118,119 @@ it.skipIf(!isPtyAvailable() || process.platform !== "linux")(
     }
   },
 );
+
+for (const shell of ["bash", "zsh"]) {
+  it.skipIf(!isPtyAvailable() || process.platform !== "linux" || (!process.env.CI && !existsSync("/bin/" + shell)))(
+    "shares " + shell + " PTY metadata and only the approved command result with its MCP conversation",
+    async () => {
+      const { createServer } = await import("node:http");
+      const { EventEmitter } = await import("node:events");
+      const { WebSocket } = await import("ws");
+      const { Client, StreamableHTTPClientTransport } = await import("@modelcontextprotocol/client");
+      const { attachPtyUpgrade, PTY_PATH } = await import("../../server/universal/pty");
+      const { startMcpUiServer, stopMcpUiServer } = await import("../../server/universal/mcp-ui-server");
+      const { prepareTerminalAccess, revokeTerminalAccess } = await import("../../server/universal/terminal-access");
+      const { TEST_GATEWAY_TOKEN } = await import("../helpers/gateway-auth");
+      const server = createServer();
+      await attachPtyUpgrade(server);
+      server.listen(0, "127.0.0.1");
+      await EventEmitter.once(server, "listening");
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("missing port");
+      const { connectTerminalRelay, attachTerminalRelay } = await import("../../server/daemon/terminal-relay");
+      const detach = await attachTerminalRelay(server);
+      const connected = EventEmitter.once(server, "upgrade");
+      const stop = await connectTerminalRelay("ws://127.0.0.1:" + address.port, TEST_GATEWAY_TOKEN);
+      await connected;
+      const home = mkdtempSync(join(tmpdir(), "terminal-profile-"));
+      // Ubuntu's system zshrc can ask for a one-key response to a completion
+      // audit before it reads the fixture. Leave host completion out of this PTY.
+      if (shell === "zsh") writeFileSync(join(home, ".zshenv"), "skip_global_compinit=1\n");
+      writeFileSync(join(home, "." + shell + "rc"), 'export PROFILE_TEST=loaded\n');
+      vi.stubEnv("HOME", home);
+      vi.stubEnv("ZDOTDIR", home);
+      vi.stubEnv("ACP_TERMINAL_SHELL", "/bin/" + shell);
+      const id = "pty-status-test";
+      const query = new URLSearchParams({ ptyId: id, cwd: tmpdir(), token: TEST_GATEWAY_TOKEN, trackCwd: "status" });
+      const socket = new WebSocket(`ws://127.0.0.1:${address.port}${PTY_PATH}?${query}`);
+      let promptReady = false;
+      let startup = "";
+      const results: TerminalResult[] = [];
+      socket.on("message", (data, binary) => {
+        if (!binary) {
+          if (!promptReady) startup = (startup + data.toString()).slice(-500);
+          return;
+        }
+        const frame = JSON.parse(data.toString());
+        if (frame.type === "shell-status" && frame.commandRunning === false) promptReady = true;
+        if (frame.type === "terminal-result") results.push(frame.result);
+      });
+      const clients: InstanceType<typeof Client>[] = [];
+      try {
+        await EventEmitter.once(socket, "open");
+        const { url } = await startMcpUiServer(0);
+        const connect = async (conversation: number) => {
+          const { header, bind } = prepareTerminalAccess();
+          bind(conversation);
+          const client = new Client({ name: "terminal-test", version: "1" });
+          clients.push(client);
+          await client.connect(new StreamableHTTPClientTransport(new URL(url), {
+            requestInit: { headers: { [header.name]: header.value } },
+          }));
+          return (resultId?: string) => client.callTool(resultId
+            ? { name: "read_terminal_result", arguments: { resultId } }
+            : { name: "list_session_terminals", arguments: {} });
+        };
+        const a = await connect(41);
+        const b = await connect(42);
+        const empty = { content: [{ type: "text", text: '{"terminals":[]}' }] };
+        expect(await a()).toMatchObject(empty);
+        socket.send(Buffer.from(JSON.stringify({ conversationId: 41, title: "Build" })));
+        // A successful WebSocket upgrade can precede .zshrc and line editor initialization.
+        await expect.poll(() => promptReady ? "ready" : startup, { timeout: 5000 }).toBe("ready");
+        socket.send('echo PRIVATE_OUTPUT_$PROFILE_TEST >&2; (exit 7)\r');
+        await expect.poll(() => results.length, { timeout: 5000 }).toBe(1);
+        const [result] = results;
+        expect(result.exitCode).toBe(7);
+        expect(result.durationMs).toBeGreaterThanOrEqual(0);
+        expect(result.output.trim()).toBe("PRIVATE_OUTPUT_loaded");
+        const [visible, hidden] = await Promise.all([a(), b()]);
+        expect(JSON.stringify(visible)).not.toContain("PRIVATE_OUTPUT");
+        expect(JSON.stringify(visible)).toContain("Build");
+        expect(JSON.stringify(visible)).not.toContain(result.id);
+        expect(hidden).toMatchObject(empty);
+        expect(await a(result.id)).toMatchObject({ isError: true });
+        const grant = Buffer.from(JSON.stringify({ conversationId: 41, title: "Build", resultId: result.id }));
+        socket.send(grant);
+        await expect.poll(async () => JSON.stringify(await a())).toContain(result.id);
+        expect(JSON.stringify(await a(result.id))).toContain("PRIVATE_OUTPUT_loaded");
+        expect(await b(result.id)).toMatchObject({ isError: true });
+        socket.send(Buffer.from(JSON.stringify({ conversationId: 41, title: "Build" })));
+        await expect.poll(() => a(result.id)).toMatchObject({ isError: true });
+        socket.send(grant);
+        socket.send("printf next\r");
+        await expect.poll(() => results.length).toBe(2);
+        expect(results[1].exitCode).toBe(0);
+        expect(results[1].output.trim()).toBe("next");
+        expect(await a(result.id)).toMatchObject({ isError: true });
+        expect(await a(results[1].id)).toMatchObject({ isError: true });
+        socket.send(Buffer.from("{}"));
+        await expect.poll(() => a()).toMatchObject(empty);
+        revokeTerminalAccess(41);
+        expect(await a()).toMatchObject({ isError: true });
+      } finally {
+        stop();
+        detach();
+        socket.terminate();
+        destroyPtySession(id);
+        server.close();
+        vi.unstubAllEnvs();
+        rmSync(home, { recursive: true, force: true });
+        await Promise.all(clients.map((client) => client.close()));
+        revokeTerminalAccess(41);
+        revokeTerminalAccess(42);
+        await stopMcpUiServer();
+      }
+    },
+  );
+}

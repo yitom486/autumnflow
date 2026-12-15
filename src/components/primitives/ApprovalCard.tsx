@@ -156,6 +156,7 @@ export default function ApprovalCard({
   const [custom, setCustom] = useState<Record<number, string>>({});
   const [sent, setSent] = useState(false);
   const [open, setOpen] = useState(true);
+  const [expandedQuestions, setExpandedQuestions] = useState<Record<number, boolean>>({});
 
   const advanceTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const questionRefs = useRef<(HTMLDivElement | null)[]>([]);
@@ -184,7 +185,7 @@ export default function ApprovalCard({
     measured.current = true;
     sync(withAnim);
     setReady(true);
-  }, [qi, answers, custom, open, sent]);
+  }, [qi, answers, custom, open, sent, expandedQuestions]);
 
   useEffect(() => {
     const id = requestAnimationFrame(() => sync(measured.current));
@@ -333,7 +334,37 @@ export default function ApprovalCard({
                     style={questionStyle}
                   >
                     <div className="pr-7">
-                      <div className="text-[13.5px] font-semibold text-ink leading-snug">{question.q}</div>
+                      {(() => {
+                        const qLines = question.q.split(/\r?\n/);
+                        const isLongQ = qLines.length > 5 || question.q.length > 220;
+                        const isExpandedQ = Boolean(expandedQuestions[qIdx]);
+                        if (!isLongQ) {
+                          return <div className="text-[13.5px] font-semibold text-ink leading-snug">{question.q}</div>;
+                        }
+                        return (
+                          <div className="space-y-1">
+                            <div
+                              className={
+                                isExpandedQ
+                                  ? "max-h-48 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13.5px] font-semibold text-ink leading-snug"
+                                  : "line-clamp-5 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13.5px] font-semibold text-ink leading-snug"
+                              }
+                            >
+                              {question.q}
+                            </div>
+                            <button
+                              type="button"
+                              tabIndex={active ? 0 : -1}
+                              onClick={() =>
+                                setExpandedQuestions((prev) => ({ ...prev, [qIdx]: !prev[qIdx] }))
+                              }
+                              className="text-[11px] font-medium text-ink-3 transition-colors hover:text-ink cursor-pointer"
+                            >
+                              {isExpandedQ ? "收起" : "展开全部"}
+                            </button>
+                          </div>
+                        );
+                      })()}
                       {question.description && (
                         <div className="text-[12px] text-ink-2 mt-1 leading-normal">{question.description}</div>
                       )}

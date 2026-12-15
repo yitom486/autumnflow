@@ -8,6 +8,7 @@
  */
 import type * as http from "node:http";
 import type { Socket } from "node:net";
+import { connectTerminalRelay } from "../daemon/terminal-relay";
 import { gatewayAuthHeaders } from "../universal/security";
 import { CHORD_WS_PATH, type BunServerWebSocketLike } from "./ws-bridge";
 
@@ -49,6 +50,7 @@ export async function attachNodeChordProxy(
     maxPayload: MAX_CHORD_WS_PAYLOAD,
   });
 
+  const stopRelay = await connectTerminalRelay(targetWsUrl, token);
   const activePairs = new Set<{ close: () => void }>();
 
   const onUpgrade = (req: http.IncomingMessage, socket: Socket, head: Buffer) => {
@@ -144,6 +146,7 @@ export async function attachNodeChordProxy(
 
   server.on("upgrade", onUpgrade);
   return () => {
+    stopRelay();
     server.off("upgrade", onUpgrade);
     for (const pair of [...activePairs]) {
       pair.close();

@@ -177,6 +177,23 @@ function toolCallCwd(rawInput: TurnEntryData["toolCalls"][number]["rawInput"]): 
   return trimmed;
 }
 
+function dedupUserImages(
+  blocks: readonly DurablePromptBlock[],
+  images: readonly DurableImage[] | undefined,
+): DurableImage[] {
+  if (!images || images.length === 0) return [];
+  const blockSrcs = new Set<string>();
+  for (const b of blocks) {
+    if (b.type === "image") {
+      blockSrcs.add(b.data.startsWith("data:") ? b.data : `data:${b.mimeType};base64,${b.data}`);
+    }
+  }
+  if (blockSrcs.size > 0 && images.every((img) => blockSrcs.has(img.src))) {
+    return [];
+  }
+  return [...images];
+}
+
 export function asConversationId(id: number): ConversationId {
   return id as ConversationId;
 }
@@ -758,7 +775,7 @@ export class AutumnFlowDurableKernel {
               text: input.text,
               displayText: input.displayText ?? input.text,
               blocks: input.blocks,
-              images: input.images ?? [],
+              images: dedupUserImages(input.blocks, input.images),
               createdAt: this.now(),
             },
         };
@@ -787,7 +804,7 @@ export class AutumnFlowDurableKernel {
       text: input.text,
       displayText: input.displayText ?? input.text,
       blocks: input.blocks,
-      images: input.images ?? [],
+      images: dedupUserImages(input.blocks, input.images),
       createdAt,
     };
     const inbox = await tx.doc(InboxDoc, conversationId);
@@ -1122,7 +1139,7 @@ export class AutumnFlowDurableKernel {
         text: input.text,
         displayText: input.displayText ?? input.text,
         blocks: input.blocks,
-        images: input.images ?? [],
+        images: dedupUserImages(input.blocks, input.images),
         externalMessageId: null,
         createdAt: ts,
       };

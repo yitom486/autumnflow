@@ -71,6 +71,68 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(page.getByTestId("steer-receipt")).toHaveCount(0);
   });
 
+  test("returns to the same paragraph after switching conversations and resizing the workspace", async () => {
+    const { page } = stack;
+    await page.getByTestId("welcome-runtime-picker").locator('[data-runtime-id="mock-native"]').click();
+    const input = page.locator("textarea").first();
+    await input.fill("trigger_steer_reflow");
+    await input.press("Enter");
+    const viewport = page.getByLabel("会话消息", { exact: true });
+    const paragraph = viewport.locator("p").filter({ hasText: /^Paragraph 18 / });
+    await expect(viewport.getByText(/^Paragraph 42 /)).toBeInViewport({ timeout: 12000 });
+    const offset = () => paragraph.evaluate((node) =>
+      node.getBoundingClientRect().top - node.closest('[aria-label="会话消息"]')!.getBoundingClientRect().top,
+    );
+    await expect.poll(() => viewport.evaluate((node) =>
+      node.scrollHeight - node.scrollTop - node.clientHeight,
+    )).toBeLessThan(2);
+    await paragraph.evaluate((node) => node.scrollIntoView({ block: "start", behavior: "instant" }));
+    await expect.poll(async () => Math.abs(await offset())).toBeLessThan(2);
+    await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
+    const originalTop = await viewport.evaluate((node) => node.scrollTop);
+    const paragraphHeight = () => paragraph.evaluate((node) => node.getBoundingClientRect().height);
+    const originalHeight = await paragraphHeight();
+    const sidebar = page.locator("aside").first();
+    await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
+    await page.setViewportSize({ width: 720, height: 780 });
+    await sidebar.getByTitle("绑定运行时：Native Fixture").click();
+    await expect.poll(paragraphHeight).toBeGreaterThan(originalHeight);
+    await expect(paragraph).toBeInViewport();
+    await expect.poll(async () => Math.abs(await offset())).toBeLessThan(2);
+    expect(await viewport.evaluate((node) => node.scrollTop)).toBeGreaterThan(originalTop + 100);
+    await page.getByTestId("scroll-to-bottom").click();
+    await expect(viewport.getByText(/^Paragraph 42 /)).toBeInViewport();
+  });
+
+  test("keeps the sent file snapshot separate from live editor links and external citations", async () => {
+    const { page, workspaceA } = stack;
+    const input = page.getByTestId("composer-input");
+    await input.fill("trigger_file_links @README");
+    await page.getByTestId("composer-card").getByTitle("README.md", { exact: true }).click();
+    await expect(page.locator("[data-mention-chip]")).toBeVisible();
+    await input.press("Enter");
+    const user = page.locator('[data-from="user"]');
+    const reply = page.locator('[data-from="assistant"]');
+    await expect(reply.getByText("打开说明")).toBeVisible({ timeout: 12000 });
+    await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden();
+    writeFileSync(join(workspaceA, "README.md"), "# New version\nChanged on disk\n");
+    await page.reload();
+    await expect(user.locator('[data-file-reference="README.md"]')).toHaveText("@README.md", { timeout: 12000 });
+    await user.getByRole("button", { name: "README.md", exact: true }).click();
+    const snapshot = page.getByRole("dialog");
+    await expect(snapshot.locator("pre")).toHaveText("# Workspace A");
+    await page.keyboard.press("Escape");
+    await expect(snapshot).toBeHidden();
+    await expect(reply.locator("[data-file-reference]")).toHaveCount(2);
+    await expect(reply.locator('[data-slot="citation-badge"]')).toHaveAttribute("href", "https://example.com/docs");
+    await expect(reply.locator('a[href^="file:"], a[href*="outside.md"]')).toHaveCount(0);
+    await reply.locator('[data-file-reference="README.md:2"]').click();
+    await expect(page.locator(".cm-ai-flash")).toHaveText("Changed on disk");
+    await reply.locator('[data-file-reference="README.md:1"]').click();
+    await expect(page.locator(".cm-ai-flash")).toHaveText("# New version");
+  });
+
   test("opens Codex checklist receipts as interactive checklists across reload", async () => {
     const { page } = stack;
     const input = page.locator("textarea").first();
@@ -198,6 +260,18 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await page.keyboard.press("Enter");
     await expect.poll(() => existsSync(join(target, "branch.txt")) && readFileSync(join(target, "branch.txt"), "utf8").trim()).toBe("feature/preview");
     expect(git("status", "--porcelain")).toBe("?? local-only.txt");
+    const result = terminal.getByRole("button", { name: "查看最近执行结果" });
+    await expect(result).toContainText("退出 0");
+    await terminal.locator(".xterm:visible").click();
+    await page.keyboard.type("echo CHECK_ERROR >&2; exit 7");
+    await page.keyboard.press("Enter");
+    await expect(result).toContainText("退出 7");
+    await result.click();
+    const preview = page.getByRole("dialog");
+    await expect(preview.locator("pre")).toContainText("CHECK_ERROR");
+    await preview.getByRole("button", { name: "结果加入对话" }).click();
+    await expect(page.getByTestId("composer-input")).toHaveValue("");
+    await page.getByRole("button", { name: /移除 Preview · 退出 7/ }).click();
     await review.click();
     await expect(page.getByText("终端工作树", { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "暂存 branch.txt", exact: true })).toBeVisible();

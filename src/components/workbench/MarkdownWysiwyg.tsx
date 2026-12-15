@@ -14,13 +14,16 @@ export const MarkdownWysiwyg: React.FC<{
   value: string;
   original: string;
   onChange: (text: string) => void;
-}> = ({ value, original, onChange }) => {
+  onOpenLink?: (href: string) => void;
+}> = ({ value, original, onChange, onOpenLink }) => {
   const host = useRef<HTMLDivElement>(null);
   const [reformatted, setReformatted] = useState(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
   const originalRef = useRef(original);
   originalRef.current = original;
+  const onOpenLinkRef = useRef(onOpenLink);
+  onOpenLinkRef.current = onOpenLink;
 
   useEffect(() => {
     if (!host.current) return;
@@ -70,7 +73,18 @@ export const MarkdownWysiwyg: React.FC<{
           这份文档无法逐块保留原格式，保存时会按编辑器的 Markdown 风格统一格式（可切回“源码”检查）。
         </div>
       )}
-      <div ref={host} className="acp-wysiwyg acp-md flex-1 overflow-y-auto px-8 py-6 text-sm leading-relaxed" />
+      <div
+        ref={host}
+        onClick={(e) => {
+          const anchor = (e.target as HTMLElement | null)?.closest("a");
+          if (!anchor) return;
+          const href = anchor.getAttribute("href");
+          if (!href) return;
+          e.preventDefault();
+          onOpenLinkRef.current?.(href);
+        }}
+        className="acp-wysiwyg acp-md flex-1 overflow-y-auto px-8 py-6 text-sm leading-relaxed"
+      />
     </div>
   );
 };

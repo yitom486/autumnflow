@@ -34,6 +34,7 @@ export interface CitationsProps {
 
 export interface CitationProps {
   citationId: string;
+  url?: string;
   index: number;
   idPrefix: string;
   label?: string;
@@ -59,6 +60,7 @@ function citationTargetId(prefix: string, citationId: string) {
 /** Inline citation superscript badge [1] */
 export function Citation({
   citationId,
+  url,
   index,
   idPrefix,
   label,
@@ -66,7 +68,9 @@ export function Citation({
 }: CitationProps) {
   return (
     <a
-      href={`#${citationTargetId(idPrefix, citationId)}`}
+      href={url ?? `#${citationTargetId(idPrefix, citationId)}`}
+      target={url ? "_blank" : undefined}
+      rel={url ? "noopener noreferrer" : undefined}
       aria-label={label ?? `查看引用源 ${index}`}
       data-slot="citation-badge"
       className={cn(

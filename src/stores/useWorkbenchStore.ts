@@ -6,8 +6,9 @@
 import { create } from "zustand";
 
 export interface EditorTab {
-  /** 唯一键：文件是相对路径，diff 视图是 "diff:" + 路径 */
+  /** Include the workspace so identical relative paths cannot share an editor buffer. */
   id: string;
+  cwd?: string;
   path: string;
   kind: "file" | "diff";
   text: string;
@@ -21,8 +22,16 @@ export interface EditorTab {
   /** AI / 外部修改后自动重载时，新增或修改的行（1-based），短暂高亮 */
   flashLines?: number[];
   flashAt?: number;
-  /** 视图：Markdown 只读渲染（.md 默认）/ 可视化编辑 / 源码 / 笔记本预览（.ipynb 默认） */
-  view?: "preview" | "wysiwyg" | "source" | "notebook";
+  /** 视图：Markdown 只读渲染（.md 默认）/ 可视化编辑 / HTML & SVG 预览 / 源码 / 笔记本预览（.ipynb 默认）/ 媒体（图片/PDF） */
+  view?: "preview" | "wysiwyg" | "source" | "notebook" | "media";
+  /** 二进制预览（图片 / PDF）生成的 blob URL */
+  mediaUrl?: string;
+  /** 媒体 / 原始文件 MIME 类型 */
+  mimeType?: string;
+  /** 原始文件字节大小 */
+  fileSize?: number;
+  /** 是否来自当前工作区之外的本地关联目录（如同级文档仓） */
+  external?: boolean;
   /** 磁盘文件的行尾换行符（Windows 为 \r\n，Linux/macOS 为 \n），保存时恢复原样以防 Git 产生全局 diff */
   eol?: "\r\n" | "\n";
   /** 保存请求在途（RTT 内 UI 转“保存中”，同 tab 并发保存合并，不静默吞） */
@@ -85,6 +94,12 @@ function savePrefs(p: { sidebarOpen: boolean; fileTreeOpen: boolean }) {
 
 const normalizeEol = (s: string) => (s ? s.replace(/\r\n/g, "\n") : s);
 
+function revokeTabMedia(tab: EditorTab | undefined): void {
+  if (tab?.mediaUrl?.startsWith("blob:") && typeof URL.revokeObjectURL === "function") {
+    URL.revokeObjectURL(tab.mediaUrl);
+  }
+}
+
 export const isDirty = (t: EditorTab) =>
   t.kind === "file" && !t.loading && normalizeEol(t.text) !== normalizeEol(t.savedText);
 
@@ -143,22 +158,47 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       // 新的预览标签替换旧的（未改动的）预览标签
       if (preview) {
         const old = tabs.find((t) => t.preview && !isDirty(t));
-        if (old) tabs = tabs.map((t) => (t.id === old.id ? { ...tab, preview } : t));
-        else tabs = [...tabs, { ...tab, preview }];
+        if (old) {
+          revokeTabMedia(old);
+          tabs = tabs.map((t) => (t.id === old.id ? { ...tab, preview } : t));
+        } else tabs = [...tabs, { ...tab, preview }];
       } else tabs = [...tabs, { ...tab, preview }];
       return { tabs, activeId: tab.id };
     }),
-  patchTab: (id, patch) => set((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? { ...t, ...patch } : t)) })),
+  patchTab: (id, patch) =>
+    set((s) => ({
+      tabs: s.tabs.map((t) => {
+        if (t.id !== id) return t;
+        if (patch.mediaUrl !== undefined && patch.mediaUrl !== t.mediaUrl) {
+          revokeTabMedia(t);
+        }
+        return { ...t, ...patch };
+      }),
+    })),
   pinTab: (id) => set((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? { ...t, preview: false } : t)) })),
   closeTab: (id) =>
     set((s) => {
       const idx = s.tabs.findIndex((t) => t.id === id);
       if (idx < 0) return s;
+      revokeTabMedia(s.tabs[idx]);
       const tabs = s.tabs.filter((t) => t.id !== id);
       const activeId = s.activeId === id ? (tabs[idx] || tabs[idx - 1] || null)?.id ?? null : s.activeId;
       return { tabs, activeId };
     }),
-  closeOthers: (id) => set((s) => ({ tabs: s.tabs.filter((t) => t.id === id || isDirty(t)), activeId: id })),
-  closeAll: () => set((s) => ({ tabs: s.tabs.filter(isDirty), activeId: s.tabs.filter(isDirty)[0]?.id ?? null })),
+  closeOthers: (id) =>
+    set((s) => {
+      for (const t of s.tabs) {
+        if (t.id !== id && !isDirty(t)) revokeTabMedia(t);
+      }
+      return { tabs: s.tabs.filter((t) => t.id === id || isDirty(t)), activeId: id };
+    }),
+  closeAll: () =>
+    set((s) => {
+      for (const t of s.tabs) {
+        if (!isDirty(t)) revokeTabMedia(t);
+      }
+      const kept = s.tabs.filter(isDirty);
+      return { tabs: kept, activeId: kept[0]?.id ?? null };
+    }),
   setActive: (id) => set({ activeId: id }),
 }));

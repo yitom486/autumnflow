@@ -92,6 +92,21 @@ describe("saveTab saving state", () => {
 });
 
 describe("openFile line jump (搜索结果定位）", () => {
+  it("keeps same-named files in different workspaces separate when opening and saving", async () => {
+    const { openFile } = await import("@/lib/workbench-actions");
+    const spy = vi.fn(async (url: string, init?: RequestInit) =>
+      Response.json({ ok: true, text: String(url), mtimeMs: 2 }));
+    globalThis.fetch = spy as unknown as typeof fetch;
+    await openFile("/one", "a.txt", { pin: true });
+    await openFile("/two", "a.txt", { line: 2 });
+    const { tabs, patchTab } = useWorkbenchStore.getState();
+    expect(tabs).toHaveLength(2);
+    expect(tabs[0].id).not.toBe(tabs[1].id);
+    patchTab(tabs[0].id, { text: "edited" });
+    await saveTab("/two", tabs[0].id);
+    expect(JSON.parse(String(spy.mock.calls.at(-1)?.[1]?.body)).cwd).toBe("/one");
+  });
+
   it("patches flashLines on already-open files without refetching", async () => {
     const wb = useWorkbenchStore.getState();
     wb.openTab({ id: "j.txt", path: "j.txt", kind: "file", text: "a\nb\n", savedText: "a\nb\n", mtimeMs: 1, loading: false });
@@ -101,5 +116,96 @@ describe("openFile line jump (搜索结果定位）", () => {
     await openFile("D:/r", "j.txt", { line: 2 });
     expect(spy).not.toHaveBeenCalled();
     expect(useWorkbenchStore.getState().tabs[0].flashLines).toEqual([2]);
+  });
+
+  it("opens binary images/PDF via /raw and revokes blob URLs on closeTab", async () => {
+    const createSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:test-img-1");
+    const revokeSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+    const fetchSpy = vi.fn(async (url: string) => {
+      expect(String(url)).toContain("/api/universal/fs/raw");
+      return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+        status: 200,
+        headers: {
+          "content-type": "image/png",
+          "x-file-size": "4",
+          "x-file-mtime": "1234",
+        },
+      });
+    });
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+
+    const { openFile } = await import("@/lib/workbench-actions");
+    await openFile("/ws", "assets/diagram.png", { external: true });
+    const tab = useWorkbenchStore.getState().tabs[0];
+    expect(tab.view).toBe("media");
+    expect(tab.mediaUrl).toBe("blob:test-img-1");
+    expect(tab.mimeType).toBe("image/png");
+    expect(tab.external).toBe(true);
+
+    useWorkbenchStore.getState().closeTab(tab.id);
+    expect(revokeSpy).toHaveBeenCalledWith("blob:test-img-1");
+    createSpy.mockRestore();
+    revokeSpy.mockRestore();
+  });
+});
+
+describe("viewOf rich file defaults and MessageFileLink targets", () => {
+  it("routes md, html, svg, images, pdf, ipynb, and source files to proper views", async () => {
+    const { viewOf } = await import("@/components/workbench/EditorPane");
+    const base = {
+      id: "t",
+      path: "a.ts",
+      kind: "file" as const,
+      text: "",
+      savedText: "",
+      mtimeMs: 1,
+      preview: true,
+    };
+    expect(viewOf({ ...base, path: "README.md" })).toBe("preview");
+    expect(viewOf({ ...base, path: "report.html" })).toBe("preview");
+    expect(viewOf({ ...base, path: "page.htm" })).toBe("preview");
+    expect(viewOf({ ...base, path: "arch.svg" })).toBe("preview");
+    expect(viewOf({ ...base, path: "photo.png" })).toBe("media");
+    expect(viewOf({ ...base, path: "manual.pdf" })).toBe("media");
+    expect(viewOf({ ...base, path: "exp.ipynb" })).toBe("notebook");
+    expect(viewOf({ ...base, path: "main.ts" })).toBe("source");
+  });
+
+  it("renders workspace, external sibling, and blocked system links safely", async () => {
+    const React = await import("react");
+    const { act } = React;
+    const { createTestRoot, cleanupTestRoots } = await import("../helpers/react-root");
+    const { MessageFileContext, MessageFileLink } = await import("@/components/assistant/MessageFiles");
+    const { el, root } = createTestRoot();
+    try {
+      await act(async () => {
+        root.render(
+          React.createElement(
+            MessageFileContext.Provider,
+            { value: { cwd: "/home/u/projects/go/cardpool-orchestra" } },
+            React.createElement(
+              "div",
+              null,
+              React.createElement(MessageFileLink, { value: "docs/a.md", children: "内部文档" }),
+              React.createElement(MessageFileLink, {
+                value: "../cardpool-docs/tools/mcu/B16.md",
+                children: "关联文档",
+              }),
+              React.createElement(MessageFileLink, { value: "file:///etc/passwd", children: "系统文件" }),
+            ),
+          ),
+        );
+      });
+      expect(el.querySelector('[data-file-reference="docs/a.md"]')?.textContent).toContain("内部文档");
+      expect(
+        el.querySelector('[data-external-file-reference="/home/u/projects/go/cardpool-docs/tools/mcu/B16.md"]')
+          ?.textContent,
+      ).toContain("关联文档");
+      const blocked = Array.from(el.querySelectorAll("span")).find((s) => s.textContent === "系统文件");
+      expect(blocked).toBeTruthy();
+      expect(el.querySelector("a")).toBeNull();
+    } finally {
+      cleanupTestRoots();
+    }
   });
 });

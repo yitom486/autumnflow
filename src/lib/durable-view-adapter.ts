@@ -17,6 +17,8 @@ import type { SessionArtifact } from "../../shared/acp-session-state";
 import type {
   ConversationCatalogRow,
   ConversationCatalogState,
+  DurableImage,
+  DurablePromptBlock,
   DurableToolCall,
   DurableUsage,
   InboxItemState,
@@ -28,6 +30,7 @@ import type {
   AgentRuntimeStatusDto,
   TranscriptWindowDto,
 } from "../../shared/contracts";
+import { terminalContext } from "../../shared/terminal-context";
 import type { Message } from "./message-types";
 import type { PendingElicitation, PendingPermission, AgentSummary } from "./universal-api";
 import type { QueuedPrompt, UsageState } from "@/stores/studio/types";
@@ -156,18 +159,41 @@ function entryToMessageCached(entry: TranscriptEntryView): Message {
   return msg;
 }
 
+function deriveUserImages(
+  images: readonly DurableImage[],
+  blocks: readonly DurablePromptBlock[] | undefined,
+): Array<{ src: string; mimeType: string }> | undefined {
+  if (images.length > 0) {
+    return images.map((i) => ({ src: i.src, mimeType: i.mimeType }));
+  }
+  if (!blocks || blocks.length === 0) return undefined;
+  const derived: Array<{ src: string; mimeType: string }> = [];
+  for (const b of blocks) {
+    if (b.type === "image") {
+      const src = b.data.startsWith("data:") ? b.data : `data:${b.mimeType};base64,${b.data}`;
+      derived.push({ src, mimeType: b.mimeType });
+    }
+  }
+  return derived.length > 0 ? derived : undefined;
+}
+
 function entryToMessage(entry: TranscriptEntryView): Message {
   switch (entry.kind) {
     case "af.user": {
       const d = entry.data;
+      const promptAttachments = (d.blocks ?? []).filter((block) => block.type !== "text");
+      const terminalContexts = promptAttachments.flatMap((block) => terminalContext(block) ?? []);
+      const images = deriveUserImages(d.images, d.blocks);
       return {
         id: `entry-${entry.id}`,
         entryId: entry.id,
         role: "user",
         ...(d.steerTurnId && d.requestId ? { steer: { turnId: d.steerTurnId, requestId: d.requestId } } : {}),
         content: d.displayText || d.text,
+        ...(promptAttachments.length ? { promptAttachments } : {}),
+        ...(terminalContexts.length ? { terminalContexts } : {}),
         timestamp: formatTime(d.createdAt),
-        images: d.images.length > 0 ? d.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
+        ...(images ? { images } : {}),
         seenAt: d.createdAt,
       };
     }
@@ -483,6 +509,7 @@ export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | und
     attachments: item.blocks.flatMap((block, i) => {
       if (i === 0 && block.type === "text" && block.text === item.text) return [];
       const name =
+        terminalContext(block)?.title ||
         ("name" in block && block.name) ||
         ("uri" in block && block.uri) ||
         (block.type === "text" ? "引用文本" : block.type);

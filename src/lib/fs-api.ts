@@ -15,6 +15,12 @@ export interface FsFile {
   size: number;
   mtimeMs: number;
 }
+export interface FsRawFile {
+  blob: Blob;
+  mimeType: string;
+  size: number;
+  mtimeMs: number | null;
+}
 export class FsApiError extends Error {
   constructor(public status: number, message: string, public data: unknown = {}) {
     super(message);
@@ -50,6 +56,28 @@ export const fsList = (cwd: string, dir = "", opts: { hidden?: boolean } = {}) =
     `${BASE}/list?${new URLSearchParams({ cwd, dir, ...(opts.hidden ? { hidden: "1" } : {}) })}`
   );
 export const fsRead = (cwd: string, path: string) => call<FsFile>(`${BASE}/read?${new URLSearchParams({ cwd, path })}`);
+export async function fsReadRaw(cwd: string, path: string): Promise<FsRawFile> {
+  const res = await apiFetch(`${BASE}/raw?${new URLSearchParams({ cwd, path })}`);
+  if (!res.ok) {
+    let data: unknown = {};
+    try {
+      data = await res.json();
+    } catch {}
+    const record = data !== null && typeof data === "object" ? (data as { error?: unknown }) : undefined;
+    const message = typeof record?.error === "string" && record.error ? record.error : `HTTP ${res.status}`;
+    throw new FsApiError(res.status, message, data);
+  }
+  const blob = await res.blob();
+  const mimeType = res.headers.get("content-type") || blob.type || "application/octet-stream";
+  const rawSize = Number(res.headers.get("x-file-size"));
+  const rawMtime = Number(res.headers.get("x-file-mtime"));
+  return {
+    blob,
+    mimeType,
+    size: Number.isFinite(rawSize) && rawSize >= 0 ? rawSize : blob.size,
+    mtimeMs: Number.isFinite(rawMtime) && rawMtime > 0 ? rawMtime : null,
+  };
+}
 export const fsWrite = (cwd: string, path: string, text: string, baseMtimeMs: number | null, force = false) =>
   post<{ path: string; size: number; mtimeMs: number }>("/write", { cwd, path, text, baseMtimeMs, force });
 export const fsCreate = (cwd: string, path: string, type: "file" | "dir") => post("/create", { cwd, path, type });

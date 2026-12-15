@@ -26,7 +26,7 @@ import {
   useWorkbenchCommands,
 } from "@/hooks";
 import { projectTranscriptAndLiveToMessages, projectTranscriptMessages } from "@/lib/durable-view-adapter";
-import { useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
+import { useActiveSession, useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
 
 const FileTreePanel = lazy(() => import("@/components/workbench/FileTreePanel"));
 const EditorPane = lazy(() => import("@/components/workbench/EditorPane"));
@@ -51,6 +51,39 @@ interface StudioChatPaneProps {
   onDeleteConversation: (id: number | null) => void;
   onOpenDiff: (file?: string | null) => void;
   belowChat: React.ReactNode;
+}
+
+/** Rebuild just enough of the Chord window to reach an off-screen bookmark.
+ * Drive each request from the observed cursor, not a timer or live text deltas.
+ */
+function useRestoreHistory(
+  ready: boolean,
+  oldestEntryId: number | null,
+  loadEarlier: StudioChatPaneProps["view"]["convView"]["loadEarlier"],
+) {
+  const anchor = useActiveSession((session) => session.ui.scroll?.anchor);
+  const [settled, setSettled] = useState<typeof anchor>();
+  const needsPage = ready && anchor?.entryId != null && oldestEntryId != null &&
+    oldestEntryId > anchor.entryId && settled !== anchor;
+
+  useEffect(() => {
+    if (!ready || !anchor || settled === anchor) return;
+    if (!needsPage) {
+      setSettled(anchor);
+      return;
+    }
+    let cancelled = false;
+    const stop = () => {
+      if (!cancelled) setSettled(anchor);
+    };
+    // An older daemon may return zero at its window limit. Fall back to the
+    // available history on errors or lack of progress, never loop or block chat.
+    void loadEarlier(200).then(({ loaded }) => {
+      if (!loaded) stop();
+    }, stop);
+    return () => { cancelled = true; };
+  }, [ready, anchor, settled, needsPage, oldestEntryId, loadEarlier]);
+  return needsPage;
 }
 
 /**
@@ -85,13 +118,35 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
     liveTurnId: stream.live?.turnId ?? null,
     messages,
   });
+  const refState = view.convView.refState;
+  const conversationLoadError =
+    activeConversationId !== null
+      ? refState?.kind === "failed"
+        ? refState.cause.error.message || "会话同步失败"
+        : refState?.kind === "ended"
+          ? refState.error.message || "会话连接已断开"
+          : null
+      : null;
+
   const contentReady =
     activeConversationId === null
       ? view.convView.contentReady
       : view.convView.contentReady &&
         (stream.transcript !== undefined ||
-          view.convView.refState?.kind === "failed" ||
-          view.convView.refState?.kind === "ended");
+          refState?.kind === "failed" ||
+          refState?.kind === "ended");
+
+  const recentWorkspaces = useStudioStore((st) => st.recentWorkspaces);
+  const additionalDirs = view.convView.meta?.additionalDirectories;
+  const extraRoots = useMemo(
+    () => Array.from(new Set([...(additionalDirs ?? []), ...recentWorkspaces.map((w) => w.path)])),
+    [additionalDirs, recentWorkspaces],
+  );
+  const restoringHistory = useRestoreHistory(
+    contentReady,
+    stream.transcript?.hasEarlier ? stream.transcript.oldestEntryId : null,
+    view.convView.loadEarlier,
+  );
 
   return (
     <AcpAssistantProvider
@@ -117,13 +172,17 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         });
       }}
       onDeleteConversation={onDeleteConversation}
-      onEditPrompt={async (text) => {
-        if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto" });
+      onEditPrompt={async (text, _parent, parts) => {
+        if (parts?.length) {
+          await actions.handleSend(text, { preserveDraft: true, parts });
+          return;
+        }
+        if (!actions.runLocal(text)) await actions.handleSend(text, { delivery: "auto", preserveDraft: true });
       }}
     >
       <AssistantChatView
         messages={messages}
-        contentReady={contentReady}
+        contentReady={contentReady && !restoringHistory}
         pendingPermissions={view.permissions}
         pendingElicitations={view.elicitations}
         capabilities={view.runtimeCaps}
@@ -132,7 +191,7 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         onApprovePlanProposed={() => void actions.handleApprovePlanProposed()}
         onDismissPlanProposed={() => void actions.handleDismissPlanProposed()}
         onSelectSuggestion={(p) => {
-          if (!actions.runLocal(p)) void actions.handleSend(p, { delivery: "auto" });
+          if (!actions.runLocal(p)) void actions.handleSend(p, { delivery: "auto", preserveDraft: true });
         }}
         agentName={view.activeAgent?.title || view.activeAgent?.name || "Agent"}
         agents={view.agents}
@@ -143,9 +202,12 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         sessionId={resolvedSessionId}
         sessionError={sessionError}
         sessionLoading={sessionLoading}
+        conversationLoadError={conversationLoadError}
+        onRetryConversation={() => view.convView.ref?.retry()}
         onEnsureSession={() => void actions.handleEnsureSession()}
         onNewSession={() => actions.handleNewSession()}
-        cwd={view.effectiveCwd}
+        cwd={view.convView.meta?.cwd || view.effectiveCwd}
+        extraRoots={extraRoots}
         onGenerativeAction={actions.handleGenerativeAction}
         onForkAtEntry={(entryId) => void actions.handleForkSession(entryId)}
         onRewindToEntry={(entryId, dryRun) =>

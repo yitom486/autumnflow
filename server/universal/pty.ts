@@ -14,6 +14,8 @@
  * 3 分钟保留期（见 PTY_GRACE_MS），同 id 重连即续接原 shell（刷新/闪断
  * 不丢状态），到期无续接才杀。resize 走 HTTP POST（避免 WS 文本帧与控制帧的歧义）。
  */
+import { prepareShellIntegration, type ShellIntegration } from "./shell-integration";
+import type { ShellStatus } from "../../shared/terminal-context";
 import { createRequire } from "node:module";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -40,6 +42,8 @@ export interface PtySession {
   id: string;
   cwd: string;
   pid?: number;
+  shell?: string;
+  integration?: ShellIntegration;
   exited: boolean;
   exitCode: number | null;
   kill: () => void;
@@ -194,13 +198,15 @@ export function createPtySession(
   size: PtySize,
   spawnFn?: PtySpawner | null,
   launch?: { command: string; args: string[]; env: NodeJS.ProcessEnv },
+  integrate = false,
 ): PtySession {
   const spawn = spawnFn ?? defaultSpawner();
   if (!spawn) throw new Error("pty-unavailable");
   // WSL 工作区（\\wsl$\...）：子进程 cwd 不能是 UNC，改走 wsl.exe --cd（见 wsl.ts）。
   const plan = launch ? { shell: launch.command, args: launch.args, spawnCwd: cwd } : ptySpawnForCwd(process.platform, cwd, process.cwd());
   const size0 = clampPtySize(size.cols, size.rows);
-  const child = spawn(plan.shell, plan.args, {
+  const hooks = integrate && !launch && !id.startsWith("acp-auth-") ? prepareShellIntegration(plan.shell) : undefined;
+  const start = () => spawn(plan.shell, hooks?.args ?? plan.args, {
     // Use the OS ConPTY implementation; release packages omit node-pty's
     // opt-in experimental conpty.dll/OpenConsole.exe pair.
     useConptyDll: false,
@@ -209,12 +215,22 @@ export function createPtySession(
     cols: size0.cols,
     rows: size0.rows,
     // 全量继承：Windows 丢 SystemRoot 会导致 PowerShell 启动失败（8009001d）。
-    env: { ...process.env, TERM: "xterm-256color", ...launch?.env },
+    env: { ...process.env, TERM: "xterm-256color", ...launch?.env, ...hooks?.env },
   });
+  let child: ReturnType<PtySpawner>;
+  try {
+    child = start();
+    if (hooks) child.onExit(hooks.dispose);
+  } catch (err) {
+    hooks?.dispose();
+    throw err;
+  }
   const session: PtySession = {
     id,
     cwd,
     pid: child.pid,
+    shell: path.basename(plan.shell),
+    integration: hooks?.integration,
     exited: false,
     exitCode: null,
     kill: () => {
@@ -386,29 +402,112 @@ interface UpgradeHead {
 const pendingOutput = new WeakMap<PtySession, { text: string; truncated: boolean }>();
 const MAX_PENDING_CHARS = 64 * 1024;
 
+// The sharing grant belongs to a connected socket. Detaching, superseding,
+// closing or replacing it removes access, even during the reconnect grace period.
+const sharedSockets = new WeakMap<WebSocket, { conversationId: number; title: string; resultId?: string }>();
+const owners = new WeakMap<PtySession, number>();
+
+function setSharing(session: PtySession, ws: WebSocket, data: Buffer) {
+  sharedSockets.delete(ws);
+  if (data.length > 1024) return;
+  try {
+    const { conversationId, title, resultId } = JSON.parse(data.toString());
+    if (!Number.isSafeInteger(conversationId) || conversationId < 1 || typeof title !== "string") return;
+    if (owners.has(session) && owners.get(session) !== conversationId) return;
+    owners.set(session, conversationId);
+    const approved = typeof resultId === "string" && resultId === session.integration?.last?.id;
+    sharedSockets.set(ws, { conversationId, title: title.slice(0, 64), resultId: approved ? resultId : undefined });
+  } catch { /* malformed control frames are never shell input */ }
+}
+
+async function shellStatus(session: PtySession): Promise<ShellStatus> {
+  const status: ShellStatus = { shell: session.shell ?? "", cwd: null, foreground: "unknown" };
+  if (session.integration?.ready) {
+    status.commandRunning = session.integration.running;
+    if (session.integration.last) {
+      const { completedAt, exitCode, durationMs, truncated } = session.integration.last;
+      status.lastResult = { completedAt, exitCode, durationMs, truncated };
+    }
+  }
+  if (process.platform !== "linux" || !session.pid || session.exited) return status;
+  const proc = "/proc/" + session.pid;
+  const [cwd, stat, flags] = await Promise.all([
+    shellDirectory(session),
+    fs.promises.readFile(proc + "/stat", "utf8").catch(() => ""),
+    fs.promises.readFile(proc + "/status", "utf8").catch(() => ""),
+  ]);
+  // /proc stat fields 5 (process group) and 8 (TTY foreground process group).
+  // The parenthesized comm field can contain spaces and parentheses.
+  const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
+  if (Number(fields[2]) > 0 && Number(fields[5]) > 0)
+    status.foreground = fields[2] === fields[5] ? "shell" : "job";
+  status.cwd = cwd;
+  if (/^NoNewPrivs:\s+1$/m.test(flags)) status.noNewPrivs = true;
+  return status;
+}
+
+export async function sharedTerminalStatuses(conversationId: number) {
+  const results = await Promise.all([...attachedWs].map(async ([id, ws]) => {
+    const grant = sharedSockets.get(ws);
+    const session = sessions.get(id);
+    if (!session || grant?.conversationId !== conversationId || id.startsWith("acp-auth-")) return null;
+    const status = await shellStatus(session);
+    if (session.exited || sessions.get(id) !== session || attachedWs.get(id) !== ws
+      || ws.readyState !== ws.OPEN || sharedSockets.get(ws) !== grant) return null;
+    const resultId = grant.resultId === session.integration?.last?.id ? grant.resultId : undefined;
+    return { title: grant.title, launchCwd: session.cwd, ...status, resultId };
+  }));
+  return results.filter((s) => s !== null);
+}
+
+// Recheck the exact immutable result on every read. No history, fallback to
+// "latest", or global PTY ID lookup is available to the agent.
+export function sharedTerminalResult(conversationId: number, resultId: string) {
+  for (const [id, ws] of attachedWs) {
+    const grant = sharedSockets.get(ws);
+    if (grant?.conversationId !== conversationId || grant.resultId !== resultId || ws.readyState !== ws.OPEN) continue;
+    const session = sessions.get(id);
+    const result = session?.integration?.last;
+    if (!session?.exited && result?.id === resultId) return result;
+  }
+  return null;
+}
+
 // Opt-in binary frames carry the live shell directory. Text frames remain
 // exclusively terminal output. Check on attach and at most once per burst.
 const scheduleDirectory = new WeakMap<WebSocket, () => void>();
-function trackDirectory(session: PtySession, ws: WebSocket) {
+function trackDirectory(session: PtySession, ws: WebSocket, withStatus: boolean) {
   let last: string | null = null;
+  let lastResultId: string | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const update = async () => {
     timer = undefined;
-    const cwd = await shellDirectory(session);
-    if (cwd !== last && attachedWs.get(session.id) === ws && ws.readyState === ws.OPEN) {
-      ws.send(Buffer.from(cwd ?? ""));
-      last = cwd;
+    const status = withStatus ? await shellStatus(session) : null;
+    const frame = status ? JSON.stringify({ type: "shell-status", ...status }) : await shellDirectory(session);
+    if (attachedWs.get(session.id) !== ws || ws.readyState !== ws.OPEN) return;
+    if (frame !== last) {
+      ws.send(Buffer.from(frame ?? ""));
+      last = frame;
     }
+    const result = withStatus && session.integration?.last;
+    if (result && result.id !== lastResultId) {
+      ws.send(Buffer.from(JSON.stringify({ type: "terminal-result", result })));
+      lastResultId = result.id;
+    }
+    // Silent foreground jobs may finish without printing a prompt.
+    if (status?.foreground === "job") timer ??= setTimeout(update, 1000);
   };
   scheduleDirectory.set(ws, () => {
     timer ??= setTimeout(update, 180);
   });
   ws.once("close", () => clearTimeout(timer));
-  void update();
+  timer = setTimeout(update, 0);
 }
 
-function wirePtySocket(id: string, session: PtySession, ws: WebSocket, trackCwd: boolean): void {
-  if (trackCwd && process.platform === "linux" && !id.startsWith("acp-auth-")) trackDirectory(session, ws);
+function wirePtySocket(id: string, session: PtySession, ws: WebSocket, tracking: string | null): void {
+  const withStatus = tracking === "status" && !id.startsWith("acp-auth-");
+  if (withStatus || (tracking === "1" && process.platform === "linux" && !id.startsWith("acp-auth-")))
+    trackDirectory(session, ws, withStatus);
   const initial = session.initialOutput?.();
   if (initial && ws.readyState === ws.OPEN) ws.send(initial);
   const pending = pendingOutput.get(session);
@@ -423,15 +522,16 @@ function wirePtySocket(id: string, session: PtySession, ws: WebSocket, trackCwd:
     session.onData((data) => {
       if (sessions.get(id) !== session) return;
       const socket = attachedWs.get(id);
+      const text = session.integration?.consume(data) ?? data;
       if (socket && socket.readyState === socket.OPEN) {
-        socket.send(data);
+        if (text) socket.send(text);
         scheduleDirectory.get(socket)?.();
       } else if (!id.startsWith("acp-auth-")) {
         const previous = pendingOutput.get(session);
-        const text = (previous?.text ?? "") + data;
+        const combined = (previous?.text ?? "") + text;
         pendingOutput.set(session, {
-          text: text.slice(-MAX_PENDING_CHARS),
-          truncated: !!previous?.truncated || text.length > MAX_PENDING_CHARS,
+          text: combined.slice(-MAX_PENDING_CHARS),
+          truncated: !!previous?.truncated || combined.length > MAX_PENDING_CHARS,
         });
       }
     });
@@ -451,8 +551,11 @@ function wirePtySocket(id: string, session: PtySession, ws: WebSocket, trackCwd:
     });
   }
   // 客户端 → pty：全量透传（shell 自己回显；Ctrl+C 即 \x03 即 SIGINT）。
-  ws.on("message", (msg: Buffer) => {
-    if (attachedWs.get(id) === ws) session.write(msg.toString());
+  ws.on("message", (msg: Buffer, binary: boolean) => {
+    if (attachedWs.get(id) !== ws) return;
+    if (withStatus && binary) return setSharing(session, ws, msg);
+    session.write(msg.toString());
+    if (withStatus && (msg.includes(13) || msg.includes(10) || msg.includes(3))) scheduleDirectory.get(ws)?.();
   });
   const onGone = () => {
     if (attachedWs.get(id) === ws) detachPtySession(id);
@@ -508,7 +611,7 @@ export async function attachPtyUpgrade(server: http.Server): Promise<void> {
       return;
     }
     const ptyId = (url.searchParams.get("ptyId") || "").slice(0, 64) || `pty-${Date.now()}`;
-    const trackCwd = url.searchParams.get("trackCwd") === "1";
+    const trackCwd = url.searchParams.get("trackCwd");
     const size = clampPtySize(
       parseInt(url.searchParams.get("cols") || "80", 10),
       parseInt(url.searchParams.get("rows") || "24", 10)
@@ -544,7 +647,7 @@ export async function attachPtyUpgrade(server: http.Server): Promise<void> {
       try {
         // 无可续接（未知/已退出/保留期外）：清残留后建新会话。
         destroyPtySession(ptyId);
-        session = createPtySession(ptyId, cwdCheck.cwd, size);
+        session = createPtySession(ptyId, cwdCheck.cwd, size, undefined, undefined, trackCwd === "status");
       } catch (err) {
         ws.close(1011, (err as Error).message || "pty spawn failed");
         return;

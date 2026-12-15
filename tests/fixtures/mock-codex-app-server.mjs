@@ -36,7 +36,9 @@ for await (const line of createInterface({ input: process.stdin })) {
       turnThread = params.threadId;
       reply({ turn: { id: "turn-1" } });
       if (params.input.some((block) => block.text?.includes("trigger_steer"))) {
-        const delta = Array.from({ length: 42 }, (_, i) => `Paragraph ${i + 1}\n\n`).join("");
+        const wide = params.input.some((block) => block.text?.includes("trigger_steer_reflow"));
+        const delta = Array.from({ length: 42 }, (_, i) =>
+          `Paragraph ${i + 1}${wide ? " text that will wrap".repeat(16) : ""}\n\n`).join("");
         notify("item/agentMessage/delta", { threadId: turnThread, delta });
         break;
       }

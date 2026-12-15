@@ -44,14 +44,17 @@ describe("Sidebar workspace grouping", () => {
         sessionId: "ses-current",
         title: "正常会话",
         cwd: projectPath,
-        updatedAt: new Date().toISOString(),
+        updatedAt: "2025-01-01T00:00:00Z",
       },
       {
         sessionId: "ses-orphan",
         title: "孤儿会话",
         cwd: undefined,
-        updatedAt: new Date().toISOString(),
+        updatedAt: "2026-01-01T00:00:00Z",
       },
+      { sessionId: "a", title: "早期会话", cwd: projectPath.replace("new-project", "alpha"), updatedAt: "2026-02-01T00:00:00Z" },
+      { sessionId: "z1", title: "旧会话", cwd: projectPath.replace("new-project", "zeta"), updatedAt: "2025-02-01T00:00:00Z" },
+      { sessionId: "z2", title: "最近会话", cwd: projectPath.replace("new-project", "zeta"), updatedAt: "2026-03-01T00:00:00Z" },
     ];
 
     await act(async () => {
@@ -91,7 +94,13 @@ describe("Sidebar workspace grouping", () => {
 
     expect(projectIndex).toBeGreaterThanOrEqual(0);
     expect(currentIndex).toBeGreaterThan(projectIndex);
-    expect(unfiledIndex).toBeGreaterThan(currentIndex);
+    const recent = rows.findIndex((text) => text.includes("最近会话"));
+    const old = rows.findIndex((text) => text.includes("旧会话"));
+    const earlier = rows.findIndex((text) => text.includes("早期会话"));
+    expect(recent).toBeGreaterThan(currentIndex);
+    expect(old).toBeGreaterThan(recent);
+    expect(earlier).toBeGreaterThan(old);
+    expect(unfiledIndex).toBeGreaterThan(earlier);
     expect(orphanIndex).toBeGreaterThan(unfiledIndex);
 
     await act(async () => {

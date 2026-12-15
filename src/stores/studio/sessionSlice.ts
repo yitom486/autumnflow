@@ -1,5 +1,6 @@
 import type { StateCreator } from "zustand";
 import type { Attachment } from "@/lib/universal-api";
+import { terminalContext } from "../../../shared/terminal-context";
 import { activeKey, DRAFT_KEY, emptySession, patchSessionIn, sessionOf } from "./session-state";
 import type { SessionKey, SessionState, SessionTerminal, SessionUi, StudioState } from "./types";
 
@@ -54,8 +55,9 @@ export const createSessionSlice: StateCreator<StudioState, [], [], SessionSlice>
       let sessions = s.sessions[key] ? s.sessions : { ...s.sessions, [key]: emptySession() };
       const origin = opts?.createdFrom;
       const draft = sessions[DRAFT_KEY];
-      if (opts?.newDraft && draft?.terminal) {
-        sessions = { ...sessions, [DRAFT_KEY]: { ...draft, terminal: undefined } };
+      if (opts?.newDraft && draft) {
+        const attachments = draft.attachments.filter((a) => !terminalContext(a.block));
+        sessions = { ...sessions, [DRAFT_KEY]: { ...draft, attachments, terminal: undefined } };
       }
       // A conversation may finish opening after the user has already moved on.
       // Transfer its own shell, never the new draft's, and do not steal focus.

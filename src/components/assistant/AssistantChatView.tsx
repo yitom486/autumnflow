@@ -1,4 +1,5 @@
 import React from "react";
+import { TerminalContextChip } from "./TerminalContextChip";
 import {
   ActionBarPrimitive,
   BranchPickerPrimitive,
@@ -37,6 +38,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { AcpMarkdownText, AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
+import { MessageAttachments, MessageFileContext, MessageWorkspace } from "./MessageFiles";
 import { AcpContentBlocks, AcpSessionArtifacts } from "./AcpSessionArtifacts";
 import { AcpImagePart } from "@/components/assistant/AcpMedia";
 import {
@@ -118,10 +120,14 @@ export interface AssistantChatViewProps {
   sessionId?: string | null;
   sessionError?: string | null;
   sessionLoading?: boolean;
+  conversationLoadError?: string | null;
+  onRetryConversation?: () => void;
   onEnsureSession?: () => void;
   onNewSession?: () => void;
   /** 当前工作区（本轮改动面板定位文件状态用）。 */
   cwd?: string | null;
+  /** 附加允许的工作区目录（additionalDirectories + recentWorkspaces）。 */
+  extraRoots?: readonly string[];
   /** 生成式卡片交互回传回调 */
   onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
   /** Fork the conversation at a durable entryId (when capabilities.fork === "checkpoint"). */
@@ -591,6 +597,8 @@ const AssistantWelcome: React.FC<{
   sessionId?: string | null;
   sessionError?: string | null;
   sessionLoading?: boolean;
+  conversationLoadError?: string | null;
+  onRetryConversation?: () => void;
   onEnsureSession?: () => void;
   cwd?: string | null;
 }> = ({
@@ -603,6 +611,8 @@ const AssistantWelcome: React.FC<{
   sessionId,
   sessionError,
   sessionLoading,
+  conversationLoadError,
+  onRetryConversation,
   onEnsureSession,
   cwd,
 }) => (
@@ -784,7 +794,7 @@ const UserMessageView: React.FC = React.memo(() => {
   const acp = useChatMessage(messageId);
   const [copied, setCopied] = React.useState(false);
   const copy = () => {
-    const text = acp?.content || "";
+    const text = [acp?.content, ...(acp?.terminalContexts ?? []).map((c) => c.text)].filter(Boolean).join("\n");
     navigator.clipboard.writeText(text).catch(() => {});
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
@@ -807,6 +817,12 @@ const UserMessageView: React.FC = React.memo(() => {
             layout={false}
             className="rounded-2xl bg-secondary text-secondary-foreground px-3.5 py-2 break-words whitespace-pre-wrap text-sm leading-relaxed font-sans shadow-xs border border-border/40"
           >
+            {(acp?.terminalContexts || acp?.promptAttachments?.some((part) => part.type === "resource" || part.type === "resource_link")) && (
+              <div className="flex flex-wrap justify-end gap-1.5">
+                {acp.promptAttachments && <MessageAttachments parts={acp.promptAttachments} />}
+                {acp.terminalContexts?.map((context, index) => <TerminalContextChip key={index} context={context} />)}
+              </div>
+            )}
             <MessagePrimitive.Parts components={USER_MESSAGE_PARTS} />
             {/* 底部 meta 单行：常驻挂载，只换透明度，宽高恒定不挤布局 */}
             <div className="flex items-center justify-end gap-0.5 pt-1.5">
@@ -1604,25 +1620,21 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   sessionId,
   sessionError,
   sessionLoading,
+  conversationLoadError,
+  onRetryConversation,
   onEnsureSession,
   onNewSession,
   cwd,
+  extraRoots,
   onGenerativeAction,
   onForkAtEntry,
   onRewindToEntry,
   onResumeInterrupted,
 }) => {
-  const { viewportRef, contentRef, restoreTo, position, pauseFollowing, capturePrependAnchor } = useStickToBottom<HTMLDivElement>();
+  const { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending } =
+    useStickToBottom<HTMLDivElement>();
   const [dragOver, setDragOver] = React.useState(false);
-  const pendingAnchorRestoreRef = React.useRef<(() => void) | null>(null);
-  const firstMessageId = messages[0]?.id ?? null;
-
-  React.useLayoutEffect(() => {
-    const restore = pendingAnchorRestoreRef.current;
-    if (!restore) return;
-    pendingAnchorRestoreRef.current = null;
-    restore();
-  }, [firstMessageId]);
+  const firstMessageId = useAuiState((s) => s.thread.messages[0]?.id);
 
   const [messageStore] = React.useState(createChatMessageStore);
   messageStore.sync(messages, pendingPermissions, pendingElicitations);
@@ -1683,27 +1695,48 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     ],
   );
 
-  // 滚动位置是会话的：切走时记下，切回来原样放回（新会话的内容晚一两帧才铺上，
-  // 放不到位的会等内容长高再放）；没离开过的会话贴底。
   const viewKey = useStudioStore(activeKey);
-  const viewKeyRef = React.useRef(viewKey);
-  const restorePendingRef = React.useRef(true);
+  const boundKey = React.useRef<string | null>(null);
+  const boundMessages = React.useRef(messages);
+
   React.useLayoutEffect(() => {
-    const previousKey = viewKeyRef.current;
-    if (previousKey !== viewKey) {
-      useStudioStore.getState().setScroll(previousKey, position());
-      viewKeyRef.current = viewKey;
-      restorePendingRef.current = true;
-    }
-    if (!contentReady || !restorePendingRef.current) return;
+    // The next layout effect runs after React replaces the old DOM. Snapshot
+    // synchronously on navigation while the departing paragraphs still exist.
+    const save = () => {
+      const key = boundKey.current;
+      if (key === null) return;
+      boundKey.current = null;
+      const scroll = position();
+      if (scroll.anchor) {
+        const id = scroll.anchor.messageId;
+        scroll.anchor.entryId = boundMessages.current.find((message) => message.id === id)?.entryId;
+      }
+      pauseFollowing();
+      useStudioStore.getState().setScroll(key, scroll);
+    };
+    const unsubscribe = useStudioStore.subscribe((state, previous) => {
+      if (activeKey(state) !== activeKey(previous)) save();
+    });
+    return () => {
+      unsubscribe();
+      save();
+    };
+  }, [position, pauseFollowing]);
+
+  React.useLayoutEffect(() => {
+    if (!contentReady || viewKey !== activeKey(useStudioStore.getState())) return;
+    boundMessages.current = messages;
+    if (boundKey.current === viewKey) return;
     const saved = sessionOf(useStudioStore.getState(), viewKey).ui.scroll;
-    restoreTo(saved && !saved.pinned ? saved.top : null);
-    restorePendingRef.current = false;
-  }, [viewKey, contentReady, restoreTo, position]);
-  React.useLayoutEffect(
-    () => () => useStudioStore.getState().setScroll(viewKeyRef.current, position()),
-    [position],
-  );
+    restoreTo(saved && !saved.pinned ? saved.top : null, saved?.anchor);
+    boundKey.current = viewKey;
+  }, [viewKey, contentReady, messages, restoreTo]);
+
+  // assistant-ui may commit a different local slice without changing the
+  // outer transcript or the viewport height.
+  React.useLayoutEffect(() => {
+    if (contentReady) applyPending();
+  }, [firstMessageId, contentReady, applyPending]);
 
   const handleDragOver = (e: React.DragEvent) => {
     e.preventDefault();
@@ -1731,10 +1764,18 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     });
   };
 
+  const fileContextValue = React.useMemo(
+    () => (contentReady ? { cwd: cwd ?? null, extraRoots } : null),
+    [contentReady, cwd, extraRoots],
+  );
+
   return (
     <ChatViewContext.Provider value={chatViewCtx}>
+    <MessageFileContext.Provider value={fileContextValue}>
+    <MessageWorkspace.Provider value={contentReady ? cwd ?? null : null}>
     <ThreadPrimitive.Root
       className="flex-1 flex flex-col min-h-0 bg-background relative overflow-hidden"
+      aria-busy={!contentReady}
       onDragOver={handleDragOver}
       onDragEnter={handleDragOver}
       onDragLeave={handleDragLeave}
@@ -1747,6 +1788,11 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           </div>
           <span className="text-sm font-semibold text-foreground">松开以引用至 Agent 对话</span>
           <span className="text-xs text-muted-foreground mt-1">支持工作区文件、文件夹 @ 引用及外部文件附件</span>
+        </div>
+      )}
+      {!contentReady && (
+        <div role="status" className="absolute inset-0 z-30 grid place-items-center bg-background text-sm text-muted-foreground">
+          正在加载会话…
         </div>
       )}
       <MessageScroller
@@ -1769,19 +1815,55 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           className="flex-1 overflow-y-auto [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           <ThreadPrimitive.Empty>
-            <AssistantWelcome
-              agentName={agentName}
-              agents={agents}
-              activeAgentId={activeAgentId}
-              onSelectAgent={onSelectAgent}
-              onSelectSuggestion={onSelectSuggestion}
-              connected={connected}
-              sessionId={sessionId}
-              sessionError={sessionError}
-              sessionLoading={sessionLoading}
-              onEnsureSession={onEnsureSession}
-              cwd={cwd}
-            />
+            {conversationLoadError ? (
+              <div className="max-w-2xl mx-auto pt-[12vh] pb-8">
+                <div
+                  role="alert"
+                  className="rounded-xl border border-destructive/40 bg-destructive/10 p-5 space-y-3 text-sm"
+                >
+                  <div className="flex items-start gap-3">
+                    <AlertTriangle className="w-5 h-5 text-destructive shrink-0 mt-0.5" />
+                    <div className="min-w-0 space-y-1">
+                      <div className="font-semibold text-foreground">会话内容加载失败</div>
+                      <p className="text-xs text-muted-foreground leading-relaxed">
+                        历史记录未能从本地服务端同步过来（数据仍保存在本地数据库中，并未丢失）。
+                      </p>
+                      <pre className="mt-2 rounded-md border border-border/60 bg-background/80 px-2.5 py-2 text-[11px] font-mono text-destructive whitespace-pre-wrap break-all">
+                        {conversationLoadError}
+                      </pre>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    {onRetryConversation && (
+                      <Button type="button" size="sm" variant="outline" onClick={onRetryConversation}>
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        重试加载
+                      </Button>
+                    )}
+                    {onNewSession && (
+                      <Button type="button" size="sm" onClick={onNewSession}>
+                        <Plus className="w-3.5 h-3.5" />
+                        新建会话
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <AssistantWelcome
+                agentName={agentName}
+                agents={agents}
+                activeAgentId={activeAgentId}
+                onSelectAgent={onSelectAgent}
+                onSelectSuggestion={onSelectSuggestion}
+                connected={connected}
+                sessionId={sessionId}
+                sessionError={sessionError}
+                sessionLoading={sessionLoading}
+                onEnsureSession={onEnsureSession}
+                cwd={cwd}
+              />
+            )}
           </ThreadPrimitive.Empty>
           <div ref={contentRef} className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto space-y-6">
             {goal && (
@@ -1833,12 +1915,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
                 </div>
               </div>
             )}
-            <ThreadLoadEarlier
-              onWillLoadEarlier={() => {
-                pauseFollowing();
-                pendingAnchorRestoreRef.current = capturePrependAnchor();
-              }}
-            />
+            <ThreadLoadEarlier onWillLoadEarlier={preserveReadingPosition} />
             <ThreadPrimitive.Messages>
               {renderThreadMessage}
             </ThreadPrimitive.Messages>
@@ -1860,6 +1937,8 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
         </ThreadPrimitive.Viewport>
       </MessageScroller>
     </ThreadPrimitive.Root>
+    </MessageWorkspace.Provider>
+    </MessageFileContext.Provider>
     </ChatViewContext.Provider>
   );
 };

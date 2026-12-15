@@ -1,20 +1,55 @@
 /** 编辑器动作：打开 / 保存 / 冲突处理 / 响应文件监听。纯函数式地操作 useWorkbenchStore。 */
 import { useWorkbenchStore, isDirty, type EditorTab } from "@/stores/useWorkbenchStore";
-import { fsRead, fsWrite, changedLines, FsApiError, type FsWatchEvent } from "@/lib/fs-api";
+import { fsRead, fsReadRaw, fsWrite, changedLines, FsApiError, type FsWatchEvent } from "@/lib/fs-api";
 import { gitFile } from "@/lib/universal-api";
+import { isBinaryPreviewFile } from "@/lib/file-kinds";
 
 const st = () => useWorkbenchStore.getState();
 
-export async function openFile(cwd: string, path: string, opts: { pin?: boolean; line?: number } = {}) {
-  const id = path;
-  const existing = st().tabs.find((t) => t.id === id);
-  st().openTab({ id, path, kind: "file", text: existing?.text ?? "", savedText: existing?.savedText ?? "", mtimeMs: existing?.mtimeMs ?? null, loading: !existing, preview: !opts.pin });
+export async function openFile(
+  cwd: string,
+  path: string,
+  opts: { pin?: boolean; line?: number; external?: boolean } = {},
+) {
+  const existing = st().tabs.find((t) =>
+    t.kind === "file" && t.path === path && (t.cwd === cwd || (!t.cwd && t.id === path)),
+  );
+  const id = existing?.id ?? JSON.stringify(["file", cwd, path]);
+  const binary = isBinaryPreviewFile(path);
+  st().openTab({
+    id,
+    cwd,
+    path,
+    kind: "file",
+    text: existing?.text ?? "",
+    savedText: existing?.savedText ?? "",
+    mtimeMs: existing?.mtimeMs ?? null,
+    loading: !existing,
+    preview: !opts.pin,
+    ...(binary ? { view: "media" as const } : {}),
+    ...(opts.external ? { external: true } : {}),
+    ...(existing?.mediaUrl ? { mediaUrl: existing.mediaUrl, mimeType: existing.mimeType, fileSize: existing.fileSize } : {}),
+  });
   if (existing && !existing.error) {
     // 已打开：只定位（搜索结果跳行用），不重读
-    if (opts.line) st().patchTab(id, { flashLines: [opts.line], flashAt: Date.now() });
+    if (opts.line && !binary) st().patchTab(id, { view: "source", flashLines: [opts.line], flashAt: Date.now() });
     return;
   }
   try {
+    if (binary) {
+      const raw = await fsReadRaw(cwd, path);
+      const mediaUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(raw.blob) : "";
+      st().patchTab(id, {
+        mediaUrl,
+        mimeType: raw.mimeType,
+        fileSize: raw.size,
+        mtimeMs: raw.mtimeMs,
+        view: "media",
+        loading: false,
+        error: mediaUrl ? undefined : "当前环境不支持本地媒体预览",
+      });
+      return;
+    }
     const f = await fsRead(cwd, path);
     const hasCrlf = f.text.includes("\r\n");
     const normalized = f.text.replace(/\r\n/g, "\n");
@@ -23,9 +58,10 @@ export async function openFile(cwd: string, path: string, opts: { pin?: boolean;
       savedText: normalized,
       eol: hasCrlf ? "\r\n" : "\n",
       mtimeMs: f.mtimeMs,
+      fileSize: f.size,
       loading: false,
       error: undefined,
-      ...(opts.line ? { flashLines: [opts.line], flashAt: Date.now() } : null),
+      ...(opts.line ? { view: "source" as const, flashLines: [opts.line], flashAt: Date.now() } : null),
     });
   } catch (e) {
     st().patchTab(id, { loading: false, error: (e as Error).message });
@@ -33,8 +69,8 @@ export async function openFile(cwd: string, path: string, opts: { pin?: boolean;
 }
 
 export async function openDiff(cwd: string, path: string) {
-  const id = `diff:${path}`;
-  st().openTab({ id, path, kind: "diff", text: "", savedText: "", mtimeMs: null, loading: true, preview: false });
+  const id = JSON.stringify(["diff", cwd, path]);
+  st().openTab({ id, cwd, path, kind: "diff", text: "", savedText: "", mtimeMs: null, loading: true, preview: false });
   try {
     const d = await gitFile(cwd, path);
     if (d.binary) throw new Error("二进制文件不支持对比");
@@ -60,7 +96,7 @@ export async function saveTab(cwd: string, id: string, opts: { force?: boolean }
   st().patchTab(id, { saving: true, error: undefined });
   try {
     const textToWrite = tab.eol === "\r\n" ? tab.text.replace(/\r?\n/g, "\r\n") : tab.text;
-    const r = await fsWrite(cwd, tab.path, textToWrite, tab.mtimeMs, opts.force);
+    const r = await fsWrite(tab.cwd ?? cwd, tab.path, textToWrite, tab.mtimeMs, opts.force);
     st().patchTab(id, { savedText: tab.text, mtimeMs: r.mtimeMs, conflict: null, preview: false, saving: false });
     return "saved";
   } catch (e) {
@@ -101,7 +137,7 @@ export function acceptDisk(id: string) {
 export async function applyWatchEvents(cwd: string, events: FsWatchEvent[]) {
   const touched = new Set(events.map((e) => e.path));
   const removed = new Set(events.filter((e) => e.type === "unlink").map((e) => e.path));
-  const tabs = st().tabs.filter((t: EditorTab) => t.kind === "file" && touched.has(t.path) && !t.loading);
+  const tabs = st().tabs.filter((t: EditorTab) => t.kind === "file" && (!t.cwd || t.cwd === cwd) && touched.has(t.path) && !t.loading);
   await Promise.all(
     tabs.map(async (t) => {
       if (removed.has(t.path)) {
@@ -109,6 +145,21 @@ export async function applyWatchEvents(cwd: string, events: FsWatchEvent[]) {
         return;
       }
       try {
+        if (isBinaryPreviewFile(t.path)) {
+          const raw = await fsReadRaw(cwd, t.path);
+          const cur = st().tabs.find((x) => x.id === t.id);
+          if (!cur) return;
+          if (raw.mtimeMs !== null && raw.mtimeMs === cur.mtimeMs) return;
+          const mediaUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(raw.blob) : cur.mediaUrl;
+          st().patchTab(t.id, {
+            mediaUrl,
+            mimeType: raw.mimeType,
+            fileSize: raw.size,
+            mtimeMs: raw.mtimeMs,
+            error: undefined,
+          });
+          return;
+        }
         const f = await fsRead(cwd, t.path);
         const cur = st().tabs.find((x) => x.id === t.id);
         if (!cur) return;

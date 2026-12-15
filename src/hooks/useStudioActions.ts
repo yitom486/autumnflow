@@ -378,15 +378,15 @@ export function useStudioActions({
   const handleSend = useCallback(
     async (
       rawText?: string,
-      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string; preserveDraft?: boolean },
+      opts?: { delivery?: "auto" | "queue" | "steer" | "interrupt"; displayText?: string; preserveDraft?: boolean; parts?: DurablePromptBlock[] },
     ) => {
       const st = useStudioStore.getState();
       const text = (rawText ?? "").trim();
       const stagedAttachments = opts?.preserveDraft ? [] : [...attachments];
       let draftKey = String(activeConversationId ?? "");
-      if (!text && stagedAttachments.length === 0) return;
+      const blocks: DurablePromptBlock[] = [...(opts?.parts ?? [])];
+      if (!text && !blocks.length && !stagedAttachments.length) return;
 
-      const blocks: DurablePromptBlock[] = [];
       for (const att of stagedAttachments) {
         const normalized = normalizeDurablePromptBlock(att.block, {
           name: att.name,
@@ -496,6 +496,7 @@ export function useStudioActions({
           : "上一轮中途停止了，请基于当前会话上下文继续完成剩余工作，不要重复已完成的步骤。";
       await handleSend(prompt, {
         delivery: "auto",
+        preserveDraft: true,
         displayText: "继续执行",
       });
     },
@@ -753,7 +754,7 @@ export function useStudioActions({
         reportError("ApprovePlanProposed", err);
       }
     }
-    await handleSend("已批准以上执行方案，请按计划开始执行。", { delivery: "auto" });
+    await handleSend("已批准以上执行方案，请按计划开始执行。", { delivery: "auto", preserveDraft: true });
   }, [activeConversationId, convView, modes, handleSend]);
 
   const { runLocal } = useSlashCommands({
@@ -937,6 +938,7 @@ export function useStudioActions({
       );
       await handleSend(lines.join("\n"), {
         delivery: "auto",
+        preserveDraft: true,
         displayText:
           task.status === "interrupted"
             ? `[继续中断后台任务] ${task.title}`

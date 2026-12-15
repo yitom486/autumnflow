@@ -5,7 +5,7 @@ import {
   type AppendMessage,
   type ThreadMessageLike,
 } from "@assistant-ui/react";
-import { activeKey, sessionOf, useActiveSession, useStudioStore } from "@/stores/useStudioStore";
+import { activeKey, useActiveSession, useStudioStore } from "@/stores/useStudioStore";
 import { convertAcpMessages, extractAppendText } from "@/lib/acp-assistant";
 import type { Message } from "@/lib/message-types";
 import type { SessionItem } from "@/components/universal/SessionRow";
@@ -32,7 +32,7 @@ export interface AcpAssistantProviderProps {
   onNewSession?: (targetCwd?: string) => void | Promise<void>;
   onOpenConversation?: (conversationId: number) => void | Promise<void>;
   onDeleteConversation?: (conversationId: number) => void | Promise<void>;
-  onEditPrompt?: (text: string, parentMessageId?: string | null) => void | Promise<void>;
+  onEditPrompt?: (text: string, parentMessageId?: string | null, parts?: Message["promptAttachments"]) => void | Promise<void>;
 }
 
 /** Local render window page size so very long transcripts mount smoothly. */
@@ -84,7 +84,11 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
     return list;
   }, [conversations, conversationId, currentThreadId]);
 
-  const visibleCount = useActiveSession((session) => session.ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE);
+  const pageSize = useActiveSession((session) => session.ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE);
+  const anchorId = useActiveSession((session) => session.ui.scroll?.anchor?.messageId);
+  // New entries may have pushed the saved message outside the local slice.
+  const anchorIndex = anchorId ? messages.findIndex((message) => message.id === anchorId) : -1;
+  const visibleCount = anchorIndex < 0 ? pageSize : Math.max(pageSize, messages.length - anchorIndex);
   const hasLocalHidden = messages.length > visibleCount;
   const visibleMessages = useMemo(
     () => (hasLocalHidden ? messages.slice(messages.length - visibleCount) : messages),
@@ -96,6 +100,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
   const latestRef = useRef({
     messages,
     viewKey,
+    visibleCount,
     hasLocalHidden,
     hasEarlier,
     onLoadEarlier,
@@ -109,6 +114,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
   latestRef.current = {
     messages,
     viewKey,
+    visibleCount,
     hasLocalHidden,
     hasEarlier,
     onLoadEarlier,
@@ -122,16 +128,13 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
 
   const handleLoadEarlier = useCallback(async () => {
     const cur = latestRef.current;
-    if (cur.hasLocalHidden) {
-      const studio = useStudioStore.getState();
-      const count = sessionOf(studio, cur.viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
-      studio.setVisibleMessageCount(cur.viewKey, count + ACP_THREAD_PAGE_SIZE);
-    } else if (cur.hasEarlier && cur.onLoadEarlier) {
+    if (!cur.hasLocalHidden) {
+      if (!cur.hasEarlier || !cur.onLoadEarlier) return;
       await cur.onLoadEarlier();
-      const studio = useStudioStore.getState();
-      const count = sessionOf(studio, cur.viewKey).ui.visibleMessageCount ?? ACP_THREAD_PAGE_SIZE;
-      studio.setVisibleMessageCount(cur.viewKey, count + ACP_THREAD_PAGE_SIZE);
     }
+    const studio = useStudioStore.getState();
+    if (activeKey(studio) !== cur.viewKey) return;
+    studio.setVisibleMessageCount(cur.viewKey, cur.visibleCount + ACP_THREAD_PAGE_SIZE);
   }, []);
 
   const handleNew = useCallback(async (message: AppendMessage) => {
@@ -145,14 +148,17 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
   const handleReload = useCallback(async () => {
     const cur = latestRef.current;
     const lastUser = [...cur.messages].reverse().find((m) => m.role === "user");
-    if (lastUser) await cur.onSend(lastUser.content);
+    if (lastUser && cur.onEditPrompt)
+      await cur.onEditPrompt(lastUser.content, null, lastUser.promptAttachments);
+    else if (lastUser) await cur.onSend(lastUser.content);
   }, []);
 
   const handleEdit = useCallback(async (message: AppendMessage) => {
     const cur = latestRef.current;
     const text = extractAppendText(message);
     if (cur.onEditPrompt) {
-      await cur.onEditPrompt(text, message.parentId);
+      const original = cur.messages.find((m) => m.id === message.sourceId);
+      await cur.onEditPrompt(text, message.parentId, original?.promptAttachments);
     } else {
       await cur.onSend(text);
     }

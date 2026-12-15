@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import type { ContentBlock } from "@agentclientprotocol/sdk";
 import { artifactKey, type SessionArtifact } from "../../../shared/acp-session-state";
+import { MessageFileLink } from "./MessageFiles";
 import { AcpStandaloneMarkdown } from "./AcpMarkdown";
 import { AcpImageView } from "./AcpMedia";
 import { Button } from "@/components/atoms/Button";
@@ -12,7 +13,7 @@ import { useStudioStore } from "@/stores/useStudioStore";
 function ResourceUri({ uri, title }: { uri: string; title?: string }) {
   const external = /^https?:\/\//i.test(uri);
   return external ? <a href={uri} target="_blank" rel="noopener noreferrer" className="text-primary underline break-all">{title || uri}</a>
-    : <span className="break-all select-text">{title ? `${title} · ` : ""}{uri}</span>;
+    : <MessageFileLink value={uri}>{title || uri}</MessageFileLink>;
 }
 
 export function AcpContentBlocks({ blocks }: { blocks?: ContentBlock[] | null }) {

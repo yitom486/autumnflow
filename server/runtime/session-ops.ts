@@ -1,3 +1,4 @@
+import { revokeTerminalAccess } from "../universal/terminal-access";
 import { parseAcpConfigOptions } from "@yitom/acp-client";
 import type { AcpTerminalOutputSnapshot } from "@yitom/acp-client/internal";
 import {
@@ -62,6 +63,9 @@ export class ConversationSessionOps {
       if (!forked.ok) {
         throw new Error(forked.error.message);
       }
+      // Native forks can inherit the parent's MCP headers. Neither thread
+      // can reuse that credential. Fresh session opens issue independent ones.
+      revokeTerminalAccess(conversationId);
       forkedExternalSessionId = forked.value.sessionId;
       forkedConfigOptions = forked.value.configOptions;
     }
