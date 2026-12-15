@@ -143,10 +143,10 @@ function buildThemeStyleBlock(palette: HostThemePalette): string {
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
       margin: 0;
       padding: 0;
-      min-height: 100%;
+      min-height: 100vh;
       overflow-x: hidden;
     }
-    body { padding: 14px; font-size: 13.5px; line-height: 1.55; }
+    body { padding: 16px; font-size: 13.5px; line-height: 1.55; }
     .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px; }
     .kpi { background: var(--muted); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 12px; }
     .stack { display: flex; flex-direction: column; gap: 10px; }
@@ -171,9 +171,6 @@ function buildHtmlSandboxSrcDoc(code: string, palette: HostThemePalette, mountId
   <script>
     window.addEventListener("error", function(ev) {
       try { parent.postMessage({ mountId: ${JSON.stringify(mountId)}, type: "artifact-error", value: String(ev.message || "运行时错误") }, "*"); } catch (e) {}
-    });
-    window.addEventListener("load", function() {
-      try { parent.postMessage({ mountId: ${JSON.stringify(mountId)}, type: "artifact-react-ready", value: 1 }, "*"); } catch (e) {}
     });
   </script>
 </head>
@@ -205,8 +202,8 @@ function buildPrecompiledReactSrcDoc(
   <script src="${reactUrl}"></script>
   <script src="${reactDomUrl}"></script>
 </head>
-<body>
-  <div id="root"></div>
+<body class="p-4 flex flex-col justify-center items-center">
+  <div id="root" class="w-full"></div>
   <script>
     (function() {
       var mountId = ${safeMountId};
@@ -264,27 +261,11 @@ function buildPrecompiledReactSrcDoc(
         if (typeof Comp !== "function") {
           throw new Error("未找到可渲染的默认 React 组件（请 export default function App()）");
         }
-        function ReadyShell() {
-          React.useEffect(function() {
-            var sent = false;
-            function sendReady() {
-              if (sent) return;
-              sent = true;
-              try { parent.postMessage({ mountId: mountId, type: "artifact-react-ready", value: 1 }, "*"); } catch (e) {}
-            }
-            if (typeof requestAnimationFrame === "function") {
-              requestAnimationFrame(function() { requestAnimationFrame(sendReady); });
-            }
-            var t = setTimeout(sendReady, 120);
-            return function() { sent = true; clearTimeout(t); };
-          }, []);
-          return React.createElement(Comp);
-        }
         var container = document.getElementById("root");
         if (typeof ReactDOM.createRoot === "function") {
-          ReactDOM.createRoot(container).render(React.createElement(ReadyShell));
+          ReactDOM.createRoot(container).render(React.createElement(Comp));
         } else {
-          ReactDOM.render(React.createElement(ReadyShell), container);
+          ReactDOM.render(React.createElement(Comp), container);
         }
       } catch (err) {
         reportError(err);
@@ -295,7 +276,7 @@ function buildPrecompiledReactSrcDoc(
 </html>`;
 }
 
-export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
+export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = React.memo(({
   code,
   template = "react",
   title = "交互原型预览",
@@ -309,7 +290,6 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
   const [copied, setCopied] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
-  const [ready, setReady] = useState(false);
 
   const iframeId = useId();
   const mountId = `${iframeId}:${reloadKey}`;
@@ -332,16 +312,13 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
 
   useEffect(() => {
     setRuntimeError(null);
-    setReady(false);
   }, [code, template, reloadKey]);
 
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
       const payload = event.data as { mountId?: string; type?: string; value?: unknown } | null;
       if (!payload || payload.mountId !== mountId) return;
-      if (payload.type === "artifact-react-ready") {
-        setReady(true);
-      } else if (payload.type === "artifact-error") {
+      if (payload.type === "artifact-error") {
         setRuntimeError(String(payload.value ?? "沙箱运行异常"));
       }
     };
@@ -375,15 +352,15 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
   return (
     <div
       className={cn(
-        "my-3 flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm transition-all",
+        "flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-sm transition-all",
         expanded && "fixed inset-4 z-50 m-0 shadow-2xl",
         className,
       )}
     >
-      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3.5 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/40 px-3 py-2">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="flex size-6 shrink-0 items-center justify-center rounded-md bg-primary/15 text-primary">
-            <Sparkles className="size-3.5" />
+          <span className="flex size-5 shrink-0 items-center justify-center rounded-md bg-primary/15 text-primary">
+            <Sparkles className="size-3" />
           </span>
           <div className="min-w-0">
             <div className="flex items-center gap-2">
@@ -404,7 +381,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
               type="button"
               onClick={() => setTab("preview")}
               className={cn(
-                "flex items-center gap-1 rounded-md px-2 py-1 transition-colors",
+                "flex items-center gap-1 rounded px-2 py-0.5 transition-colors",
                 tab === "preview"
                   ? "bg-primary font-medium text-primary-foreground"
                   : "text-muted-foreground hover:text-foreground",
@@ -417,7 +394,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
               type="button"
               onClick={() => setTab("code")}
               className={cn(
-                "flex items-center gap-1 rounded-md px-2 py-1 transition-colors",
+                "flex items-center gap-1 rounded px-2 py-0.5 transition-colors",
                 tab === "code"
                   ? "bg-primary font-medium text-primary-foreground"
                   : "text-muted-foreground hover:text-foreground",
@@ -432,7 +409,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
             type="button"
             onClick={() => setReloadKey((k) => k + 1)}
             title="重新加载组件"
-            className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             <RotateCcw className="size-3.5" />
           </button>
@@ -440,7 +417,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
             type="button"
             onClick={handleCopy}
             title="复制源码"
-            className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             {copied ? <Check className="size-3.5 text-success" /> : <Copy className="size-3.5" />}
           </button>
@@ -448,7 +425,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
             type="button"
             onClick={() => setExpanded((e) => !e)}
             title={expanded ? "还原窗口" : "全屏展开"}
-            className="rounded-md p-1.5 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
           >
             {expanded ? <Minimize2 className="size-3.5" /> : <Maximize2 className="size-3.5" />}
           </button>
@@ -465,7 +442,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
         </div>
       )}
 
-      <div className={cn("relative bg-background", expanded ? "flex-1" : "h-[380px]")}>
+      <div className={cn("relative bg-background", expanded ? "flex-1" : "h-[360px]")}>
         {tab === "preview" ? (
           srcDoc ? (
             <iframe
@@ -473,7 +450,6 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
               title={title}
               sandbox="allow-scripts"
               srcDoc={srcDoc}
-              data-artifact-ready={ready ? "1" : "0"}
               className="h-full w-full border-0 bg-background"
             />
           ) : (
@@ -489,4 +465,4 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
       </div>
     </div>
   );
-};
+});
