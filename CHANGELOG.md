@@ -10,6 +10,11 @@
 ## [Unreleased]
 
 ### Added
+<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.3.2] - 2026-12-16
+
+### Added
 - **每日 Token 消耗分析图与 30 天统计窗口**：运维看板新增「每日 Token 消耗分析」按自然日堆叠柱状图（支持一键隐藏/显示「缓存命中」以看清每日净新输入、缓存写与输出走势），新增累计输入/输出/缓存/思考明细卡片与 `30 天` 时间窗口。
 - **工具调用分布与轮次 Token 均值对比**：新增「工具调用与轮次构成」卡片，基于本地持久化工具记录统计总调用频次、失败率、Top 工具分布与输出体量，并对比含工具轮次与纯对话轮次的真实 Token 均值。
 ### Changed
@@ -613,7 +618,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.2...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -648,3 +653,4 @@
 [0.2.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.11
 [0.3.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.0
 [0.3.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.1
+[0.3.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.2
