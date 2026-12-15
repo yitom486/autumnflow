@@ -14,6 +14,8 @@ export class CommandCapture {
   private tail = "";
   private truncated = false;
 
+  constructor(private readonly zsh = false) {}
+
   write(data: string) {
     const next = this.tail + data;
     if (next.length > MAX_OUTPUT) this.truncated = true;
@@ -21,7 +23,10 @@ export class CommandCapture {
   }
 
   finish(exitCode: number | null, error?: string): TerminalResult {
-    const output = stripVTControlCharacters(this.tail)
+    // With PROMPT_SP, Zsh writes an inverse %/# and pads to the edge
+    // before precmd. Omit only that redraw from the copy, never the PTY.
+    const plain = stripVTControlCharacters(this.tail);
+    const output = (this.zsh ? plain.replace(/[%#] {12,}\r \r$/, "") : plain)
       .replace(/\r\n?/g, "\n")
       .replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
     return {
@@ -47,7 +52,7 @@ export class ShellIntegration {
   ready = false;
   get running() { return !!this.capture; }
 
-  constructor(token: string) {
+  constructor(token: string, private readonly zsh: boolean) {
     this.prefix = "\x1b]633;AF;" + token + ";";
   }
 
@@ -85,7 +90,7 @@ export class ShellIntegration {
       }
       this.ready = true;
       if (marker[1] === "C") {
-        this.capture = new CommandCapture();
+        this.capture = new CommandCapture(this.zsh);
       } else if (this.capture) {
         this.last = this.capture.finish(Number(marker[1].slice(2)));
         this.capture = undefined;
@@ -160,7 +165,7 @@ export function prepareShellIntegration(shell: string) {
         'precmd_functions=(__autumnflow_done "${precmd_functions[@]}")',
       ].join("\n"));
     }
-    return { args, env, integration: new ShellIntegration(token), dispose: () => cleanup(root) };
+    return { args, env, integration: new ShellIntegration(token, kind === "zsh"), dispose: () => cleanup(root) };
   } catch {
     if (dir) cleanup(dir);
     return undefined;

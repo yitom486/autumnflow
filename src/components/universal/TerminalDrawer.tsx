@@ -857,7 +857,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
   // Never type arbitrary tool output into a possibly busy PTY on receipt.
   const runPreview = () => {
-    if (!preview.trim() || running || mode === "probing" || !termRef.current) return;
+    if (!preview.trim() || busy || mode === "probing" || !termRef.current) return;
     if (mode === "pty") {
       const ws = wsRef.current;
       if (!ws || ws.readyState !== WebSocket.OPEN) return;
@@ -1441,8 +1441,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
                 value={preview}
                 onChange={(e) => setPreview(e.target.value)}
               />
-              <Button size="xs" disabled={running || mode === "probing" || ptyDead} onClick={runPreview}>
-                执行
+              <Button size="xs" disabled={busy || mode === "probing" || ptyDead} onClick={runPreview}>
+                {busy ? "终端忙碌" : "执行"}
               </Button>
               <Button variant="ghost" size="xs" onClick={() => setPreview("")}>
                 取消

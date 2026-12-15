@@ -150,10 +150,12 @@ for (const shell of ["bash", "zsh"]) {
       const id = "pty-status-test";
       const query = new URLSearchParams({ ptyId: id, cwd: tmpdir(), token: TEST_GATEWAY_TOKEN, trackCwd: "status" });
       const socket = new WebSocket(`ws://127.0.0.1:${address.port}${PTY_PATH}?${query}`);
+      let promptReady = false;
       const results: TerminalResult[] = [];
       socket.on("message", (data, binary) => {
         if (!binary) return;
         const frame = JSON.parse(data.toString());
+        if (frame.type === "shell-status" && frame.commandRunning === false) promptReady = true;
         if (frame.type === "terminal-result") results.push(frame.result);
       });
       const clients: InstanceType<typeof Client>[] = [];
@@ -177,13 +179,14 @@ for (const shell of ["bash", "zsh"]) {
         const empty = { content: [{ type: "text", text: '{"terminals":[]}' }] };
         expect(await a()).toMatchObject(empty);
         socket.send(Buffer.from(JSON.stringify({ conversationId: 41, title: "Build" })));
+        // A successful WebSocket upgrade can precede .zshrc and line editor initialization.
+        await expect.poll(() => promptReady, { timeout: 5000 }).toBe(true);
         socket.send('echo PRIVATE_OUTPUT_$PROFILE_TEST >&2; (exit 7)\r');
         await expect.poll(() => results.length, { timeout: 5000 }).toBe(1);
         const [result] = results;
         expect(result.exitCode).toBe(7);
         expect(result.durationMs).toBeGreaterThanOrEqual(0);
-        expect(result.output).toContain("PRIVATE_OUTPUT_loaded");
-        expect(result.output).not.toContain("exit 7");
+        expect(result.output.trim()).toBe("PRIVATE_OUTPUT_loaded");
         const [visible, hidden] = await Promise.all([a(), b()]);
         expect(JSON.stringify(visible)).not.toContain("PRIVATE_OUTPUT");
         expect(JSON.stringify(visible)).toContain("Build");
@@ -201,7 +204,7 @@ for (const shell of ["bash", "zsh"]) {
         socket.send("printf next\r");
         await expect.poll(() => results.length).toBe(2);
         expect(results[1].exitCode).toBe(0);
-        expect(results[1].output).toContain("next");
+        expect(results[1].output.trim()).toBe("next");
         expect(await a(result.id)).toMatchObject({ isError: true });
         expect(await a(results[1].id)).toMatchObject({ isError: true });
         socket.send(Buffer.from("{}"));
