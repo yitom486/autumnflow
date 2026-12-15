@@ -90,11 +90,14 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect.poll(async () => Math.abs(await offset())).toBeLessThan(2);
     await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
     const originalTop = await viewport.evaluate((node) => node.scrollTop);
+    const paragraphHeight = () => paragraph.evaluate((node) => node.getBoundingClientRect().height);
+    const originalHeight = await paragraphHeight();
     const sidebar = page.locator("aside").first();
     await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
     await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
-    await page.setViewportSize({ width: 980, height: 720 });
+    await page.setViewportSize({ width: 720, height: 780 });
     await sidebar.getByTitle("绑定运行时：Native Fixture").click();
+    await expect.poll(paragraphHeight).toBeGreaterThan(originalHeight);
     await expect(paragraph).toBeInViewport();
     await expect.poll(async () => Math.abs(await offset())).toBeLessThan(2);
     expect(await viewport.evaluate((node) => node.scrollTop)).toBeGreaterThan(originalTop + 100);
