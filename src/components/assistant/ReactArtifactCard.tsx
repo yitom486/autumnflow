@@ -298,7 +298,7 @@ function buildPrecompiledReactSrcDoc(
 export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
   code,
   template = "react",
-  title = "动态交互原型",
+  title = "交互原型预览",
   description,
   defaultTab = "preview",
   className,
@@ -389,7 +389,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = ({
             <div className="flex items-center gap-2">
               <span className="truncate text-xs font-semibold text-foreground">{title}</span>
               <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] uppercase text-muted-foreground">
-                {template === "react" ? "tsx · sucrase" : "html"}
+                {template}
               </span>
             </div>
             {description && (
