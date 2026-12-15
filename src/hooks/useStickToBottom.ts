@@ -112,20 +112,33 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         followRaf.current = null;
         return;
       }
+      // If the user or browser scrollIntoView moved upward before onScroll fired,
+      // yield immediately instead of pulling scrollTop back down toward the bottom.
+      if (node.scrollTop < lastTop.current - 1) {
+        followRaf.current = null;
+        pinned.current = false;
+        syncScrollMetrics(node);
+        return;
+      }
       const targetMax = Math.max(0, node.scrollHeight - node.clientHeight);
       const dt = Math.max(0, now - followLastTs.current);
       followLastTs.current = now;
-      const nextTop = getNextFollowScrollTop(node.scrollTop, targetMax, dt);
+      const prevTop = node.scrollTop;
+      const nextTop = getNextFollowScrollTop(prevTop, targetMax, dt);
+      const wantedMove = dt > 0 && Math.abs(nextTop - prevTop) >= 0.01;
       node.scrollTop = nextTop;
-      syncScrollMetrics(node);
 
-      if (Math.abs(targetMax - node.scrollTop) > 0.75) {
-        followRaf.current = window.requestAnimationFrame(tick);
-      } else {
+      // On 1x DPI displays Chromium integer-floors scrollTop; if an ease step gets
+      // clamped back to prevTop (zero progress), snap cleanly instead of spinning at 60fps.
+      const subpixelStall = wantedMove && Math.abs(node.scrollTop - prevTop) < 0.01;
+      if (subpixelStall || Math.abs(targetMax - node.scrollTop) <= 1.5) {
         node.scrollTop = targetMax;
         syncScrollMetrics(node);
         followRaf.current = null;
+        return;
       }
+      syncScrollMetrics(node);
+      followRaf.current = window.requestAnimationFrame(tick);
     };
 
     followRaf.current = window.requestAnimationFrame(tick);

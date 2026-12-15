@@ -442,7 +442,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = React.memo(({
         </div>
       )}
 
-      <div className={cn("relative bg-background", expanded ? "flex-1" : "h-[360px]")}>
+      <div className={cn("relative bg-background", expanded ? "flex-1" : "h-[280px]")}>
         {tab === "preview" ? (
           srcDoc ? (
             <iframe

@@ -399,6 +399,98 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
       vi.unstubAllGlobals();
     }
   });
+
+  it("terminates rAF easing on 1x-DPI integer scrollTop floor and yields on upward scrollIntoView", async () => {
+    let observeResize = () => {};
+    let rafQueue: Array<(ts: number) => void> = [];
+    let now = 5000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {
+      rafQueue = [];
+    });
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(cb: ResizeObserverCallback) {
+        observeResize = () =>
+          cb(
+            [{ target: viewport.firstElementChild!, contentRect: { width: 400, height: scrollHeight } } as ResizeObserverEntry],
+            this as unknown as ResizeObserver,
+          );
+      }
+      observe() {}
+      disconnect() {}
+    });
+
+    let scrollHeight = 1000;
+    let scrollTop = 600;
+    let viewport!: HTMLDivElement;
+    let scroll!: ReturnType<typeof useStickToBottom>;
+
+    function Harness() {
+      scroll = useStickToBottom({ smoothFollow: true, instantThresholdPx: 120 });
+      return (
+        <div ref={scroll.viewportRef as React.RefObject<HTMLDivElement>}>
+          <div ref={scroll.contentRef} data-message-id="m1" />
+        </div>
+      );
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => root.render(<Harness />));
+      viewport = scroll.viewportRef.current as HTMLDivElement;
+      Object.defineProperties(viewport, {
+        clientHeight: { value: 400 },
+        scrollHeight: { get: () => scrollHeight },
+        scrollTop: {
+          get: () => scrollTop,
+          set: (v: number) => {
+            // Simulate 1x-DPI Chromium integer-flooring of scrollTop.
+            scrollTop = Math.floor(Math.min(v, scrollHeight - 400));
+          },
+        },
+      });
+      scroll.restoreTo(null);
+      expect(scrollTop).toBe(600);
+
+      // Large expansion triggers rAF easing; must snap & terminate cleanly without spinning forever.
+      scrollHeight = 1400;
+      observeResize();
+      let frames = 0;
+      while (rafQueue.length > 0 && frames < 40) {
+        now += 16;
+        rafQueue.shift()!(now);
+        frames++;
+      }
+      expect(rafQueue).toHaveLength(0);
+      expect(scrollTop).toBe(1000);
+      expect(frames).toBeLessThan(20);
+
+      // Start another large expansion, then simulate browser scrollIntoView jumping upward before onScroll fires.
+      scrollHeight = 1800;
+      observeResize();
+      expect(rafQueue.length).toBeGreaterThan(0);
+      now += 16;
+      rafQueue.shift()!(now);
+      expect(scrollTop).toBeGreaterThan(1000);
+
+      scrollTop = 120;
+      now += 16;
+      rafQueue.shift()!(now);
+      expect(rafQueue).toHaveLength(0);
+      expect(scrollTop).toBe(120);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("snapshot-vs-delta streaming, projection ref stability, and tool card windowing", () => {
