@@ -12,6 +12,16 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.0] - 2026-12-15
+
+### Added
+- **声明式 Generative UI 引擎（33 种组件 + 流式内联渲染 + 0ms 本地计算）**：新增 `present_gen_ui` / `patch_gen_ui` MCP 工具（内置 120 条 LRU 状态缓存）及正文 ```` ```gen-ui ```` JSONL 流式代码块；内置零 `eval` 安全表达式求值器，支持 `computed` 衍生计算、`visibleWhen` 条件显隐、`{{expr}}` 插值、同消息多卡 0ms 跨卡联动（`sharedScope`）与宽画布弹窗，底层全量复用 beUI 图表/选项卡/开关组件及加固版 `SvgVisual` 清洗器。
+- **Pi Code Mode 沙箱压缩层（`@earendil-works/pi-codemode` + `quickjs-wasi`）**：`studio-ui` MCP 新增 `/mcp?mode=codemode`（及 `x-autumnflow-mcp-mode: codemode`）双模端点，将 10+ 内置工具压缩为 `search_tools`（BM25 + 紧凑 TypeScript 签名）与 `execute_code`（QuickJS-WASI 隔离执行，支持 64MB 内存上限、死循环中断熔断与跨调用 `store()`/`load()`）；脚本中触发的 GenUI/图表/卡片自动在对话流中直出渲染；顶栏通过 beUI `Switch` 向全部运行时开放 `Code mode` 开关（原生 PTC 与内置 MCP 压缩自动分流）。
+### Changed
+- **React 沙箱卸载 Babel 升级 `sucrase` 预编译与四主题同步**：移除约 3 MB 的 `@babel/standalone`，改用同构 `sucrase` 同步预编译（懒加载 chunk 降至 53 KB gzip），将四套宿主语义主题 CSS 变量注入预览 iframe，并将默认内联预览高度收紧至 `280px`（支持一键全屏展开）。
+### Fixed
+- **修复 1x DPI 下的 `useStickToBottom` 亚像素空转与会话切换锚点**：修复 `scrollTop` 在 1x DPI Chromium 向下取整导致 `rAF` 缓动贴底循环在距底部 2px 处持续空转及未及时向向上滚动让权的问题，同时完善会话切换滚动锚点保留与侧栏按任务创建时间排序。
+
 ## [0.2.11] - 2026-12-15
 
 ### Added
@@ -588,7 +598,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.2.11...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.0...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -621,3 +631,4 @@
 [0.2.9]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.9
 [0.2.10]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.10
 [0.2.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.11
+[0.3.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.0
