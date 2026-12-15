@@ -10,6 +10,11 @@
 ## [Unreleased]
 
 ### Added
+<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.3.1] - 2026-12-15
+
+### Added
 - **可视化显式快捷指令（`/diagram`、`/ui`、`/sandbox`）**：输入框 `/` 菜单新增三个「视图」快捷命令，发送时自动展开为明确的 `render_editorial_diagram`、`present_gen_ui` / ```` ```gen-ui ````、`render_react_sandbox` 渲染指令（支持留空基于当前对话上下文一键生成，气泡保持简洁展示，且自动让位于智能体同名命令）。
 ### Changed
 - **精简 Generative UI 与图表触发引导及内联最小 Schema**：明确区分日常代码问答（坚持简洁 Markdown）与高价值交互/图表场景，并在 `CLIENT_GENERATIVE_UI_HINT`、`present_gen_ui` 与 `render_editorial_diagram` 的工具描述中直接内嵌最小可用示例，减少首轮调用盲盒与额外 Skill 往返。
@@ -603,7 +608,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.1...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -637,3 +642,4 @@
 [0.2.10]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.10
 [0.2.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.2.11
 [0.3.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.0
+[0.3.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.1
