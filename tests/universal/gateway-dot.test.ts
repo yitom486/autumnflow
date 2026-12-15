@@ -3,7 +3,7 @@
  */
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { createElement as h } from "react";
-import { createRoot } from "react-dom/client";
+import { cleanupTestRoots, createTestRoot } from "../helpers/react-root";
 import { act } from "react";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import type { ChordLinkStatus } from "@/lib/chord-client";
@@ -16,10 +16,10 @@ vi.mock("@/hooks/useChordStudio", () => ({
 
 const { GatewayDot, healthDotClass } = await import("@/components/universal/GatewayDot");
 
-afterEach(() => {
+afterEach(async () => {
+  await cleanupTestRoots();
   mockStatus.current = "connected";
   useWorkbenchStore.setState({ settingsOpen: false, settingsTab: "general" });
-  document.body.innerHTML = "";
 });
 
 describe("healthDotClass", () => {
@@ -34,18 +34,16 @@ describe("healthDotClass", () => {
 
 describe("GatewayDot", () => {
   async function renderDot() {
-    const el = document.createElement("div");
-    document.body.appendChild(el);
-    const root = createRoot(el);
+    const { el, root } = createTestRoot();
     await act(async () => {
       root.render(h(GatewayDot, null));
     });
-    return { el, root };
+    return el;
   }
 
   it("shows connected Chord state and opens gateway settings on click", async () => {
     mockStatus.current = "connected";
-    const { el, root } = await renderDot();
+    const el = await renderDot();
     const btn = el.querySelector("button");
     expect(btn).toBeTruthy();
     expect(btn?.getAttribute("title") || "").toContain("Chord 实时同步中");
@@ -56,25 +54,19 @@ describe("GatewayDot", () => {
     const st = useWorkbenchStore.getState();
     expect(st.settingsOpen).toBe(true);
     expect(st.settingsTab).toBe("gateway");
-    root.unmount();
-    el.remove();
   });
 
   it("shows disconnected when the Chord link is down", async () => {
     mockStatus.current = "disconnected";
-    const { el, root } = await renderDot();
+    const el = await renderDot();
     expect(el.querySelector("button")?.getAttribute("title") || "").toContain("网关未连接");
     expect(el.innerHTML).toContain("bg-destructive");
-    root.unmount();
-    el.remove();
   });
 
   it("shows reconnecting with pulse indicator", async () => {
     mockStatus.current = "reconnecting";
-    const { el, root } = await renderDot();
+    const el = await renderDot();
     expect(el.querySelector("button")?.getAttribute("title") || "").toContain("网关重连中");
     expect(el.innerHTML).toContain("bg-warning animate-pulse");
-    root.unmount();
-    el.remove();
   });
 });

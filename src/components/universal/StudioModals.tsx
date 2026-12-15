@@ -37,10 +37,6 @@ const GitChangesModal = lazyModal(
   "GitChangesModal",
   () => import("@/components/universal/GitChangesModal").then((m) => m.GitChangesModal as unknown as LazyModalComponent),
 );
-const TerminalWorkspace = lazyModal(
-  "TerminalWorkspace",
-  () => import("@/components/universal/TerminalWorkspace").then((m) => m.TerminalWorkspace as unknown as LazyModalComponent),
-);
 const ModelBrowserModal = lazyModal(
   "ModelBrowserModal",
   () => import("@/components/universal/ModelBrowserModal").then((m) => m.ModelBrowserModal as unknown as LazyModalComponent),
@@ -83,8 +79,6 @@ export interface StudioModalsProps {
   customOpen: boolean;
   gitChangesOpen: boolean;
   gitDiffFile: string | null;
-  terminalOpen: boolean;
-  terminalTasks?:React.ReactNode;
   modelsOpen: boolean;
   observabilityOpen: boolean;
   onCloseAuth: () => void;
@@ -92,7 +86,6 @@ export interface StudioModalsProps {
   onCloseProviders: () => void;
   onCloseCustom: () => void;
   onCloseGitChanges: () => void;
-  onCloseTerminal: () => void;
   onCloseModels: () => void;
   onCloseObservability: () => void;
   onElicitationRespond: (
@@ -174,17 +167,6 @@ export const StudioModals: React.FC<StudioModalsProps> = (p) => (
           onClose={p.onCloseGitChanges}
           cwd={p.effectiveCwd}
           initialFilePath={p.gitDiffFile}
-        />
-      </Suspense>
-    </MountOnFirstOpen>
-
-    <MountOnFirstOpen isOpen={p.terminalOpen}>
-      <Suspense fallback={p.terminalOpen ? <LazyModalFallback /> : null}>
-        <TerminalWorkspace
-          isOpen={p.terminalOpen}
-          tasks={p.terminalTasks}
-          onClose={p.onCloseTerminal}
-          cwd={p.effectiveCwd}
         />
       </Suspense>
     </MountOnFirstOpen>

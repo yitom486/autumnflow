@@ -4,8 +4,6 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it } from "vitest";
 import { AcpGenerativeToolCard, type AcpGenerativeTool, extractToolArgs, inferDiagramType, isGenerativeTool, resolveGenerativeToolName } from "../../src/components/assistant/toolkit";
 
-(globalThis as unknown as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
-
 // agy 1.3.5 stream-json parameters use a generic MCP router, unlike OpenCode inputs.
 const payload = { title: "Flowchart diagnostic", diagramType: "flowchart", data: {
   steps: [{ id: "start", label: "Start" }, { id: "end", label: "End" }], connections: [{ from: "start", to: "end" }],

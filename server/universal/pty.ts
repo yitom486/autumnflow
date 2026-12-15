@@ -39,6 +39,7 @@ export interface PtySize {
 export interface PtySession {
   id: string;
   cwd: string;
+  pid?: number;
   exited: boolean;
   exitCode: number | null;
   kill: () => void;
@@ -56,6 +57,7 @@ export type PtySpawner = (shell: string, args: string[], opts: Record<string, un
   resize: (cols: number, rows: number) => void;
   kill: (signal?: string) => void;
   readonly process: string;
+  readonly pid?: number;
 };
 
 /** 按平台选 shell（纯函数，可测）：优先用户本机 pwsh（PowerShell 7+），再回落。 */
@@ -212,6 +214,7 @@ export function createPtySession(
   const session: PtySession = {
     id,
     cwd,
+    pid: child.pid,
     exited: false,
     exitCode: null,
     kill: () => {
@@ -252,6 +255,20 @@ export function createPtySession(
 
 export function getPtySession(id: string): PtySession | undefined {
   return sessions.get(id);
+}
+
+// The launch directory stays immutable for reconnects. Never interpret PTY
+// text (including OSC escape sequences) as authority to switch repositories.
+export async function shellDirectory(session: PtySession): Promise<string | null> {
+  if (process.platform !== "linux" || !session.pid || session.exited) return null;
+  const cwd = await fs.promises.readlink(`/proc/${session.pid}/cwd`).catch(() => null);
+  return cwd && path.isAbsolute(cwd) && !session.exited && sessions.get(session.id) === session ? cwd : null;
+}
+
+export async function activePtyDirectories() {
+  const live = [...sessions.values()].filter((session) => !session.exited);
+  const current = await Promise.all(live.map(shellDirectory));
+  return [...live.map((session) => session.cwd), ...current.filter((dir): dir is string => !!dir)];
 }
 
 /** Read-only inventory for the quit/update guard. */
@@ -364,16 +381,59 @@ interface UpgradeHead {
  * WS 断开只 detach（进保留期），到期无续接才杀 shell；stale close（接管后
  * 旧端的 close）因 attachedWs 已换新，不会误杀。
  */
-function wirePtySocket(id: string, session: PtySession, ws: WebSocket): void {
+// Keep only output that had no attached reader. Auth terminals already own their
+// initialOutput replay and must never share this buffer.
+const pendingOutput = new WeakMap<PtySession, { text: string; truncated: boolean }>();
+const MAX_PENDING_CHARS = 64 * 1024;
+
+// Opt-in binary frames carry the live shell directory. Text frames remain
+// exclusively terminal output. Check on attach and at most once per burst.
+const scheduleDirectory = new WeakMap<WebSocket, () => void>();
+function trackDirectory(session: PtySession, ws: WebSocket) {
+  let last: string | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const update = async () => {
+    timer = undefined;
+    const cwd = await shellDirectory(session);
+    if (cwd !== last && attachedWs.get(session.id) === ws && ws.readyState === ws.OPEN) {
+      ws.send(Buffer.from(cwd ?? ""));
+      last = cwd;
+    }
+  };
+  scheduleDirectory.set(ws, () => {
+    timer ??= setTimeout(update, 180);
+  });
+  ws.once("close", () => clearTimeout(timer));
+  void update();
+}
+
+function wirePtySocket(id: string, session: PtySession, ws: WebSocket, trackCwd: boolean): void {
+  if (trackCwd && process.platform === "linux" && !id.startsWith("acp-auth-")) trackDirectory(session, ws);
   const initial = session.initialOutput?.();
   if (initial && ws.readyState === ws.OPEN) ws.send(initial);
+  const pending = pendingOutput.get(session);
+  if (pending && ws.readyState === ws.OPEN) {
+    if (pending.truncated) ws.send("\r\n[断线期间输出过长，仅保留末尾内容]\r\n");
+    ws.send(pending.text);
+    pendingOutput.delete(session);
+  }
   if (!wiredSessions.has(session)) {
     wiredSessions.add(session);
     // One pair of listeners per shell. Reconnects only change the owner.
     session.onData((data) => {
       if (sessions.get(id) !== session) return;
       const socket = attachedWs.get(id);
-      if (socket && socket.readyState === socket.OPEN) socket.send(data);
+      if (socket && socket.readyState === socket.OPEN) {
+        socket.send(data);
+        scheduleDirectory.get(socket)?.();
+      } else if (!id.startsWith("acp-auth-")) {
+        const previous = pendingOutput.get(session);
+        const text = (previous?.text ?? "") + data;
+        pendingOutput.set(session, {
+          text: text.slice(-MAX_PENDING_CHARS),
+          truncated: !!previous?.truncated || text.length > MAX_PENDING_CHARS,
+        });
+      }
     });
     session.onExit((code) => {
       if (sessions.get(id) !== session) return;
@@ -448,6 +508,7 @@ export async function attachPtyUpgrade(server: http.Server): Promise<void> {
       return;
     }
     const ptyId = (url.searchParams.get("ptyId") || "").slice(0, 64) || `pty-${Date.now()}`;
+    const trackCwd = url.searchParams.get("trackCwd") === "1";
     const size = clampPtySize(
       parseInt(url.searchParams.get("cols") || "80", 10),
       parseInt(url.searchParams.get("rows") || "24", 10)
@@ -462,7 +523,7 @@ export async function attachPtyUpgrade(server: http.Server): Promise<void> {
       const resumed = tryResumePtySession(ptyId);
       if (resumed) {
         attachPtySocket(ptyId, ws);
-        wirePtySocket(ptyId, resumed, ws);
+        wirePtySocket(ptyId, resumed, ws, trackCwd);
         try {
           if (ws.readyState === ws.OPEN) ws.send(`\r\n\x1b[90m[已续接会话]\x1b[0m\r\n`);
         } catch {
@@ -489,7 +550,7 @@ export async function attachPtyUpgrade(server: http.Server): Promise<void> {
         return;
       }
       attachPtySocket(ptyId, ws);
-      wirePtySocket(ptyId, session, ws);
+      wirePtySocket(ptyId, session, ws, trackCwd);
     });
   });
 }

@@ -3,7 +3,7 @@ import { GitRemotePanel } from "./GitRemotePanel";
 import { useMutation, useQueryClient, useQuery, useIsMutating } from "@tanstack/react-query";
 import { X, RefreshCw, FileDiff, Columns2, AlignLeft, Plus, Undo2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
+import { GitBranchesPanel } from "./GitBranchesPanel";
 import { Textarea } from "@/components/ui/textarea";
 import { useStudioStore, sessionOf } from "@/stores/useStudioStore";
 import { isDirty, useWorkbenchStore } from "@/stores/useWorkbenchStore";
@@ -18,7 +18,6 @@ import {
   gitRestore,
   guessLanguage,
   type GitFileChange,
-  type GitFileResult,
 } from "@/lib/universal-api";
 import { useGitStatusQuery, useGitFileQuery, invalidateGit } from "@/lib/acp-queries";
 
@@ -43,7 +42,15 @@ function statusLabel(s: string): { text: string; variant: "success" | "neutral" 
   return { text: s, variant: "outline" };
 }
 
-export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClose, cwd, initialFilePath }) => {
+export const GitChangesModal: React.FC<GitChangesModalProps> = ({
+  isOpen,
+  onClose,
+  cwd: sessionCwd,
+  initialFilePath,
+}) => {
+  const target = useStudioStore((s) => s.gitCwd);
+  const cwd = target ?? sessionCwd;
+  const external = !!target && target !== sessionCwd;
   const qc = useQueryClient();
   const [selected, setSelected] = useState<string | null>(null);
   const [view, setView] = useState<"split" | "unified">("split");
@@ -57,7 +64,9 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
 
   const [scope, setScope] = useState<"working" | "staged">("working");
   const [panel, setPanel] = useState<"changes" | "branches" | "log" | "stash" | "remote">("changes");
-  const [draft, setDraft] = useState("");
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const draft = drafts[cwd ?? ""] ?? "";
+  const setDraft = (text: string) => setDrafts((prev) => ({ ...prev, [cwd ?? ""]: text }));
   const [name, setName] = useState("");
   const workspace = useQuery({
     queryKey: ["universal", "git", "workspace", cwd],
@@ -65,6 +74,7 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
     enabled: !!cwd && isOpen,
   });
   const data = workspace.data;
+  const branchMismatch = !!data?.branch && !!branch && data.branch !== branch;
   const fileQuery = useGitFileQuery(cwd, selected, isOpen && panel === "changes", scope);
   const detail = fileQuery.data;
   const refresh = () => {
@@ -140,13 +150,13 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
     else setSelected(null);
   }, [selected, scope, isOpen, initialFilePath, statusQuery.data]);
   useEffect(() => {
-    setDraft("");
     setName("");
   }, [cwd]);
   if (!isOpen) return null;
   const queryError =
     (statusQuery.error as Error | null)?.message ?? fileQuery.error?.message ?? workspace.error?.message ?? null;
   const parsedDiff = parseUnifiedDiff(detail?.unified || "");
+  const modeChange = detail?.unified?.match(/^old mode (\d+)\nnew mode (\d+)$/m);
   const allLines =
     detail?.unified && parsedDiff.lines.length > 0
       ? parsedDiff.lines
@@ -210,6 +220,24 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
           </button>
         </div>
 
+        {external && (
+          <div role="status" className="flex shrink-0 items-center gap-2 border-b border-border py-2">
+            <Badge variant="warning">终端工作树</Badge>
+            <span className="min-w-0 flex-1 truncate font-mono" title={target}>
+              {target}
+            </span>
+            {sessionCwd && (
+              <Button
+                size="xs"
+                variant="outline"
+                disabled={busy}
+                onClick={() => useStudioStore.getState().setGitChangesOpen(true)}
+              >
+                返回会话项目
+              </Button>
+            )}
+          </div>
+        )}
         <nav className="flex items-center gap-1 overflow-x-auto py-2">
           {(
             [
@@ -245,7 +273,10 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
           )}
         </nav>
         {(msg || queryError) && (
-          <div className="p-2 mt-2 rounded-lg bg-background border border-border text-muted-foreground shrink-0">
+          <div
+            role="status"
+            className="mt-2 max-h-28 shrink-0 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border bg-background p-2 text-muted-foreground"
+          >
             {msg || queryError}
           </div>
         )}
@@ -262,94 +293,20 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
           />
         )}
         {panel === "branches" && (
-          <div className="space-y-3 overflow-auto py-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <Input
-                className="w-60"
-                placeholder="新分支名"
-                aria-label="新分支名"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-              />
-              <Button
-                size="sm"
-                disabled={busy || !name.trim()}
-                onClick={() => action("branch", name, "创建并切换到 " + name + "？")}
-              >
-                新建并切换
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={busy || !name.trim()}
-                onClick={() =>
-                  action("worktree", name, "基于 HEAD 新建独立工作树和分支 " + name + "？未提交内容不会复制。")
-                }
-              >
-                新建独立工作树
-              </Button>
-            </div>
-            <h3 className="font-semibold">工作树</h3>
-            {data?.worktrees.map((w) => (
-              <div className="flex items-center gap-3" key={w.dir}>
-                <Badge variant="outline">{w.branch}</Badge>
-                <span className="truncate font-mono" title={w.dir}>
-                  {w.dir}
-                </span>
-                <Button
-                  size="xs"
-                  className="ml-auto"
-                  variant="outline"
-                  disabled={w.dir === cwd || busy}
-                  onClick={() => {
-                    if (useWorkbenchStore.getState().tabs.some(isDirty)) {
-                      setMsg("请先保存编辑器中的修改。");
-                      return;
-                    }
-                    const state = useStudioStore.getState();
-                    const pending = sessionOf(state, "");
-                    if (
-                      (pending.draft || pending.attachments.length) &&
-                      !confirm("切换工作树将清空新会话草稿和附件，继续？")
-                    )
-                      return;
-                    state.setWorkspace(w.dir);
-                    onClose();
-                  }}
-                >
-                  {w.dir === cwd ? "当前" : "在此新建会话"}
-                </Button>
-              </div>
-            ))}
-            <h3 className="font-semibold">本地分支</h3>
-            {data?.branches.map((b) => (
-              <div className="flex items-center gap-2 border-b border-border py-1" key={b}>
-                <span className="mr-auto truncate font-mono">{b}</span>
-                {branch === b ? (
-                  "当前分支"
-                ) : (
-                  <>
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      disabled={busy}
-                      onClick={() => action("switch", b, "切换到 " + b + "？")}
-                    >
-                      切换
-                    </Button>
-                    <Button
-                      size="xs"
-                      variant="ghost"
-                      disabled={busy}
-                      onClick={() => action("merge", b, "快进合并 " + b + " 到 " + branch + "？")}
-                    >
-                      快进合并
-                    </Button>
-                  </>
-                )}
-              </div>
-            ))}
-          </div>
+          <GitBranchesPanel
+            data={data}
+            branch={branch}
+            name={name}
+            setName={setName}
+            busy={busy}
+            external={external}
+            action={action}
+            warn={setMsg}
+            onClose={onClose}
+            manage={(tree, operation, question) =>
+              run(() => gitOperation(cwd!, "worktree", { operation, snapshot: tree.snapshot }), question)
+            }
+          />
         )}
         {panel === "log" && (
           <pre className="overflow-auto rounded-lg bg-muted/50 p-3 leading-6">{data?.log || "暂无提交记录"}</pre>
@@ -401,6 +358,11 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                       {group.map((f) => {
                         const lab = statusLabel(kind === "working" ? f.worktree : f.index);
                         const path = f.path;
+                        const reviewed = scope === "working" && selected === path && detail?.file === path;
+                        const snapshot =
+                          reviewed && !truncated && !fileQuery.isFetching && !queryError && !branchMismatch
+                            ? detail.restoreSnapshot
+                            : null;
                         return (
                           <div
                             key={path}
@@ -455,11 +417,18 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                                     variant="ghost"
                                     size="icon-xs"
                                     aria-label={"放弃未暂存修改 " + path}
-                                    title="放弃该文件未暂存修改"
-                                    disabled={busy}
+                                    title={
+                                      !reviewed
+                                        ? "请先选择文件查看工作区差异"
+                                        : snapshot
+                                          ? "放弃该文件未暂存修改"
+                                          : "无法核对完整差异，请刷新或在终端检查"
+                                    }
+                                    disabled={busy || !snapshot}
                                     onClick={() =>
+                                      snapshot &&
                                       discard(
-                                        () => gitRestore(cwd!, path),
+                                        () => gitRestore(cwd!, path, snapshot),
                                         "将 " + path + " 恢复为暂存区版本？此文件全部未暂存修改会丢失。",
                                       )
                                     }
@@ -479,6 +448,7 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                   <p className="text-muted-foreground">工作区干净，无变更。</p>
                 )}
               </div>
+              {branchMismatch && !busy && <p className="text-warning">当前分支已变化，请刷新并重新审查。</p>}
               <Textarea
                 placeholder="提交说明"
                 aria-label="提交说明"
@@ -490,7 +460,8 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={!data?.index}
+                  disabled={!data?.index || external}
+                  title={external ? "请在这个工作树新建会话后起草" : undefined}
                   onClick={() =>
                     askAgent("请只读检查当前仓库的 git diff --cached，生成一条简洁的提交说明，不要执行提交。")
                   }
@@ -502,12 +473,15 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                   className="flex-1"
                   disabled={
                     busy ||
+                    !!queryError ||
+                    branchMismatch ||
+                    !files.some((f) => f.staged) ||
                     !data?.index ||
                     !draft.trim() ||
                     statusQuery.data?.truncated ||
                     files.some((f) => f.conflict)
                   }
-                  onClick={() => action("commit", draft, "提交当前分支全部已暂存内容？")}
+                  onClick={() => action("commit", draft, `将全部已暂存内容提交到 ${branch}？`)}
                 >
                   提交暂存区
                 </Button>
@@ -519,7 +493,7 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                   <span className="truncate font-mono">
                     {scope === "working" ? "暂存区 → 工作区" : "HEAD → 暂存区"} · {selected}
                   </span>
-                  {files.find((f) => f.path === selected)?.conflict && (
+                  {!external && files.find((f) => f.path === selected)?.conflict && (
                     <Button
                       size="xs"
                       variant="outline"
@@ -533,7 +507,12 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                   )}
                 </div>
               )}
-              {detail?.truncated && <p className="text-warning">差异已截断，分块操作已禁用。</p>}
+              {modeChange && (
+                <p className="mb-2 font-mono">
+                  文件模式 {modeChange[1]} → {modeChange[2]}
+                </p>
+              )}
+              {detail?.truncated && <p className="text-warning">差异已截断，无法分块操作或放弃整份修改。</p>}
               {!selected ? (
                 <div className="text-muted-foreground p-3">左侧选择文件查看变更。</div>
               ) : !detail ? (
@@ -546,12 +525,12 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({ isOpen, onClos
                 <div>
                   {truncated && (
                     <div className="mb-2 rounded-lg border border-border bg-muted/40 px-2 py-1 text-[11px] text-muted-foreground">
-                      差异较大，仅显示前 2000 行（共 {allLines.length} 行）。
+                      仅显示前 2000 行（共 {allLines.length} 行），无法分块操作或放弃整份修改。
                     </div>
                   )}
                   {groups.map((group, i) => {
                     const h =
-                      group[0]?.type === "hunk" && detail.hunks?.[i]?.label === group[0]?.content
+                      !truncated && group[0]?.type === "hunk" && detail.hunks?.[i]?.label === group[0]?.content
                         ? detail.hunks[i]
                         : undefined;
                     return (

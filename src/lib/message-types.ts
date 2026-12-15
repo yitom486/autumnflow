@@ -4,6 +4,8 @@ export interface Message {
   role: "user" | "assistant" | "system";
   /** Durable SQLite entry ID (for checkpoint fork/rewind). */
   entryId?: number;
+  /** Accepted mid-turn user message, identified independently of its text. */
+  steer?: { turnId: string; requestId: string };
   /** Structured notice kind (`af.notice`) for quota/retry/error banners. */
   noticeKind?: "quota" | "retry" | "error" | "info";
   /** Optional epoch ms when a rate-limit / quota notice resets. */

@@ -101,7 +101,7 @@ export interface LaunchedWebStack {
  * Launch a real isolated full-stack AutumnFlow instance for Chromium E2E:
  * - Real standalone Chord StudioCore daemon (SQLite WAL + MCP + RuntimeManager)
  * - Real Bun HTTP Gateway attached to that daemon, serving built `dist/`
- * - Two real stdio Mock ACP runtimes (`mock-alpha`, `mock-beta`)
+ * - Local stdio fixtures for ACP and native Codex App Server steering
  * - Real headless Chromium connected via Playwright
  */
 export async function launchWebStack(options?: {
@@ -135,6 +135,15 @@ export async function launchWebStack(options?: {
       env: { MOCK_PERMISSION_MODES: "1" },
       defaultCwd: workspaceA,
       builtin: false,
+    },
+    {
+      id: "mock-native",
+      runtimeId: "codex-native",
+      name: "mock-native",
+      title: "Native Fixture",
+      command: process.execPath,
+      args: [path.join(projectRoot, "tests/fixtures/mock-codex-app-server.mjs"), "--studio"],
+      defaultCwd: workspaceA,
     },
     {
       id: "mock-beta",

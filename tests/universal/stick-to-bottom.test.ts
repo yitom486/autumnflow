@@ -15,7 +15,6 @@ describe("stick to bottom", () => {
 
   it("preserves a reader's position through growth and resumes on an explicit jump", async () => {
     let observeResize = () => {};
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     vi.stubGlobal("ResizeObserver", class {
       constructor(callback: ResizeObserverCallback) {
         observeResize = () => callback([{

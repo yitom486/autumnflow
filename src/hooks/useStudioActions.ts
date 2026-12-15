@@ -2,6 +2,7 @@ import { useCallback, useRef } from "react";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { SessionItem } from "@/components/universal/Sidebar";
 import type { SessionSettings } from "@/components/universal/SessionSettingsModal";
+import { useSteerReceipts } from "@/hooks/useSteerReceipts";
 import { useSlashCommands } from "@/hooks/useSlashCommands";
 import type { StudioSessionView } from "@/hooks/useStudioSessionView";
 import { withChordRef } from "@/lib/chord-client";
@@ -20,6 +21,7 @@ import { useStudioStore, sessionOf } from "@/stores/useStudioStore";
 import { AgentRuntime, ConversationView } from "../../shared/contracts";
 import {
   normalizeDurablePromptBlock,
+  queuedSteerRequestId,
   toStrictJson,
   type BackgroundTaskItem,
   type DurableImage,
@@ -75,6 +77,7 @@ export function useStudioActions({
     supportsCompaction,
     supportsSteeringInject,
   } = view;
+  const { beginSteer, steerReceipts } = useSteerReceipts(activeConversationId);
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
   const formRequestIds = useRef(new WeakMap<object, string>());
 
@@ -161,7 +164,7 @@ export function useStudioActions({
       if (targetCwd) {
         handleSelectWorkspace(targetCwd);
       }
-      useStudioStore.getState().setActiveConversationId(null, { sessionId: null });
+      useStudioStore.getState().setActiveConversationId(null, { sessionId: null, newDraft: true });
     },
     [handleSelectWorkspace, autoSelectedRef, setSessionError],
   );
@@ -175,6 +178,7 @@ export function useStudioActions({
         const targetAgentId = settings.agentId?.trim() || st.activeAgentId;
         const cwd = settings.cwd?.trim() || effectiveCwd || null;
         if (cwd) handleSelectWorkspace(cwd);
+        const origin = useStudioStore.getState();
         const preferredModeId = st.agentPrefs?.[targetAgentId]?.modeId ?? null;
         const preferredApprovalMode = st.agentPrefs?.[targetAgentId]?.approvalMode;
         const created = await convList.createConversation({
@@ -188,6 +192,7 @@ export function useStudioActions({
         });
         autoSelectedRef.current = true;
         st.setActiveConversationId(created.conversationId, {
+          createdFrom: origin,
           agentId: targetAgentId,
           sessionId: created.externalSessionId,
         });
@@ -228,6 +233,7 @@ export function useStudioActions({
         });
         autoSelectedRef.current = true;
         st.setActiveConversationId(created.conversationId, {
+          createdFrom: st,
           agentId: st.activeAgentId,
           sessionId: created.externalSessionId,
         });
@@ -397,6 +403,8 @@ export function useStudioActions({
         }))
         .filter((img) => Boolean(img.src));
 
+      const requestId = makeRequestId();
+      const finishSteer = opts?.delivery === "steer" ? beginSteer(requestId, text) : undefined;
       st.setAttachments([]);
       setSessionError(null);
 
@@ -420,6 +428,7 @@ export function useStudioActions({
             targetConvId = created.conversationId;
             autoSelectedRef.current = true;
             cur.setActiveConversationId(created.conversationId, {
+              createdFrom: cur,
               agentId: cur.activeAgentId,
               sessionId: created.externalSessionId,
             });
@@ -427,7 +436,7 @@ export function useStudioActions({
 
           draftKey = String(targetConvId);
           const payload = {
-            requestId: makeRequestId(),
+            requestId,
             text,
             ...(opts?.displayText ? { displayText: opts.displayText } : {}),
             blocks,
@@ -435,24 +444,24 @@ export function useStudioActions({
             delivery: opts?.delivery ?? "auto",
           };
 
-          if (targetConvId === activeConversationId && convView.ref) {
-            await convView.send(payload);
-          } else {
-            await withChordRef(
-              ConversationView,
-              { conversationId: targetConvId },
-              (ref) => ref.send(payload, BACKGROUND_CONTEXT),
-            );
-          }
+          const result = targetConvId === activeConversationId && convView.ref
+            ? await convView.send(payload)
+            : await withChordRef(
+                ConversationView,
+                { conversationId: targetConvId },
+                (ref) => ref.send(payload, BACKGROUND_CONTEXT),
+              );
+          finishSteer?.(result.outcome);
         } catch (err) {
           const latest = useStudioStore.getState();
           const draft = sessionOf(latest, draftKey);
           latest.setAttachments([...stagedAttachments, ...draft.attachments], draftKey);
           if (text) latest.setDraft([text, draft.draft].filter(Boolean).join("\n"), draftKey);
+          finishSteer?.("restored", err);
           if (isAuthRequiredError(err)) {
             useStudioStore.getState().setAuthOk(st.activeAgentId, false);
             useStudioStore.getState().setAuthOpen(true);
-          } else {
+          } else if (!finishSteer) {
             reportError("SendPrompt", err);
             setSessionError(err instanceof Error ? err.message : String(err));
           }
@@ -465,7 +474,7 @@ export function useStudioActions({
       sendChainRef.current = run.catch(() => {});
       await run;
     },
-    [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError],
+    [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError, beginSteer],
   );
 
   const handleStop = useCallback(async () => {
@@ -545,15 +554,17 @@ export function useStudioActions({
     async (id: string) => {
       const submissionId = Number(id);
       if (!Number.isInteger(submissionId)) return;
+      const item = convView.inbox?.items.find((entry) => entry.submissionId === submissionId);
+      if (!item) return;
+      const finishSteer = beginSteer(queuedSteerRequestId(item), item.displayText || item.text || "附件");
       try {
-        if (!(await convView.steerQueued(submissionId)).steered)
-          setSystemBanner("未插话，当前轮次已结束或消息正在处理。");
+        const { steered } = await convView.steerQueued(submissionId);
+        finishSteer?.(steered ? "steered" : "unavailable");
       } catch (err) {
-        reportError("SteerQueued", err);
-        setSystemBanner(err instanceof Error ? err.message : String(err));
+        finishSteer?.("unconfirmed", err);
       }
     },
-    [convView, setSystemBanner],
+    [convView, beginSteer],
   );
 
   const handleChangeQueue = useCallback(
@@ -951,6 +962,7 @@ export function useStudioActions({
     handleStop,
     handleResumeInterrupted,
     handleSteer,
+    steerReceipts,
     handleWithdraw,
     handleChangeQueue,
     handlePrioritizeQueued,

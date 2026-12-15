@@ -1,6 +1,7 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AcpComposer } from "@/components/assistant/AcpComposer";
+import { SteerReceipts } from "@/components/assistant/SteerReceipts";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 import { StudioHeader } from "@/components/universal/StudioHeader";
 import { StatusBar } from "@/components/universal/StatusBar";
@@ -9,6 +10,7 @@ import { SessionDeleteDialog } from "@/components/universal/SessionDeleteDialog"
 import { Sidebar } from "@/components/universal/Sidebar";
 import { InteractionPanel } from "@/components/universal/InteractionPanel";
 import { BackgroundTasksBar } from "@/components/universal/BackgroundTasksBar";
+import { SessionWorkspace } from "@/components/workbench/SessionWorkspace";
 import { StudioModals } from "@/components/universal/StudioModals";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TitleBar } from "@/components/universal/TitleBar";
@@ -23,7 +25,7 @@ import {
   useTaskCompletionNotification,
   useWorkbenchCommands,
 } from "@/hooks";
-import { projectTranscriptAndLiveToMessages } from "@/lib/durable-view-adapter";
+import { projectTranscriptAndLiveToMessages, projectTranscriptMessages } from "@/lib/durable-view-adapter";
 import { useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
 
 const FileTreePanel = lazy(() => import("@/components/workbench/FileTreePanel"));
@@ -151,6 +153,11 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         }
         onResumeInterrupted={(msg) => void actions.handleResumeInterrupted(msg)}
       />
+      <SteerReceipts
+        receipts={actions.steerReceipts}
+        history={projectTranscriptMessages(stream.transcript)}
+        turnId={stream.live?.active ? stream.live.turnId : null}
+      />
       {belowChat}
     </AcpAssistantProvider>
   );
@@ -171,6 +178,9 @@ export default function App() {
 
   // Live Chord subscriptions & pure Durable projections
   const view = useStudioSessionView(s);
+  const terminalCwd = activeConversationId == null
+    ? view.effectiveCwd
+    : view.convList.catalog?.byId[String(activeConversationId)]?.cwd || view.convView.meta?.cwd || view.effectiveCwd;
   const deleteTarget = deleteTargetId == null ? undefined : view.convList.catalog?.byId[String(deleteTargetId)];
   const deleteAgent = view.agents.find((agent) => agent.id === deleteTarget?.agentId);
   const externalDeleteDisabledReason = !deleteAgent?.status.connected
@@ -348,7 +358,7 @@ export default function App() {
           defaultSize={hasTabs ? "440px" : undefined}
           className="overflow-hidden"
         >
-          <div className="h-full flex flex-col min-w-0">
+          <SessionWorkspace cwd={terminalCwd} tasks={backgroundTasks}>
             <StudioHeader
               agents={view.agents}
               activeAgentId={s.activeAgentId}
@@ -492,7 +502,7 @@ export default function App() {
                 </>
               }
             />
-          </div>
+          </SessionWorkspace>
         </ResizablePanel>
       </ResizablePanelGroup>
 
@@ -529,8 +539,6 @@ export default function App() {
         customOpen={customOpen}
         gitChangesOpen={s.gitChangesOpen}
         gitDiffFile={s.gitDiffFile}
-        terminalOpen={s.terminalOpen}
-        terminalTasks={backgroundTasks}
         modelsOpen={s.modelsOpen}
         observabilityOpen={observabilityOpen}
         onCloseAuth={() => s.setAuthOpen(false)}
@@ -538,7 +546,6 @@ export default function App() {
         onCloseProviders={() => s.setProvidersOpen(false)}
         onCloseCustom={() => setCustomOpen(false)}
         onCloseGitChanges={() => s.setGitChangesOpen(false)}
-        onCloseTerminal={() => s.setTerminalOpen(false)}
         onCloseModels={() => s.setModelsOpen(false)}
         onCloseObservability={() => setObservabilityOpen(false)}
         onElicitationRespond={actions.handleElicRespond}

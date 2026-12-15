@@ -499,6 +499,7 @@ const BackgroundTasksSchema = obj({
 }) as Schema<BackgroundTasksState>;
 
 const UserEntryDataSchema = obj({
+  steerTurnId: opt(str()),
   requestId: nullableStr,
   text: str(),
   displayText: str(),

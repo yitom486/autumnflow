@@ -432,9 +432,10 @@ const ToolActivityCard: React.FC<ToolActivityCardProps> = memo(({ tool, state })
     const st = useStudioStore.getState();
     const toolCwd =
       strField(tool.rawInput, ["cwd", "workdir", "workDir", "dir", "directory"]) || null;
-    st.setTerminalCwd(toolCwd);
-    st.setTerminalPrefill(strField(tool.rawInput, ["CommandLine", "command", "cmd", "script", "code"]) ?? cmd);
-    st.setTerminalOpen(true);
+    st.setTerminalOpen(true, {
+      cwd: toolCwd,
+      command: strField(tool.rawInput, ["CommandLine", "command", "cmd", "script", "code"]) ?? cmd,
+    });
   };
 
   const statusTone = isFailed

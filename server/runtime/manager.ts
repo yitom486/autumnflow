@@ -35,6 +35,7 @@ import { dangerousRootReason } from "../universal/security";
 import type { Observation } from "@earendil-works/pi-durable";
 import {
   extractModeFromConfigOptions,
+  queuedSteerRequestId,
   syncMetaModeId,
   toStrictJson,
   type BackgroundTaskItem,
@@ -779,6 +780,7 @@ export class RuntimeManager {
           kind: "af.user",
           data: {
             requestId: input.requestId ?? `steer-${randomUUID()}`,
+            steerTurnId: active.turnId,
             text: input.text,
             displayText: input.displayText ?? input.text,
             blocks,
@@ -1128,7 +1130,7 @@ export class RuntimeManager {
         conversationId,
         {
           ...item,
-          requestId: "steer-" + item.requestId,
+          requestId: queuedSteerRequestId(item),
           delivery: "steer",
         },
         active.turnId,

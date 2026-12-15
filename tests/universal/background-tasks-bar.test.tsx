@@ -8,8 +8,6 @@ import {
 } from "../../src/components/universal/BackgroundTasksBar";
 import type { BackgroundTaskItem } from "../../shared/durable-types";
 
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 function makeTask(overrides: Partial<BackgroundTaskItem> = {}): BackgroundTaskItem {
   const now = Date.now();
   return {

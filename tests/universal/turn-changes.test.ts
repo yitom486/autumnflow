@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createElement as h, type ComponentProps } from "react";
-import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
+import { act, createElement as h, type ComponentProps } from "react";
+import { cleanupTestRoots, createTestRoot, waitForText } from "../helpers/react-root";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { TurnChanges } from "@/components/assistant/TurnChanges";
 
@@ -38,33 +37,26 @@ beforeEach(() => {
   }) as unknown as typeof fetch;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await cleanupTestRoots();
   globalThis.fetch = realFetch;
   globalThis.confirm = realConfirm;
   vi.restoreAllMocks();
 });
 
 async function renderTurnChanges(props: ComponentProps<typeof TurnChanges>) {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const el = document.createElement("div");
-  document.body.appendChild(el);
-  const root = createRoot(el);
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const { el, root } = createTestRoot();
   await act(async () => {
     root.render(h(QueryClientProvider, { client: qc }, h(TurnChanges, props)));
   });
-  // 多轮 flush：query 取数 -> setState -> 重渲染逐轮推进
-  for (let i = 0; i < 6; i++) {
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-  }
-  return { el, root };
+  return el;
 }
 
 describe("TurnChanges (per-turn revert)", () => {
   it("lists files with git status and reverts one by one", async () => {
     globalThis.confirm = () => true;
-    const { el, root } = await renderTurnChanges({
+    const el = await renderTurnChanges({
       open: true,
       onClose: () => {},
       cwd: "D:/repo",
@@ -73,7 +65,7 @@ describe("TurnChanges (per-turn revert)", () => {
     });
     expect(el.innerHTML).toContain("a.ts");
     expect(el.innerHTML).toContain("b.ts");
-    expect(el.innerHTML).toContain("修改");
+    await waitForText(el, "修改");
     expect(el.textContent).not.toContain("撤销本轮");
     await act(async () => {
       el.querySelector<HTMLButtonElement>('button[title="在当前弹窗内查看 Diff"]')!.click();
@@ -85,17 +77,10 @@ describe("TurnChanges (per-turn revert)", () => {
     await act(async () => {
       (revertBtn as HTMLElement).click();
     });
-    for (let i = 0; i < 6; i++) {
-      await act(async () => {
-        await new Promise((r) => setTimeout(r, 50));
-      });
-    }
+    await waitForText(el, "已撤销本轮修改 · a.ts");
     expect(testGlobal.__calls.join("\n")).toContain("POST");
     expect(testGlobal.__calls.join("\n")).not.toContain("/git/restore");
     expect(testGlobal.__calls.join("\n")).toContain("/fs/write");
-    expect(el.innerHTML).toContain("已撤销本轮修改 · a.ts");
-    root.unmount();
-    el.remove();
   });
 
   it("hides revert actions outside a git repo", async () => {
@@ -106,15 +91,13 @@ describe("TurnChanges (per-turn revert)", () => {
       }
       throw new Error("unexpected fetch: " + url);
     }) as unknown as typeof fetch;
-    const { el, root } = await renderTurnChanges({
+    const el = await renderTurnChanges({
       open: true, onClose: () => {}, cwd: "D:/plain", files: ["a.ts"],
     });
     expect(el.innerHTML).toContain("a.ts");
-    // 错误态已到，但说明文案含“还原”二字，故断言按钮级：无还原按钮
+    await waitForText(el, "未能读取 Git 状态");
     expect(
       Array.from(el.querySelectorAll("button")).filter((b) => b.textContent?.includes("撤销本轮")).length
     ).toBe(0);
-    root.unmount();
-    el.remove();
   });
 });

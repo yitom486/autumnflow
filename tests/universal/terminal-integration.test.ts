@@ -18,7 +18,7 @@ import {
   buildTerminalExportFilename,
   newPtyId,
 } from "@/components/universal/TerminalDrawer";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
 
 let termMsgSeq = 0;
 
@@ -60,7 +60,7 @@ async function renderToolMessage(toolCalls: NonNullable<Message["toolCalls"]>) {
 
 describe("terminal integration (P0/P1)", () => {
   it("terminal tool row offers open-in-terminal that only prefills (never executes)", async () => {
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null });
+    useStudioStore.getState().resetStudio();
     const { el, root } = await renderToolMessage([
       {
         id: "t1",
@@ -78,11 +78,11 @@ describe("terminal integration (P0/P1)", () => {
       (btn as HTMLElement).click();
     });
     const st = useStudioStore.getState();
-    expect(st.terminalPrefill).toBe("npm install");
-    expect(st.terminalOpen).toBe(true);
-    root.unmount();
+    expect(sessionOf(st).terminal?.request?.command).toBe("npm install");
+    expect(sessionOf(st).terminal?.open).toBe(true);
+    await act(async () => root.unmount());
     el.remove();
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null });
+    useStudioStore.getState().resetStudio();
   });
 
   it("preserves exact multiline commands beyond the display preview", async () => {
@@ -96,16 +96,16 @@ describe("terminal integration (P0/P1)", () => {
           .find((b) => b.textContent?.includes("终端打开"))!
           .click(),
       );
-      expect(useStudioStore.getState().terminalPrefill).toBe(command);
+      expect(sessionOf(useStudioStore.getState()).terminal?.request?.command).toBe(command);
     } finally {
       await act(async () => root.unmount());
       el.remove();
-      useStudioStore.setState({ terminalOpen: false, terminalPrefill: null });
+      useStudioStore.getState().resetStudio();
     }
   });
 
   it("open-in-terminal carries the tool cwd (null falls back to workspace)", async () => {
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null });
+    useStudioStore.getState().resetStudio();
     const { el, root } = await renderToolMessage([
       {
         id: "t-cwd",
@@ -123,11 +123,11 @@ describe("terminal integration (P0/P1)", () => {
       (btn as HTMLElement).click();
     });
     const st = useStudioStore.getState();
-    expect(st.terminalPrefill).toBe("go build ./...");
-    expect(st.terminalCwd).toBe("D:/repo/proj");
-    root.unmount();
+    expect(sessionOf(st).terminal?.request?.command).toBe("go build ./...");
+    expect(sessionOf(st).terminal?.request?.cwd).toBe("D:/repo/proj");
+    await act(async () => root.unmount());
     el.remove();
-    useStudioStore.setState({ terminalOpen: false, terminalPrefill: null, terminalCwd: null });
+    useStudioStore.getState().resetStudio();
   });
 
   it("generates stable-format pty ids", () => {
@@ -142,7 +142,7 @@ describe("terminal integration (P0/P1)", () => {
     expect(
       Array.from(el.querySelectorAll("button")).some((b) => b.textContent?.includes("终端打开")),
     ).toBe(false);
-    root.unmount();
+    await act(async () => root.unmount());
     el.remove();
   });
 

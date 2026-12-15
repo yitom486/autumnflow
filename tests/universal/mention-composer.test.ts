@@ -1,7 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
-import { createElement as h, useEffect, useState, type ComponentProps } from "react";
+import { act, createElement as h, useEffect, useState, type ComponentProps } from "react";
 import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useAui } from "@assistant-ui/react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
@@ -112,7 +111,7 @@ describe("@-mention composer integration", () => {
       type: "resource",
       resource: { uri: "file:///src/a.ts", text: "export {};" },
     });
-    root.unmount();
+    await act(async () => root.unmount());
     el.remove();
   });
 });

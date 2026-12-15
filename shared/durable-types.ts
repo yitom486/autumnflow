@@ -181,6 +181,8 @@ export type SubagentLiveState = {
 // ── Immutable Transcript Entries ──
 
 export type UserEntryData = {
+  /** Only set after the runtime accepts a mid-turn steer. */
+  steerTurnId?: string;
   requestId: string | null;
   text: string;
   displayText: string;
@@ -361,6 +363,8 @@ export type InboxItemState = {
   images: DurableImage[];
   createdAt: number;
 };
+
+export const queuedSteerRequestId = (item: InboxItemState) => "steer-" + item.requestId;
 
 export type InboxState = {
   paused?: boolean;

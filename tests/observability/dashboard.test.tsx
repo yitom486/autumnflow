@@ -9,8 +9,6 @@ import type {
   ObservabilityTraceView,
 } from "../../shared/observability";
 
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 const apiMocks = vi.hoisted(() => ({
   getObservabilityOverview: vi.fn<(windowMs: number) => Promise<ObservabilityOverview>>(),
   getObservabilityTraces: vi.fn<() => Promise<ObservabilityTraceSummary[]>>(),

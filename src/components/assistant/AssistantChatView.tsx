@@ -810,6 +810,12 @@ const UserMessageView: React.FC = React.memo(() => {
             <MessagePrimitive.Parts components={USER_MESSAGE_PARTS} />
             {/* 底部 meta 单行：常驻挂载，只换透明度，宽高恒定不挤布局 */}
             <div className="flex items-center justify-end gap-0.5 pt-1.5">
+              {acp?.steer && (
+                <span className="mr-1.5 inline-flex items-center gap-1 text-[11px] font-medium text-muted-foreground">
+                  <Check className="size-3 text-success" aria-hidden />
+                  本轮插话
+                </span>
+              )}
               {acp?.timestamp && (
                 <span className="text-[10px] font-mono text-muted-foreground/80 select-none mr-1">{acp.timestamp}</span>
               )}

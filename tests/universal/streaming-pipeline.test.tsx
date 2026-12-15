@@ -1,6 +1,6 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createIncrementalComplexMarkdownScanner,
   extractOpenMermaidTail,
@@ -31,10 +31,6 @@ import { useStudioStore } from "@/stores/useStudioStore";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { MessagePrimitive, ThreadPrimitive } from "@assistant-ui/react";
 import type { Message } from "@/lib/message-types";
-
-beforeEach(() => {
-  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-});
 
 afterEach(() => {
   vi.restoreAllMocks();

@@ -38,7 +38,6 @@ describe("useTaskCompletionNotification", () => {
   const taskDone = vi.fn(async (_payload: TaskDonePayload) => true);
 
   beforeEach(() => {
-    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     taskDone.mockClear();
     window.autumnflow = {
       platform: "linux",
@@ -49,7 +48,6 @@ describe("useTaskCompletionNotification", () => {
 
   afterEach(() => {
     delete window.autumnflow;
-    vi.unstubAllGlobals();
   });
 
   it("notifies once after the live turn settles and skips the next render", async () => {

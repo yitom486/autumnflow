@@ -5,8 +5,6 @@ import { act } from "react";
 import { Sidebar, type SessionItem } from "@/components/universal/Sidebar";
 import { isPosixEnvironment } from "@/stores/useStudioStore";
 
-(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
 describe("Sidebar workspace grouping", () => {
   beforeAll(() => {
     if (typeof Element !== "undefined") {

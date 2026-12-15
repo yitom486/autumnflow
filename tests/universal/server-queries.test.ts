@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { createElement as h } from "react";
-import { createRoot } from "react-dom/client";
+import { cleanupTestRoots, createTestRoot, waitForText } from "../helpers/react-root";
 import { act } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
@@ -59,40 +59,29 @@ beforeEach(() => {
   }) as unknown as typeof fetch;
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await cleanupTestRoots();
   globalThis.fetch = realFetch;
   vi.restoreAllMocks();
 });
 
-function makeClient() {
-  return new QueryClient({ defaultOptions: { queries: { retry: false } } });
-}
-
 async function renderWithClient(node: React.ReactElement) {
-  const qc = makeClient();
-  const el = document.createElement("div");
-  document.body.appendChild(el);
-  const root = createRoot(el);
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const { el, root } = createTestRoot();
   await act(async () => {
     root.render(h(QueryClientProvider, { client: qc }, node));
-    await new Promise((r) => setTimeout(r, 100));
   });
-  await act(async () => {
-    await new Promise((r) => setTimeout(r, 50));
-  });
-  return { el, root, qc };
+  return el;
 }
 
 describe("server state via TanStack Query & Chord RPC", () => {
   it("providers modal lists rows from the Chord providersRpc query", async () => {
-    const { el, root } = await renderWithClient(
+    const el = await renderWithClient(
       h(ProvidersModal, { isOpen: true, onClose: () => {}, agentId: "codex" }),
     );
     expect(providersRpc).toHaveBeenCalledWith("codex", "list", {});
-    expect(el.innerHTML).toContain("openai");
+    await waitForText(el, "openai");
     expect(el.innerHTML).toContain("apiType");
-    root.unmount();
-    el.remove();
   });
 
   it("workspace default query resolves gateway default", async () => {
@@ -100,19 +89,15 @@ describe("server state via TanStack Query & Chord RPC", () => {
       const q = useWorkspaceDefaultQuery();
       return h("div", null, q.data ? `WS:${q.data.path}` : "pending");
     };
-    const { el, root } = await renderWithClient(h(Probe));
-    expect(el.innerHTML).toContain("WS:/repo");
-    root.unmount();
-    el.remove();
+    const el = await renderWithClient(h(Probe));
+    await waitForText(el, "WS:/repo");
   });
 
   it("git modal lists status rows and selects the first file", async () => {
-    const { el, root } = await renderWithClient(
+    const el = await renderWithClient(
       h(GitChangesModal, { isOpen: true, onClose: () => {}, cwd: "/repo" }),
     );
-    expect(el.innerHTML).toContain("a.ts");
+    await waitForText(el, "a.ts");
     expect(el.innerHTML).toContain("main");
-    root.unmount();
-    el.remove();
   });
 });

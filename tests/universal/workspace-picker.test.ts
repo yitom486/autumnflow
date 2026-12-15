@@ -1,10 +1,9 @@
 /**
  * 内置工作区/目录选择面板 (WorkspacePickerModal) 单元测试
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { createElement as h } from "react";
-import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { act, createElement as h } from "react";
+import { cleanupTestRoots, createTestRoot } from "../helpers/react-root";
 import { WorkspacePickerModal } from "@/components/universal/WorkspacePickerModal";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 
@@ -42,7 +41,8 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await cleanupTestRoots();
   globalThis.fetch = realFetch;
   useWorkbenchStore.setState({
     workspacePickerOpen: false,
@@ -52,41 +52,33 @@ afterEach(() => {
 });
 
 async function renderModal() {
-  const el = document.createElement("div");
-  document.body.appendChild(el);
-  const root = createRoot(el);
+  const { el, root } = createTestRoot();
   await act(async () => {
     root.render(h(WorkspacePickerModal, null));
-    await new Promise((r) => setTimeout(r, 60));
   });
-  return { el, root };
+  return el;
 }
 
 describe("WorkspacePickerModal", () => {
   it("renders nothing when closed", async () => {
-    const { el, root } = await renderModal();
+    const el = await renderModal();
     expect(el.querySelector('[role="dialog"]')).toBeNull();
-    root.unmount();
-    el.remove();
   });
 
   it("renders directories and breadcrumbs when open", async () => {
     useWorkbenchStore.getState().openWorkspacePicker();
-    const { el, root } = await renderModal();
+    const el = await renderModal();
 
     expect(el.querySelector('[role="dialog"]')).toBeTruthy();
     expect(el.textContent).toContain("打开工作区文件夹");
     expect(el.textContent).toContain("backend");
     expect(el.textContent).toContain("frontend");
     expect(el.textContent).toContain("git");
-
-    root.unmount();
-    el.remove();
   });
 
   it("filters directory entries by query input", async () => {
     useWorkbenchStore.getState().openWorkspacePicker();
-    const { el, root } = await renderModal();
+    const el = await renderModal();
 
     const input = el.querySelector('input[placeholder*="过滤"]') as HTMLInputElement;
     expect(input).toBeTruthy();
@@ -99,19 +91,15 @@ describe("WorkspacePickerModal", () => {
     await act(async () => {
       nativeInputValueSetter?.call(input, "front");
       input.dispatchEvent(new Event("input", { bubbles: true }));
-      await new Promise((r) => setTimeout(r, 60));
     });
 
     expect(el.textContent).toContain("frontend");
     expect(el.textContent).not.toContain("backend");
-
-    root.unmount();
-    el.remove();
   });
 
   it("closes when close button is clicked", async () => {
     useWorkbenchStore.getState().openWorkspacePicker();
-    const { el, root } = await renderModal();
+    const el = await renderModal();
 
     const closeBtn = el.querySelector('button[title*="关闭"]') as HTMLButtonElement;
     expect(closeBtn).toBeTruthy();
@@ -121,8 +109,5 @@ describe("WorkspacePickerModal", () => {
     });
 
     expect(useWorkbenchStore.getState().workspacePickerOpen).toBe(false);
-
-    root.unmount();
-    el.remove();
   });
 });

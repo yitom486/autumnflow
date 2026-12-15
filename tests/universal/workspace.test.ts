@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { handleUniversal } from "../../server/universal/routes";
-import { useStudioStore } from "../../src/stores/useStudioStore";
+import { sessionOf, useStudioStore } from "../../src/stores/useStudioStore";
 import { authedRequest } from "../helpers/gateway-auth";
 
 describe("workspace and terminal routes", () => {
@@ -131,12 +131,24 @@ describe("workspace and terminal routes", () => {
 
   it("manages workspace and terminal state in useStudioStore", () => {
     const s = useStudioStore.getState();
-    expect(s.terminalOpen).toBe(false);
+    expect(sessionOf(s).terminal).toBeUndefined();
     expect(s.gitChangesOpen).toBe(false);
 
     // Toggle terminal
     s.setTerminalOpen(true);
-    expect(useStudioStore.getState().terminalOpen).toBe(true);
+    expect(sessionOf(useStudioStore.getState()).terminal?.open).toBe(true);
+
+    // A late create response belongs to its original shell even after another New session click.
+    const creating = useStudioStore.getState();
+    s.setActiveConversationId(null, { newDraft: true });
+    expect(sessionOf(useStudioStore.getState()).terminal).toBeUndefined();
+    s.setTerminalOpen(true, { cwd: "/new", command: "pwd" });
+    s.setActiveConversationId(42, { createdFrom: creating });
+    expect(useStudioStore.getState().activeConversationId).toBeNull();
+    expect(sessionOf(useStudioStore.getState()).terminal?.request?.command).toBe("pwd");
+    s.setActiveConversationId(42);
+    expect(sessionOf(useStudioStore.getState()).terminal?.id).toBe(sessionOf(creating).terminal?.id);
+    expect(sessionOf(useStudioStore.getState()).terminal?.request).toBeUndefined();
 
     // Open Git diff with target file
     s.setGitChangesOpen(true, "src/index.ts");

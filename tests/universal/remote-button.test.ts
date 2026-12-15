@@ -1,11 +1,9 @@
 /**
  * 底部状态栏远程角标（RemoteButton + StatusBar）：三态标签、菜单、WSL 菜单项。
- * fetch 全局 mock（wsl-distros + workspace validate），window.prompt mock。
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { createElement as h } from "react";
-import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { act, createElement as h } from "react";
+import { cleanupTestRoots, createTestRoot, waitForText } from "../helpers/react-root";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StatusBar } from "@/components/universal/StatusBar";
 import { useStudioStore } from "@/stores/useStudioStore";
@@ -13,7 +11,6 @@ import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { setGatewayBase } from "@/lib/gateway-auth";
 
 const realFetch = globalThis.fetch;
-const realPrompt = window.prompt;
 
 function fetchMock() {
   globalThis.fetch = (async (input: unknown) => {
@@ -30,24 +27,21 @@ beforeEach(() => {
   useWorkbenchStore.setState({ settingsOpen: false });
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await cleanupTestRoots();
   globalThis.fetch = realFetch;
-  window.prompt = realPrompt;
   setGatewayBase("");
   useStudioStore.setState({ currentWorkspace: null, recentWorkspaces: [] });
   useWorkbenchStore.setState({ settingsOpen: false });
 });
 
 async function renderBar() {
-  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-  const el = document.createElement("div");
-  document.body.appendChild(el);
-  const root = createRoot(el);
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+  const { el, root } = createTestRoot();
   await act(async () => {
     root.render(h(QueryClientProvider, { client: qc }, h(StatusBar, null)));
-    await new Promise((r) => setTimeout(r, 50));
   });
-  return { el, root, qc };
+  return el;
 }
 
 function cornerButton(el: HTMLElement): HTMLButtonElement | null {
@@ -56,43 +50,33 @@ function cornerButton(el: HTMLElement): HTMLButtonElement | null {
   ) as HTMLButtonElement || null;
 }
 
+async function openMenu(el: HTMLElement, expected = "WSL: Ubuntu") {
+  await act(async () => cornerButton(el)!.click());
+  await waitForText(el.querySelector<HTMLElement>('[role="menu"]')!, expected);
+}
+
 describe("StatusBar remote corner", () => {
   it("shows 本机 locally, opens a menu with WSL distros", async () => {
-    const { el, root, qc } = await renderBar();
+    const el = await renderBar();
     expect(cornerButton(el)?.textContent).toContain("本机");
-    await act(async () => {
-      cornerButton(el)?.click();
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
+    await openMenu(el);
     const menu = el.querySelector('[role="menu"]');
     expect(menu?.textContent).toContain("本机");
     expect(menu?.textContent).toContain("WSL: Ubuntu");
     expect(menu?.textContent).toContain("WSL: Debian");
     expect(menu?.textContent).toContain("远端网关");
-    root.unmount();
-    el.remove();
-    qc.clear();
   });
 
   it("shows WSL: <distro> when the workspace is inside WSL", async () => {
     useStudioStore.setState({ currentWorkspace: "\\\\wsl$\\Ubuntu\\home\\u\\proj" });
-    const { el, root, qc } = await renderBar();
+    const el = await renderBar();
     expect(cornerButton(el)?.textContent).toContain("WSL: Ubuntu");
-    root.unmount();
-    el.remove();
-    qc.clear();
   });
 
   it("shows the remote host when a custom base is set", async () => {
     setGatewayBase("http://127.0.0.1:4004");
-    const { el, root, qc } = await renderBar();
+    const el = await renderBar();
     expect(cornerButton(el)?.textContent).toContain("127.0.0.1:4004");
-    root.unmount();
-    el.remove();
-    qc.clear();
   });
 
   it("recent WSL workspaces appear under their distro", async () => {
@@ -100,50 +84,21 @@ describe("StatusBar remote corner", () => {
       currentWorkspace: "D:\\r",
       recentWorkspaces: [{ path: "\\\\wsl$\\Ubuntu\\home\\u\\proj", name: "proj", lastOpened: 1 }],
     });
-    const { el, root, qc } = await renderBar();
-    await act(async () => {
-      cornerButton(el)?.click();
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
+    const el = await renderBar();
+    await openMenu(el);
     expect(el.querySelector('[role="menu"]')?.textContent).toContain("proj");
-    root.unmount();
-    el.remove();
-    qc.clear();
   });
 
   it("shows the real server error instead of a vague hint", async () => {
     globalThis.fetch = (async () =>
       Response.json({ ok: false, error: "本机未安装 WSL：请在管理员 PowerShell 跑 wsl --install" }, { status: 500 })) as unknown as typeof fetch;
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const el = document.createElement("div");
-    document.body.appendChild(el);
-    const root = createRoot(el);
-    await act(async () => {
-      root.render(h(QueryClientProvider, { client: qc }, h(StatusBar, null)));
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    await act(async () => {
-      cornerButton(el)?.click();
-      await new Promise((r) => setTimeout(r, 100));
-    });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 50));
-    });
-    expect(el.querySelector('[role="menu"]')?.textContent).toContain("wsl --install");
-    root.unmount();
-    el.remove();
-    qc.clear();
+    const el = await renderBar();
+    await openMenu(el, "wsl --install");
   });
 
   it("opens workspace picker modal with distro when WSL folder button is clicked", async () => {
-    const { el, root, qc } = await renderBar();
-    await act(async () => {
-      cornerButton(el)?.click();
-      await new Promise((r) => setTimeout(r, 150));
-    });
+    const el = await renderBar();
+    await openMenu(el);
     const wslFolderBtn = Array.from(el.querySelectorAll('[role="menuitem"]')).find((b) =>
       (b.getAttribute("aria-label") || "").includes("选择工作区目录 WSL: Ubuntu")
     ) as HTMLButtonElement | undefined;
@@ -153,8 +108,5 @@ describe("StatusBar remote corner", () => {
     });
     expect(useWorkbenchStore.getState().workspacePickerOpen).toBe(true);
     expect(useWorkbenchStore.getState().workspacePickerDistro).toBe("Ubuntu");
-    root.unmount();
-    el.remove();
-    qc.clear();
   });
 });

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { Terminal, type ITheme } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -10,7 +11,8 @@ import { Terminal as TerminalIcon, X, Maximize2, Minimize2, Trash2, Folder, Squa
 import { Textarea } from "@/components/ui/textarea";
 import { openFile } from "@/lib/workbench-actions";
 import { Button } from "@/components/ui/button";
-import { useWorkspaceDefaultQuery } from "@/lib/acp-queries";
+import { useQueryClient } from "@tanstack/react-query";
+import { acpKeys, useWorkspaceDefaultQuery } from "@/lib/acp-queries";
 import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { ptyStatus, ptyResize, ptyWsCandidateBases, buildPtyWsUrl } from "@/lib/universal-api";
 import { apiFetch, getGatewayBase, withTokenQuery } from "@/lib/gateway-auth";
@@ -113,10 +115,16 @@ export interface TerminalDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   cwd: string | null;
+  shellCwd?: string;
+  onShellCwd?: (cwd: string | undefined) => void;
   /** Stable id for this terminal window (per-window geometry + labels). */
   windowId?: string;
   docked?: boolean;
   onDock?: () => void;
+  onOpenGit?: () => void;
+  toolbar?: HTMLElement | null;
+  prefill?: string;
+  onReturn?: () => void;
   canSend?: boolean;
   /** Short visible label (#1, #2) so multiple windows are distinguishable. */
   label?: string;
@@ -233,6 +241,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   isOpen,
   onClose,
   cwd,
+  shellCwd,
+  onShellCwd,
   windowId,
   docked = false,
   onDock,
@@ -241,6 +251,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   zIndex = 40,
   initialGeom = null,
   onNewWindow,
+  onOpenGit,
+  toolbar,
+  prefill,
+  onReturn,
   onActivate,
   active = true,
 }) => {
@@ -307,7 +321,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   const currentLineRef = useRef("");
   const historyRef = useRef<string[]>([]);
   const historyIdxRef = useRef(-1);
-  const prefill = useStudioStore((s) => s.terminalPrefill);
 
   // NOTE: xterm is intentionally statically imported here and nowhere else
   // (verified: only this file references @xterm/*). App.tsx lazy-loads this
@@ -346,6 +359,15 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   }, [workspaceDefaultQuery.data]);
 
   const activeCwd = resolvedCwd;
+  const liveDirectory = useRef<string | undefined>(undefined);
+  const queryClient = useQueryClient();
+  const refreshTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshBranch = () => {
+    if (refreshTimer.current) clearTimeout(refreshTimer.current);
+    refreshTimer.current = setTimeout(() => {
+      void queryClient.invalidateQueries({ queryKey: acpKeys.gitStatus(liveDirectory.current || activeCwd) });
+    }, 500);
+  };
   const hasCwd = activeCwd.trim().length > 0;
 
   const printPrompt = (t: Terminal) => {
@@ -405,7 +427,10 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               range: { start: { x: start, y: line }, end: { x: start + text.length - 1, y: line } },
               activate: () => {
                 if (!allowed.current || !activeCwd) return;
-                const rel = path.startsWith(activeCwd + "/") ? path.slice(activeCwd.length + 1) : path;
+                const base = liveDirectory.current ?? activeCwd;
+                const absolute = path.startsWith("/") ? path : base + "/" + path;
+                if (!absolute.startsWith(activeCwd + "/")) return;
+                const rel = absolute.slice(activeCwd.length + 1);
                 if (!rel.startsWith("/") && !rel.split("/").includes(".."))
                   void openFile(activeCwd, rel, { line: Number(match[1]) });
               },
@@ -443,14 +468,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         term.writeln("\x1b[33m[未选择工作目录]\x1b[0m \x1b[90m按 Ctrl+O 选择目录，或等待默认工作区加载\x1b[0m");
       }
       term.writeln("\x1b[90mEnter 运行 · Ctrl+` 显示/隐藏\x1b[0m");
-      printPrompt(term);
 
       // Handle key input
       term.onData((data) => {
+        // While probing, never interpret early keystrokes as a one-shot command.
+        if (modeRef.current === "probing") return;
         // PTY 模式：全量透传给 shell（它自己回显；Ctrl+C 即 \x03 即 SIGINT）。
         if (modeRef.current === "pty") {
           const ws = wsRef.current;
-          if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(data);
+            if (data.includes("\r")) refreshBranch();
+          }
           return;
         }
         // 运行中只响应 Ctrl+C（取消），其余输入丢弃防交错
@@ -756,6 +785,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       abortRef.current = null;
       runningRef.current = false;
       setRunning(false);
+      if (!ctrl.signal.aborted) refreshBranch();
       printPrompt(term);
     }
   };
@@ -764,7 +794,6 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   useEffect(() => {
     if (!isOpen || !active || !prefill) return;
     setPreview(prefill);
-    useStudioStore.getState().setTerminalPrefill(null);
   }, [active, isOpen, prefill]);
 
   // Never type arbitrary tool output into a possibly busy PTY on receipt.
@@ -780,6 +809,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       if (!confirm("将完整内容发送给当前终端。请确认 shell 位于预期目录，当前没有其他程序等待输入。")) return;
       ws.send(preview + "\r");
       setLastCommand(preview);
+      refreshBranch();
     } else void executeCommand(preview, termRef.current);
     setPreview("");
     termRef.current.focus();
@@ -833,6 +863,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     }
   };
 
+  const updateDirectory = (dir?: string) => {
+    if (liveDirectory.current === dir) return;
+    liveDirectory.current = dir;
+    onShellCwd?.(dir);
+    refreshBranch();
+  };
+
   const handleKillPty = async () => {
     if (ending || !ptyIdRef.current || !confirm("结束此 shell 及前台程序？")) return;
     setEnding(true);
@@ -845,6 +882,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       const result = await res.json();
       if (!result.ok) throw new Error(result.error);
       closePty();
+      updateDirectory();
       ptyIdRef.current = "";
       sessionStorage.removeItem(ptyKey);
       setPtyDead(true);
@@ -859,6 +897,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
   const enterOneshotFallback = (reason: string | null) => {
     closePty();
+    updateDirectory();
     setMode("oneshot");
     if (reason) note(`[真 PTY 不可用：${reason}，已回落单次执行模式]`);
     if (termRef.current && !runningRef.current) printPrompt(termRef.current);
@@ -890,7 +929,8 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         return;
       }
       let settled = false;
-      const ws = new WebSocket(withTokenQuery(buildPtyWsUrl(bases[i], ptyId, sessionCwd, 80, 24)));
+      const ws = new WebSocket(withTokenQuery(buildPtyWsUrl(bases[i], ptyId, sessionCwd, 80, 24) + "&trackCwd=1"));
+      ws.binaryType = "arraybuffer";
       wsRef.current = ws;
       ws.onopen = () => {
         if (wsRef.current !== ws) {
@@ -904,7 +944,11 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         notifyPtyResize();
       };
       ws.onmessage = (ev) => {
-        if (wsRef.current === ws && typeof ev.data === "string") {
+        if (wsRef.current !== ws) return;
+        if (ev.data instanceof ArrayBuffer) {
+          const dir = new TextDecoder().decode(ev.data);
+          if (!dir || (dir.startsWith("/") && !dir.includes("\0"))) updateDirectory(dir || undefined);
+        } else if (typeof ev.data === "string") {
           scanOutput(ev.data);
           termRef.current?.write(ev.data);
         }
@@ -921,7 +965,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           attempt(i + 1);
         }
       };
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (wsRef.current !== ws) return;
         if (!settled) {
           settled = true;
@@ -932,8 +976,19 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         //（自动重生会丢 shell 状态还让人困惑，loud 原则）。
         if (wsRef.current === ws) {
           wsRef.current = null;
+          updateDirectory();
           setPtyDead(true);
-          note("[PTY 连接断开，点标题栏重连恢复]");
+          if (event.reason === "workspace mismatch") {
+            ptyIdRef.current = "";
+            sessionStorage.removeItem(ptyKey);
+            note("[终端启动目录已变化，重连将新建 shell]");
+          } else if (event.reason.startsWith("exited-")) {
+            note("[shell 已退出，重连将新建 shell]");
+          } else if (event.reason === "superseded") {
+            note("[该会话已在其他窗口打开，重连将接管会话]");
+          } else {
+            note("[PTY 连接断开，点击重连可尝试恢复]");
+          }
         }
       };
     };
@@ -1003,6 +1058,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
       termRef.current?.dispose();
       termRef.current = null;
       if (resizeTimerRef.current) clearTimeout(resizeTimerRef.current);
+      if (refreshTimer.current) clearTimeout(refreshTimer.current);
     },
     [],
   );
@@ -1045,24 +1101,18 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
     />
   );
 
-  return (
+  const compact = !maximized && toolbar;
+  const titleBar = (
     <div
-      className={docked && !maximized ? "@container relative flex min-w-0 flex-1 flex-col overflow-hidden border-r border-border bg-card" : "@container fixed z-40 bg-card border border-border rounded-xl shadow-xl flex flex-col overflow-hidden"}
-      style={docked && !maximized ? { display: hidden ? "none" : undefined } : { ...panelStyle, zIndex }}
-      onPointerDownCapture={() => onActivate?.()}
-      aria-hidden={hidden}
-    >
-      {/* Terminal Title Bar（拖拽手柄；按钮区 stopPropagation 不触发拖动） */}
-      <div
-        className={`h-9 px-2 gap-2 overflow-x-auto border-b border-border flex items-center justify-between text-xs bg-card select-none shrink-0 ${maximized || docked ? "" : dragging ? "cursor-grabbing touch-none" : "cursor-move touch-none"}`}
+        className={`${compact ? "h-7 w-full px-1" : "h-8 px-2 border-b border-border"} gap-1 overflow-x-auto flex items-center justify-between text-xs bg-card select-none shrink-0 ${maximized || docked ? "" : dragging ? "cursor-grabbing touch-none" : "cursor-move touch-none"}`}
         onPointerDown={(e) => {
           if ((e.target as HTMLElement).closest("button")) return;
           if (!docked) beginDrag(e, "move");
         }}
       >
-        <div className="flex min-w-40 flex-1 items-center gap-1.5 whitespace-nowrap font-medium text-foreground">
-          <TerminalIcon className="w-3.5 h-3.5 text-muted-foreground" />
-          <span>终端{label ? ` ${label}` : ""}</span>
+        <div className="flex min-w-10 flex-1 items-center gap-1.5 whitespace-nowrap font-medium text-foreground">
+          {!compact && <TerminalIcon className="size-3.5 shrink-0 text-muted-foreground" />}
+          {!compact && <span className="max-w-24 truncate">终端{label ? ` ${label}` : ""}</span>}
           {shellLabel && !wslDistro ? (
             <span
               className="hidden font-mono text-[10px] px-1.5 py-0.5 rounded border text-muted-foreground border-border bg-transparent max-w-[130px] truncate @[560px]:block"
@@ -1092,15 +1142,17 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               WSL · {wslDistro}
             </span>
           ) : null}
-          <div className="flex min-w-16 items-center gap-1 text-[11px] text-muted-foreground font-mono px-1 max-w-[300px] truncate">
+          <div className="hidden @[520px]:flex min-w-16 items-center gap-1 text-[11px] text-muted-foreground font-mono px-1 max-w-[300px] truncate">
             <Folder className="w-3 h-3 shrink-0" />
-            <span className="truncate" title={hasCwd ? "启动目录（shell 内 cd 不会改变项目绑定）"+activeCwd : "未选择工作目录，按 Ctrl+O 选择"}>
-              {hasCwd ? activeCwd : "未选择工作目录（Ctrl+O 选择）"}
+            <span className="truncate" title={hasCwd ? (shellCwd ? "当前目录 · " + shellCwd + "\n启动目录 · " : "启动目录 · ") + activeCwd : "未选择工作目录，按 Ctrl+O 选择"}>
+              {shellCwd || (hasCwd ? "启动目录 · " + activeCwd : "未选择工作目录（Ctrl+O 选择）")}
             </span>
           </div>
         </div>
 
-        <div className="flex items-center gap-1 text-muted-foreground">
+        <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted-foreground">
+          {onOpenGit && <Button size="xs" variant="ghost" onClick={onOpenGit} aria-label="查看终端目录的 Git 变更">Git</Button>}
+          {onReturn && <Button size="xs" variant="outline" onClick={onReturn}>返回当前项目</Button>}
           {!docked && onDock && <Button size="xs" variant="ghost" onClick={onDock}>停靠</Button>}
           {ptyDead && mode === "pty" && (
             <Button
@@ -1111,7 +1163,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               title="重连：3 分钟内续接原会话（含 shell 状态），超期或已退出则新建"
             >
               <RefreshCw className="w-3 h-3" />
-              <span className="hidden sm:inline">重连</span>
+              <span className="hidden @[780px]:inline">重连</span>
             </Button>
           )}
           {(running || (mode === "pty" && !ptyDead)) && (
@@ -1131,7 +1183,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
               title={mode === "pty" ? "发送 Ctrl+C 中断前台程序" : "取消当前命令 (Ctrl+C)"}
             >
               <Square className="w-3 h-3 fill-current" />
-              <span className="hidden sm:inline">停止</span>
+              <span className="hidden @[780px]:inline">停止</span>
             </Button>
           )}
           {mode === "pty" && !ptyDead && (
@@ -1183,7 +1235,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
             title="清屏 (Ctrl+L / clear)"
           >
             <Trash2 className="w-3 h-3" />
-            <span className="hidden sm:inline">清屏</span>
+            <span className="hidden @[780px]:inline">清屏</span>
           </Button>
 
           <Button
@@ -1199,7 +1251,13 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           <Button
             size="sm"
             variant="ghost"
-            onClick={onClose}
+            onClick={() => {
+              if (runningRef.current && !confirm("关闭终端将取消正在执行的命令，继续？")) return;
+              if (runningRef.current) handleCancel();
+              sessionStorage.removeItem(ptyKey);
+              localStorage.removeItem(geomKey);
+              onClose();
+            }}
             className="h-6 w-6 p-0 hover:text-destructive"
             title="关闭此终端窗口（其他终端窗口保留；Ctrl+` 隐藏全部）"
           >
@@ -1207,6 +1265,16 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
           </Button>
         </div>
       </div>
+  );
+
+  return (
+    <div
+      className={docked && !maximized ? "@container relative flex min-w-0 flex-1 flex-col overflow-hidden border-r border-border bg-card" : "@container fixed z-40 bg-card border border-border rounded-xl shadow-xl flex flex-col overflow-hidden"}
+      style={docked && !maximized ? { display: hidden ? "none" : undefined } : { ...panelStyle, zIndex }}
+      onPointerDownCapture={() => onActivate?.()}
+      aria-hidden={hidden}
+    >
+      {compact ? createPortal(titleBar, compact) : titleBar}
 
       {/* 搜索条 */}
       {searchOpen && (
@@ -1315,7 +1383,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         </div>
       )}
       {/* Terminal Body（底色跟主题卡片走，xterm 画布同色无接缝） */}
-      <div className="flex-1 p-2 bg-card overflow-hidden" ref={containerRef} />
+      <div className="min-h-0 flex-1 bg-card px-2 py-1 overflow-hidden" ref={containerRef} />
 
       {/* 八向缩放手柄（最大化时隐藏；拖拽中保持命中） */}
       {!maximized && !docked && (

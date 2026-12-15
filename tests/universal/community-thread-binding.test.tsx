@@ -1,7 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
-import { createElement as h } from "react";
+import { act, createElement as h } from "react";
 import { createRoot } from "react-dom/client";
-import { act } from "react-dom/test-utils";
 import { useAui } from "@assistant-ui/react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
@@ -47,8 +46,9 @@ describe("community component thread & session bindings", () => {
             onNewSession,
             onOpenConversation,
             children: [
-              h(ThreadRuntimeProbe, { onProbe: (aui) => { probe.current = aui; } }),
+              h(ThreadRuntimeProbe, { key: "probe", onProbe: (aui) => { probe.current = aui; } }),
               h(AssistantChatView, {
+                key: "chat",
                 messages,
                 agentName: "Codex",
                 onSelectSuggestion: vi.fn(),
@@ -73,7 +73,7 @@ describe("community component thread & session bindings", () => {
     });
     expect(onNewSession).toHaveBeenCalled();
 
-    root.unmount();
+    await act(async () => root.unmount());
     el.remove();
   });
 
@@ -129,7 +129,7 @@ describe("community component thread & session bindings", () => {
 
     expect(onNewSession).toHaveBeenCalled();
 
-    root.unmount();
+    await act(async () => root.unmount());
     el.remove();
   });
 });

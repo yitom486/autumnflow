@@ -39,9 +39,20 @@ terminalRouter.post("/pty/end", jsonBody(z.object({ ptyId: z.string().min(1).max
     : json({ ok: false, error: "未确认 shell 退出，请重试" }, 504);
 });
 
-const commands = new Map<string, () => void>();
+const commands = new Map<string, { cwd: string; stop: () => void }>();
+
+export async function terminalUsesDirectory(dir: string) {
+  const { activePtyDirectories } = await import("../pty");
+  const inside = (cwd: string) => {
+    const rel = path.relative(dir, cwd);
+    return rel !== ".." && !rel.startsWith(".." + path.sep) && !path.isAbsolute(rel);
+  };
+  return (await activePtyDirectories()).some(inside) ||
+    [...commands.values()].some((command) => inside(command.cwd));
+}
+
 terminalRouter.post("/cancel", jsonBody(z.object({ id: z.string().min(1) })), async (c) => {
-  const stop = commands.get(c.get("body").id);
+  const stop = commands.get(c.get("body").id)?.stop;
   if (!stop) return json({ ok: false, error: "命令未运行" }, 404);
   stop();
   return json({ ok: true });
@@ -132,7 +143,8 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
         timer.unref?.();
       }
     };
-    if (id) commands.set(id, stop);
+    const key = id ?? crypto.randomUUID();
+    commands.set(key, { cwd: targetCwd, stop });
     const signal = c.req.raw.signal;
     const abort = () => {
       disconnected = true;
@@ -150,7 +162,7 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
           if (closed) return;
           write(Buffer.from("\r\n\x1b[90m[" + message + "]\x1b[0m\r\n"));
           closed = true;
-          if (id) commands.delete(id);
+          commands.delete(key);
           signal.removeEventListener("abort", abort);
           if (!disconnected) controller.close();
         };

@@ -14,32 +14,24 @@ import type { RecentWorkspace, StudioState } from "./types";
 
 const initialWorkspaces = loadInitialWorkspaces();
 
-/** The window's local workspace pointer, recents list, and terminal / git drawer controls. */
+/** The window's local workspace pointer, recents list, and Git drawer controls. */
 export interface WorkspaceSlice {
   currentWorkspace: string | null;
   recentWorkspaces: RecentWorkspace[];
-  terminalOpen: boolean;
-  /** 聊天卡片“在终端中打开”预填的命令：只填行、不执行，由抽屉消费后清零。 */
-  terminalPrefill: string | null;
-  /** 同卡片携带的工具执行 cwd（可空：空即回落工作区）；抽屉消费后清零。 */
-  terminalCwd: string | null;
   gitChangesOpen: boolean;
   gitDiffFile: string | null;
+  /** Explicit terminal target, scoped to the open Git dialog only. */
+  gitCwd: string | null;
   setWorkspace: (path: string, name?: string) => void;
-  setTerminalOpen: (v: boolean) => void;
-  setTerminalPrefill: (cmd: string | null) => void;
-  setTerminalCwd: (cwd: string | null) => void;
-  setGitChangesOpen: (v: boolean, file?: string | null) => void;
+  setGitChangesOpen: (v: boolean, file?: string | null, cwd?: string | null) => void;
 }
 
 export const createWorkspaceSlice: StateCreator<StudioState, [], [], WorkspaceSlice> = (set) => ({
   currentWorkspace: initialWorkspaces.current,
   recentWorkspaces: initialWorkspaces.recents,
-  terminalOpen: false,
-  terminalPrefill: null,
-  terminalCwd: null,
   gitChangesOpen: false,
   gitDiffFile: null,
+  gitCwd: null,
   setWorkspace: (targetPath, optName) =>
     set((s) => {
       if (typeof targetPath !== "string" || !targetPath.trim()) {
@@ -99,8 +91,5 @@ export const createWorkspaceSlice: StateCreator<StudioState, [], [], WorkspaceSl
 
       return { currentWorkspace: cleanPath, recentWorkspaces: nextRecents };
     }),
-  setTerminalOpen: (v) => set({ terminalOpen: v }),
-  setTerminalPrefill: (cmd) => set({ terminalPrefill: cmd }),
-  setTerminalCwd: (cwd) => set({ terminalCwd: cwd }),
-  setGitChangesOpen: (v, file) => set({ gitChangesOpen: v, gitDiffFile: file ?? null }),
+  setGitChangesOpen: (v, file, cwd) => set({ gitChangesOpen: v, gitDiffFile: file ?? null, gitCwd: v ? cwd ?? null : null }),
 });

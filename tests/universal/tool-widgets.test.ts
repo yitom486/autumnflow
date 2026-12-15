@@ -195,7 +195,7 @@ describe("tool widget utils & Bug #1/#2 regression guards", () => {
       b.textContent?.includes("终端打开"),
     );
     expect(openTermBtns).toHaveLength(1);
-    root.unmount();
+    await act(async () => root.unmount());
     el.remove();
   });
 

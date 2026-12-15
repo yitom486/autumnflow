@@ -1,9 +1,10 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
-import { spawnSync } from "node:child_process";
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { handleUniversal } from "../../server/universal/routes";
+import type { GitWorkspace } from "../../src/lib/universal-api";
 import { parsePorcelain } from "../../server/universal/git";
 import { authedRequest } from "../helpers/gateway-auth";
 
@@ -13,17 +14,12 @@ function req(urlPath: string): Request {
 
 describe("git inspection routes", () => {
   let repo = "";
-  let hasGit = true;
 
-  beforeAll(() => {
-    const probe = spawnSync("git", ["--version"], { encoding: "utf8" });
-    if (probe.status !== 0) {
-      hasGit = false;
-      return;
-    }
+  beforeEach(() => {
     repo = fs.mkdtempSync(path.join(os.tmpdir(), "acp-git-"));
-    const run = (args: string[]) => spawnSync("git", args, { cwd: repo, encoding: "utf8" });
-    run(["init"]);
+    const run = (args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    run(["init", "-q", "-b", "main"]);
+    run(["config", "commit.gpgSign", "false"]);
     run(["config", "user.email", "t@t.t"]);
     run(["config", "user.name", "t"]);
     fs.writeFileSync(path.join(repo, "a.txt"), "one\ntwo\n");
@@ -33,22 +29,20 @@ describe("git inspection routes", () => {
     fs.writeFileSync(path.join(repo, "new.txt"), "hello\n");
   });
 
-  afterAll(() => {
+  afterEach(() => {
     if (repo) fs.rmSync(repo, { recursive: true, force: true });
   });
 
   it("status lists modified + untracked files with branch", async () => {
-    if (!hasGit || !repo) return;
     const res = (await handleUniversal(req(`/api/universal/git/status?cwd=${encodeURIComponent(repo)}`)))!;
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.ok).toBe(true);
     expect((data.files as Array<{ path: string }>).map((f) => f.path).sort()).toEqual(["a.txt", "new.txt"]);
-    expect(typeof data.branch).toBe("string");
+    expect(data.branch).toBe("main");
   });
 
   it("file returns before/after plus unified diff", async () => {
-    if (!hasGit || !repo) return;
     const res = (await handleUniversal(req(`/api/universal/git/file?cwd=${encodeURIComponent(repo)}&file=a.txt`)))!;
     const data = await res.json();
     expect(data.ok).toBe(true);
@@ -64,7 +58,6 @@ describe("git inspection routes", () => {
     // 智能体提交时会连续写文件，于是回应提问、聊天流全排在后面，
     // 界面就停在"提交中…"。所以这里要求 git 路由走异步 spawn：
     // 定时器必须先于 git 响应跑出来。
-    if (!hasGit || !repo) return;
     const order: string[] = [];
     const pending = handleUniversal(req(`/api/universal/git/status?cwd=${encodeURIComponent(repo)}`))
       .then(async (res) => {
@@ -79,7 +72,6 @@ describe("git inspection routes", () => {
   });
 
   it("keeps literal Chinese paths and both sides of mixed staged changes", async () => {
-    if (!hasGit) throw new Error("git unavailable");
     // Windows NTFS forbids `>` in filenames; test real Chinese path on disk and
     // verify literal ` -> ` parsing via parsePorcelain on all platforms.
     expect(parsePorcelain("AM 中文 -> 测试.txt\0")).toContainEqual(
@@ -88,7 +80,7 @@ describe("git inspection routes", () => {
     const file = process.platform === "win32" ? "中文 - 测试.txt" : "中文 -> 测试.txt";
     const target = path.join(repo, file);
     fs.writeFileSync(target, "staged");
-    spawnSync("git", ["add", "--", file], { cwd: repo });
+    execFileSync("git", ["add", "--", file], { cwd: repo });
     fs.writeFileSync(target, "staged and edited");
     const data = await (await handleUniversal(
       req("/api/universal/git/status?cwd=" + encodeURIComponent(repo)),
@@ -96,30 +88,44 @@ describe("git inspection routes", () => {
     expect(data.files).toContainEqual(expect.objectContaining({ path: file, index: "A", worktree: "M" }));
   });
 
-  it("stages and restores a file change", async () => {
-    if (!hasGit || !repo) return;
-    // Stage new.txt
-    const stageReq = authedRequest("http://localhost/api/universal/git/stage", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cwd: repo, file: "new.txt" }),
-    });
-    const stageRes = (await handleUniversal(stageReq))!;
-    expect(stageRes.status).toBe(200);
-    expect((await stageRes.json()).ok).toBe(true);
-
-    // Verify a.txt restore
-    const restoreReq = authedRequest("http://localhost/api/universal/git/restore", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ cwd: repo, file: "a.txt" }),
-    });
-    const restoreRes = (await handleUniversal(restoreReq))!;
-    expect(restoreRes.status).toBe(200);
-    expect((await restoreRes.json()).ok).toBe(true);
-
-    // a.txt should be reverted to original content
-    expect(fs.readFileSync(path.join(repo, "a.txt"), "utf8").replace(/\r\n/g, "\n")).toBe("one\ntwo\n");
+  it("restores only the reviewed working copy and keeps staged content intact", async () => {
+    const file = "a.txt";
+    const target = path.join(repo, file);
+    const review = async () => {
+      const query = new URLSearchParams({ cwd: repo, file, scope: "working" });
+      const response = (await handleUniversal(req("/api/universal/git/file?" + query)))!;
+      return (await response.json()).restoreSnapshot as string;
+    };
+    const post = async (action: "stage" | "restore", snapshot?: string, expected = 200) => {
+      const request = authedRequest(`http://localhost/api/universal/git/${action}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ cwd: repo, file, snapshot }),
+      });
+      const response = (await handleUniversal(request))!;
+      expect(response.status, await response.text()).toBe(expected);
+    };
+    const original = await review();
+    await post("restore", undefined, 409);
+    fs.writeFileSync(target, "one\nNEW\n");
+    await post("restore", original, 409);
+    expect(fs.readFileSync(target, "utf8")).toBe("one\nNEW\n");
+    await post("restore", await review());
+    expect(fs.readFileSync(target, "utf8").replace(/\r\n/g, "\n")).toBe("one\ntwo\n");
+    fs.writeFileSync(target, "later edit");
+    const beforeStage = await review();
+    fs.writeFileSync(target, "staged version");
+    await post("stage");
+    fs.writeFileSync(target, "later edit");
+    await post("restore", beforeStage, 409);
+    expect(fs.readFileSync(target, "utf8")).toBe("later edit");
+    const beforeDelete = await review();
+    fs.unlinkSync(target);
+    await post("restore", beforeDelete, 409);
+    expect(fs.existsSync(target)).toBe(false);
+    await post("restore", await review());
+    expect(fs.readFileSync(target, "utf8")).toBe("staged version");
+    expect(execFileSync("git", ["show", ":a.txt"], { cwd: repo, encoding: "utf8" })).toBe("staged version");
   });
 
   it("rejects non-repos and path escapes", async () => {
@@ -128,9 +134,10 @@ describe("git inspection routes", () => {
       const bad = (await handleUniversal(req(`/api/universal/git/status?cwd=${encodeURIComponent(tmp)}`)))!;
       expect(bad.status).toBe(400);
       const esc = (await handleUniversal(
-        req(`/api/universal/git/file?cwd=${encodeURIComponent(tmp)}&file=../../x`)
+        req(`/api/universal/git/file?cwd=${encodeURIComponent(repo)}&file=../../x`)
       ))!;
-      expect([400, 500].includes(esc.status) || !(await esc.json()).ok).toBe(true);
+      expect(esc.status).toBe(400);
+      expect((await esc.json()).ok).toBe(false);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
@@ -141,11 +148,7 @@ it("stages individual hunks, detects stale diffs, commits, switches branches and
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "af-git-ops-"));
   const cwd = path.join(tmp, "main");
   fs.mkdirSync(cwd);
-  const git = (...args: string[]) => {
-    const result = spawnSync("git", args, { cwd, encoding: "utf8" });
-    expect(result.status, result.stderr).toBe(0);
-    return result.stdout;
-  };
+  const git = (...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" });
   const call = async (route: string, body?: object, expected = 200) => {
     const url =
       "http://localhost/api/universal/git/" +
@@ -166,7 +169,8 @@ it("stages individual hunks, detects stale diffs, commits, switches branches and
     return data;
   };
   try {
-    git("init", "-b", "main");
+    git("init", "-q", "-b", "main");
+    git("config", "commit.gpgSign", "false");
     git("config", "user.name", "test");
     git("config", "user.email", "t@t.t");
     const file = "a.txt",
@@ -174,7 +178,7 @@ it("stages individual hunks, detects stale diffs, commits, switches branches and
     const initial = Array.from({ length: 40 }, (_, i) => i + "\n").join("");
     fs.writeFileSync(target, initial);
     git("add", file);
-    git("commit", "-qm", "first");
+    await call("action", { action: "commit", value: "first", index: (await call("workspace")).index });
     fs.writeFileSync(target, "A\n" + initial + "B\n");
     const diff = await call("file?scope=working&file=a.txt");
     expect(diff.hunks.length).toBe(2);
@@ -189,13 +193,65 @@ it("stages individual hunks, detects stale diffs, commits, switches branches and
     await call("unstage", { file });
     expect(git("diff", "--cached")).toBe("");
     await call("stage", { file });
-    await call("action", { action: "commit", value: "second", index: "invalid" }, 409);
+    const review = { action: "commit", value: "second", index: (await call("workspace")).index };
+    const base = git("rev-parse", "HEAD");
+    git("switch", "-qc", "same-tip");
+    await call("action", review, 409);
+    expect(git("rev-parse", "HEAD")).toBe(base);
+    git("switch", "-q", "main");
+    git("commit", "--allow-empty", "--only", "-qm", "new base");
+    await call("action", review, 409);
+    expect(git("log", "-1", "--format=%s").trim()).toBe("new base");
     await call("action", { action: "commit", value: "second", index: (await call("workspace")).index });
     await call("action", { action: "branch", value: "dev" });
     await call("action", { action: "switch", value: "main" });
     await call("action", { action: "worktree", value: "feature/demo" });
-    const ws = await call("workspace");
-    expect(ws.worktrees.map((w: { branch: string }) => w.branch)).toContain("feature/demo");
+    const trees = async () => ((await call("workspace")) as GitWorkspace).worktrees;
+    const [main, feature] = await trees();
+    expect(main).toMatchObject({ main: true, current: true, branch: "main" });
+    expect(feature).toMatchObject({ main: false, current: false, branch: "feature/demo" });
+    await call("worktree", { operation: "remove", snapshot: main.snapshot }, 409);
+    await call("action", { action: "worktree-existing", value: "dev" });
+    await call("action", { action: "worktree-existing", value: "dev" }, 409);
+    const dev = async () => (await trees()).find((w) => w.branch === "dev")!;
+    const linked = await dev();
+    expect(execFileSync("git", ["branch", "--show-current"], { cwd: linked.dir, encoding: "utf8" }).trim()).toBe("dev");
+    await call("worktree", { operation: "lock", snapshot: linked.snapshot });
+    const locked = await dev();
+    expect(locked.locked).toBe(true);
+    await call("worktree", { operation: "remove", snapshot: linked.snapshot }, 409);
+    await call("worktree", { operation: "remove", snapshot: locked.snapshot }, 409);
+    await call("worktree", { operation: "unlock", snapshot: locked.snapshot });
+    const remove = { operation: "remove", snapshot: (await dev()).snapshot };
+    const ignored = path.join(linked.dir, "local.tmp");
+    fs.appendFileSync(path.join(cwd, ".git", "info", "exclude"), "\nlocal.tmp\n");
+    fs.writeFileSync(ignored, "local data");
+    await call("worktree", remove, 409);
+    expect(fs.readFileSync(ignored, "utf8")).toBe("local data");
+    fs.unlinkSync(ignored);
+    const tracked = path.join(linked.dir, file);
+    fs.writeFileSync(tracked, "not committed");
+    await call("worktree", remove, 409);
+    expect(fs.readFileSync(tracked, "utf8")).toBe("not committed");
+    execFileSync("git", ["restore", "--", file], { cwd: linked.dir });
+
+    const terminal = (op: string, body: object) => handleUniversal(authedRequest(
+      "http://localhost/api/universal/terminal/" + op,
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+    ));
+    const id = "worktree-command";
+    const active = await terminal("exec", { id, cwd: linked.dir, command: 'node -e "setTimeout(() => {}, 10000)"' });
+    expect(active?.status).toBe(200);
+    try {
+      expect((await call("worktree", remove, 409)).error).toContain("终端");
+    } finally {
+      await terminal("cancel", { id });
+      await active?.text();
+    }
+    await call("worktree", remove);
+    expect(fs.existsSync(linked.dir)).toBe(false);
+    expect(git("branch", "--list", "dev")).toContain("dev");
+    expect(fs.existsSync(feature.dir)).toBe(true);
     fs.writeFileSync(target, "temporary");
     await call("action", { action: "stash", value: "save" });
     await call("action", { action: "apply", value: (await call("workspace")).stashes[0].id });

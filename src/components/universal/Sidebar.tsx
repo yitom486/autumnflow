@@ -721,8 +721,7 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                           onClick={() => {
                             controls.close();
                             const st = useStudioStore.getState();
-                            st.setTerminalCwd(projectPath);
-                            st.setTerminalOpen(true);
+                            st.setTerminalOpen(true, { cwd: projectPath });
                           }}
                           className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted text-foreground transition-colors text-left cursor-pointer"
                         >

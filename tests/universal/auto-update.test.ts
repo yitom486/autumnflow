@@ -85,7 +85,18 @@ describe("update state machine", () => {
     });
   });
 
-  it("background checks don't reset a download or a ready update", () => {
+  it("distinguishes manual checks from silent checks when no update is available", () => {
+    const manual = run([{ type: "checking", manual: true }, { type: "not-available", version: "0.1.2" }]);
+    expect(manual).toMatchObject({ phase: "up-to-date", manual: true, version: "0.1.2" });
+    expect(updateReducer(manual, { type: "dismiss" })).toEqual({ phase: "idle" });
+    expect(run([{ type: "checking" }, { type: "not-available" }])).toMatchObject({ phase: "up-to-date", manual: false });
+  });
+
+  it("dev builds report disabled", () => {
+    expect(run([{ type: "disabled", manual: true }])).toEqual({ phase: "disabled" });
+  });
+
+  it("background checks preserve a ready update", () => {
     const ready = run([{ type: "downloaded", version: "0.1.2" }]);
     expect(run([{ type: "checking" }, { type: "not-available" }], ready)).toBe(ready);
   });

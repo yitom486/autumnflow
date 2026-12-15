@@ -164,6 +164,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
         id: `entry-${entry.id}`,
         entryId: entry.id,
         role: "user",
+        ...(d.steerTurnId && d.requestId ? { steer: { turnId: d.steerTurnId, requestId: d.requestId } } : {}),
         content: d.displayText || d.text,
         timestamp: formatTime(d.createdAt),
         images: d.images.length > 0 ? d.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,

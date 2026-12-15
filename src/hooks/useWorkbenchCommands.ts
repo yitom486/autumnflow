@@ -93,7 +93,7 @@ export function useWorkbenchCommands(opts: {
       { id: "edit.selectAll", title: "全选", group: "编辑", keybinding: "Ctrl+A", run: exec("selectAll") },
       { id: "view.toggleSidebar", title: "切换侧栏", group: "视图", keybinding: "Ctrl+B", run: () => wb().setSidebarOpen(!wb().sidebarOpen) },
       { id: "view.toggleFileTree", title: "切换文件树", group: "视图", keybinding: "Ctrl+Shift+E", run: () => wb().setFileTreeOpen(!wb().fileTreeOpen) },
-      { id: "view.toggleTerminal", title: "切换终端", group: "视图", keybinding: "Ctrl+`", run: () => studio().setTerminalOpen(!studio().terminalOpen) },
+      { id: "view.toggleTerminal", title: "切换终端", group: "视图", keybinding: "Ctrl+`", run: () => studio().setTerminalOpen() },
       { id: "view.toggleTheme", title: "切换深色 / 浅色", group: "视图", run: () => { const t = useThemeStore.getState(); t.setTheme(t.theme === "light" ? "dark" : "light"); } },
       { id: "settings.open", title: "设置", group: "偏好", keybinding: "Ctrl+,", run: () => wb().openSettings("general") },
       { id: "settings.about", title: "关于 AutumnFlow", group: "帮助", run: () => wb().openSettings("about") },

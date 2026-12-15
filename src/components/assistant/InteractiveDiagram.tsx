@@ -80,7 +80,7 @@ export function MindmapDiagramSvg({ data, isDark, color, folding }: {
       fill="none" stroke={color} strokeWidth="1.5" />)}
     {nodes.map(node => <g key={node.key} data-mindmap-node={node.key} transform={`translate(${node.x},${node.y})`}
       {...(node.children.length ? branchControls(node.key, node.label, folding) : {})}>
-      <title>{node.label}{node.description ? ` — ${node.description}` : ""}</title>
+      <title>{node.description ? `${node.label} — ${node.description}` : node.label}</title>
       <rect width="160" height="56" rx="8" fill={isDark ? "#181e28" : "#ffffff"} stroke={color} />
       <text x="12" y={node.description ? 23 : 33} fill={isDark ? "#f8fafc" : "#0f172a"} fontSize="12">{node.label.length > 11 ? `${node.label.slice(0, 10)}…` : node.label}</text>
       {node.description && <text x="12" y="42" fill={isDark ? "#94a3b8" : "#64748b"} fontSize="10">{node.description.slice(0, 16)}</text>}

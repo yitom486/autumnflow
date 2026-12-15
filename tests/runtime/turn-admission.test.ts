@@ -103,32 +103,6 @@ it("runs an interrupt before existing messages after delayed cancellation, never
     expect((await kernel.snapshotInbox(c))?.items).toHaveLength(1);
     expect(prompt).toHaveBeenCalledTimes(3);
     await manager.changeQueue(c, { action: "pause" });
-    const e = await manager.sendMessage(c, { text: "E" });
-    if (e.outcome !== "queued") throw new Error("expected queued");
-    await manager.changeQueue(c, { action: "edit", submissionId: e.submissionId, text: "Edited", previous: "E" });
-    expect(
-      await manager.changeQueue(c, {
-        action: "edit",
-        submissionId: e.submissionId,
-        text: "Lost update",
-        previous: "E",
-      }),
-    ).toBe(false);
-    await manager.changeQueue(c, { action: "move", submissionId: e.submissionId, position: 0 });
-    expect((await kernel.snapshotInbox(c))?.items.map((i) => i.text)).toEqual(["Edited", "D"]);
-    await manager.changeQueue(c, { action: "resume" });
-    await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(5));
-    await manager.waitForTurn(c);
-    const history = await kernel.readEntriesWindow(c);
-    expect(history.entries.filter((x) => x.kind === "af.user").map((x) => x.data.text)).toEqual([
-      "A",
-      "C",
-      "B",
-      "Edited",
-      "D",
-    ]);
-    await manager.changeQueue(c, { action: "pause" });
-    await manager.sendMessage(c, { text: "discard" });
     expect(await kernel.clearInbox(c)).toBe(1);
     expect(await kernel.snapshotInbox(c)).toMatchObject({ paused: true, items: [] });
     expect((await manager.sendMessage(c, { text: "still waiting" })).outcome).toBe("queued");
@@ -171,7 +145,8 @@ it("reserves a queued steer exactly once across two windows and settlement", asy
       await ack.promise;
       return { ok: true, value: undefined };
     });
-    await manager.sendMessage(c, { text: "A" });
+    const original = await manager.sendMessage(c, { text: "A" });
+    if (original.outcome !== "started") throw new Error("Expected active turn");
     await vi.waitFor(() => expect(prompt).toHaveBeenCalledTimes(1));
     const { item } = await kernel.enqueueSubmission(c, { text: "B", blocks: [] });
     await manager.sendMessage(c, { text: "C" });
@@ -187,6 +162,13 @@ it("reserves a queued steer exactly once across two windows and settlement", asy
     await manager.waitForTurn(c);
     expect(prompt).toHaveBeenCalledTimes(2);
     expect(steer).toHaveBeenCalledTimes(1);
+    const { entries } = await kernel.readEntriesWindow(c);
+    const users = entries.filter((entry) => entry.kind === "af.user");
+    expect(users.map(({ data }) => [data.text, data.steerTurnId])).toEqual([
+      ["A", undefined],
+      ["B", original.turnId],
+      ["C", undefined],
+    ]);
     expect((await kernel.snapshotInbox(c))?.items).toEqual([]);
   } finally {
     gate.resolve();

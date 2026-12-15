@@ -11,7 +11,6 @@ import {
   RuntimeManager,
   studioMcpHealth,
 } from "../../server/runtime";
-import { normalizePromptBlocks } from "../../server/runtime/replay-fold";
 import { startMcpUiServer, stopMcpUiServer } from "../../server/universal/mcp-ui-server";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -39,6 +38,21 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
   let kernel: AutumnFlowDurableKernel;
   let manager: RuntimeManager;
 
+  const mockAgent = () => ({
+    id: "mock-acp",
+    name: "mock-acp",
+    title: "Mock ACP Agent",
+    description: "Black-box mock ACP stdio agent",
+    homepage: null,
+    runtimeId: "mock-acp",
+    command: process.platform === "win32" ? "bun.exe" : "bun",
+    args: ["run", FIXTURE_AGENT],
+    env: {},
+    defaultCwd: workspaceA,
+    authHint: null,
+    installHint: null,
+  });
+
   beforeAll(async () => {
     tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), "af-runtime-test-"));
     workspaceA = path.join(tempDir, "ws-a");
@@ -57,20 +71,7 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
     manager = new RuntimeManager(kernel);
     await manager.init();
 
-    await manager.upsertCustomAgent({
-      id: "mock-acp",
-      name: "mock-acp",
-      title: "Mock ACP Agent",
-      description: "Black-box mock ACP stdio agent",
-      homepage: null,
-      runtimeId: "mock-acp",
-      command: process.platform === "win32" ? "bun.exe" : "bun",
-      args: ["run", FIXTURE_AGENT],
-      env: {},
-      defaultCwd: workspaceA,
-      authHint: null,
-      installHint: null,
-    });
+    await manager.upsertCustomAgent(mockAgent());
   }, 20000);
 
   afterAll(async () => {
@@ -412,26 +413,11 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
     const dbPath = path.join(drainDir, "drain.sqlite");
     const spoolDir = path.join(drainDir, "spools");
 
-    const mockAgentConfig = {
-      id: "mock-acp",
-      name: "mock-acp",
-      title: "Mock ACP Agent",
-      description: "Drain & boot recovery mock agent",
-      homepage: null,
-      runtimeId: "mock-acp",
-      command: process.platform === "win32" ? "bun.exe" : "bun",
-      args: ["run", FIXTURE_AGENT],
-      env: {},
-      defaultCwd: workspaceA,
-      authHint: null,
-      installHint: null,
-    };
-
     const kernel1 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
     const manager1 = new RuntimeManager(kernel1);
     try {
       await manager1.init();
-      await manager1.upsertCustomAgent(mockAgentConfig);
+      await manager1.upsertCustomAgent(mockAgent());
 
       // Conv 1: active turn in flight when drain starts; new prompt queued during drain.
       const conv1 = await manager1.createConversation({ agentId: "mock-acp", cwd: workspaceA });
@@ -601,42 +587,68 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
     }
   });
 
-  it("normalizes prompt blocks with attachments and never duplicates user prompt text on the ACP wire", async () => {
-    // 1. Text + attachment block preserves both without duplication.
-    const withAtt = normalizePromptBlocks({
-      text: "describe this image",
-      blocks: [{ type: "image", data: "AAAA", mimeType: "image/png", name: "a.png" }],
-    });
-    expect(withAtt).toEqual([
-      { type: "text", text: "describe this image" },
-      { type: "image", data: "AAAA", mimeType: "image/png", name: "a.png" },
-    ]);
+  it("keeps a paused queue across restart and delivers edited prompts and attachments once in order", async () => {
+    const db = { dbPath: path.join(tempDir, "paused.sqlite"), toolOutputsDir: path.join(tempDir, "paused-spools") };
+    const first = await AutumnFlowDurableKernel.open(db);
+    const sender = new RuntimeManager(first);
+    const edited = "trigger_inspect_prompt edited";
+    const last = "trigger_inspect_prompt last";
+    const image = { type: "image", data: "AAAA", mimeType: "image/png" } as const;
+    let id: number;
+    try {
+      await sender.init();
+      await sender.upsertCustomAgent(mockAgent());
+      id = (await sender.createConversation({ agentId: "mock-acp", cwd: workspaceA })).conversationId;
+      await sender.changeQueue(id, { action: "pause" });
+      await sender.sendMessage(id, { text: last, blocks: [{ type: "text", text: last }] });
+      const drop = await sender.sendMessage(id, { text: "withdraw me" });
+      const draft = await sender.sendMessage(id, { text: "draft", blocks: [{ ...image, name: "a.png" }] });
+      if (drop.outcome !== "queued" || draft.outcome !== "queued") throw new Error("Paused queue dispatched early");
+      expect(await first.withdrawSubmission(id, drop.submissionId)).toBe(true);
+      const change = { action: "edit", submissionId: draft.submissionId, previous: "draft" } as const;
+      expect(await sender.changeQueue(id, { ...change, text: edited })).toBe(true);
+      expect(await sender.changeQueue(id, { ...change, text: "stale edit" })).toBe(false);
+      await sender.changeQueue(id, { action: "move", submissionId: draft.submissionId, position: 0 });
+    } finally {
+      await sender.shutdown();
+      await first.close();
+    }
 
-    // 2. Already-leading text block is not duplicated.
-    const alreadyLeading = normalizePromptBlocks({
-      text: "hello",
-      blocks: [{ type: "text", text: "hello" }],
-    });
-    expect(alreadyLeading).toEqual([{ type: "text", text: "hello" }]);
+    const reopened = await AutumnFlowDurableKernel.open(db);
+    const receiver = new RuntimeManager(reopened);
+    try {
+      await reopened.recoverAfterRestart();
+      await receiver.init();
+      expect((await receiver.resumePersistedWork()).drainedConversations).toEqual([]);
+      expect(await reopened.snapshotInbox(id)).toMatchObject({
+        paused: true,
+        items: [{ text: edited, blocks: [{ type: "text", text: edited }, { ...image, name: "a.png" }] }, { text: last }],
+      });
+      expect((await reopened.readEntriesWindow(id)).entries).toHaveLength(0);
 
-    // 3. End-to-end wire check via mock-acp trigger_inspect_prompt: text arrives exactly once.
-    const { conversationId } = await manager.createConversation({
-      agentId: "mock-acp",
-      cwd: workspaceA,
-    });
-    await manager.sendMessage(conversationId, { text: "trigger_inspect_prompt UNIQUE_ONCE_TOKEN" });
-    await manager.waitForTurn(conversationId);
-    const win = await kernel.readEntriesWindow(conversationId);
-    const turn = win.entries.find((e) => e.kind === "af.turn");
-    expect(turn?.kind).toBe("af.turn");
-    if (turn?.kind === "af.turn") {
-      const parsed = JSON.parse(turn.data.text) as {
-        promptBlocks: Array<{ type: string; text?: string }>;
-      };
-      const userTextBlocks = parsed.promptBlocks.filter(
-        (b) => b.type === "text" && b.text?.includes("UNIQUE_ONCE_TOKEN"),
-      );
-      expect(userTextBlocks).toHaveLength(1);
+      await receiver.changeQueue(id, { action: "resume" });
+      await waitUntil(async () => {
+        const { entries } = await reopened.readEntriesWindow(id);
+        return entries.filter((e) => e.kind === "af.turn").length === 2;
+      });
+      const { entries } = await reopened.readEntriesWindow(id);
+      expect(entries.filter((e) => e.kind === "af.user").map((e) => e.data.text)).toEqual([edited, last]);
+      // Inspect what the stdio agent actually received, including the image and any duplicate text blocks.
+      const turns = entries.filter((e) => e.kind === "af.turn");
+      expect(turns.map((e) => e.data.status)).toEqual(["done", "done"]);
+      const payloads = turns.map(({ data }) => {
+        const { promptBlocks } = JSON.parse(data.text) as { promptBlocks: Array<{ type: string; text?: string }> };
+        // The host can prepend a separate compatibility message on the first ACP request.
+        return promptBlocks.filter((block) => !block.text?.startsWith("<acp-compat-context"));
+      });
+      expect(payloads).toEqual([
+        [{ type: "text", text: edited }, image],
+        [{ type: "text", text: last }],
+      ]);
+      expect((await reopened.snapshotInbox(id))?.items).toEqual([]);
+    } finally {
+      await receiver.shutdown();
+      await reopened.close();
     }
   });
 
@@ -646,20 +658,7 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
     const spoolDir = path.join(crashDir, "spools");
 
     const kernel1 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
-    await kernel1.upsertCustomAgent({
-      id: "mock-acp",
-      name: "mock-acp",
-      title: "Mock ACP Agent",
-      description: "Black-box mock ACP stdio agent",
-      homepage: null,
-      runtimeId: "mock-acp",
-      command: process.platform === "win32" ? "bun.exe" : "bun",
-      args: ["run", FIXTURE_AGENT],
-      env: {},
-      defaultCwd: workspaceA,
-      authHint: null,
-      installHint: null,
-    });
+    await kernel1.upsertCustomAgent(mockAgent());
     const conv = await kernel1.createConversation({ agentId: "mock-acp", cwd: workspaceA });
 
     // Simulate a hard process crash (SIGKILL) mid-turn: LiveTurnDoc.active stays true in SQLite WAL.

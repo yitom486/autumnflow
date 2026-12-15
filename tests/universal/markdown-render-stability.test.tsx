@@ -76,7 +76,7 @@ describe("Stable Markdown Block Memoization & Monotonic Streaming", () => {
     // Only Paragraph 2 was re-rendered with new tokens
     expect(p2RenderCount).toBe(11);
 
-    root.unmount();
+    await act(async () => root.unmount());
     container.remove();
   });
 

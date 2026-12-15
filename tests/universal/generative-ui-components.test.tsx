@@ -76,7 +76,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     }
   });
 
-  it("E2E: DecisionCard renders options, recommended badge, and handles user option clicks", async () => {
+  it("DecisionCard renders options, recommended badge, and handles user option clicks", async () => {
     const onSelect = vi.fn();
     const options = [
       {
@@ -123,7 +123,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(optionCards[1].className).toContain("border-primary");
   });
 
-  it("E2E: ChecklistCard displays progress bar and updates dynamically on user toggle", async () => {
+  it("ChecklistCard displays progress bar and updates dynamically on user toggle", async () => {
     const items = [
       { id: "item1", label: "单元测试覆盖率门禁", checked: true },
       { id: "item2", label: "核心业务路径端到端测试", checked: false },
@@ -162,7 +162,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(itemRows[1].className).toContain("line-through");
   });
 
-  it("E2E: MetricsCard renders stats grid, trends, and progress bars accurately", async () => {
+  it("MetricsCard renders stats grid, trends, and progress bars accurately", async () => {
     const metrics = [
       { label: "平均延迟 (P95)", value: "8.4", unit: "ms", change: "-12%" },
       { label: "吞吐量峰值", value: "10,240", unit: "req/s", change: "+15%" },
@@ -196,7 +196,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(cpuProgress.style.width).toBe("48%");
   });
 
-  it("E2E: PromptFormCard handles user input updates, validation, and submission", async () => {
+  it("PromptFormCard handles user input updates, validation, and submission", async () => {
     const onSubmit = vi.fn();
     const fields = [
       { id: "db_host", label: "数据库主机", defaultValue: "10.0.0.8", required: true },
@@ -254,7 +254,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(container.textContent).toContain("已提交");
   });
 
-  it("E2E: ReactArtifactCard renders iframe with strict sandbox, and allows Tab switching & reload", async () => {
+  it("ReactArtifactCard renders iframe with strict sandbox, and allows Tab switching & reload", async () => {
     const sampleCode = `function App() {
   const [count, setCount] = React.useState(0);
   return <button onClick={() => setCount(c => c + 1)}>Count: {count}</button>;
@@ -279,8 +279,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     const iframe = container.querySelector("iframe") as HTMLIFrameElement;
     expect(iframe).not.toBeNull();
     const sandboxAttr = iframe.getAttribute("sandbox") || "";
-    expect(sandboxAttr).toContain("allow-scripts");
-    expect(sandboxAttr).not.toContain("allow-same-origin"); // STRICT ISOLATION REQUIREMENT
+    expect(sandboxAttr).toBe("allow-scripts");
 
     // 3. Verify Sandboxed Document includes Babel + React + Code
     const srcDoc = iframe.srcdoc;
@@ -331,7 +330,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(container.querySelector("iframe")).not.toBeNull();
   });
 
-  it("E2E: AcpCodeHeader renders inline '运行预览' button and mounts live ReactArtifactCard", async () => {
+  it("AcpCodeHeader renders inline '运行预览' button and mounts live ReactArtifactCard", async () => {
     const sampleCode = `function InteractiveCounter() {
   const [val, setVal] = React.useState(10);
   return (
@@ -386,7 +385,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(container.querySelector("iframe")).toBeNull();
   });
 
-  it("E2E: EditorialDiagramCard renders interactive controls, SVG elements, and responds to zoom and copy", async () => {
+  it("EditorialDiagramCard renders interactive controls, SVG elements, and responds to zoom and copy", async () => {
     // Mock clipboard writeText
     const writeTextMock = vi.fn().mockResolvedValue(undefined);
     try {
@@ -477,7 +476,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(toggledTitle).not.toBe(initialTitle);
   });
 
-  it("E2E: EditorialDiagramCard renders flowchart with high-contrast nodes in both light and dark themes", async () => {
+  it("EditorialDiagramCard renders flowchart with high-contrast nodes in both light and dark themes", async () => {
     await act(async () => {
       root.render(
         <EditorialDiagramCard
@@ -530,7 +529,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(darkNodeRect).toBeDefined();
   });
 
-  it("E2E: EditorialDiagramCard architecture diagram routes cross-layer connections via bypass rail and preserves central corridor", async () => {
+  it("EditorialDiagramCard architecture diagram routes cross-layer connections via bypass rail and preserves central corridor", async () => {
     await act(async () => {
       root.render(
         <EditorialDiagramCard
@@ -597,7 +596,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     expect(nodeRects.length).toBe(6); // 3 layers * 2 nodes each = 6 cards of width 244
   });
 
-  it("E2E: EditorialDiagramCard sequence diagram prevents badge wrapping and adapts actor width dynamically", async () => {
+  it("EditorialDiagramCard sequence diagram prevents badge wrapping and adapts actor width dynamically", async () => {
     await act(async () => {
       root.render(
         <EditorialDiagramCard
@@ -646,7 +645,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     }
   });
 
-  it("E2E: AcpGenerativeToolCard strips namespace prefixes and renders decision cards & diagrams from stringified rawInput", async () => {
+  it("AcpGenerativeToolCard strips namespace prefixes and renders decision cards & diagrams from stringified rawInput", async () => {
     // 1. Test normalization helpers
     expect(normalizeGenerativeToolName("studio-ui_show_interactive_card")).toBe("show_interactive_card");
     expect(normalizeGenerativeToolName("studio-ui.render_editorial_diagram")).toBe("render_editorial_diagram");
