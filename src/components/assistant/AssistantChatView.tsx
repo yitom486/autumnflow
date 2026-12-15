@@ -65,6 +65,23 @@ import {
   stripGenerativeToolPlaceholders,
   type GenerativeCardAction,
 } from "@/components/assistant/toolkit";
+import { GenUiHostProvider, useGenUiHost } from "@/components/assistant/gen-ui/gen-ui-scope";
+
+const GenUiCanvasDialogLazy = React.lazy(() =>
+  import("@/components/assistant/gen-ui/GenUiCard").then((m) => ({
+    default: m.GenUiCanvasDialog,
+  })),
+);
+
+const GenUiCanvasMount: React.FC = () => {
+  const { activeCanvas } = useGenUiHost();
+  if (!activeCanvas) return null;
+  return (
+    <React.Suspense fallback={null}>
+      <GenUiCanvasDialogLazy />
+    </React.Suspense>
+  );
+};
 import {
   fmtElapsed,
   resolveToolDisplayTitle,
@@ -762,12 +779,31 @@ const ASSISTANT_MESSAGE_PARTS = {
   },
 };
 
-/** 独立 Memoized 正文容器：隔绝思维链/工具组频繁重排与时间戳跳秒，支持正文与生成式交互卡片按占位符交错混排 */
-const AssistantMessageBody: React.FC = React.memo(() => (
-  <div data-slot="message-body" className="space-y-2">
-    <MessagePrimitive.Parts components={ASSISTANT_MESSAGE_PARTS} />
-  </div>
-));
+/** 独立 Memoized 正文容器：隔绝思维链/工具组频繁重排与时间戳跳秒，支持正文与生成式交互卡片按占位符交错混排，并承载同消息 GenUI sharedScope 与宽画布 */
+const AssistantMessageBody: React.FC = React.memo(() => {
+  const messageId = useAuiState((s) => s.message.id);
+  const { onGenerativeAction } = React.useContext(ChatViewContext);
+  const boundAction = React.useMemo(
+    () =>
+      onGenerativeAction
+        ? async (act: GenerativeCardAction) => {
+            await onGenerativeAction({
+              ...act,
+              messageId: act.messageId ?? messageId,
+            });
+          }
+        : undefined,
+    [onGenerativeAction, messageId],
+  );
+  return (
+    <GenUiHostProvider messageId={messageId} onGenerativeAction={boundAction}>
+      <div data-slot="message-body" className="space-y-2">
+        <MessagePrimitive.Parts components={ASSISTANT_MESSAGE_PARTS} />
+      </div>
+      <GenUiCanvasMount />
+    </GenUiHostProvider>
+  );
+});
 
 /** 入场动效播完就记下来：避免同一消息在虚拟滚动/状态刷新后重复弹入（有界 LRU 防止长跑内存堆积）。 */
 function markMessageSeen(id: string | undefined) {

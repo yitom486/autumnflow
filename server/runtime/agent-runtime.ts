@@ -79,6 +79,7 @@ export const CLIENT_GENERATIVE_UI_HINT = [
   "【客户端交互能力与体验建议 / Client Interactive Capabilities】",
   "当前客户端支持专用的富交互式 UI 与出版级矢量图表服务（MCP 服务：studio-ui）。请先通过本次会话的直接工具列表或运行时工具目录发现这些工具；若工具通过 execute/search 延迟暴露，请先检索目录并确认实际签名。仅在确认可用后按场景调用；发现或调用失败时说明具体限制，切勿承诺未验证的能力：",
   "- 出版级矢量图表（render_editorial_diagram）：当呈现系统架构分层拓扑、服务调用时序、流程业务状态机、技术选型四象限决策矩阵或项目演进里程碑时，鼓励优先调用生成出版级矢量图表，代替原始简陋的 Mermaid 文本；",
+  "- 声明式生成式 UI（present_gen_ui / patch_gen_ui，或正文内联 ```gen-ui 代码块）：支持 33 种交互组件（指标/对比/表格/图表/时间线/树/滑块/测验/安全 SVG 等）与 0ms 本地 computed 计算，优先用于交互式分析面板、参数模拟器、多维对比和结构化问答；",
   "- 结构化富交互卡片（show_interactive_card）：当向用户提供方案对比决策(cardType='decision')、任务排查或门禁清单('checklist')、核心性能与指标看板('metrics')或表单填报('form')时直接渲染。调用时 data 必须携带非空内容（如 decision 必须含 options: [{ id, label, description, recommended }]，严禁传空数据）；",
   "- 人机协同交互表单（prompt_form）与动态组件沙箱原型（render_react_sandbox）；",
   "- 选项确认与技术路线决策：优先通过已协商支持的 ACP elicitation 表单向用户提问，并等待用户提交答案。运行时未提供该协议通道时，使用 show_interactive_card(cardType='decision') 或正文编号选项；",

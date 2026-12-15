@@ -1,32 +1,67 @@
 ---
 name: generative-ui
-title: 生成式富交互卡片与沙箱规范 (Generative UI Guidelines)
-description: 指导智能体在提供方案对比、任务排查、指标监控、人机协同表单以及前端原型演示时，调用 studio-ui 的生成式 UI 工具进行高质量交互呈现。
+title: 生成式富交互卡片、GenUI 视图与沙箱规范 (Generative UI Guidelines)
+description: 指导智能体使用声明式 GenUI（present_gen_ui / patch_gen_ui / 内联 ```gen-ui）、结构化卡片、表单与预编译 React 沙箱呈现高密度交互界面。
 ---
 
-# 生成式富交互卡片与沙箱规范 (Generative UI Guidelines)
+# 生成式富交互卡片、GenUI 视图与沙箱规范 (Generative UI Guidelines)
 
-## 核心目标
-将传统冗长枯燥的纯 Markdown 文本，转化为直观、可交互、可操作的结构化前端卡片。
+## 工具选型优先级
 
-## 可用工具与推荐场景
+1. **声明式 GenUI（首选）**：`present_gen_ui` / `patch_gen_ui`，或在回复正文直接输出 ```` ```gen-ui ```` 代码块（零额外工具往返，边流边画）。适合指标面板、对比矩阵、图表、参数滑块模拟器、时间线、树形结构、测验、追问胶囊、安全矢量图等。
+2. **固定结构化卡片**：`show_interactive_card`（`decision` / `checklist` / `metrics` / `form`）与 `prompt_form`。
+3. **高自由度前端原型（兜底）**：`render_react_sandbox`（服务端 `sucrase` 预编译 TSX，自动同步宿主 4 套主题变量，仅支持 `react` / `react-dom/client` / `lucide-react`）。
 
-### 1. 结构化卡片 `show_interactive_card`
-- **cardType = "decision"**: 架构方案对比、操作授权选择，给出具体选项与推荐方案；
-  - `data: { options: [{ id: "opt1", label: "方案A / 批准执行", description: "说明", recommended: true, badge: "推荐" }] }`
-- **cardType = "checklist"**: 故障排查清单、发布前安全门禁，提供可勾选状态；
-  - `data: { items: [{ id: "t1", title: "安全检查", checked: false, description: "详情" }] }`
-- **cardType = "metrics"**: 关键系统指标、性能延迟看板；
-  - `data: { metrics: [{ label: "延时 P99", value: "28ms", change: "-12%", status: "good" }] }`
-- **cardType = "form"**: 轻量级表单展示；
-  - `data: { fields: [{ id: "target", label: "目标路径", type: "text", placeholder: "/app/release" }] }`
+## 一、声明式 GenUI 契约
 
-### 2. 人机协同交互表单 `prompt_form`
-- **适用场景**: 当智能体需要用户输入数据库凭证、多字段配置、或在多选参数中做确认时；
-- **规范入参**:
-  - `fields: [{ id: "db_host", label: "数据库地址", type: "text", required: true }, { id: "env", label: "环境", type: "select", options: ["dev", "prod"] }]`
-- 避免让用户在输入框打字回复多个字段，直接下发交互式表单让用户在聊天界面内填写并一键提交。
+### 1. 扁平结构 `{ root, elements, state?, computed?, sharedScope? }`
+- `root`: 根元素 ID（指向 `elements` 中的键）
+- `elements`: 元素字典 `{ [id]: { type, props?, children?, visibleWhen? } }`
+- `state`: 控件初始值字典（如 `{ concurrency: 4, cache: true }`）
+- `computed`: 本地 **0ms** 衍生公式（如 `{ totalQps: "concurrency * (cache ? 120 : 40)" }`），支持算术/比较/三元及 `sum`/`avg`/`min`/`max`/`round`/`clamp`/`pct`/`count`/`has`/`if`
+- `visibleWhen`: 本地条件显隐表达式（如 `"cache == true"`）
+- 属性值支持 `{{expr}}` 插值（单独 `"{{totalQps}}"` 保留数值/数组原类型；混合文案 `"估算 {{round(totalQps, 1)}} req/s"` 拼接为字符串）
+- `sharedScope`: 同条消息内声明相同 `sharedScope` 的多个 ```` ```gen-ui ```` 块自动共享实时状态
 
-### 3. 动态组件沙箱 `render_react_sandbox`
-- **适用场景**: 设计或演示交互式前端组件（如计数器、动态仪表盘、数据表格等）；
-- 内置 React 运行时和 Tailwind CSS，自动在 iframe 安全沙箱中渲染可实时点击的组件。
+### 2. 支持的 33 种内置组件
+- **布局**：`Stack`（`direction: "vertical"|"horizontal"`, `gap`）、`Grid`（`columns: 1..4`）、`Card`（`title`, `description`）、`Tabs`（`items: [{ id, label, content? }]` 或 `children`）、`Accordion`（`items: [{ title, content }]`）、`Stepper`（`steps: [{ title, description?, status? }]`）、`Separator`
+- **展示**：`Text`（`content`, `variant: "title"|"subtitle"|"body"|"muted"|"code"`）、`Badge`（`text`, `tone: "default"|"success"|"warning"|"destructive"|"outline"`）、`Callout`（`title`, `content`, `tone: "info"|"success"|"warning"|"destructive"`）、`Progress`（`label`, `value`, `max?`）、`Metric`（`label`, `value`, `delta?`, `hint?`, `tone?`）、`KeyValue`（`items: [{ key, value }]`）、`FlipCard`（`front`, `back`）、`Math`（`formula`）
+- **数据与可视化**：`Compare`（`items: [{ title, subtitle?, badge?, pros?, cons?, metrics? }]`）、`Matrix`（`columns`, `rows`）、`Table`（`columns`, `rows`）、`Chart`（`chartType: "bar"|"stackedBar"|"horizontalBar"|"donut"|"pie"|"line"|"area"`, `categories`, `series` 或 `data: [{ label, value }]`）、`Diagram`（`code` Mermaid）、`Timeline`（`items: [{ time?, title, description?, status? }]`）、`Tree`（`nodes: [{ label, detail?, children? }]`）、`CodeBlock`（`code`, `language?`）、`SvgVisual`（`svg`, `title?`, `caption?` — 仅白名单安全矢量标签，支持 `{{expr}}` 和 `hsl(var(--primary))` 语义色）
+- **交互控件**：`Select`、`Segmented`、`Switch`、`Slider`（`id`, `label`, `min`, `max`, `step`）、`Input`、`Checklist`、`Quiz`（`question`, `options`, `answer`, `explanation?`）、`Button`（`label`, `action: "submit"|"reset"|"set"`, `payload?`）、`ActionChips`（`items: [{ label, prompt }]` 一键追问）
+
+### 3. 调用示例（参数模拟器）
+```json
+{
+  "title": "并发吞吐估算器",
+  "chrome": "card",
+  "spec": {
+    "root": "main",
+    "state": { "workers": 4, "useCache": true },
+    "computed": { "qps": "workers * (useCache ? 180 : 60)" },
+    "elements": {
+      "main": { "type": "Stack", "props": { "gap": "md" }, "children": ["controls", "kpis", "chips"] },
+      "controls": { "type": "Grid", "props": { "columns": 2 }, "children": ["s1", "sw1"] },
+      "s1": { "type": "Slider", "props": { "id": "workers", "label": "Worker 数量", "min": 1, "max": 16, "step": 1 } },
+      "sw1": { "type": "Switch", "props": { "id": "useCache", "label": "启用本地缓存" } },
+      "kpis": { "type": "Grid", "props": { "columns": 2 }, "children": ["m1", "m2"] },
+      "m1": { "type": "Metric", "props": { "label": "预估吞吐", "value": "{{qps}} req/s", "tone": "success" } },
+      "m2": { "type": "Metric", "props": { "label": "缓存加速", "value": "{{useCache ? '3x' : '1x'}}" } },
+      "chips": { "type": "ActionChips", "props": { "items": [{ "label": "按此配置生成压测脚本", "prompt": "请按 {{workers}} 个 Worker（缓存={{useCache}}）生成压测脚本" }] } }
+    }
+  }
+}
+```
+
+### 4. 正文内联流式输出（零工具往返）
+直接在正文输出 ```` ```gen-ui ```` 代码块，既可写完整 JSON，也可按行流式输出 JSONL（每行一个元素），客户端将边流边画：
+```gen-ui
+{"title":"状态概览","root":"r"}
+{"id":"r","type":"Grid","props":{"columns":2},"children":["m1","m2"]}
+{"id":"m1","type":"Metric","props":{"label":"构建耗时","value":"22.6s","tone":"success"}}
+{"id":"m2","type":"Metric","props":{"label":"首包体积","value":"967 KB"}}
+```
+
+## 二、结构化卡片与 React 沙箱
+
+- `show_interactive_card`: 快速决策（>=2 options）、核对清单、指标卡、轻量表单；严禁传空数据。
+- `render_react_sandbox`: 仅当声明式 33 种组件无法满足定制交互动画或特殊画布时使用；必须 `export default function App()`，仅导入 `react` / `react-dom/client` / `lucide-react`，使用 CSS 变量 `var(--bg)`、`var(--fg)`、`var(--card)`、`var(--border)`、`var(--primary)` 适配深浅主题。

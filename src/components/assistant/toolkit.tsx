@@ -23,6 +23,10 @@ import {
   isGenerativeTool,
 } from "./generative-tool-matcher";
 
+const GenUiToolCardLazy = lazy(() =>
+  import("./gen-ui/GenUiCard").then((m) => ({ default: m.GenUiToolCard })),
+);
+
 export type { GenerativeCardAction };
 export {
   normalizeGenerativeToolName,
@@ -640,6 +644,40 @@ export const AcpGenerativeToolCard: React.FC<{
           </p>
         )}
       </div>
+    );
+  }
+
+  if (normName === "present_gen_ui" || normName === "patch_gen_ui") {
+    const rawOut = asRecord(tool.rawOutput);
+    const structured = asRecord(rawOut?.structuredContent) ?? rawOut;
+    const candidate =
+      structured && (structured.spec !== undefined || structured.elements !== undefined)
+        ? structured
+        : args;
+    const title = readFirstText(candidate.title, args.title) ?? "交互视图";
+
+    return (
+      <Suspense fallback={<GenerativeSkeleton title={title} hint="正在加载声明式交互视图…" />}>
+        <GenUiToolCardLazy
+          rawCandidate={candidate}
+          fallbackTitle={title}
+          fallbackId={readText(args.id)}
+          fallbackSummary={readText(args.summary)}
+          fallbackChrome={args.chrome}
+          fallbackSubmitLabel={readText(args.submitLabel)}
+          isPending={isPending}
+          onAction={
+            onAction
+              ? async (act) => {
+                  await onAction({
+                    ...act,
+                    toolCallId: toolId,
+                  });
+                }
+              : undefined
+          }
+        />
+      </Suspense>
     );
   }
 

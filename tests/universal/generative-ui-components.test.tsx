@@ -281,13 +281,14 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
     const sandboxAttr = iframe.getAttribute("sandbox") || "";
     expect(sandboxAttr).toBe("allow-scripts");
 
-    // 3. Verify Sandboxed Document includes Babel + React + Code
+    // 3. Verify Sandboxed Document includes Tailwind + React + Precompiled Code (no @babel/standalone)
     const srcDoc = iframe.srcdoc;
     const scriptSources = [...iframe.contentDocument?.querySelectorAll("script[src]") ?? []];
-    expect(scriptSources).toHaveLength(4);
+    expect(scriptSources).toHaveLength(3);
     for (const script of scriptSources) {
       expect(script.getAttribute("src")).toMatch(/^\/[^/]/);
     }
+    expect(srcDoc).not.toContain("babel");
     expect(srcDoc).not.toContain("isTSX");
     expect(srcDoc).not.toContain("allExtensions");
     expect(srcDoc).toContain("function App()");

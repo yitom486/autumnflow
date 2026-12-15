@@ -9,6 +9,8 @@
  */
 
 export type GenerativeToolName =
+  | "present_gen_ui"
+  | "patch_gen_ui"
   | "show_interactive_card"
   | "render_editorial_diagram"
   | "render_react_sandbox"
@@ -17,6 +19,8 @@ export type GenerativeToolName =
 type JsonRecord = Record<string, unknown>;
 
 const GENERATIVE_TOOL_SET: ReadonlySet<string> = new Set<GenerativeToolName>([
+  "present_gen_ui",
+  "patch_gen_ui",
   "show_interactive_card",
   "render_editorial_diagram",
   "render_react_sandbox",
@@ -150,10 +154,10 @@ function matchExactGenerativeIdentifier(raw: string): GenerativeToolName | "" {
 export function hasStudioUiCallContext(code: string): boolean {
   if (!code || SHELL_COMMAND_PREFIX_RE.test(code)) return false;
   return (
-    /tools\s*\[\s*["']?studio[-_]ui["']?\s*\]\s*\.\s*(?:render_editorial_diagram|show_interactive_card|render_react_sandbox|prompt_form)\s*\(/i.test(
+    /tools\s*\[\s*["']?studio[-_]ui["']?\s*\]\s*\.\s*(?:present_gen_ui|patch_gen_ui|render_editorial_diagram|show_interactive_card|render_react_sandbox|prompt_form)\s*\(/i.test(
       code,
     ) ||
-    /(?:^|[^\w/])studio[-_]ui\s*[._]\s*(?:render_editorial_diagram|show_interactive_card|render_react_sandbox|prompt_form)\s*\(/i.test(
+    /(?:^|[^\w/])studio[-_]ui\s*[._]\s*(?:present_gen_ui|patch_gen_ui|render_editorial_diagram|show_interactive_card|render_react_sandbox|prompt_form)\s*\(/i.test(
       code,
     )
   );
@@ -161,12 +165,13 @@ export function hasStudioUiCallContext(code: string): boolean {
 
 /**
  * 规范化生成式工具名：支持多种代理客户端的调用和命名格式，包括：
+ * - "present_gen_ui" / "patch_gen_ui"
  * - "render_editorial_diagram"
- * - "studio-ui_render_editorial_diagram"
- * - "studio-ui.render_editorial_diagram"
- * - "studio-ui/render_editorial_diagram"
- * - "tools[\"studio-ui\"].render_editorial_diagram"
- * - "await tools[\"studio-ui\"].render_editorial_diagram({ ... })"
+ * - "studio-ui_present_gen_ui"
+ * - "studio-ui.present_gen_ui"
+ * - "studio-ui/present_gen_ui"
+ * - "tools[\"studio-ui\"].present_gen_ui"
+ * - "await tools[\"studio-ui\"].present_gen_ui({ ... })"
  */
 export function normalizeGenerativeToolName(name?: string): string {
   if (!name || typeof name !== "string") return "";
@@ -175,11 +180,11 @@ export function normalizeGenerativeToolName(name?: string): string {
   const exact = matchExactGenerativeIdentifier(str);
   if (exact) return exact;
 
-  // 1. 优先使用非字母数字前界匹配 4 大原生生成式工具名
-  //    真 agent (OpenCode / Claude) 常发 studio-ui__render_editorial_diagram，
+  // 1. 优先使用非字母数字前界匹配原生生成式工具名
+  //    真 agent (OpenCode / Claude) 常发 studio-ui__present_gen_ui，
   //    \b 跨不过下划线 _，因此用 (?:^|[^a-zA-Z0-9]) 覆盖前缀下划线、双下划线或表达式。
   const match = str.match(
-    /(?:^|[^a-zA-Z0-9])(render_editorial_diagram|show_interactive_card|render_react_sandbox|prompt_form)\b/i,
+    /(?:^|[^a-zA-Z0-9])(present_gen_ui|patch_gen_ui|render_editorial_diagram|show_interactive_card|render_react_sandbox|prompt_form)\b/i,
   );
   if (match) {
     return match[1].toLowerCase();

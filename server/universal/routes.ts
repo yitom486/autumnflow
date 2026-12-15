@@ -17,6 +17,7 @@ import { gitRouter } from "./http/git";
 import { searchRouter } from "./http/search";
 import { capabilitiesRouter } from "./http/capabilities";
 import { observabilityRouter } from "./http/observability";
+import { artifactsRouter } from "./http/artifacts";
 import { getMcpUiServerInfo } from "./mcp-ui-server";
 import { getStudioMcpHealthSnapshot } from "../runtime/mcp-health";
 import { getActiveDaemonClient } from "../daemon";
@@ -70,6 +71,7 @@ universal.route("/search", searchRouter);
 universal.route("/fs", filesRouter);
 universal.route("/capabilities", capabilitiesRouter);
 universal.route("/observability", observabilityRouter);
+universal.route("/artifacts", artifactsRouter);
 universal.get("/mcp-info", async (c) => {
   const daemon = getActiveDaemonClient();
   if (daemon) {

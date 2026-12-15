@@ -48,6 +48,8 @@ const MAX_TOOL_DIFF_TEXT_CHARS = 32 * 1024;
 const DEFAULT_PROJECTOR_COMMIT_INTERVAL_MS = 0;
 
 const GENERATIVE_TOOL_NAMES = new Set([
+  "present_gen_ui",
+  "patch_gen_ui",
   "show_interactive_card",
   "render_editorial_diagram",
   "render_react_sandbox",

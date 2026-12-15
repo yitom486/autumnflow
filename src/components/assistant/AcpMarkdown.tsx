@@ -38,6 +38,9 @@ import { StableTextPart } from "./StableTextPart";
 const ReactArtifactCard = lazy(() =>
   import("./ReactArtifactCard").then((m) => ({ default: m.ReactArtifactCard }))
 );
+const GenUiInlineCard = lazy(() =>
+  import("./gen-ui/GenUiCard").then((m) => ({ default: m.GenUiInlineCard }))
+);
 
 /** react-markdown / streamdown 共用：节点元数据 + 可继承的子节点。 */
 type MarkdownNodeProps = {
@@ -752,6 +755,24 @@ const HtmlPreviewBlock: React.FC<{ code: string }> = ({ code }) => (
   </Suspense>
 );
 
+const GenUiMarkdownBlock: React.FC<{ code: string; streaming?: boolean }> = ({
+  code,
+  streaming = false,
+}) => (
+  <Suspense
+    fallback={
+      <div
+        role="status"
+        className="my-2 rounded-xl border border-border bg-muted/30 px-3 py-2.5 text-xs text-muted-foreground animate-pulse"
+      >
+        正在加载声明式交互视图…
+      </div>
+    }
+  >
+    <GenUiInlineCard raw={code} streaming={streaming} />
+  </Suspense>
+);
+
 const BASE_REMARK = [remarkGfm];
 const BASE_REHYPE = [rehypeRaw];
 
@@ -915,6 +936,9 @@ const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>[
           return <MermaidStreamingPlaceholder />;
         }
         return <MermaidBlock code={rawCode} />;
+      }
+      if (lang === "gen-ui" || lang === "genui") {
+        return <GenUiMarkdownBlock code={rawCode} streaming={incomplete || isStreaming} />;
       }
       if (
         lang === "react-preview" ||
@@ -1098,6 +1122,9 @@ const standaloneMarkdownComponents: NonNullable<React.ComponentProps<typeof Reac
       const lang = match ? match[1] : "";
       if (lang.toLowerCase() === "mermaid") {
         return <MermaidBlock code={codeString} />;
+      }
+      if (lang.toLowerCase() === "gen-ui" || lang.toLowerCase() === "genui") {
+        return <GenUiMarkdownBlock code={codeString} streaming={false} />;
       }
       return (
         <StandaloneCodeBlock language={lang} codeString={codeString} />

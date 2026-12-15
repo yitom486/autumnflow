@@ -5,6 +5,8 @@
  * for all Generative UI artifacts (cards, forms, diagrams, sandboxes).
  */
 
+import type { GenUiChrome, GenUiSpec } from "../../shared/gen-ui";
+
 export const PRESENT_SCHEMA_VERSION = 1;
 export const PRESENT_MAX_TITLE_CHARS = 160;
 export const PRESENT_MAX_TEXT_CHARS = 4000;
@@ -16,7 +18,8 @@ export type PresentResultKind =
   | "metrics"
   | "form"
   | "diagram"
-  | "react-artifact";
+  | "react-artifact"
+  | "gen-ui";
 
 export interface PresentResultBase {
   schemaVersion: 1;
@@ -112,13 +115,21 @@ export interface PresentReactArtifact extends PresentResultBase {
   template?: "react" | "html";
 }
 
+export interface PresentGenUi extends PresentResultBase {
+  kind: "gen-ui";
+  spec: GenUiSpec;
+  chrome?: GenUiChrome;
+  submitLabel?: string;
+}
+
 export type PresentResult =
   | PresentDecision
   | PresentChecklist
   | PresentMetrics
   | PresentForm
   | PresentDiagram
-  | PresentReactArtifact;
+  | PresentReactArtifact
+  | PresentGenUi;
 
 /**
  * FNV-1a 32-bit hash algorithm for stable, deterministic IDs.
@@ -508,6 +519,27 @@ export function normalizeToPresentResult(raw: unknown): PresentResult | null {
     };
   }
 
+  // Declarative GenUI normalization (lightweight structural guard; full forgiving normalization runs lazily in GenUiCard / MCP server)
+  if (obj.kind === "gen-ui" && isRecord(obj.spec) && typeof obj.spec.root === "string" && isRecord(obj.spec.elements)) {
+    const spec = obj.spec as unknown as GenUiSpec;
+    const chrome =
+      obj.chrome === "card" || obj.chrome === "minimal" || obj.chrome === "bare"
+        ? (obj.chrome as GenUiChrome)
+        : undefined;
+    const canonical = JSON.stringify({ title, spec });
+    return {
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      id: asTrimmedString(obj.id, 80) || presentResultId("gen-ui", canonical),
+      kind: "gen-ui",
+      title,
+      description,
+      summary: asOptionalText(obj.summary, PRESENT_MAX_TEXT_CHARS) ?? description,
+      chrome,
+      submitLabel: asOptionalText(obj.submitLabel, 60),
+      spec,
+    };
+  }
+
   // React artifact normalization
   if (typeof obj.code === "string" && obj.code.trim()) {
     const canonical = JSON.stringify({ title, code: obj.code });
@@ -550,6 +582,16 @@ export type GenerativeCardAction =
       checkedIds: string[];
       toolCallId?: string;
       messageId?: string;
+    }
+  | {
+      type: "gen-ui";
+      resultId?: string;
+      title: string;
+      displayText: string;
+      promptText: string;
+      values: Record<string, unknown>;
+      toolCallId?: string;
+      messageId?: string;
     };
 
 export function formatGenerativeActionPrompt(action: GenerativeCardAction): string {
@@ -562,6 +604,9 @@ export function formatGenerativeActionPrompt(action: GenerativeCardAction): stri
   }
   if (action.type === "checklist") {
     return `[清单核对: ${action.title}]\n已确认勾选项: ${action.checkedIds.join(", ")}`;
+  }
+  if (action.type === "gen-ui") {
+    return action.promptText;
   }
   return "";
 }

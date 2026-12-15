@@ -37,8 +37,28 @@ import {
   PRESENT_SCHEMA_VERSION,
   type PresentResultKind,
 } from "../../src/lib/present-result";
+import {
+  applyGenUiPatch,
+  normalizeGenUiChrome,
+  normalizeGenUiSpec,
+  type PresentGenUiSpecEnvelope,
+} from "../../shared/gen-ui";
 import { errorMessage } from "./errors";
 import { getObservability } from "../observability";
+
+const GEN_UI_CACHE_MAX = 120;
+const genUiRegistry = new Map<string, PresentGenUiSpecEnvelope>();
+
+function cacheGenUiEnvelope(envelope: PresentGenUiSpecEnvelope): void {
+  if (genUiRegistry.has(envelope.id)) {
+    genUiRegistry.delete(envelope.id);
+  }
+  genUiRegistry.set(envelope.id, envelope);
+  if (genUiRegistry.size > GEN_UI_CACHE_MAX) {
+    const oldestKey = genUiRegistry.keys().next().value;
+    if (oldestKey !== undefined) genUiRegistry.delete(oldestKey);
+  }
+}
 
 export interface CapabilityQueryHooks {
   isToolEnabled: (name: string) => boolean;
@@ -263,6 +283,180 @@ export function createMcpUiServer(): { mcp: McpServer; tools: Map<string, Regist
       if (!result || id !== terminalConversation()) return { isError: true, content: [{ type: "text", text: "该结果未授权或已失效。" }] };
       return { content: [{ type: "text", text: JSON.stringify(result) }] };
     },
+  );
+
+  // 0. 声明式 Generative UI（扁平元素表 + 33 组件 + 0ms 本地 computed/visibleWhen）
+  registerStudioTool(
+    "present_gen_ui",
+    {
+      description: getStudioToolDescriptor("present_gen_ui")!.description,
+      inputSchema: {
+        title: z.string().describe("视图标题"),
+        summary: z.string().optional().describe("简短副标题或摘要说明"),
+        chrome: z
+          .enum(["card", "minimal", "bare"])
+          .optional()
+          .describe("外框样式：card（默认带标题栏）、minimal（轻量）、bare（无外框）"),
+        submitLabel: z.string().optional().describe("可选默认提交按钮文案"),
+        spec: z
+          .union([z.record(z.string(), z.unknown()), z.string()])
+          .describe(
+            "扁平声明式 GenUI 规格对象：{ root, elements, state?, computed?, sharedScope? }（也兼容直接传入嵌套树或 JSON 字符串）。"
+          ),
+      },
+    },
+    async ({ title, summary, chrome, submitLabel, spec }) => {
+      let rawSpec: unknown = spec;
+      if (typeof rawSpec === "string") {
+        try {
+          rawSpec = JSON.parse(rawSpec);
+        } catch (err) {
+          return {
+            isError: true,
+            content: [
+              {
+                type: "text",
+                text: `present_gen_ui 参数 spec 不是合法 JSON：${errorMessage(err)}`,
+              },
+            ],
+          };
+        }
+      }
+
+      const normalized = normalizeGenUiSpec(rawSpec);
+      if (!normalized.ok) {
+        const detail = normalized.diagnostics
+          .slice(0, 4)
+          .map((d) => `${d.path}: ${d.message}${d.hint ? `（${d.hint}）` : ""}`)
+          .join("\n");
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `present_gen_ui 校验失败：${normalized.error}${detail ? `\n${detail}` : ""}`,
+            },
+          ],
+        };
+      }
+
+      const cleanTitle = title.trim() || "交互视图";
+      const cleanSummary = summary?.trim() || undefined;
+      const cleanChrome = normalizeGenUiChrome(chrome);
+      const cleanSubmitLabel = submitLabel?.trim() || undefined;
+      const canonical = JSON.stringify({ title: cleanTitle, spec: normalized.value });
+      const id = presentResultId("gen-ui", canonical);
+
+      const envelope: PresentGenUiSpecEnvelope = {
+        id,
+        title: cleanTitle,
+        summary: cleanSummary,
+        chrome: cleanChrome,
+        submitLabel: cleanSubmitLabel,
+        spec: normalized.value,
+      };
+      cacheGenUiEnvelope(envelope);
+
+      const presentPayload = {
+        schemaVersion: PRESENT_SCHEMA_VERSION,
+        kind: "gen-ui",
+        ...envelope,
+      };
+
+      const warningsNote =
+        normalized.warnings && normalized.warnings.length > 0
+          ? `（已自动修正 ${normalized.warnings.length} 处细节）`
+          : "";
+
+      return {
+        content: [
+          {
+            type: "text",
+            text: `[Present: gen-ui] 声明式交互视图已生成（id=${id}，标题="${cleanTitle}"，共 ${Object.keys(normalized.value.elements).length} 个组件）${warningsNote}。如需局部更新，请调用 patch_gen_ui({ id: "${id}", ... })。`,
+          },
+        ],
+        structuredContent: presentPayload,
+      };
+    }
+  );
+
+  // 0.5 增量局部更新已渲染的声明式 GenUI 视图
+  registerStudioTool(
+    "patch_gen_ui",
+    {
+      description: getStudioToolDescriptor("patch_gen_ui")!.description,
+      inputSchema: {
+        id: z.string().describe("要更新的 GenUI 视图 id（由 present_gen_ui 返回）"),
+        title: z.string().optional().describe("可选更新标题"),
+        summary: z.string().nullable().optional().describe("可选更新摘要（传 null 清除）"),
+        chrome: z.enum(["card", "minimal", "bare"]).nullable().optional().describe("可选更新外框样式"),
+        root: z.string().optional().describe("可选替换根节点 id"),
+        state: z.record(z.string(), z.unknown()).optional().describe("合并更新的交互状态键值"),
+        computed: z.record(z.string(), z.string().nullable()).optional().describe("合并或删除（null）衍生表达式"),
+        upsertElements: z.record(z.string(), z.unknown()).optional().describe("新增或替换的元素映射"),
+        removeElements: z.array(z.string()).optional().describe("需要移除的元素 id 列表"),
+        submitLabel: z.string().nullable().optional().describe("可选更新提交按钮文案"),
+      },
+    },
+    async ({ id, title, summary, chrome, root, state, computed, upsertElements, removeElements, submitLabel }) => {
+      const existing = genUiRegistry.get(id);
+      if (!existing) {
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `未找到 id="${id}" 对应的声明式 GenUI 视图（可能已过期或宿主重启），请直接调用 present_gen_ui 渲染完整视图。`,
+            },
+          ],
+        };
+      }
+
+      const patched = applyGenUiPatch(existing, {
+        title,
+        summary,
+        chrome,
+        root,
+        state,
+        computed,
+        upsertElements,
+        removeElements,
+        submitLabel,
+      });
+
+      if (!patched.ok) {
+        const detail = patched.diagnostics
+          .slice(0, 4)
+          .map((d) => `${d.path}: ${d.message}`)
+          .join("\n");
+        return {
+          isError: true,
+          content: [
+            {
+              type: "text",
+              text: `patch_gen_ui 校验失败：${patched.error}${detail ? `\n${detail}` : ""}`,
+            },
+          ],
+        };
+      }
+
+      cacheGenUiEnvelope(patched.value);
+      const presentPayload = {
+        schemaVersion: PRESENT_SCHEMA_VERSION,
+        kind: "gen-ui",
+        patchedFromId: id,
+        ...patched.value,
+      };
+      return {
+        content: [
+          {
+            type: "text",
+            text: `[Present: gen-ui] 已增量更新交互视图（id=${id}，标题="${patched.value.title}"，共 ${Object.keys(patched.value.spec.elements).length} 个组件）。`,
+          },
+        ],
+        structuredContent: presentPayload,
+      };
+    }
   );
 
   // 1. 结构化富交互卡片（决策、指标、核对清单、表单）
