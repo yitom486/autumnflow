@@ -10,6 +10,11 @@
 ## [Unreleased]
 
 ### Added
+<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.3.3] - 2026-12-16
+
+### Added
 - **工作台原生内置浏览器与低成本网页操控（Electron 44 `WebContentsView` + 原生 CDP）**：顶栏新增一键「浏览器」标签页入口（支持多标签、地址栏、前进/后退/刷新、桌面/平板/手机视口切换、可折叠 Console 与 HTTP 4xx/5xx 网络报错抽屉、以及一键弹出独立窗口 / 停靠回工作台）；同时通过 Studio MCP 统一向所有接入智能体暴露 12 个 `browser_*` 工具与内置 `browser` Skill，优先使用极低 Token 消耗的紧凑 AXTree + 短引用 `ref` 快照交互、按需 JPEG 截图，并在遇到登录/2FA/验证码时通过 `browser_request_human` 高亮提示用户在同屏人工接管。
 ### Changed
 - **左侧边栏稳定排序与离开自动清理空会话**：项目分组移除切换工作区时的强制置顶跳动，会话排序改为按真实发消息时间（`lastMessageAt`）倒序——点击查看历史会话或刷新元数据不再乱跳，仅在真正发送新消息时上浮；切换会话、切换项目、点新建会话及应用启动时自动静默清理未发消息、未命名且无草稿/附件的空会话。
@@ -622,7 +627,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.2...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.3...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -658,3 +663,4 @@
 [0.3.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.0
 [0.3.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.1
 [0.3.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.2
+[0.3.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.3
