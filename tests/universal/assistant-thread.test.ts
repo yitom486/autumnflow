@@ -980,4 +980,35 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     // Body offset shifted from 360->48 (-312px), so restored scrollTop aligns paragraph 2 at same viewport offset (450 - 312 = 138).
     expect(restoredTop).toBe(138);
   });
+
+  it("opens inline edit composer when clicking 编辑后重发 without violating React Rules of Hooks", async () => {
+    const { el } = await mountView({
+      messages: [
+        { id: "u-edit-1", role: "user", content: "live", timestamp: "07:58 PM" },
+      ],
+      isRunning: false,
+    });
+
+    const editBtn = el.querySelector('button[title="编辑后重发"]') as HTMLButtonElement | null;
+    expect(editBtn).not.toBeNull();
+
+    await act(async () => {
+      editBtn!.click();
+    });
+
+    const textarea = el.querySelector("textarea") as HTMLTextAreaElement | null;
+    expect(textarea).not.toBeNull();
+    expect(textarea!.value).toBe("live");
+    expect(el.textContent).toContain("取消");
+    expect(el.textContent).toContain("更新");
+
+    const cancelBtn = Array.from(el.querySelectorAll("button")).find((b) =>
+      b.textContent?.trim() === "取消",
+    );
+    expect(cancelBtn).toBeDefined();
+    await act(async () => {
+      cancelBtn!.click();
+    });
+    expect(el.querySelector('button[title="编辑后重发"]')).not.toBeNull();
+  });
 });

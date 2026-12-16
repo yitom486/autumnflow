@@ -827,6 +827,7 @@ const handleEnterAnimationEnd = (id: string | undefined) => (event: React.Animat
 const UserMessageView: React.FC = React.memo(() => {
   const messageId = useAuiState((s) => s.message.id);
   const isEditing = useAuiState((s) => s.message.composer.isEditing);
+  const threadRunning = useAuiState((s) => s.thread.isRunning);
   const acp = useChatMessage(messageId);
   const [copied, setCopied] = React.useState(false);
   const copy = () => {
@@ -836,7 +837,6 @@ const UserMessageView: React.FC = React.memo(() => {
     setTimeout(() => setCopied(false), 1500);
   };
   if (isEditing) return <EditComposerView />;
-  const threadRunning = useAuiState((s) => s.thread.isRunning);
   return (
     <MessagePrimitive.Root
       id={messageId}
