@@ -375,6 +375,8 @@ const ConversationCatalogRowSchema = obj({
   lastTurnStatus: opt(union([oneOf("done", "error", "cancelled", "interrupted"), nul()])),
   createdAt: num(),
   updatedAt: num(),
+  lastMessageAt: opt(nullableNum),
+  hasMessages: opt(bool()),
 });
 
 const ConversationCatalogSchema = obj({
@@ -404,6 +406,7 @@ const ConversationMetaSchema = obj({
   staleReason: nullableStr,
   createdAt: num(),
   updatedAt: num(),
+  lastMessageAt: opt(nullableNum),
 }) as Schema<ConversationMetaState>;
 
 const LiveTurnSchema = obj({

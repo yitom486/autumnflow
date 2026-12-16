@@ -1,0 +1,201 @@
+import { afterEach, describe, expect, it } from "vitest";
+import WebSocket from "ws";
+import { buildAxSnapshot, validateBrowserUrl, type CdpAxNode } from "../../server/browser/ax-snapshot";
+import {
+  BROWSER_BRIDGE_ROUTE,
+  dispatchBrowserCommand,
+  setLocalBrowserExecutor,
+} from "../../server/browser/relay";
+import { startMcpUiServer, stopMcpUiServer } from "../../server/universal/mcp-ui-server";
+import { getStudioSkill } from "../../server/universal/studio-skills";
+import { ensureGatewayToken } from "../../server/universal/security";
+
+describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
+  afterEach(async () => {
+    setLocalBrowserExecutor(null);
+    await stopMcpUiServer().catch(() => {});
+  });
+
+  it("validates allowed http/https/localhost/about:blank URLs and blocks dangerous schemes", () => {
+    expect(validateBrowserUrl("localhost:5173")).toEqual({ ok: true, url: "http://localhost:5173/" });
+    expect(validateBrowserUrl("example.com/docs")).toEqual({ ok: true, url: "https://example.com/docs" });
+    expect(validateBrowserUrl("about:blank")).toEqual({ ok: true, url: "about:blank" });
+
+    for (const bad of ["file:///etc/passwd", "javascript:alert(1)", "chrome://settings", "data:text/html,hi", ""]) {
+      expect(validateBrowserUrl(bad).ok).toBe(false);
+    }
+  });
+
+  it("compiles CDP AXTree nodes into compact low-token refs and deduplicates inner static text", () => {
+    const nodes: CdpAxNode[] = [
+      { nodeId: "1", role: { value: "RootWebArea" }, name: { value: "Login" }, childIds: ["2", "3", "6"] },
+      {
+        nodeId: "2",
+        role: { value: "heading" },
+        name: { value: "Sign in" },
+        properties: [{ name: "level", value: { value: 1 } }],
+      },
+      { nodeId: "3", role: { value: "generic" }, childIds: ["4", "5"] },
+      {
+        nodeId: "4",
+        role: { value: "textbox" },
+        name: { value: "Email" },
+        value: { value: "user@example.com" },
+        backendDOMNodeId: 101,
+        properties: [{ name: "required", value: { value: true } }],
+      },
+      {
+        nodeId: "5",
+        role: { value: "button" },
+        name: { value: "Continue" },
+        backendDOMNodeId: 102,
+        childIds: ["5a"],
+      },
+      { nodeId: "5a", role: { value: "StaticText" }, name: { value: "Continue" } },
+      { nodeId: "6", ignored: true, role: { value: "button" }, name: { value: "Hidden" }, backendDOMNodeId: 103 },
+    ];
+
+    const full = buildAxSnapshot(nodes);
+    expect(full.truncated).toBe(false);
+    expect(full.refCount).toBe(2);
+    expect(full.refMap.e1?.backendDOMNodeId).toBe(101);
+    expect(full.refMap.e2?.backendDOMNodeId).toBe(102);
+    expect(full.snapshot).toContain('- heading "Sign in" [level=1]');
+    expect(full.snapshot).toContain('- textbox "Email" [ref=e1 value="user@example.com" required]');
+    expect(full.snapshot).toContain('- button "Continue" [ref=e2]');
+    expect(full.snapshot).not.toContain("Hidden");
+    // StaticText inside button with identical label must be skipped
+    expect(full.snapshot).not.toContain('text: "Continue"');
+
+    const interactive = buildAxSnapshot(nodes, { interactiveOnly: true });
+    expect(interactive.snapshot).not.toContain("heading");
+    expect(interactive.refCount).toBe(2);
+  });
+
+  it("loads the bundled browser skill and executes browser_* MCP tools through the relay", async () => {
+    const skill = getStudioSkill("browser");
+    expect(skill).not.toBeNull();
+    expect(skill?.content).toContain("browser_snapshot");
+    expect(skill?.content).toContain("browser_request_human");
+
+    const calls: string[] = [];
+    setLocalBrowserExecutor(async (cmd) => {
+      calls.push(cmd.action);
+      if (cmd.action === "open") {
+        return { ok: true, tabId: "btab-1", url: cmd.url, title: "Demo App" };
+      }
+      if (cmd.action === "snapshot") {
+        return {
+          tabId: "btab-1",
+          url: "http://localhost:5173/",
+          title: "Demo App",
+          refCount: 1,
+          truncated: false,
+          snapshot: '- button "Run" [ref=e1]',
+          consoleErrors: 0,
+          networkErrors: 0,
+        };
+      }
+      if (cmd.action === "screenshot") {
+        return {
+          tabId: "btab-1",
+          url: "http://localhost:5173/",
+          title: "Demo App",
+          mimeType: "image/jpeg",
+          width: 800,
+          height: 600,
+          base64: "AAAA",
+        };
+      }
+      return { ok: true, tabId: "btab-1", url: "http://localhost:5173/", title: "Demo App", detail: "ok" };
+    });
+
+    const info = await startMcpUiServer(0);
+    const rpc = async (name: string, args: Record<string, unknown>) => {
+      const resp = await fetch(info.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name, arguments: args },
+        }),
+      });
+      const text = await resp.text();
+      const ct = resp.headers.get("content-type") || "";
+      const jsonStr = ct.includes("text/event-stream")
+        ? text
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith("data:"))
+            .map((line) => line.slice(5).trim())
+            .filter(Boolean)
+            .pop() || "{}"
+        : text;
+      return JSON.parse(jsonStr) as {
+        result?: { content?: Array<{ type: string; text?: string; data?: string }>; isError?: boolean };
+      };
+    };
+
+    const openRes = await rpc("browser_open", { url: "http://localhost:5173" });
+    expect(openRes.result?.isError).not.toBe(true);
+    expect(openRes.result?.content?.[0]?.text).toContain("btab-1");
+
+    const snapRes = await rpc("browser_snapshot", {});
+    expect(snapRes.result?.content?.[0]?.text).toContain('- button "Run" [ref=e1]');
+
+    const shotRes = await rpc("browser_screenshot", {});
+    expect(shotRes.result?.content?.[0]?.type).toBe("image");
+    expect(shotRes.result?.content?.[0]?.data).toBe("AAAA");
+
+    expect(calls).toEqual(["open", "snapshot", "screenshot"]);
+  });
+
+  it("authenticates /browser-bridge WebSocket relay and forwards commands end-to-end", async () => {
+    const info = await startMcpUiServer(0);
+    const token = ensureGatewayToken();
+    const bridgeUrl = `ws://127.0.0.1:${info.port}${BROWSER_BRIDGE_ROUTE}`;
+
+    // Reject unauthenticated client
+    await expect(
+      new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(bridgeUrl);
+        ws.once("open", () => {
+          ws.close();
+          resolve();
+        });
+        ws.once("error", reject);
+      }),
+    ).rejects.toBeDefined();
+
+    // Accept authenticated desktop bridge client and serve a command
+    const client = await new Promise<WebSocket>((resolve, reject) => {
+      const ws = new WebSocket(bridgeUrl, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      ws.once("open", () => resolve(ws));
+      ws.once("error", reject);
+    });
+
+    try {
+      client.on("message", (raw) => {
+        const msg = JSON.parse(raw.toString()) as { key: string; command: { action: string } };
+        client.send(
+          JSON.stringify({
+            key: msg.key,
+            ok: true,
+            result: { ok: true, tabId: "btab-9", url: "https://example.com/", title: "Example" },
+          }),
+        );
+      });
+
+      const reply = await dispatchBrowserCommand({ action: "open", url: "https://example.com" });
+      expect(reply).toMatchObject({ ok: true, tabId: "btab-9", title: "Example" });
+    } finally {
+      client.close();
+    }
+  });
+});

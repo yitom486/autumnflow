@@ -6,7 +6,7 @@ import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { EditorView, keymap } from "@codemirror/view";
 import { EditorState, Compartment } from "@codemirror/state";
 import { MergeView, unifiedMergeView } from "@codemirror/merge";
-import { X, Circle, GitCompare, Columns2, Rows2, AlertTriangle, Loader2, Sparkles, Check, MessageSquareShare } from "lucide-react";
+import { X, Circle, GitCompare, Globe, Columns2, Rows2, AlertTriangle, Loader2, Sparkles, Check, MessageSquareShare } from "lucide-react";
 import { useWorkbenchStore, isDirty, type EditorTab } from "@/stores/useWorkbenchStore";
 import { useStudioStore } from "@/stores/useStudioStore";
 import { saveTab, acceptDisk, openDiff, openFile } from "@/lib/workbench-actions";
@@ -29,6 +29,7 @@ const NotebookViewer = lazy(() => import("./NotebookViewer"));
 const MarkdownWysiwyg = lazy(() => import("./MarkdownWysiwyg"));
 const HtmlFilePreview = lazy(() => import("./HtmlFilePreview"));
 const MediaFilePreview = lazy(() => import("./MediaFilePreview"));
+const BrowserPane = lazy(() => import("./BrowserPane"));
 
 export const isNotebook = isNotebookFile;
 export const isMarkdown = isMarkdownFile;
@@ -389,6 +390,7 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
               )}
             >
               {t.kind === "diff" && <GitCompare className="h-3.5 w-3.5 shrink-0" />}
+              {t.kind === "browser" && <Globe className="h-3.5 w-3.5 shrink-0 text-primary" />}
               <span className={cn("truncate", t.preview && "italic")}>{name}{t.kind === "diff" ? " (对比)" : ""}</span>
               {(t.external || (t.cwd && workspace && t.cwd !== workspace)) && (
                 <span className="rounded bg-muted px-1 py-0 text-[9px] text-muted-foreground shrink-0">外部</span>
@@ -484,6 +486,10 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" />正在打开…</div>
         ) : active.error && active.kind === "file" && !active.text && !active.mediaUrl ? (
           <div className="flex h-full items-center justify-center text-xs text-destructive">{active.error}</div>
+        ) : active.kind === "browser" ? (
+          <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载内置浏览器…</div>}>
+            <BrowserPane />
+          </Suspense>
         ) : active.kind === "diff" ? (
           <DiffViewer key={active.id + diffMode} tab={active} mode={diffMode} />
         ) : viewOf(active) === "media" ? (
@@ -565,6 +571,7 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
           )}
           {active.kind === "file" && !activeBinary && (active.saving ? <span className="text-primary animate-pulse">保存中…</span> : isDirty(active) ? <span className="text-warning">● 未保存 · Ctrl/⌘+S 保存</span> : <span>已保存</span>)}
           {active.kind === "diff" && <span>HEAD ↔ 工作区（只读）</span>}
+          {active.kind === "browser" && <span>原生 Chromium · 支持 Agent 低成本 AXTree 操控</span>}
         </div>
       )}
     </div>

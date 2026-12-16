@@ -262,6 +262,7 @@ function catalogRowFromMeta(
     awaitingInteraction: boolean;
     queuedCount: number;
     lastTurnStatus?: TurnTerminalStatus | null;
+    hasMessages?: boolean;
   },
 ): ConversationCatalogRow {
   return {
@@ -278,6 +279,8 @@ function catalogRowFromMeta(
     lastTurnStatus: flags.lastTurnStatus ?? null,
     createdAt: meta.createdAt,
     updatedAt: meta.updatedAt,
+    lastMessageAt: meta.lastMessageAt ?? null,
+    ...(flags.hasMessages !== undefined ? { hasMessages: flags.hasMessages } : {}),
   };
 }
 
@@ -516,13 +519,25 @@ export class AutumnFlowDurableKernel {
 
     for (const row of Object.values(catalog.byId)) {
       if (
-        row.cwd ||
         row.origin === "subagent" ||
         row.parentConversationId !== null ||
         row.running ||
         row.awaitingInteraction ||
         row.queuedCount > 0
       ) {
+        continue;
+      }
+
+      if (row.cwd) {
+        // Also prune abandoned empty untitled created conversations on startup
+        // (e.g. opened to load models or settings and left without sending a message).
+        if (row.origin === "created" && !row.title && row.hasMessages !== true && now - row.updatedAt >= 30_000) {
+          const { entries } = await this.readEntriesWindow(row.conversationId, { limit: 1 }, ctx);
+          if (entries.length === 0) {
+            await this.deleteConversation(row.conversationId, ctx);
+            report.prunedConversations.push(row.conversationId);
+          }
+        }
         continue;
       }
 
@@ -590,6 +605,7 @@ export class AutumnFlowDurableKernel {
       metaDraft.mcpServers = (input.mcpServers ?? []).map((s) => toStrictJson(s));
       metaDraft.createdAt = ts;
       metaDraft.updatedAt = ts;
+      metaDraft.lastMessageAt = null;
 
       // Materialize conversation live/inbox/interactions documents immediately
       // so observers can attach synchronously without `undefined` races.
@@ -603,6 +619,7 @@ export class AutumnFlowDurableKernel {
         running: false,
         awaitingInteraction: false,
         queuedCount: 0,
+        hasMessages: (input.origin ?? "created") === "imported" ? undefined : false,
       });
 
       return { conversationId: numId, meta: copyJson(metaDraft) as ConversationMetaState };
@@ -652,6 +669,7 @@ export class AutumnFlowDurableKernel {
       metaDraft.staleReason = null;
       metaDraft.createdAt = ts;
       metaDraft.updatedAt = ts;
+      metaDraft.lastMessageAt = resolvedAt ? ts : null;
 
       await tx.doc(LiveTurnDoc, convId);
       await tx.doc(InboxDoc, convId);
@@ -663,6 +681,7 @@ export class AutumnFlowDurableKernel {
         running: false,
         awaitingInteraction: false,
         queuedCount: 0,
+        hasMessages: Boolean(resolvedAt),
       });
 
       return {
@@ -1153,6 +1172,7 @@ export class AutumnFlowDurableKernel {
       if (derived) meta.title = derived;
     }
     meta.updatedAt = ts;
+    meta.lastMessageAt = ts;
 
     Object.assign(live, emptyLiveTurnState(), {
       active: true,
@@ -1170,6 +1190,8 @@ export class AutumnFlowDurableKernel {
     row.lastTurnStatus = null;
     row.queuedCount = inbox.items.length;
     row.updatedAt = ts;
+    row.lastMessageAt = ts;
+    row.hasMessages = true;
 
     return {
       turnId: input.turnId,
@@ -1281,6 +1303,9 @@ export class AutumnFlowDurableKernel {
         metaDraft.usage = mergeDurableUsage(metaDraft.usage, finalUsage);
       }
       metaDraft.updatedAt = ts;
+      if (metaDraft.lastMessageAt == null) {
+        metaDraft.lastMessageAt = ts;
+      }
 
       Object.assign(liveDraft, emptyLiveTurnState());
       interDraft.permissions = [];
@@ -1296,6 +1321,8 @@ export class AutumnFlowDurableKernel {
         catRow.lastTurnStatus = input.status;
         catRow.queuedCount = inboxDraft.items.length;
         catRow.updatedAt = ts;
+        catRow.lastMessageAt = metaDraft.lastMessageAt;
+        catRow.hasMessages = true;
       }
 
       // Reserve the next turn in the same commit so a new send cannot jump the inbox.

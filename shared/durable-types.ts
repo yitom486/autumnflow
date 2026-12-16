@@ -297,6 +297,8 @@ export type ConversationMetaState = {
   staleReason: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Timestamp of the most recent real user message/turn; unaffected by clicks or metadata refreshes. */
+  lastMessageAt?: number | null;
 };
 
 /**
@@ -462,6 +464,10 @@ export type ConversationCatalogRow = {
   lastTurnStatus?: TurnTerminalStatus | null;
   createdAt: number;
   updatedAt: number;
+  /** Timestamp of the most recent real user message/turn; drives sidebar sorting without read-click jumps. */
+  lastMessageAt?: number | null;
+  /** False when a newly created conversation has zero messages yet (eligible for auto-prune on leave). */
+  hasMessages?: boolean;
 };
 
 export type ConversationCatalogState = {

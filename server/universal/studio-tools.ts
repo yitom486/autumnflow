@@ -85,7 +85,91 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
     title: "技能正文",
     summary: "按需读取指定技能的完整指导",
     description:
-      "【Studio 技能按需调取】按需获取特定 Studio 技能的完整指导文档、设计原则与结构化调用示例（如 diagram-design 或 generative-ui）。零 Token 浪费，仅在需要时按需查阅。",
+      "【Studio 技能按需调取】按需获取特定 Studio 技能的完整指导文档、设计原则与结构化调用示例（如 diagram-design、generative-ui 或 browser）。零 Token 浪费，仅在需要时按需查阅。",
+  },
+  {
+    name: "browser_open",
+    title: "打开内置浏览器",
+    summary: "在工作台内置浏览器中打开本地预览或外部网页",
+    description:
+      "【内置浏览器】在 AutumnFlow 工作台右侧打开或导航到指定 http/https 网址（支持 localhost 本地开发预览与外部网页；支持 newTab 与 desktop/tablet/mobile 视口切换）。",
+  },
+  {
+    name: "browser_snapshot",
+    title: "页面低成本快照",
+    summary: "读取紧凑 AXTree 结构与元素短引用 ref（e1/e2...）",
+    description:
+      "【低成本页面快照】返回页面紧凑无障碍树（AXTree）及可交互元素的短编号 ref（如 e1、e2）和当前报错计数。操作网页优先使用本工具而非反复截图，Token 消耗极低。",
+  },
+  {
+    name: "browser_click",
+    title: "点击网页元素",
+    summary: "按 snapshot 的 ref 或 CSS 选择器真实点击元素",
+    description:
+      "【点击元素】使用 browser_snapshot 返回的 ref（推荐）或 CSS selector 触发真实鼠标点击（支持 doubleClick）。",
+  },
+  {
+    name: "browser_type",
+    title: "输入网页文本",
+    summary: "向输入框填入文本，可选清空与回车提交",
+    description:
+      "【输入文本】定位到 ref 或 CSS selector 并输入真实文本，支持 clear 先清空原有内容、submit 自动按回车提交。",
+  },
+  {
+    name: "browser_press",
+    title: "发送键盘按键",
+    summary: "向当前页面发送 Enter / Escape / Tab / 方向键等按键",
+    description:
+      "【发送按键】向内置浏览器当前焦点发送按键事件（如 Enter、Escape、Tab、Backspace、ArrowDown、ArrowUp、PageDown、Space）。",
+  },
+  {
+    name: "browser_scroll",
+    title: "滚动网页",
+    summary: "按方向滚动页面或指定元素区域",
+    description:
+      "【滚动页面】向 up / down / left / right 滚动当前页面或指定 ref 所在区域。",
+  },
+  {
+    name: "browser_navigate",
+    title: "浏览器导航",
+    summary: "后退、前进或刷新当前网页",
+    description:
+      "【页面导航】控制内置浏览器执行 back（后退）、forward（前进）或 reload（刷新）。",
+  },
+  {
+    name: "browser_console",
+    title: "读取控制台与网络报错",
+    summary: "查看页面 Console 日志、未捕获异常与 4xx/5xx 网络错误",
+    description:
+      "【调试日志】读取内置浏览器实时捕获的 Console 日志（可按 all/warn/error 过滤）以及 HTTP 4xx/5xx 与请求失败记录，本地开发自测必用。",
+  },
+  {
+    name: "browser_eval",
+    title: "页面脚本求值",
+    summary: "在当前页面上下文执行只读查询或轻量调试 JS 表达式",
+    description:
+      "【页面求值】在内置浏览器当前页面上下文执行轻量 JS 表达式并返回可序列化结果（适合读取计算样式、DOM 数量或页面状态）。",
+  },
+  {
+    name: "browser_screenshot",
+    title: "页面按需截图",
+    summary: "截取压缩 JPEG 画面用于视觉排版与渲染核验",
+    description:
+      "【按需视觉截图】截取内置浏览器压缩 JPEG 画面。仅在核验视觉布局、配色、Canvas/图表或用户要求看图时调用；常规操作与读页面优先用 browser_snapshot。",
+  },
+  {
+    name: "browser_tabs",
+    title: "管理浏览器标签页",
+    summary: "列出、切换或关闭内置浏览器标签页",
+    description:
+      "【标签页管理】列出当前打开的所有内置浏览器标签页（list），切换激活标签（select）或关闭指定标签（close）。",
+  },
+  {
+    name: "browser_request_human",
+    title: "请求人工接管浏览器",
+    summary: "遇到登录、二次验证或验证码时暂停并提示用户同屏完成",
+    description:
+      "【人工接管】遇到网站登录、2FA、验证码（CAPTCHA）或敏感外部提交时调用。会高亮并展开工作台浏览器提示用户直接手动操作，严禁绕过验证码。",
   },
 ];
 

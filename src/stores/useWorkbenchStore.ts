@@ -5,12 +5,14 @@
  */
 import { create } from "zustand";
 
+export const BROWSER_TAB_ID = "__workbench_browser__";
+
 export interface EditorTab {
   /** Include the workspace so identical relative paths cannot share an editor buffer. */
   id: string;
   cwd?: string;
   path: string;
-  kind: "file" | "diff";
+  kind: "file" | "diff" | "browser";
   text: string;
   savedText: string;
   mtimeMs: number | null;
@@ -69,6 +71,7 @@ interface WorkbenchState {
   }) => void;
   closeWorkspacePicker: () => void;
   openTab: (tab: Omit<EditorTab, "preview"> & { preview?: boolean }) => void;
+  openBrowserTab: () => void;
   patchTab: (id: string, patch: Partial<EditorTab>) => void;
   pinTab: (id: string) => void;
   closeTab: (id: string) => void;
@@ -164,6 +167,21 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         } else tabs = [...tabs, { ...tab, preview }];
       } else tabs = [...tabs, { ...tab, preview }];
       return { tabs, activeId: tab.id };
+    }),
+  openBrowserTab: () =>
+    set((s) => {
+      const existing = s.tabs.find((t) => t.id === BROWSER_TAB_ID);
+      if (existing) return { activeId: BROWSER_TAB_ID };
+      const tab: EditorTab = {
+        id: BROWSER_TAB_ID,
+        path: "内置浏览器",
+        kind: "browser",
+        text: "",
+        savedText: "",
+        mtimeMs: null,
+        preview: false,
+      };
+      return { tabs: [...s.tabs, tab], activeId: BROWSER_TAB_ID };
     }),
   patchTab: (id, patch) =>
     set((s) => ({

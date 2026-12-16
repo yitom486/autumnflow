@@ -19,6 +19,7 @@ import {
   Info,
   ChevronDown,
   Terminal,
+  Globe,
   KeyRound,
   Minimize2,
   RotateCcw,
@@ -37,6 +38,7 @@ import { GatewayDot } from "./GatewayDot";
 import type { RecentWorkspace } from "@/stores/useStudioStore";
 import { QuotaCard, QuotaRing } from "./QuotaCard";
 import { SubagentMenu } from "./SessionHistoryTools";
+import { BROWSER_TAB_ID, useWorkbenchStore } from "@/stores/useWorkbenchStore";
 
 export interface StudioHeaderProps {
   /** 编辑器打开时聊天栏变窄：隐藏中间的会话标题，避免挤压重叠 */
@@ -439,6 +441,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   const [compactInputOpen, setCompactInputOpen] = useState(false);
   const [compactInstructions, setCompactInstructions] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
+  const browserTabActive = useWorkbenchStore((s) => s.activeId === BROWSER_TAB_ID);
 
   const active = agents.find((a) => a.id === activeAgentId);
   const connected = Boolean(active?.status?.connected);
@@ -580,6 +583,23 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
         >
           <Terminal className="w-3.5 h-3.5" />
           <span className="hidden @2xl:inline">终端</span>
+        </Button>
+
+        {/* Native Built-in Browser Tab */}
+        <Button
+          size="sm"
+          variant="outline"
+          onClick={() => useWorkbenchStore.getState().openBrowserTab()}
+          title="打开内置浏览器（本地预览 / 网页自动化）"
+          aria-pressed={browserTabActive}
+          className={`hidden @lg:inline-flex h-7 px-2 text-xs gap-1.5 rounded-md border shadow-none transition-colors ${
+            browserTabActive
+              ? "border-border bg-accent text-foreground"
+              : "border-border bg-transparent text-foreground hover:bg-muted"
+          }`}
+        >
+          <Globe className="w-3.5 h-3.5" />
+          <span className="hidden @2xl:inline">浏览器</span>
         </Button>
 
         {/* Providers */}

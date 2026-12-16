@@ -40,6 +40,36 @@ interface Window {
       pathForFile?: (f: File) => string;
       onCommand: (cb: (id: string, payload?: unknown) => void) => () => void;
     };
+    browser?: {
+      getState: () => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      setViewport: (payload: {
+        bounds?: import("../shared/browser-types").BrowserBounds | null;
+        visible: boolean;
+      }) => Promise<void>;
+      open: (
+        url: string,
+        opts?: {
+          tabId?: string;
+          newTab?: boolean;
+          viewport?: import("../shared/browser-types").BrowserViewportPreset;
+        },
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      navigate: (
+        direction: "back" | "forward" | "reload",
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      selectTab: (tabId: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      closeTab: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      setViewportPreset: (
+        preset: import("../shared/browser-types").BrowserViewportPreset,
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      togglePopout: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      resumeHuman: () => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      getConsole: (tabId?: string) => Promise<import("../shared/browser-types").BrowserConsoleResult>;
+      clearConsole: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      onState: (cb: (snapshot: import("../shared/browser-types").BrowserStateSnapshot) => void) => () => void;
+    };
   };
 }
 

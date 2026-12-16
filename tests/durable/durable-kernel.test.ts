@@ -186,6 +186,7 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
       const adoptedId = await settleWithToolCwds(["/repo/adopted"]);
       const ambiguousId = await settleWithToolCwds(["/repo/a", "/repo/b"]);
       const empty = await kernel.createConversation({ agentId: "codex", cwd: null });
+      const emptyWorkspace = await kernel.createConversation({ agentId: "codex", cwd: "/repo/abandoned" });
 
       clock += 2 * 60 * 60 * 1000;
       const report = await kernel.repairOrphanConversations();
@@ -193,6 +194,7 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
         { conversationId: adoptedId, cwd: "/repo/adopted" },
       ]);
       expect(report.prunedConversations).toContain(empty.conversationId);
+      expect(report.prunedConversations).toContain(emptyWorkspace.conversationId);
       expect(report.prunedConversations).not.toContain(adoptedId);
       expect(report.prunedConversations).not.toContain(ambiguousId);
 
@@ -200,7 +202,11 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
       expect((await kernel.snapshotMeta(ambiguousId))?.cwd).toBeNull();
       const catalog = await kernel.listCatalog();
       expect(catalog.find((row) => row.conversationId === empty.conversationId)).toBeUndefined();
-      expect(catalog.find((row) => row.conversationId === adoptedId)?.cwd).toBe("/repo/adopted");
+      expect(catalog.find((row) => row.conversationId === emptyWorkspace.conversationId)).toBeUndefined();
+      const adoptedRow = catalog.find((row) => row.conversationId === adoptedId);
+      expect(adoptedRow?.cwd).toBe("/repo/adopted");
+      expect(adoptedRow?.hasMessages).toBe(true);
+      expect(typeof adoptedRow?.lastMessageAt).toBe("number");
     } finally {
       await kernel.close();
     }

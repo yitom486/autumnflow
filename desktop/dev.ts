@@ -260,7 +260,7 @@ async function main() {
   // 6. Watch desktop directory for edits
   let buildDebounce: Timer | null = null;
   fs.watch("desktop", { recursive: false }, (_event, filename) => {
-    if (filename !== "main.ts" && filename !== "preload.ts") return;
+    if (filename !== "main.ts" && filename !== "preload.ts" && filename !== "browser-manager.ts") return;
 
     if (buildDebounce) clearTimeout(buildDebounce);
     buildDebounce = setTimeout(async () => {

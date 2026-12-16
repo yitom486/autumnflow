@@ -24,7 +24,7 @@ import { startMcpUiServer } from "../server/universal/mcp-ui-server";
 import { resolveRuntimeConfig } from "../shared/runtime-config";
 
 type HostMessage =
-  | { type: "ready"; port: number }
+  | { type: "ready"; port: number; mcpPort: number }
   | { type: "fatal"; error: string }
   | { type: "shutdown-ack" }
   | { type: "trash"; id: string; path: string };
@@ -100,10 +100,15 @@ async function main(): Promise<void> {
     mcpPort: MCP_PORT,
   });
 
+  let activeMcpPort = MCP_PORT;
   if (backend.kind === "local") {
-    await startMcpUiServer(MCP_PORT).catch((err) => {
+    const started = await startMcpUiServer(MCP_PORT).catch((err) => {
       console.warn(`[Host] MCP UI server failed to start: ${(err as Error)?.message || err}`);
+      return null;
     });
+    if (started && started.port > 0) activeMcpPort = started.port;
+  } else {
+    activeMcpPort = backend.client.descriptor.mcpPort || MCP_PORT;
   }
 
   const app = buildApp();
@@ -126,7 +131,7 @@ async function main(): Promise<void> {
       ? await attachNodeChordProxy(netServer as never, backend.client.wsUrl, backend.client.token)
       : await attachNodeChordWebSocket(netServer as never, backend.core.chordHost);
   await attachPtyUpgrade(netServer as never);
-  send({ type: "ready", port: gatewayPort });
+  send({ type: "ready", port: gatewayPort, mcpPort: activeMcpPort });
 }
 
 process.on("message", (rawMessage: unknown) => {

@@ -44,6 +44,17 @@ import {
   type PresentGenUiSpecEnvelope,
 } from "../../shared/gen-ui";
 import { errorMessage } from "./errors";
+import {
+  attachBrowserRelay,
+  dispatchBrowserCommand,
+  isBrowserBridgeConnected,
+} from "../browser/relay";
+import type {
+  BrowserActionResult,
+  BrowserConsoleResult,
+  BrowserScreenshotResult,
+  BrowserSnapshotResult,
+} from "../../shared/browser-types";
 import { getObservability } from "../observability";
 import {
   STUDIO_CODEMODE_INSTRUCTIONS,
@@ -146,6 +157,7 @@ interface McpUiRuntime {
   activeRequests: number;
   activeStreams: number;
   stopping: boolean;
+  detachBrowserRelay: (() => void) | null;
 }
 
 export interface McpUiServerOptions {
@@ -840,6 +852,350 @@ export function createMcpUiServer(
     }
   );
 
+  // ── Native Built-in Browser Automation Tools (Low-token AXTree + CDP via Desktop Bridge) ──
+  const descFor = (name: string): string => getStudioToolDescriptor(name)!.description;
+  const BROWSER_INTERACTIVE_ANNOTATIONS: ToolAnnotations = {
+    readOnlyHint: false,
+    destructiveHint: false,
+    idempotentHint: false,
+    openWorldHint: true,
+  };
+
+  const runBrowserTool = async (
+    command: Parameters<typeof dispatchBrowserCommand>[0],
+    format: (result: Awaited<ReturnType<typeof dispatchBrowserCommand>>) => CallToolResult,
+  ): Promise<CallToolResult> => {
+    try {
+      const result = await dispatchBrowserCommand(command);
+      return format(result);
+    } catch (err) {
+      return {
+        content: [{ type: "text", text: `内置浏览器执行失败：${errorMessage(err)}` }],
+        isError: true,
+      };
+    }
+  };
+
+  registerStudioTool(
+    "browser_open",
+    {
+      title: "打开内置浏览器",
+      description: descFor("browser_open"),
+      inputSchema: {
+        url: z.string().min(1).describe("要打开的 http:// 或 https:// 网址（支持 localhost）"),
+        tabId: z.string().optional().describe("可选目标标签页 ID，默认复用当前激活标签"),
+        newTab: z.boolean().optional().describe("是否在新标签页打开"),
+        viewport: z.enum(["desktop", "tablet", "mobile"]).optional().describe("可选视口预设"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ url, tabId, newTab, viewport }) =>
+      runBrowserTool({ action: "open", url, tabId, newTab, viewport }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `已打开 [${res.tabId}] ${res.title || res.url} (${res.url})。建议下一步调用 browser_snapshot 获取低成本页面结构与元素 ref。`,
+            },
+          ],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_snapshot",
+    {
+      title: "页面低成本快照",
+      description: descFor("browser_snapshot"),
+      inputSchema: {
+        tabId: z.string().optional().describe("可选标签页 ID，默认当前激活标签"),
+        interactiveOnly: z.boolean().optional().describe("是否仅输出可交互控件（更省 Token）"),
+        maxNodes: z.number().int().min(20).max(600).optional().describe("最大输出节点数（默认 240）"),
+      },
+      annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
+    },
+    async ({ tabId, interactiveOnly, maxNodes }) =>
+      runBrowserTool({ action: "snapshot", tabId, interactiveOnly, maxNodes }, (raw) => {
+        const res = raw as BrowserSnapshotResult;
+        const header = [
+          `# Browser Snapshot [${res.tabId}]`,
+          `Title: ${res.title}`,
+          `URL: ${res.url}`,
+          `Refs: ${res.refCount}${res.truncated ? " (truncated)" : ""} | Console errors: ${res.consoleErrors} | Network errors: ${res.networkErrors}`,
+          "",
+          res.snapshot,
+        ].join("\n");
+        return {
+          content: [{ type: "text", text: header }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_click",
+    {
+      title: "点击网页元素",
+      description: descFor("browser_click"),
+      inputSchema: {
+        ref: z.string().optional().describe("来自 browser_snapshot 的元素短引用（如 e4，优先使用）"),
+        selector: z.string().optional().describe("备用 CSS 选择器"),
+        doubleClick: z.boolean().optional().describe("是否双击"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ ref, selector, doubleClick, tabId }) =>
+      runBrowserTool({ action: "click", ref, selector, doubleClick, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || "已点击"} · 当前页面: ${res.title} (${res.url})` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_type",
+    {
+      title: "输入网页文本",
+      description: descFor("browser_type"),
+      inputSchema: {
+        text: z.string().describe("要输入的文本内容"),
+        ref: z.string().optional().describe("目标输入框 ref（来自 browser_snapshot）"),
+        selector: z.string().optional().describe("备用 CSS 选择器"),
+        clear: z.boolean().optional().describe("输入前是否先清空现有内容"),
+        submit: z.boolean().optional().describe("输入完成后是否自动按 Enter 提交"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ text, ref, selector, clear, submit, tabId }) =>
+      runBrowserTool({ action: "type", text, ref, selector, clear, submit, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || "已输入"} · 当前页面: ${res.url}` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_press",
+    {
+      title: "发送键盘按键",
+      description: descFor("browser_press"),
+      inputSchema: {
+        key: z.string().min(1).describe("按键名（如 Enter / Escape / Tab / Backspace / ArrowDown / Space）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ key, tabId }) =>
+      runBrowserTool({ action: "press", key, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: res.detail || `已发送按键 ${key}` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_scroll",
+    {
+      title: "滚动网页",
+      description: descFor("browser_scroll"),
+      inputSchema: {
+        direction: z.enum(["up", "down", "left", "right"]).describe("滚动方向"),
+        amount: z.number().int().min(80).max(2400).optional().describe("滚动像素距离（默认 560）"),
+        ref: z.string().optional().describe("可选指定滚动容器内某元素的 ref"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ direction, amount, ref, tabId }) =>
+      runBrowserTool({ action: "scroll", direction, amount, ref, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: res.detail || `已向 ${direction} 滚动` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_navigate",
+    {
+      title: "浏览器导航",
+      description: descFor("browser_navigate"),
+      inputSchema: {
+        direction: z.enum(["back", "forward", "reload"]).describe("导航动作"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ direction, tabId }) =>
+      runBrowserTool({ action: "navigate", direction, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || direction} · ${res.title} (${res.url})` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_console",
+    {
+      title: "读取控制台与网络报错",
+      description: descFor("browser_console"),
+      inputSchema: {
+        tabId: z.string().optional().describe("可选标签页 ID"),
+        level: z.enum(["all", "warn", "error"]).optional().describe("日志级别过滤（默认 all）"),
+        limit: z.number().int().min(1).max(200).optional().describe("最多返回条数（默认 50）"),
+        includeNetworkErrors: z.boolean().optional().describe("是否同时返回 4xx/5xx 与失败请求（默认 true）"),
+        clear: z.boolean().optional().describe("读取后是否清空缓冲区"),
+      },
+      annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
+    },
+    async ({ tabId, level, limit, includeNetworkErrors, clear }) =>
+      runBrowserTool({ action: "console", tabId, level, limit, includeNetworkErrors, clear }, (raw) => {
+        const res = raw as BrowserConsoleResult;
+        const lines: string[] = [`# Browser Diagnostics [${res.tabId}] (${res.url})`];
+        if (res.consoleEntries.length === 0) {
+          lines.push("Console: (no matching entries)");
+        } else {
+          lines.push(`Console (${res.consoleEntries.length}):`);
+          for (const e of res.consoleEntries) {
+            const loc = e.url ? ` (${e.url}${e.line ? `:${e.line}` : ""})` : "";
+            lines.push(`- [${e.level.toUpperCase()}] ${e.text}${loc}`);
+          }
+        }
+        if (res.networkErrors.length > 0) {
+          lines.push(`Network errors (${res.networkErrors.length}):`);
+          for (const n of res.networkErrors) {
+            lines.push(`- [${n.status ?? "ERR"}] ${n.url} — ${n.errorText}`);
+          }
+        }
+        return {
+          content: [{ type: "text", text: lines.join("\n") }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_eval",
+    {
+      title: "页面脚本求值",
+      description: descFor("browser_eval"),
+      inputSchema: {
+        expression: z.string().min(1).describe("在页面上下文求值的 JS 表达式（返回可 JSON 序列化的值）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ expression, tabId }) =>
+      runBrowserTool({ action: "eval", expression, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        const formatted = typeof res.value === "string" ? res.value : JSON.stringify(res.value, null, 2);
+        return {
+          content: [{ type: "text", text: formatted ?? "undefined" }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_screenshot",
+    {
+      title: "页面按需截图",
+      description: descFor("browser_screenshot"),
+      inputSchema: {
+        tabId: z.string().optional().describe("可选标签页 ID"),
+        fullPage: z.boolean().optional().describe("是否截取整页长图（默认仅可视区域）"),
+        maxWidth: z.number().int().min(480).max(1920).optional().describe("最大宽度像素（默认 1280）"),
+        quality: z.number().int().min(35).max(92).optional().describe("JPEG 压缩质量（默认 68）"),
+      },
+      annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
+    },
+    async ({ tabId, fullPage, maxWidth, quality }) =>
+      runBrowserTool({ action: "screenshot", tabId, fullPage, maxWidth, quality }, (raw) => {
+        const res = raw as BrowserScreenshotResult;
+        return {
+          content: [
+            { type: "image", data: res.base64, mimeType: res.mimeType },
+            {
+              type: "text",
+              text: `已截取 [${res.tabId}] ${res.title} (${res.url}) · ${res.width}x${res.height} ${res.mimeType}`,
+            },
+          ],
+          structuredContent: {
+            tabId: res.tabId,
+            url: res.url,
+            title: res.title,
+            mimeType: res.mimeType,
+            width: res.width,
+            height: res.height,
+          },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_tabs",
+    {
+      title: "管理浏览器标签页",
+      description: descFor("browser_tabs"),
+      inputSchema: {
+        op: z.enum(["list", "select", "close"]).describe("操作类型：list / select / close"),
+        tabId: z.string().optional().describe("select 或 close 时的目标标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ op, tabId }) =>
+      runBrowserTool({ action: "tabs", op, tabId }, (raw) => {
+        const res = raw as { tabs: Array<{ tabId: string; title: string; url: string; active: boolean }>; activeTabId: string | null };
+        const summary =
+          res.tabs.length === 0
+            ? "当前没有打开的浏览器标签页。"
+            : res.tabs.map((t) => `- ${t.active ? "*" : " "} [${t.tabId}] ${t.title} (${t.url})`).join("\n");
+        return {
+          content: [{ type: "text", text: summary }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_request_human",
+    {
+      title: "请求人工接管浏览器",
+      description: descFor("browser_request_human"),
+      inputSchema: {
+        reason: z.string().min(1).describe("向用户说明需要其手动完成什么（例如登录、验证码、敏感确认）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ reason, tabId }) =>
+      runBrowserTool({ action: "request_human", reason, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${res.detail} 请等待用户回复确认完成后再继续后续操作。`,
+            },
+          ],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
   if (mode === "codemode") {
     const enabledDefs = collectedDefs.filter((def) => isToolEnabled(def.name));
     const searchSchema = z.object({
@@ -1079,6 +1435,10 @@ async function handleMcpRequest(
 
 async function closeRuntime(runtime: McpUiRuntime): Promise<void> {
   runtime.stopping = true;
+  try {
+    runtime.detachBrowserRelay?.();
+    runtime.detachBrowserRelay = null;
+  } catch {}
   const stopped = new Promise<void>(resolve => runtime.server.close(() => resolve()));
   await Promise.all([
     runtime.handler.close().catch((err) => {
@@ -1141,6 +1501,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
       activeRequests: 0,
       activeStreams: 0,
       stopping: false,
+      detachBrowserRelay: null,
     };
     const validateHost = localhostHostValidation();
     const validateOrigin = localhostOriginValidation();
@@ -1175,6 +1536,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           mode: "stateless",
           activeRequests: runtime.activeRequests,
           activeStreams: runtime.activeStreams,
+          browserConnected: isBrowserBridgeConnected(),
           codemode: getCodemodeStats(),
         }));
       } else if (pathname === "/mcp") {
@@ -1191,6 +1553,7 @@ export function startMcpUiServer(preferredPort?: number, options: McpUiServerOpt
           : undefined;
       const port = preferredPort !== undefined ? preferredPort : (envPort ?? DEFAULT_MCP_PORT);
       const boundPort = await listenWithCascade(runtime.server, port);
+      runtime.detachBrowserRelay = await attachBrowserRelay(runtime.server);
       runtime.info = {
         port: boundPort,
         url: `http://127.0.0.1:${boundPort}/mcp`,

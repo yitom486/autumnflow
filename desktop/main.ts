@@ -15,6 +15,9 @@ import { initUpdater, checkForUpdatesFromMenu } from "./updater";
 import { buildAppMenu, type MenuActions } from "./menu";
 import { addRecent, loadRecent } from "./recent";
 import { isTrustedSenderUrl } from "./sender-policy";
+import { DesktopBrowserManager } from "./browser-manager";
+import { readDaemonDescriptor } from "../server/daemon/protocol";
+import type { BrowserBounds, BrowserViewportPreset } from "../shared/browser-types";
 import {
   BackgroundKeeper,
   IDLE_EXIT_CHOICES,
@@ -46,6 +49,7 @@ const PORT = runtime.gatewayPort;
 // 实际用的端口：默认就是 PORT，但被别的程序当成"临时端口"占着时，host 会
 // 往后找一个能用的并报回来（生产版页面由网关自己伺服，基址跟着它走）。
 let gatewayPort = PORT;
+let activeMcpPort = runtime.mcpPort;
 /** 生产版页面由网关伺服，所以基址要跟着实际端口走。 */
 function startUrl(): string {
   return process.env.ELECTRON_START_URL || (isDev
@@ -590,11 +594,12 @@ async function startGateway() {
       else resolve();
     };
     child.on("message", (rawMessage: unknown) => {
-      const message = rawMessage !== null && typeof rawMessage === "object" ? (rawMessage as { type?: unknown; port?: unknown; error?: unknown }) : undefined;
+      const message = rawMessage !== null && typeof rawMessage === "object" ? (rawMessage as { type?: unknown; port?: unknown; mcpPort?: unknown; error?: unknown }) : undefined;
       if (message?.type === "ready") {
         gatewayReady = true;
         // host 可能往后挪了端口（默认端口被临时占用），页面基址要跟着走。
         if (typeof message.port === "number" && message.port > 0) gatewayPort = message.port;
+        if (typeof message.mcpPort === "number" && message.mcpPort > 0) activeMcpPort = message.mcpPort;
         console.log(`[Electron] gateway host ready at http://127.0.0.1:${gatewayPort} (token ${gatewayTokenPreview()})`);
         settle();
       } else if (message?.type === "fatal") {
@@ -1187,6 +1192,76 @@ ipcMain.handle("clipboard:writeText", (e, t: string) => {
   if (typeof t === "string") clipboard.writeText(t);
 });
 
+// ---- 内置原生浏览器（WebContentsView + CDP + Studio MCP 桥接） ----
+const browserManager = new DesktopBrowserManager({
+  getHostWindow: () => BrowserWindow.getFocusedWindow() || win || [...windows].find((w) => !w.isDestroyed()) || null,
+  broadcastState: (snapshot) => {
+    for (const w of windows) {
+      if (!w.isDestroyed()) {
+        try {
+          w.webContents.send("browser:state", snapshot);
+        } catch {}
+      }
+    }
+  },
+  notifyAgentOpenedBrowser: (tabId, url) => {
+    const target = BrowserWindow.getFocusedWindow() || win || [...windows].find((w) => !w.isDestroyed());
+    if (target && !target.isDestroyed()) {
+      try {
+        target.webContents.send("app:command", "workbench.openBrowser", { tabId, url });
+      } catch {}
+    }
+  },
+});
+
+ipcMain.handle("browser:getState", (e) => {
+  assertOurSender(e, "browser:getState");
+  return browserManager.getState();
+});
+ipcMain.handle("browser:setViewport", (e, payload: { bounds?: BrowserBounds | null; visible: boolean }) => {
+  assertOurSender(e, "browser:setViewport");
+  browserManager.setDockedViewport(senderWin(e), payload?.bounds ?? null, Boolean(payload?.visible));
+});
+ipcMain.handle(
+  "browser:open",
+  (e, url: string, opts?: { tabId?: string; newTab?: boolean; viewport?: BrowserViewportPreset }) => {
+    assertOurSender(e, "browser:open");
+    return browserManager.uiOpen(String(url || "about:blank"), opts);
+  },
+);
+ipcMain.handle("browser:navigate", (e, direction: "back" | "forward" | "reload", tabId?: string) => {
+  assertOurSender(e, "browser:navigate");
+  return browserManager.uiNavigate(direction, tabId);
+});
+ipcMain.handle("browser:selectTab", (e, tabId: string) => {
+  assertOurSender(e, "browser:selectTab");
+  return browserManager.uiSelectTab(String(tabId || ""));
+});
+ipcMain.handle("browser:closeTab", (e, tabId?: string) => {
+  assertOurSender(e, "browser:closeTab");
+  return browserManager.uiCloseTab(tabId);
+});
+ipcMain.handle("browser:setViewportPreset", (e, preset: BrowserViewportPreset, tabId?: string) => {
+  assertOurSender(e, "browser:setViewportPreset");
+  return browserManager.uiSetViewportPreset(preset, tabId);
+});
+ipcMain.handle("browser:togglePopout", (e, tabId?: string) => {
+  assertOurSender(e, "browser:togglePopout");
+  return browserManager.uiTogglePopout(tabId);
+});
+ipcMain.handle("browser:resumeHuman", (e) => {
+  assertOurSender(e, "browser:resumeHuman");
+  return browserManager.uiResumeAfterHuman();
+});
+ipcMain.handle("browser:getConsole", (e, tabId?: string) => {
+  assertOurSender(e, "browser:getConsole");
+  return browserManager.uiGetConsole(tabId);
+});
+ipcMain.handle("browser:clearConsole", (e, tabId?: string) => {
+  assertOurSender(e, "browser:clearConsole");
+  return browserManager.uiClearConsole(tabId);
+});
+
 /** 打开文件夹：当前窗口已有工作区就开新窗口，否则在当前窗口打开（与 VS Code 相近）。 */
 async function openFolderInto(p: string) {
   addRecent(p);
@@ -1328,6 +1403,12 @@ if (!app.requestSingleInstanceLock()) {
     if (!isDev) await startGateway();
     buildAppMenu(menuActions, { isDev });
     await createWindow();
+    const daemonDesc = readDaemonDescriptor(runtime.mode);
+    const bridgeMcpPort = activeMcpPort || daemonDesc?.mcpPort || runtime.mcpPort;
+    browserManager.startBridge({
+      mcpPort: bridgeMcpPort,
+      token: process.env.ACP_GATEWAY_TOKEN || ensureGatewayToken(),
+    });
     initUpdater({
       beforeInstall: () => confirmActiveWork("install"),
       onInstallFailed: () => { activeWorkConfirmed = false; },
@@ -1384,8 +1465,12 @@ if (!app.requestSingleInstanceLock()) {
         });
       return;
     }
-    if (!gateway && !hostClosePromise) return;
+    if (!gateway && !hostClosePromise) {
+      browserManager.dispose();
+      return;
+    }
     event.preventDefault();
+    browserManager.dispose();
     void shutdownHost().finally(() => {
       quitAfterHostShutdown = true;
       app.quit();

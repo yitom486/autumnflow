@@ -417,10 +417,16 @@ describe("Studio MCP 2026 stateless transport", () => {
       await client.connect(transport);
       const listed = await client.listTools();
       expect(listed.tools.length).toBeGreaterThanOrEqual(6);
+      const readOnlyBrowserTools = new Set(["browser_snapshot", "browser_console", "browser_screenshot"]);
       for (const tool of listed.tools) {
-        expect(tool.annotations?.readOnlyHint).toBe(true);
         expect(tool.annotations?.destructiveHint).toBe(false);
-        expect(tool.annotations?.openWorldHint).toBe(false);
+        if (tool.name.startsWith("browser_")) {
+          expect(tool.annotations?.openWorldHint).toBe(true);
+          expect(tool.annotations?.readOnlyHint).toBe(readOnlyBrowserTools.has(tool.name));
+        } else {
+          expect(tool.annotations?.readOnlyHint).toBe(true);
+          expect(tool.annotations?.openWorldHint).toBe(false);
+        }
       }
     } finally {
       await client.close();

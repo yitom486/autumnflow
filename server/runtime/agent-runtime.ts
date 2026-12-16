@@ -90,7 +90,8 @@ export const CLIENT_GENERATIVE_UI_HINT = [
   "- **方案对比拍板 / 核对清单 / 轻量指标卡**：调用 `show_interactive_card`（`decision` / `checklist` / `metrics` / `form`，`data` 必须非空；权限审批走原生 ACP `request_permission`）。",
   "- **多字段配置收集**：优先用原生 ACP elicitation 表单，未协商支持时调用 `prompt_form`。",
   "- **定制前端交互原型**：调用 `render_react_sandbox`（服务端预编译 TSX，自动适配宿主主题）。",
-  "- **查完整 33 组件清单或 6 类图表细节**：按需调用 `get_studio_skill({name:\"generative-ui\"})` 或 `get_studio_skill({name:\"diagram-design\"})`（未知标识先查 `list_studio_skills`）。",
+  "- **内置原生浏览器（本地 Web 自测 & 外部网页操控）**：调用 `browser_open` / `browser_snapshot`（优先使用紧凑 AXTree + `ref` 低成本交互） / `browser_click` / `browser_type` / `browser_console`（查控制台与 4xx/5xx 报错） / `browser_screenshot`（按需视觉核验）；遇登录、2FA 或验证码时调用 `browser_request_human` 提示用户在工作台同屏完成。",
+  "- **查完整组件清单、图表规范或浏览器低成本指南**：按需调用 `get_studio_skill({name:\"generative-ui\" | \"diagram-design\" | \"browser\"})`（未知标识先查 `list_studio_skills`）。",
 ].join("\n");
 
 export interface AgentRuntimeStatusView {

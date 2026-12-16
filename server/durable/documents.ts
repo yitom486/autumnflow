@@ -98,6 +98,7 @@ export const ConversationMetaDoc = defineDoc<ConversationMetaState>({
     staleReason: null,
     createdAt: 0,
     updatedAt: 0,
+    lastMessageAt: null,
   }),
   checkpointWhen: checkpointEvery16,
 });

@@ -62,6 +62,32 @@ contextBridge.exposeInMainWorld("autumnflow", {
       return () => ipcRenderer.removeListener("app:command", h);
     },
   },
+  browser: {
+    getState: (): Promise<unknown> => ipcRenderer.invoke("browser:getState"),
+    setViewport: (payload: {
+      bounds?: { x: number; y: number; width: number; height: number } | null;
+      visible: boolean;
+    }): Promise<void> => ipcRenderer.invoke("browser:setViewport", payload),
+    open: (
+      url: string,
+      opts?: { tabId?: string; newTab?: boolean; viewport?: "desktop" | "tablet" | "mobile" },
+    ): Promise<unknown> => ipcRenderer.invoke("browser:open", url, opts),
+    navigate: (direction: "back" | "forward" | "reload", tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:navigate", direction, tabId),
+    selectTab: (tabId: string): Promise<unknown> => ipcRenderer.invoke("browser:selectTab", tabId),
+    closeTab: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:closeTab", tabId),
+    setViewportPreset: (preset: "desktop" | "tablet" | "mobile", tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:setViewportPreset", preset, tabId),
+    togglePopout: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:togglePopout", tabId),
+    resumeHuman: (): Promise<unknown> => ipcRenderer.invoke("browser:resumeHuman"),
+    getConsole: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:getConsole", tabId),
+    clearConsole: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:clearConsole", tabId),
+    onState: (cb: (snapshot: unknown) => void): (() => void) => {
+      const h = (_: unknown, snapshot: unknown) => cb(snapshot);
+      ipcRenderer.on("browser:state", h);
+      return () => ipcRenderer.removeListener("browser:state", h);
+    },
+  },
 });
 
 type UpdateInstallMode = "silent" | "elevated" | "manual";

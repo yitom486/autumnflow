@@ -1,0 +1,185 @@
+/**
+ * Shared types for AutumnFlow's native built-in browser (Electron WebContentsView + CDP)
+ * and the Studio MCP browser_* automation toolset.
+ */
+
+export type BrowserViewportPreset = "desktop" | "tablet" | "mobile";
+
+export interface BrowserBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface BrowserTabInfo {
+  tabId: string;
+  url: string;
+  title: string;
+  loading: boolean;
+  canGoBack: boolean;
+  canGoForward: boolean;
+  active: boolean;
+  poppedOut: boolean;
+  viewportPreset: BrowserViewportPreset;
+  consoleErrorCount: number;
+  networkErrorCount: number;
+  agentControlled: boolean;
+  agentActionLabel: string | null;
+}
+
+export interface BrowserStateSnapshot {
+  available: boolean;
+  mode: "electron" | "cdp" | "unavailable";
+  activeTabId: string | null;
+  tabs: BrowserTabInfo[];
+  pausedForHuman: boolean;
+  pauseReason: string | null;
+}
+
+export interface BrowserConsoleEntry {
+  id: number;
+  level: "log" | "info" | "warn" | "error";
+  text: string;
+  url?: string;
+  line?: number;
+  timestamp: number;
+}
+
+export interface BrowserNetworkError {
+  id: number;
+  url: string;
+  method: string;
+  status: number | null;
+  errorText: string;
+  resourceType?: string;
+  timestamp: number;
+}
+
+export interface BrowserSnapshotResult {
+  tabId: string;
+  url: string;
+  title: string;
+  refCount: number;
+  truncated: boolean;
+  snapshot: string;
+  consoleErrors: number;
+  networkErrors: number;
+}
+
+export interface BrowserConsoleResult {
+  tabId: string;
+  url: string;
+  consoleEntries: BrowserConsoleEntry[];
+  networkErrors: BrowserNetworkError[];
+}
+
+export interface BrowserScreenshotResult {
+  tabId: string;
+  url: string;
+  title: string;
+  mimeType: "image/jpeg" | "image/png";
+  width: number;
+  height: number;
+  base64: string;
+}
+
+export interface BrowserActionResult {
+  ok: boolean;
+  tabId: string;
+  url: string;
+  title: string;
+  detail?: string;
+  value?: unknown;
+}
+
+export type BrowserCommand =
+  | {
+      action: "open";
+      url: string;
+      tabId?: string;
+      newTab?: boolean;
+      viewport?: BrowserViewportPreset;
+    }
+  | {
+      action: "snapshot";
+      tabId?: string;
+      interactiveOnly?: boolean;
+      maxNodes?: number;
+    }
+  | {
+      action: "click";
+      ref?: string;
+      selector?: string;
+      tabId?: string;
+      doubleClick?: boolean;
+    }
+  | {
+      action: "type";
+      ref?: string;
+      selector?: string;
+      text: string;
+      clear?: boolean;
+      submit?: boolean;
+      tabId?: string;
+    }
+  | {
+      action: "press";
+      key: string;
+      tabId?: string;
+    }
+  | {
+      action: "scroll";
+      direction: "up" | "down" | "left" | "right";
+      amount?: number;
+      ref?: string;
+      tabId?: string;
+    }
+  | {
+      action: "navigate";
+      direction: "back" | "forward" | "reload";
+      tabId?: string;
+    }
+  | {
+      action: "console";
+      tabId?: string;
+      level?: "all" | "warn" | "error";
+      limit?: number;
+      includeNetworkErrors?: boolean;
+      clear?: boolean;
+    }
+  | {
+      action: "eval";
+      expression: string;
+      tabId?: string;
+    }
+  | {
+      action: "screenshot";
+      tabId?: string;
+      fullPage?: boolean;
+      maxWidth?: number;
+      quality?: number;
+    }
+  | {
+      action: "tabs";
+      op: "list" | "select" | "close";
+      tabId?: string;
+    }
+  | {
+      action: "request_human";
+      reason: string;
+      tabId?: string;
+    };
+
+export type BrowserCommandResult =
+  | BrowserSnapshotResult
+  | BrowserConsoleResult
+  | BrowserScreenshotResult
+  | BrowserActionResult
+  | { tabs: BrowserTabInfo[]; activeTabId: string | null };
+
+export const BROWSER_VIEWPORT_WIDTHS: Record<BrowserViewportPreset, number | null> = {
+  desktop: null,
+  tablet: 768,
+  mobile: 390,
+};

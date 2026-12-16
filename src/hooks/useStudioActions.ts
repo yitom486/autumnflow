@@ -82,8 +82,34 @@ export function useStudioActions({
   const sendChainRef = useRef<Promise<void>>(Promise.resolve());
   const formRequestIds = useRef(new WeakMap<object, string>());
 
+  const pruneEmptyConversationIfNeeded = useCallback(
+    (leavingConversationId: number | null | undefined, nextConversationId?: number | null) => {
+      if (leavingConversationId == null || leavingConversationId === nextConversationId) return;
+      const row = convList.catalog?.byId?.[String(leavingConversationId)];
+      if (!row) return;
+      if (
+        row.origin !== "created" ||
+        row.hasMessages !== false ||
+        Boolean(row.title) ||
+        row.running ||
+        row.awaitingInteraction ||
+        row.queuedCount > 0
+      ) {
+        return;
+      }
+      const st = useStudioStore.getState();
+      const ui = sessionOf(st, String(leavingConversationId));
+      if (ui.draft.trim().length > 0 || ui.attachments.length > 0) return;
+
+      st.clearSessionUi(String(leavingConversationId));
+      void convList.deleteConversation(leavingConversationId, false).catch(() => {});
+    },
+    [convList],
+  );
+
   const handleSelectWorkspace = useCallback(
     (path: string, name?: string) => {
+      const prevConvId = useStudioStore.getState().activeConversationId;
       const before = useStudioStore.getState().currentWorkspace;
       useStudioStore.getState().setWorkspace(path, name);
       const after = useStudioStore.getState().currentWorkspace;
@@ -93,8 +119,10 @@ export function useStudioActions({
         const activeAgent = useStudioStore.getState().activeAgentId;
         const rows = Object.values(convList.catalog?.byId ?? {})
           .filter((r) => r.origin !== "subagent" && r.agentId === activeAgent && isSameCwd(r.cwd, after))
-          .sort((a, b) => b.updatedAt - a.updatedAt);
+          .sort((a, b) => (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt));
         autoSelectedRef.current = true;
+        const nextId = rows[0]?.conversationId ?? null;
+        pruneEmptyConversationIfNeeded(prevConvId, nextId);
         if (rows[0]) {
           useStudioStore.getState().setActiveConversationId(rows[0].conversationId, {
             agentId: rows[0].agentId,
@@ -105,7 +133,7 @@ export function useStudioActions({
         }
       }
     },
-    [studioCatalog, convList.catalog, autoSelectedRef],
+    [studioCatalog, convList.catalog, autoSelectedRef, pruneEmptyConversationIfNeeded],
   );
 
   const handleConnect = useCallback(
@@ -160,14 +188,16 @@ export function useStudioActions({
 
   const handleNewSession = useCallback(
     (targetCwd?: string) => {
+      const prevConvId = useStudioStore.getState().activeConversationId;
       autoSelectedRef.current = true;
       setSessionError(null);
       if (targetCwd) {
         handleSelectWorkspace(targetCwd);
       }
+      pruneEmptyConversationIfNeeded(prevConvId, null);
       useStudioStore.getState().setActiveConversationId(null, { sessionId: null, newDraft: true });
     },
-    [handleSelectWorkspace, autoSelectedRef, setSessionError],
+    [handleSelectWorkspace, autoSelectedRef, setSessionError, pruneEmptyConversationIfNeeded],
   );
 
   const handleCreateSession = useCallback(
@@ -255,9 +285,11 @@ export function useStudioActions({
 
   const handleOpenSession = useCallback(
     async (item: SessionItem) => {
+      const prevConvId = useStudioStore.getState().activeConversationId;
       autoSelectedRef.current = true;
       setSessionError(null);
       if (item.conversationId != null) {
+        pruneEmptyConversationIfNeeded(prevConvId, item.conversationId);
         useStudioStore.getState().setActiveConversationId(item.conversationId, {
           agentId: item.agentId || useStudioStore.getState().activeAgentId,
           sessionId: item.externalSessionId ?? null,
@@ -272,6 +304,7 @@ export function useStudioActions({
             cwd: item.cwd ?? effectiveCwd,
             title: item.title ?? null,
           });
+          pruneEmptyConversationIfNeeded(prevConvId, imported.conversationId);
           useStudioStore.getState().setActiveConversationId(imported.conversationId, {
             agentId: item.agentId || useStudioStore.getState().activeAgentId,
             sessionId: item.sessionId,
@@ -281,7 +314,7 @@ export function useStudioActions({
         }
       }
     },
-    [convList, effectiveCwd, autoSelectedRef, setSessionError],
+    [convList, effectiveCwd, autoSelectedRef, setSessionError, pruneEmptyConversationIfNeeded],
   );
 
   const handleDeleteSession = useCallback(

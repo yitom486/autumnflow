@@ -626,6 +626,7 @@ export function catalogToSessionItems(
     .filter((row) => row.origin !== "subagent")
     .sort(
       (a, b) =>
+        (b.lastMessageAt ?? b.createdAt) - (a.lastMessageAt ?? a.createdAt) ||
         b.createdAt - a.createdAt ||
         b.updatedAt - a.updatedAt ||
         b.conversationId - a.conversationId,
@@ -642,6 +643,8 @@ export function catalogToSessionItems(
     title: row.title ?? undefined,
     createdAt: new Date(row.createdAt).toISOString(),
     updatedAt: new Date(row.updatedAt).toISOString(),
+    lastMessageAt: row.lastMessageAt != null ? new Date(row.lastMessageAt).toISOString() : null,
+    hasMessages: row.hasMessages,
     running: row.running,
     awaitingInteraction: row.awaitingInteraction,
     queuedCount: row.queuedCount,

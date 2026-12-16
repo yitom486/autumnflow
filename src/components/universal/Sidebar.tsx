@@ -302,19 +302,21 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
       }
     }
 
-    // Current project first, then sort sessions and projects by task initiation
-    // time (`createdAt`) so incoming streaming/meta events never reshuffle rows.
-    const initiatedAt = (item?: SessionItem) =>
-      Date.parse(item?.createdAt ?? item?.updatedAt ?? "") || 0;
+    // Sort sessions and projects stably by real conversation activity
+    // (`lastMessageAt`, falling back to `createdAt`). Clicking a session or
+    // switching workspaces never jumps a project or session to the top; only
+    // sending a real message promotes a session.
+    const activityAt = (item?: SessionItem) =>
+      Date.parse(item?.lastMessageAt ?? item?.createdAt ?? item?.updatedAt ?? "") || 0;
     const compareSessions = (a: SessionItem, b: SessionItem) =>
-      initiatedAt(b) - initiatedAt(a) ||
+      activityAt(b) - activityAt(a) ||
       (b.conversationId ?? 0) - (a.conversationId ?? 0) ||
       b.sessionId.localeCompare(a.sessionId);
     const list = Array.from(map.values());
     for (const group of list) group.items.sort(compareSessions);
     list.sort((a, b) =>
-      Number(b.isCurrent) - Number(a.isCurrent) ||
-      initiatedAt(b.items[0]) - initiatedAt(a.items[0]) ||
+      Number(a.id === "general") - Number(b.id === "general") ||
+      activityAt(b.items[0]) - activityAt(a.items[0]) ||
       a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
     );
 
@@ -406,7 +408,7 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                 </span>
               )}
               <span className="font-mono text-[10px] text-muted-foreground/60">
-                {compactTimeAgo(s.createdAt ?? s.updatedAt)}
+                {compactTimeAgo(s.lastMessageAt ?? s.createdAt ?? s.updatedAt)}
               </span>
             </span>
           ),
