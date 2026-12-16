@@ -6,7 +6,9 @@ import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 import { StudioHeader } from "@/components/universal/StudioHeader";
 import { StatusBar } from "@/components/universal/StatusBar";
 import { ExternalHistoryDialog } from "@/components/universal/SessionHistoryTools";
-import { SessionDeleteDialog } from "@/components/universal/SessionDeleteDialog";
+const SessionDeleteDialog = lazy(() =>
+  import("@/components/universal/SessionDeleteDialog").then((m) => ({ default: m.SessionDeleteDialog })),
+);
 import { Sidebar } from "@/components/universal/Sidebar";
 import { InteractionPanel } from "@/components/universal/InteractionPanel";
 import { BackgroundTasksBar } from "@/components/universal/BackgroundTasksBar";
@@ -576,14 +578,16 @@ export default function App() {
       <StatusBar />
 
       {deleteTarget && (
-        <SessionDeleteDialog
-          key={deleteTarget.conversationId}
-          title={deleteTarget.title ?? `会话 #${deleteTarget.conversationId}`}
-          hasExternalRecord={Boolean(deleteTarget.externalSessionId)}
-          externalDeleteDisabledReason={externalDeleteDisabledReason}
-          onClose={() => setDeleteTargetId(null)}
-          onDelete={(deleteRemote) => actions.handleDeleteSession(deleteTarget.conversationId, deleteRemote)}
-        />
+        <Suspense fallback={null}>
+          <SessionDeleteDialog
+            key={deleteTarget.conversationId}
+            title={deleteTarget.title ?? `会话 #${deleteTarget.conversationId}`}
+            hasExternalRecord={Boolean(deleteTarget.externalSessionId)}
+            externalDeleteDisabledReason={externalDeleteDisabledReason}
+            onClose={() => setDeleteTargetId(null)}
+            onDelete={(deleteRemote) => actions.handleDeleteSession(deleteTarget.conversationId, deleteRemote)}
+          />
+        </Suspense>
       )}
 
       <StudioModals

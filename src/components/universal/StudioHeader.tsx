@@ -1,5 +1,5 @@
 import { cn } from "@/lib/utils";
-import React, { useState, useRef, useEffect, useCallback } from "react";
+import React, { Suspense, lazy, useState, useRef, useEffect, useCallback } from "react";
 import {
   Bot,
   Activity,
@@ -31,8 +31,12 @@ import type { AcpAgentQuota } from "@yitom/acp-client";
 import { agentQuota, type AgentSummary } from "@/lib/universal-api";
 import { supportsCodeMode } from "../../../shared/acp-code-mode";
 import { Switch } from "@/components/motion/switch";
-import { DeepSeekCredentialsDialog } from "./DeepSeekCredentialsDialog";
-import { CapabilityPanel } from "./CapabilityPanel";
+const DeepSeekCredentialsDialog = lazy(() =>
+  import("./DeepSeekCredentialsDialog").then((m) => ({ default: m.DeepSeekCredentialsDialog })),
+);
+const CapabilityPanel = lazy(() =>
+  import("./CapabilityPanel").then((m) => ({ default: m.CapabilityPanel })),
+);
 import { WorkspaceDropdown } from "./WorkspaceDropdown";
 import { GatewayDot } from "./GatewayDot";
 import type { RecentWorkspace } from "@/stores/useStudioStore";
@@ -382,17 +386,25 @@ export const AgentStatusChip: React.FC<{
           </div>
         </div>
       )}
-      <DeepSeekCredentialsDialog
-        isOpen={deepseekCredOpen}
-        onClose={() => setDeepseekCredOpen(false)}
-        agentId={activeAgentId}
-        onChanged={handleRefreshQuota}
-      />
-      <CapabilityPanel
-        isOpen={capabilityOpen}
-        onClose={() => setCapabilityOpen(false)}
-        agentId={activeAgentId}
-      />
+      {deepseekCredOpen && (
+        <Suspense fallback={null}>
+          <DeepSeekCredentialsDialog
+            isOpen={deepseekCredOpen}
+            onClose={() => setDeepseekCredOpen(false)}
+            agentId={activeAgentId}
+            onChanged={handleRefreshQuota}
+          />
+        </Suspense>
+      )}
+      {capabilityOpen && (
+        <Suspense fallback={null}>
+          <CapabilityPanel
+            isOpen={capabilityOpen}
+            onClose={() => setCapabilityOpen(false)}
+            agentId={activeAgentId}
+          />
+        </Suspense>
+      )}
     </div>
   );
 };
