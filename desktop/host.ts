@@ -22,6 +22,11 @@ import { setTrashImpl } from "../server/universal/http/files";
 import { warmWorkspaceRoots } from "../server/universal/http/workspace";
 import { startMcpUiServer } from "../server/universal/mcp-ui-server";
 import { resolveRuntimeConfig } from "../shared/runtime-config";
+import {
+  createBoundedShutdown,
+  installParentExitWatchdog,
+  parseParentPidEnv,
+} from "./host-lifecycle";
 
 type HostMessage =
   | { type: "ready"; port: number; mcpPort: number }
@@ -37,9 +42,9 @@ function send(message: HostMessage): void {
   }
 }
 
-let shuttingDown = false;
 let netServer: ReturnType<typeof serve> | null = null;
 let detachChordWs: (() => void) | null = null;
+let disposeParentWatchdog: (() => void) | null = null;
 
 const pendingTrash = new Map<
   string,
@@ -68,24 +73,32 @@ setTrashImpl(
     })
 );
 
-async function shutdown(reason = "shutdown"): Promise<void> {
-  if (shuttingDown) return;
-  shuttingDown = true;
-  console.log(`[Host] shutting down (${reason})`);
-  try {
-    detachChordWs?.();
-    detachChordWs = null;
-    netServer?.close();
-  } catch (err) {
-    console.warn("[Host] gateway close failed:", err);
-  }
-  await shutdownBridges().catch((err) => {
-    console.warn("[Host] bridge shutdown failed:", err);
-  });
-  send({ type: "shutdown-ack" });
-  // Let the parent receive the ack before the process disappears.
-  setTimeout(() => process.exit(0), 30);
-}
+const shutdown = createBoundedShutdown({
+  forceExitMs: 4000,
+  ackFlushMs: 30,
+  cleanup: async (reason) => {
+    disposeParentWatchdog?.();
+    disposeParentWatchdog = null;
+    console.log(`[Host] shutting down (${reason})`);
+    try {
+      detachChordWs?.();
+      detachChordWs = null;
+      const serverWithCloseAll = netServer as
+        | (ReturnType<typeof serve> & { closeIdleConnections?: () => void; closeAllConnections?: () => void })
+        | null;
+      serverWithCloseAll?.close();
+      serverWithCloseAll?.closeIdleConnections?.();
+      serverWithCloseAll?.closeAllConnections?.();
+      netServer = null;
+    } catch (err) {
+      console.warn("[Host] gateway close failed:", err);
+    }
+    await shutdownBridges().catch((err) => {
+      console.warn("[Host] bridge shutdown failed:", err);
+    });
+    send({ type: "shutdown-ack" });
+  },
+});
 
 async function main(): Promise<void> {
   setupEnv();
@@ -148,6 +161,12 @@ process.on("message", (rawMessage: unknown) => {
 });
 process.on("SIGINT", () => void shutdown("SIGINT"));
 process.on("SIGTERM", () => void shutdown("SIGTERM"));
+disposeParentWatchdog = installParentExitWatchdog({
+  parentPid: parseParentPidEnv(process.env.AUTUMNFLOW_HOST_PARENT_PID),
+  onParentGone: (reason) => {
+    void shutdown(reason);
+  },
+});
 function isRecoverableSubprocessError(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const err = error as { code?: unknown; syscall?: unknown };

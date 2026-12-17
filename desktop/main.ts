@@ -223,12 +223,20 @@ async function closeGateway(): Promise<void> {
   } catch (err) {
     console.warn("[Electron] could not send host shutdown:", err);
   }
-  await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 5000))]);
+  await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 4500))]);
   if (child.exitCode === null) {
     try {
-      child.kill();
+      child.kill("SIGTERM");
     } catch (err) {
-      console.warn("[Electron] host kill failed:", err);
+      console.warn("[Electron] host SIGTERM failed:", err);
+    }
+    await Promise.race([exited, new Promise<void>((resolve) => setTimeout(resolve, 1500))]);
+  }
+  if (child.exitCode === null) {
+    try {
+      child.kill("SIGKILL");
+    } catch (err) {
+      console.warn("[Electron] host SIGKILL failed:", err);
     }
   }
 }
@@ -554,6 +562,7 @@ async function startGateway() {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
       ACP_RUNTIME_MODE: "production",
+      AUTUMNFLOW_HOST_PARENT_PID: String(process.pid),
       PORT: String(PORT),
       MCP_PORT: String(runtime.mcpPort),
       ACP_PUBLIC_DIR: publicDir,
