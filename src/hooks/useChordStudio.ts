@@ -4,10 +4,15 @@
  * Uses `@earendil-works/chord/react`'s `useHold`, `useWatch`, and `useRefState`.
  * Zero manual SSE loops, zero polling intervals, zero localStorage caches.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHold, useHost, useRefState, useWatch } from "@earendil-works/chord/react";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Reference } from "@earendil-works/chord";
+import {
+  DEFAULT_MAX_WARM_CONVERSATIONS,
+  DEFAULT_WARM_IDLE_TTL_MS,
+  WarmConversationPool,
+} from "@/lib/warm-conversation-pool";
 import {
   AgentRuntime,
   ConversationList,
@@ -121,11 +126,46 @@ export function useStudioCatalog() {
   };
 }
 
+type ChordHostLike = ReturnType<typeof useHost>;
+
+const warmPoolsByHost = new WeakMap<
+  object,
+  WarmConversationPool<Reference<typeof ConversationView>>
+>();
+
+function getWarmConversationPool(
+  host: ChordHostLike,
+): WarmConversationPool<Reference<typeof ConversationView>> {
+  let pool = warmPoolsByHost.get(host);
+  if (!pool) {
+    pool = new WarmConversationPool(
+      (conversationId) => host.hold(ConversationView, { conversationId }, BACKGROUND_CONTEXT),
+      {
+        maxWarm: DEFAULT_MAX_WARM_CONVERSATIONS,
+        idleTtlMs: DEFAULT_WARM_IDLE_TTL_MS,
+      },
+    );
+    warmPoolsByHost.set(host, pool);
+  }
+  return pool;
+}
+
 export function useConversationList() {
+  const host = useHost();
   const ref = useHold(ConversationList, EMPTY_PARAMS);
   const refState = useRefState(ref);
   const catalog = useWatch(ref?.catalog);
   const attachedConversationIds = useWatch(ref?.attachedConversationIds);
+
+  // Evict warm holds for conversations removed from the catalog (e.g. deleted in another tab).
+  useEffect(() => {
+    if (!catalog) return;
+    const validIds = new Set<number>();
+    for (const row of Object.values(catalog.byId)) {
+      validIds.add(row.conversationId);
+    }
+    getWarmConversationPool(host).pruneNotIn(validIds);
+  }, [host, catalog]);
 
   const createConversation = useCallback(
     async (args: {
@@ -147,9 +187,13 @@ export function useConversationList() {
   const deleteConversation = useCallback(
     async (conversationId: number, deleteRemote = false) => {
       if (!ref) throw new Error("ConversationList reference not ready");
-      return ref.delete({ conversationId, deleteRemote }, BACKGROUND_CONTEXT);
+      const res = await ref.delete({ conversationId, deleteRemote }, BACKGROUND_CONTEXT);
+      if (res.deleted) {
+        getWarmConversationPool(host).evict(conversationId);
+      }
+      return res;
     },
-    [ref],
+    [host, ref],
   );
 
   const renameConversation = useCallback(
@@ -223,29 +267,43 @@ export function useConversationStream(ref: Reference<typeof ConversationView> | 
 
 function useActiveConversationHold(conversationId: number | null, watchStream: boolean) {
   const host = useHost();
+  const pool = getWarmConversationPool(host);
   const [held, setHeld] = useState<{
     requested: number | null;
     ref?: Reference<typeof ConversationView>;
   }>(() => ({ requested: null }));
+  const refKindRef = useRef<string | undefined>(undefined);
 
   useEffect(() => {
     if (conversationId === null) {
       setHeld({ requested: null });
       return;
     }
-    const nextRef = host.hold(ConversationView, { conversationId }, BACKGROUND_CONTEXT);
+    const nextRef = pool.acquire(conversationId);
     setHeld({ requested: conversationId, ref: nextRef });
     return () => {
-      nextRef.release();
+      const dead = refKindRef.current === "failed" || refKindRef.current === "ended";
+      pool.releaseActive(conversationId, dead);
     };
-  }, [host, conversationId]);
+  }, [pool, conversationId]);
 
-  const ref = held.ref;
-  // 切换 conversationId 后，旧 ref 会继续存活到 effect 清理完成；只有
-  // requested 追上当前 id（且非空会话已拿到真实 ref），messages 才属于眼前这个会话。
+  const warmRef = conversationId !== null ? pool.peek(conversationId) : undefined;
+  const ref =
+    conversationId === null
+      ? undefined
+      : held.requested === conversationId
+        ? held.ref
+        : warmRef;
+  // 命中 LRU 热池时首帧即可直接拿到已水合的 ref，无需等待 effect 再拉一轮；
+  // 未命中（首次打开）则等 effect 完成 acquire 后再把 contentReady 置 true，避免串会话闪烁。
   const contentReady =
-    held.requested === conversationId && (conversationId === null || ref !== undefined);
+    conversationId === null
+      ? held.requested === null
+      : held.requested === conversationId
+        ? ref !== undefined
+        : warmRef !== undefined;
   const refState = useRefState(ref);
+  refKindRef.current = refState?.kind;
   const meta = useWatch(ref?.meta);
   const live = useWatch(watchStream ? ref?.live : undefined);
   const inbox = useWatch(ref?.inbox);
