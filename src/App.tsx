@@ -5,7 +5,9 @@ import { SteerReceipts } from "@/components/assistant/SteerReceipts";
 import { AssistantChatView } from "@/components/assistant/AssistantChatView";
 import { StudioHeader } from "@/components/universal/StudioHeader";
 import { StatusBar } from "@/components/universal/StatusBar";
-import { ExternalHistoryDialog } from "@/components/universal/SessionHistoryTools";
+const ExternalHistoryDialog = lazy(() =>
+  import("@/components/universal/SessionHistoryTools").then((m) => ({ default: m.ExternalHistoryDialog })),
+);
 const SessionDeleteDialog = lazy(() =>
   import("@/components/universal/SessionDeleteDialog").then((m) => ({ default: m.SessionDeleteDialog })),
 );
@@ -449,17 +451,19 @@ export default function App() {
             )}
 
             {importHistoryOpen && (
-              <ExternalHistoryDialog
-                key={s.activeAgentId}
-                agentId={s.activeAgentId}
-                onClose={() => setImportHistoryOpen(false)}
-                onImported={(conversationId) => {
-                  view.autoSelectedRef.current = true;
-                  useStudioStore.getState().setActiveConversationId(conversationId, {
-                    agentId: s.activeAgentId,
-                  });
-                }}
-              />
+              <Suspense fallback={null}>
+                <ExternalHistoryDialog
+                  key={s.activeAgentId}
+                  agentId={s.activeAgentId}
+                  onClose={() => setImportHistoryOpen(false)}
+                  onImported={(conversationId) => {
+                    view.autoSelectedRef.current = true;
+                    useStudioStore.getState().setActiveConversationId(conversationId, {
+                      agentId: s.activeAgentId,
+                    });
+                  }}
+                />
+              </Suspense>
             )}
 
             <StudioChatPane

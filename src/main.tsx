@@ -1,4 +1,4 @@
-import React from "react";
+import React, { Suspense, lazy } from "react";
 import ReactDOM from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { HostProvider } from "@earendil-works/chord/react";
@@ -6,14 +6,49 @@ import App from "@/App";
 import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { ErrorToast } from "@/components/ErrorToast";
 import { UpdateNotice } from "@/components/UpdateNotice";
-import { SettingsModal } from "@/components/workbench/SettingsModal";
-import { CommandPalette } from "@/components/workbench/CommandPalette";
-import { WorkspacePickerModal } from "@/components/universal/WorkspacePickerModal";
+import { MountOnFirstOpen } from "@/components/MountOnFirstOpen";
 import { GatewayTokenGate } from "@/components/GatewayTokenGate";
+import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { initChordClient } from "@/lib/chord-client";
 import { installGlobalErrorCapture, reportError } from "@/lib/error-bus";
 import { bootstrapGatewayToken, isCookieAuth, verifyGatewayToken } from "@/lib/gateway-auth";
 import "@/index.css";
+
+const SettingsModal = lazy(() =>
+  import("@/components/workbench/SettingsModal").then((m) => ({ default: m.SettingsModal })),
+);
+const CommandPalette = lazy(() =>
+  import("@/components/workbench/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const WorkspacePickerModal = lazy(() =>
+  import("@/components/universal/WorkspacePickerModal").then((m) => ({ default: m.WorkspacePickerModal })),
+);
+
+function WorkbenchOverlays() {
+  const settingsOpen = useWorkbenchStore((s) => s.settingsOpen);
+  const paletteOpen = useWorkbenchStore((s) => s.paletteOpen);
+  const workspacePickerOpen = useWorkbenchStore((s) => s.workspacePickerOpen);
+
+  return (
+    <>
+      <MountOnFirstOpen isOpen={settingsOpen}>
+        <Suspense fallback={null}>
+          <SettingsModal />
+        </Suspense>
+      </MountOnFirstOpen>
+      <MountOnFirstOpen isOpen={paletteOpen}>
+        <Suspense fallback={null}>
+          <CommandPalette />
+        </Suspense>
+      </MountOnFirstOpen>
+      <MountOnFirstOpen isOpen={workspacePickerOpen}>
+        <Suspense fallback={null}>
+          <WorkspacePickerModal />
+        </Suspense>
+      </MountOnFirstOpen>
+    </>
+  );
+}
 
 installGlobalErrorCapture();
 
@@ -41,9 +76,7 @@ async function renderApp() {
             </ErrorBoundary>
             <ErrorToast />
             <UpdateNotice />
-            <SettingsModal />
-            <CommandPalette />
-            <WorkspacePickerModal />
+            <WorkbenchOverlays />
           </QueryClientProvider>
         </HostProvider>
       </ErrorBoundary>

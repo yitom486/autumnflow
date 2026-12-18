@@ -15,6 +15,7 @@ import {
 } from "@/lib/durable-view-adapter";
 import { normalizeAgentCommands } from "@/lib/slash-commands";
 import { findConfigOption, type ConfigOptionLike } from "@/lib/universal-api";
+import { isSessionUnread, useSessionReadStore } from "@/lib/session-read-state";
 import { useStudioStore, type StudioShallow } from "@/stores/useStudioStore";
 import type { JsonValue } from "../../shared/durable-types";
 
@@ -87,14 +88,93 @@ export function useStudioSessionView(s: StudioShallow) {
     return map;
   }, [studioCatalog.agents, s.authOk]);
 
+  const readBaselineMs = useSessionReadStore((st) => st.baselineMs);
+  const lastReadAt = useSessionReadStore((st) => st.lastReadAt);
+  const manualUnread = useSessionReadStore((st) => st.manualUnread);
+  const prevRunningIdsRef = useRef<Set<number>>(new Set());
+  const prevActiveRef = useRef<{ id: number | null; lastMessageAt: number }>({ id: null, lastMessageAt: 0 });
+
+  // Initialize first-run baseline once catalog arrives so historical chats do not flash unread,
+  // and mark non-active conversations unread when their background run finishes.
+  useEffect(() => {
+    const catalog = convList.catalog;
+    if (!catalog) return;
+    const rows = Object.values(catalog.byId);
+    let maxActivity = 0;
+    const currentRunning = new Set<number>();
+    for (const row of rows) {
+      if (row.origin === "subagent") continue;
+      if (row.lastMessageAt && row.lastMessageAt > maxActivity) {
+        maxActivity = row.lastMessageAt;
+      }
+      if (row.running) {
+        currentRunning.add(row.conversationId);
+      }
+    }
+    const readStore = useSessionReadStore.getState();
+    readStore.ensureBaseline(maxActivity);
+
+    const prevRunning = prevRunningIdsRef.current;
+    for (const id of prevRunning) {
+      if (!currentRunning.has(id) && id !== activeConversationId) {
+        const row = catalog.byId[String(id)];
+        if (row && row.origin !== "subagent") {
+          readStore.markBackgroundCompleted(id, row.lastMessageAt ?? undefined);
+        }
+      }
+    }
+    prevRunningIdsRef.current = currentRunning;
+  }, [convList.catalog, activeConversationId]);
+
+  // Mark the active conversation read when entering it, when new messages arrive while viewing it,
+  // and stamp the previous active conversation when leaving it (unless manually marked unread).
+  useEffect(() => {
+    const readStore = useSessionReadStore.getState();
+    const activeRow =
+      activeConversationId != null ? convList.catalog?.byId[String(activeConversationId)] : undefined;
+    const activeLastMsg = activeRow?.lastMessageAt ?? 0;
+    const prev = prevActiveRef.current;
+
+    if (prev.id !== activeConversationId) {
+      if (prev.id != null && !readStore.manualUnread[String(prev.id)]) {
+        const prevRow = convList.catalog?.byId[String(prev.id)];
+        readStore.markRead(prev.id, prevRow?.lastMessageAt ?? prev.lastMessageAt);
+      }
+      if (activeConversationId != null) {
+        readStore.markRead(activeConversationId, activeLastMsg);
+      }
+      prevActiveRef.current = { id: activeConversationId, lastMessageAt: activeLastMsg };
+      return;
+    }
+
+    if (activeConversationId != null && activeLastMsg > prev.lastMessageAt) {
+      readStore.markRead(activeConversationId, activeLastMsg);
+      prevActiveRef.current = { id: activeConversationId, lastMessageAt: activeLastMsg };
+    }
+  }, [activeConversationId, convList.catalog]);
+
+  const unreadIds = useMemo(() => {
+    const set = new Set<number>();
+    const catalog = convList.catalog;
+    if (!catalog) return set;
+    const snapshot = { baselineMs: readBaselineMs, lastReadAt, manualUnread };
+    for (const row of Object.values(catalog.byId)) {
+      if (row.origin === "subagent") continue;
+      if (isSessionUnread(snapshot, row, activeConversationId)) {
+        set.add(row.conversationId);
+      }
+    }
+    return set;
+  }, [convList.catalog, activeConversationId, readBaselineMs, lastReadAt, manualUnread]);
+
   const sessions = useMemo<SessionItem[]>(
     () =>
       catalogToSessionItems(
         convList.catalog,
         (agentId) => agents.find((a) => a.id === agentId)?.title || agentId,
-        { attachedIds: convList.attachedConversationIds },
+        { attachedIds: convList.attachedConversationIds, unreadIds },
       ),
-    [convList.catalog, convList.attachedConversationIds, agents],
+    [convList.catalog, convList.attachedConversationIds, unreadIds, agents],
   );
 
   // Sync externalSessionId into thin UI store so leaf widgets (e.g. AcpToolContents) can read it.

@@ -665,6 +665,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       ),
     };
     await rerender({ messages: [settledMsg], isRunning: false });
+    await act(async () => {
+      await import("../../src/components/assistant/EditorialDiagramCard");
+      await new Promise((r) => setTimeout(r, 0));
+    });
 
     const settledHtml = el.innerHTML;
     const idxP1 = settledHtml.indexOf("第一段：首先我们来看缓存读写流程图");

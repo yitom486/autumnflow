@@ -722,6 +722,7 @@ describe("Generative UI - Front-End Component Integration Tests", () => {
 
     await act(async () => {
       root.render(<AcpGenerativeToolCard tool={diagramTool} />);
+      await new Promise((r) => setTimeout(r, 0));
     });
 
     expect(container.textContent).toContain("OAuth 鉴权时序流程");

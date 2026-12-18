@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from "react";
+import React, { Suspense, lazy, useState, useMemo } from "react";
 import { motion } from "framer-motion";
 import {
   Plus,
@@ -20,11 +20,14 @@ import {
   Copy,
   Terminal,
   MessageSquare,
+  Mail,
+  MailOpen,
 } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { isSameCwd, normalizeCwd, toEnvironmentNativeCwd } from "@/lib/threads";
 import type { AgentSummary } from "@/lib/universal-api";
+import { useSessionReadStore } from "@/lib/session-read-state";
 import { getWorkspaceEnv, isPosixEnvironment, type RecentWorkspace, useStudioStore } from "@/stores/useStudioStore";
 import { SPRING_LAYOUT, SPRING_SWAP } from "@/lib/motion-primitives";
 import { AISidebar, type SidebarResource, MarqueeLabel } from "@/components/primitives/AISidebar";
@@ -36,10 +39,14 @@ import {
   compactTimeAgo,
   resolveSessionLiveness,
 } from "./SessionRow";
-import { ProjectSessionsModal, type ProjectSessionsModalProps } from "./ProjectSessionsModal";
+import type { ProjectSessionsModalProps } from "./ProjectSessionsModal";
+
+const ProjectSessionsModal = lazy(() =>
+  import("./ProjectSessionsModal").then((m) => ({ default: m.ProjectSessionsModal })),
+);
 
 export { SessionRow, type SessionRowProps, type SessionItem, type SessionLivenessKind, compactTimeAgo, resolveSessionLiveness };
-export { ProjectSessionsModal, type ProjectSessionsModalProps };
+export type { ProjectSessionsModalProps };
 
 export interface SidebarProps {
   agents: AgentSummary[];
@@ -383,12 +390,28 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
           metadata: { session: s, project: grp, liveness },
           badge: (
             <span className="flex items-center gap-1.5 shrink-0">
+              {liveness.kind === "awaiting" && (
+                <span
+                  className="rounded bg-warning/15 px-1 py-px font-mono text-[9px] font-medium text-warning shrink-0"
+                  title={liveness.description}
+                >
+                  待确认
+                </span>
+              )}
               {liveness.kind === "interrupted" && (
                 <span
                   className="rounded bg-warning/15 px-1 py-px font-mono text-[9px] font-medium text-warning shrink-0"
                   title={liveness.description}
                 >
                   中断
+                </span>
+              )}
+              {liveness.kind === "unread" && (
+                <span
+                  className="rounded bg-signal/15 px-1 py-px font-mono text-[9px] font-medium text-signal shrink-0"
+                  title={liveness.description}
+                >
+                  未读
                 </span>
               )}
               {queuedCount > 0 && (
@@ -432,6 +455,9 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
         });
       }
 
+      const unreadCount = grp.items.filter((s) => s.unread).length;
+      const awaitingCount = grp.items.filter((s) => s.awaitingInteraction).length;
+
       return {
         id: grp.id || grp.name,
         label: grp.name,
@@ -439,6 +465,22 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
         metadata: { project: grp, path: grp.path, isCurrent: grp.isCurrent, isCloud: grp.isCloud },
         badge: (
           <div className="flex items-center gap-1 shrink-0">
+            {awaitingCount > 0 && (
+              <span
+                className="text-[9.5px] px-1.5 py-0.2 rounded-full bg-warning/15 text-warning font-mono font-medium tabular-nums"
+                title={`${awaitingCount} 个会话等待确认`}
+              >
+                待确认 {awaitingCount}
+              </span>
+            )}
+            {unreadCount > 0 && (
+              <span
+                className="text-[9.5px] px-1.5 py-0.2 rounded-full bg-signal/15 text-signal font-mono font-medium tabular-nums"
+                title={`${unreadCount} 个未读会话`}
+              >
+                {unreadCount}
+              </span>
+            )}
             {grp.isCurrent && (
               <span className="text-[9.5px] px-1 py-0.2 rounded bg-primary/15 text-primary font-mono font-medium">
                 当前
@@ -774,6 +816,34 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
                     <MessageSquare className="w-3.5 h-3.5 text-muted-foreground" />
                     <span>进入会话</span>
                   </button>
+                  {session.conversationId != null && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        controls.close();
+                        const readStore = useSessionReadStore.getState();
+                        if (session.unread) {
+                          const ts = session.lastMessageAt ? new Date(session.lastMessageAt).getTime() : undefined;
+                          readStore.markRead(session.conversationId!, Number.isFinite(ts) ? ts : undefined);
+                        } else {
+                          readStore.markUnread(session.conversationId!);
+                        }
+                      }}
+                      className="flex items-center gap-2 px-2 py-1.5 rounded hover:bg-muted text-foreground transition-colors text-left cursor-pointer"
+                    >
+                      {session.unread ? (
+                        <>
+                          <MailOpen className="w-3.5 h-3.5 text-muted-foreground" />
+                          <span>标为已读</span>
+                        </>
+                      ) : (
+                        <>
+                          <Mail className="w-3.5 h-3.5 text-muted-foreground" />
+                          <span>标为未读</span>
+                        </>
+                      )}
+                    </button>
+                  )}
                   {p.supportsFork && (
                     <button
                       type="button"
@@ -844,18 +914,20 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
 
       {/* 7. Modal for viewing all sessions in a project */}
       {modalProject && (
-        <ProjectSessionsModal
-          isOpen={Boolean(modalProject)}
-          onClose={() => setModalProject(null)}
-          projectName={modalProject.name}
-          isCloud={modalProject.isCloud}
-          sessions={modalProject.items}
-          activeSessionId={p.activeSessionId}
-          supportsFork={p.supportsFork}
-          onOpenSession={p.onOpenSession}
-          onForkSession={p.onForkSession}
-          onDeleteSession={p.onDeleteSession}
-        />
+        <Suspense fallback={null}>
+          <ProjectSessionsModal
+            isOpen={Boolean(modalProject)}
+            onClose={() => setModalProject(null)}
+            projectName={modalProject.name}
+            isCloud={modalProject.isCloud}
+            sessions={modalProject.items}
+            activeSessionId={p.activeSessionId}
+            supportsFork={p.supportsFork}
+            onOpenSession={p.onOpenSession}
+            onForkSession={p.onForkSession}
+            onDeleteSession={p.onDeleteSession}
+          />
+        </Suspense>
       )}
     </aside>
   );

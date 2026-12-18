@@ -68,6 +68,8 @@ describe("Generative UI - Live OpenCode End-to-End Simulation", () => {
     // 3. Mount component and verify rendered SVG and metadata
     await act(async () => {
       root.render(<AcpGenerativeToolCard tool={opencodeDiagramTool} />);
+      await import("../../src/components/assistant/EditorialDiagramCard");
+      await new Promise((r) => setTimeout(r, 0));
     });
 
     expect(container.textContent).toContain("OAuth2 PKCE 授权码时序");

@@ -11,11 +11,18 @@ import {
   Square,
   Copy,
   X,
+  PanelLeft,
+  PanelRight,
 } from "lucide-react";
 import { useThemeStore, THEMES, type ThemeId } from "@/stores/useThemeStore";
+import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 
 export const TitleBar: React.FC = () => {
   const { theme, setTheme } = useThemeStore();
+  const sidebarOpen = useWorkbenchStore((s) => s.sidebarOpen);
+  const fileTreeOpen = useWorkbenchStore((s) => s.fileTreeOpen);
+  const setSidebarOpen = useWorkbenchStore((s) => s.setSidebarOpen);
+  const setFileTreeOpen = useWorkbenchStore((s) => s.setFileTreeOpen);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement>(null);
 
@@ -95,8 +102,41 @@ export const TitleBar: React.FC = () => {
         onDoubleClick={isElectron ? handleMaximize : undefined}
       />
 
-      {/* RIGHT: Theme & Window Controls */}
+      {/* RIGHT: Global Layout Toggles, Theme & Window Controls */}
       <div className="flex items-center app-no-drag shrink-0 h-full">
+        <div className="flex items-center gap-0.5 pr-1.5">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(!sidebarOpen)}
+            title={sidebarOpen ? "收起会话侧栏 (Ctrl+B)" : "展开会话侧栏 (Ctrl+B)"}
+            aria-label={sidebarOpen ? "收起会话侧栏" : "展开会话侧栏"}
+            aria-pressed={sidebarOpen}
+            className={`h-6 w-6 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+              sidebarOpen
+                ? "text-foreground bg-muted/70 hover:bg-muted"
+                : "text-muted-foreground hover:text-foreground hover:bg-muted/80"
+            }`}
+          >
+            <PanelLeft className="w-3.5 h-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setFileTreeOpen(!fileTreeOpen)}
+            title={fileTreeOpen ? "收起文件树 (Ctrl+Shift+E)" : "展开文件树 (Ctrl+Shift+E)"}
+            aria-label={fileTreeOpen ? "收起文件树" : "展开文件树"}
+            aria-pressed={fileTreeOpen}
+            className={`h-6 w-6 rounded-md flex items-center justify-center transition-colors cursor-pointer ${
+              fileTreeOpen
+                ? "text-foreground bg-muted/70 hover:bg-muted"
+                : "text-muted-foreground hover:text-foreground hover:bg-muted/80"
+            }`}
+          >
+            <PanelRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+
+        <div className="h-3.5 w-px bg-border/60 mr-1.5" aria-hidden="true" />
+
         <div className="flex items-center gap-1 pr-2">
           <button
             type="button"

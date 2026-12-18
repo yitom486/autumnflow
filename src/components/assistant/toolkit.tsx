@@ -10,8 +10,8 @@ import {
 import type { ReactArtifactCardProps } from "./ReactArtifactCard";
 import { Loader } from "@/components/motion/loader";
 import { Skeleton } from "@/components/ui/skeleton";
-import {
-  EditorialDiagramCard,
+import type {
+  EditorialDiagramCardProps,
   DiagramType,
   AccentColor,
 } from "./EditorialDiagramCard";
@@ -217,6 +217,18 @@ function ReactArtifactCard(props: ReactArtifactCardProps) {
   return (
     <Suspense fallback={<div role="status" className="my-3 text-xs text-muted-foreground">沙箱加载中…</div>}>
       <LazyReactArtifactCard {...props} />
+    </Suspense>
+  );
+}
+
+const LazyEditorialDiagramCard = lazy(() =>
+  import("./EditorialDiagramCard").then((module) => ({ default: module.EditorialDiagramCard })),
+);
+
+function EditorialDiagramCard(props: EditorialDiagramCardProps) {
+  return (
+    <Suspense fallback={<div role="status" className="my-3 text-xs text-muted-foreground">图表加载中…</div>}>
+      <LazyEditorialDiagramCard {...props} />
     </Suspense>
   );
 }

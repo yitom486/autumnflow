@@ -6,7 +6,10 @@ import {
   Copy,
   Terminal,
   MessageSquare,
+  MailOpen,
+  Mail,
 } from "lucide-react";
+import { useSessionReadStore } from "@/lib/session-read-state";
 import { SPRING_LAYOUT } from "@/lib/motion-primitives";
 import { MarqueeLabel } from "@/components/primitives/AISidebar";
 import {
@@ -52,10 +55,12 @@ export interface SessionItem {
   lastTurnStatus?: TurnTerminalStatus | null;
   /** 后端常驻 Daemon 中该会话当前处于热连接存活态（对应运行时在线且已挂载）。 */
   attached?: boolean;
+  /** 后台产生了尚未查看的新回复，或用户手动标为未读。 */
+  unread?: boolean;
   _meta?: Record<string, unknown> | null;
 }
 
-export type SessionLivenessKind = "awaiting" | "running" | "interrupted" | "attached" | "idle";
+export type SessionLivenessKind = "awaiting" | "running" | "interrupted" | "unread" | "attached" | "idle";
 
 export interface SessionLivenessDescriptor {
   readonly kind: SessionLivenessKind;
@@ -94,6 +99,15 @@ export function resolveSessionLiveness(session: SessionItem): SessionLivenessDes
       description: "上一轮异常中断未完成，点击可继续执行",
       dotClass: "bg-warning",
       iconClass: "text-warning/85",
+    };
+  }
+  if (session.unread) {
+    return {
+      kind: "unread",
+      label: "有新回复",
+      description: "后台已有新进展，点击查看",
+      dotClass: "bg-signal",
+      iconClass: "text-signal",
     };
   }
   if (session.attached) {
@@ -168,7 +182,9 @@ export const SessionRow = React.memo<SessionRowProps>(
             className={`group relative flex items-center justify-between rounded-md px-2 py-1.5 cursor-pointer text-xs transition-colors select-none ${
               active
                 ? "bg-accent text-foreground font-medium"
-                : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
+                : session.unread
+                  ? "text-foreground font-medium hover:bg-accent/60"
+                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground"
             }`}
           >
             {/* 彻底去除原生 title 属性，告别生硬白底遮挡 tooltip */}
@@ -194,6 +210,14 @@ export const SessionRow = React.memo<SessionRowProps>(
             </div>
 
             <div className="flex items-center gap-1.5 shrink-0">
+              {liveness.kind === "unread" && (
+                <span
+                  className="rounded bg-signal/15 px-1 py-px font-mono text-[9px] font-medium text-signal shrink-0 group-hover:hidden"
+                  title={liveness.description}
+                >
+                  未读
+                </span>
+              )}
               {queuedCount > 0 && (
                 <span
                   className="rounded bg-primary/15 px-1 py-px font-mono text-[9px] font-medium text-primary tabular-nums shrink-0 group-hover:hidden"
@@ -251,6 +275,31 @@ export const SessionRow = React.memo<SessionRowProps>(
             <MessageSquare className="w-3.5 h-3.5 text-primary shrink-0" />
             <span>进入会话</span>
           </ContextMenuItem>
+          {session.conversationId != null && (
+            <ContextMenuItem
+              onSelect={() => {
+                const store = useSessionReadStore.getState();
+                if (session.unread) {
+                  const ts = session.lastMessageAt ? new Date(session.lastMessageAt).getTime() : undefined;
+                  store.markRead(session.conversationId!, Number.isFinite(ts) ? ts : undefined);
+                } else {
+                  store.markUnread(session.conversationId!);
+                }
+              }}
+            >
+              {session.unread ? (
+                <>
+                  <MailOpen className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                  <span>标为已读</span>
+                </>
+              ) : (
+                <>
+                  <Mail className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
+                  <span>标为未读</span>
+                </>
+              )}
+            </ContextMenuItem>
+          )}
           {supportsFork && (
             <ContextMenuItem onSelect={() => onFork(session)}>
               <GitFork className="w-3.5 h-3.5 text-muted-foreground shrink-0" />

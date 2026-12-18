@@ -14,23 +14,27 @@ const tool = {
   rawOutput: '[Present: diagram-flowchart] 矢量图表数据已生成，等待客户端渲染呈现。',
 };
 
-function renderTool(input: AcpGenerativeTool, check: (element: HTMLDivElement) => void) {
+async function renderTool(input: AcpGenerativeTool, check: (element: HTMLDivElement) => void) {
   const element = document.createElement("div");
   document.body.appendChild(element);
   const root = createRoot(element);
   try {
-    act(() => root.render(<AcpGenerativeToolCard tool={input} />));
+    await act(async () => {
+      root.render(<AcpGenerativeToolCard tool={input} />);
+      await import("../../src/components/assistant/EditorialDiagramCard");
+      await new Promise((r) => setTimeout(r, 0));
+    });
     check(element);
-  } finally { act(() => root.unmount()); element.remove(); }
+  } finally { await act(async () => root.unmount()); element.remove(); }
 }
 
 describe("agy MCP generative UI compatibility", () => {
-  it("unwraps the actual tool name and Arguments instead of rendering a default architecture", () => {
+  it("unwraps the actual tool name and Arguments instead of rendering a default architecture", async () => {
     expect(isGenerativeTool(tool)).toBe(true);
     expect(resolveGenerativeToolName(tool)).toBe("render_editorial_diagram");
     expect(extractToolArgs(tool)).toEqual(payload);
     expect(inferDiagramType(extractToolArgs(tool))).toBe("flowchart");
-    renderTool(tool, element => {
+    await renderTool(tool, element => {
       expect(element.textContent).toContain("Flowchart diagnostic");
       expect(element.textContent).toContain("流程与状态机");
       expect(element.textContent).toContain("Start");
@@ -50,15 +54,15 @@ describe("agy MCP generative UI compatibility", () => {
     expect(isGenerativeTool({ ...tool, rawInput: { ServerName: "other", ToolName: "list_files", Arguments: {} }, rawOutput: "OK" })).toBe(false);
   });
 
-  it("shows an explicit error for settled missing diagram data instead of a blank canvas", () => {
-    renderTool({ ...tool, rawInput: { ...tool.rawInput, Arguments: { title: "Missing", diagramType: "flowchart", data: {} } } }, element => {
+  it("shows an explicit error for settled missing diagram data instead of a blank canvas", async () => {
+    await renderTool({ ...tool, rawInput: { ...tool.rawInput, Arguments: { title: "Missing", diagramType: "flowchart", data: {} } } }, element => {
       expect(element.textContent).toContain("图表数据缺失");
       expect(element.querySelector("svg")).toBeNull();
     });
   });
 
-  it("does not render a success card for failed or still-pending calls and surfaces structured rawError messages", () => {
-    renderTool(
+  it("does not render a success card for failed or still-pending calls and surfaces structured rawError messages", async () => {
+    await renderTool(
       { ...tool, status: "failed", rawError: { message: "user cancelled MCP tool call" } },
       element => {
         expect(element.textContent).toContain("工具调用未成功");
@@ -66,7 +70,7 @@ describe("agy MCP generative UI compatibility", () => {
         expect(element.querySelector("svg")).toBeNull();
       },
     );
-    renderTool({ ...tool, status: "in_progress", rawInput: { ...tool.rawInput, Arguments: {} } }, element => {
+    await renderTool({ ...tool, status: "in_progress", rawInput: { ...tool.rawInput, Arguments: {} } }, element => {
       expect(element.textContent).toContain("正在生成");
       expect(element.querySelector("svg:not(.lucide)")).toBeNull();
     });

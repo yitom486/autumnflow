@@ -47,11 +47,22 @@ describe("session liveness & sidebar projection", () => {
     const interrupted = resolveSessionLiveness(
       baseSession({
         lastTurnStatus: "interrupted",
+        unread: true,
         attached: true,
       }),
     );
     expect(interrupted.kind).toBe("interrupted");
     expect(interrupted.dotClass).toBe("bg-warning");
+
+    const unread = resolveSessionLiveness(
+      baseSession({
+        unread: true,
+        attached: true,
+        lastTurnStatus: "done",
+      }),
+    );
+    expect(unread.kind).toBe("unread");
+    expect(unread.dotClass).toBe("bg-signal");
 
     const attached = resolveSessionLiveness(baseSession({ attached: true, lastTurnStatus: "done" }));
     expect(attached.kind).toBe("attached");
