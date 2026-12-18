@@ -20,6 +20,7 @@ import {
   ChevronDown,
   Terminal,
   Globe,
+  FolderTree,
   KeyRound,
   Minimize2,
   RotateCcw,
@@ -454,6 +455,11 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   const [compactInstructions, setCompactInstructions] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
   const browserTabActive = useWorkbenchStore((s) => s.activeId === BROWSER_TAB_ID);
+  const fileTreeOpen = useWorkbenchStore((s) => s.fileTreeOpen);
+  const toggleFileTree = useCallback(() => {
+    const store = useWorkbenchStore.getState();
+    store.setFileTreeOpen(!store.fileTreeOpen);
+  }, []);
 
   const active = agents.find((a) => a.id === activeAgentId);
   const connected = Boolean(active?.status?.connected);
@@ -563,82 +569,106 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
         )}
       </div>
 
-      {/* RIGHT: Actions (Changes, Terminal, Providers, + New Session, More Menu) */}
+      {/* RIGHT: Grouped Workspace Toggles + Primary New Session + More Menu */}
       <div className="flex items-center gap-1.5 shrink-0">
         <SubagentMenu key={`${activeAgentId}:${conversationId ?? "none"}`} conversationId={conversationId} />
-        {/* Code Changes / Diff */}
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={onOpenChanges}
-          disabled={busy || !hasChangesCwd}
-          title={hasChangesCwd ? "查看本地代码变更 (Ctrl+Shift+D)" : "未选择工作区"}
-          className={`hidden @lg:inline-flex h-7 px-2 text-xs gap-1.5 rounded-md border border-border bg-transparent shadow-none hover:bg-muted transition-colors ${
-            hasChangesCwd ? "text-foreground" : "text-muted-foreground opacity-60"
-          }`}
-        >
-          <FileDiff className="w-3.5 h-3.5" />
-          <span className="hidden @2xl:inline">变更</span>
-          
-        </Button>
 
-        {/* Integrated Terminal Drawer */}
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={onToggleTerminal}
-          title="集成终端 (Ctrl+`)"
-          aria-pressed={terminalOpen}
-          className={`hidden @lg:inline-flex h-7 px-2 text-xs gap-1.5 rounded-md border shadow-none transition-colors ${
-            terminalOpen ? "border-border bg-accent text-foreground" : "border-border bg-transparent text-foreground hover:bg-muted"
-          }`}
+        <div
+          role="toolbar"
+          aria-label="工作区面板"
+          className="hidden @lg:inline-flex items-center gap-0.5 rounded-md border border-border bg-muted/35 p-0.5"
         >
-          <Terminal className="w-3.5 h-3.5" />
-          <span className="hidden @2xl:inline">终端</span>
-        </Button>
-
-        {/* Native Built-in Browser Tab */}
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={() => useWorkbenchStore.getState().openBrowserTab()}
-          title="打开内置浏览器（本地预览 / 网页自动化）"
-          aria-pressed={browserTabActive}
-          className={`hidden @lg:inline-flex h-7 px-2 text-xs gap-1.5 rounded-md border shadow-none transition-colors ${
-            browserTabActive
-              ? "border-border bg-accent text-foreground"
-              : "border-border bg-transparent text-foreground hover:bg-muted"
-          }`}
-        >
-          <Globe className="w-3.5 h-3.5" />
-          <span className="hidden @2xl:inline">浏览器</span>
-        </Button>
-
-        {/* Providers */}
-        {supportsProviders && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={onOpenProviders}
-            disabled={busy}
-            title="Providers（模型通道与网关配置）"
-            className="h-7 px-2 text-xs gap-1.5 rounded-md border border-border bg-transparent shadow-none text-foreground hover:bg-muted hidden @lg:inline-flex"
+          {/* Code Changes / Diff */}
+          <button
+            type="button"
+            onClick={onOpenChanges}
+            disabled={busy || !hasChangesCwd}
+            title={hasChangesCwd ? "查看本地代码变更 (Ctrl+Shift+D)" : "未选择工作区"}
+            className={cn(
+              "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs transition-colors cursor-pointer disabled:opacity-45 disabled:pointer-events-none",
+              "text-muted-foreground hover:text-foreground hover:bg-background/70",
+            )}
           >
-            <Cpu className="w-3.5 h-3.5" />
-            <span className="hidden @2xl:inline">通道</span>
-          </Button>
-        )}
+            <FileDiff className="w-3.5 h-3.5" />
+            <span className="hidden @2xl:inline">变更</span>
+          </button>
 
-        <Button
-          size="sm"
-          variant="outline"
-          onClick={onOpenObservability}
-          title="AI 原生运维看板（本地 trace、MCP、Daemon 健康）"
-          className="hidden @xl:inline-flex h-7 px-2 text-xs gap-1.5 rounded-md border border-border bg-transparent shadow-none text-foreground hover:bg-muted"
-        >
-          <Activity className="w-3.5 h-3.5" />
-          <span className="hidden @2xl:inline">运维</span>
-        </Button>
+          {/* Integrated Terminal Drawer */}
+          <button
+            type="button"
+            onClick={onToggleTerminal}
+            title="集成终端 (Ctrl+`)"
+            aria-pressed={terminalOpen}
+            className={cn(
+              "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs transition-colors cursor-pointer",
+              terminalOpen
+                ? "bg-background text-foreground font-medium shadow-2xs ring-1 ring-border/60"
+                : "text-muted-foreground hover:text-foreground hover:bg-background/70",
+            )}
+          >
+            <Terminal className="w-3.5 h-3.5" />
+            <span className="hidden @2xl:inline">终端</span>
+          </button>
+
+          {/* Native Built-in Browser Tab */}
+          <button
+            type="button"
+            onClick={() => useWorkbenchStore.getState().openBrowserTab()}
+            title="打开内置浏览器（本地预览 / 网页自动化）"
+            aria-pressed={browserTabActive}
+            className={cn(
+              "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs transition-colors cursor-pointer",
+              browserTabActive
+                ? "bg-background text-foreground font-medium shadow-2xs ring-1 ring-border/60"
+                : "text-muted-foreground hover:text-foreground hover:bg-background/70",
+            )}
+          >
+            <Globe className="w-3.5 h-3.5" />
+            <span className="hidden @2xl:inline">浏览器</span>
+          </button>
+
+          {/* Providers */}
+          {supportsProviders && (
+            <button
+              type="button"
+              onClick={onOpenProviders}
+              disabled={busy}
+              title="Providers（模型通道与网关配置）"
+              className="inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs text-muted-foreground hover:text-foreground hover:bg-background/70 transition-colors cursor-pointer disabled:opacity-45 disabled:pointer-events-none"
+            >
+              <Cpu className="w-3.5 h-3.5" />
+              <span className="hidden @2xl:inline">通道</span>
+            </button>
+          )}
+
+          {/* Observability */}
+          <button
+            type="button"
+            onClick={onOpenObservability}
+            title="AI 原生运维看板（本地 trace、MCP、Daemon 健康）"
+            className="inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs text-muted-foreground hover:text-foreground hover:bg-background/70 transition-colors cursor-pointer"
+          >
+            <Activity className="w-3.5 h-3.5" />
+            <span className="hidden @2xl:inline">运维</span>
+          </button>
+
+          {/* Right-side Workspace File Tree Toggle */}
+          <button
+            type="button"
+            onClick={toggleFileTree}
+            title={fileTreeOpen ? "收起文件树 (Ctrl+Shift+E)" : "打开文件树 (Ctrl+Shift+E)"}
+            aria-pressed={fileTreeOpen}
+            className={cn(
+              "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs transition-colors cursor-pointer",
+              fileTreeOpen
+                ? "bg-background text-foreground font-medium shadow-2xs ring-1 ring-border/60"
+                : "text-muted-foreground hover:text-foreground hover:bg-background/70",
+            )}
+          >
+            <FolderTree className="w-3.5 h-3.5" />
+            <span className="hidden @2xl:inline">文件</span>
+          </button>
+        </div>
 
         {/* Primary New Session Button (Monochromatic High-Contrast) */}
         <button
@@ -672,8 +702,10 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
                 <div className="px-2.5 py-1.5"><WorkspaceDropdown currentWorkspace={currentWorkspace} recentWorkspaces={recentWorkspaces} onSelectWorkspace={onSelectWorkspace} /></div>
                 <MenuItem icon={FileDiff} label="变更" disabled={busy || !hasChangesCwd} onClick={() => { setMenuOpen(false); onOpenChanges(); }} />
                 <MenuItem icon={Terminal} label={terminalOpen ? "关闭终端" : "终端"} onClick={() => { setMenuOpen(false); onToggleTerminal(); }} />
+                <MenuItem icon={Globe} label="浏览器" onClick={() => { setMenuOpen(false); useWorkbenchStore.getState().openBrowserTab(); }} />
                 {supportsProviders && <MenuItem icon={Cpu} label="通道" disabled={busy} onClick={() => { setMenuOpen(false); onOpenProviders(); }} />}
                 <MenuItem icon={Activity} label="运维看板" onClick={() => { setMenuOpen(false); onOpenObservability(); }} />
+                <MenuItem icon={FolderTree} label={fileTreeOpen ? "收起文件树" : "打开文件树"} onClick={() => { setMenuOpen(false); toggleFileTree(); }} />
                 <div className="my-1 border-t border-border/60" />
               </div>
               {supportsFork && (

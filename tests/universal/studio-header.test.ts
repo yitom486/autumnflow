@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { renderToString as renderHtml } from "react-dom/server";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { StudioHeader } from "../../src/components/universal/StudioHeader";
+import { useWorkbenchStore } from "../../src/stores/useWorkbenchStore";
 
 const renderToString = (element: Parameters<typeof renderHtml>[0]) =>
   renderHtml(h(QueryClientProvider, { client: new QueryClient(), children: element }));
@@ -284,6 +285,68 @@ describe("StudioHeader modern UI", () => {
     expect(openCodeBtn).toBeTruthy();
     await act(async () => openCodeBtn!.click());
     expect(onSelectAgent).toHaveBeenCalledWith("opencode");
+
+    await act(async () => root.unmount());
+    el.remove();
+  });
+
+  it("renders a grouped workspace toolbar with a direct right-side file tree toggle", async () => {
+    useWorkbenchStore.getState().setFileTreeOpen(false);
+    const props = {
+      agents: [{ id: "codex", name: "Codex", title: "Codex", status: { connected: true } }],
+      activeAgentId: "codex",
+      onSelectAgent: () => {},
+      onConnect: () => {},
+      connecting: false,
+      onOpenAuth: () => {},
+      onLogout: () => {},
+      authOk: true,
+      sessionId: "ses_toolbar",
+      currentWorkspace: "/tmp/demo",
+      recentWorkspaces: [],
+      onSelectWorkspace: () => {},
+      terminalOpen: false,
+      onToggleTerminal: () => {},
+      hasChangesCwd: true,
+      supportsFork: false,
+      supportsProviders: false,
+      busy: false,
+      isStreaming: false,
+      onNewSession: () => {},
+      onForkSession: () => {},
+      onOpenProviders: () => {},
+      onOpenChanges: () => {},
+      onCloseSession: () => {},
+      onDeleteSession: () => {},
+      onClearMessages: () => {},
+    } as unknown as ComponentProps<typeof StudioHeader>;
+
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+
+    await act(async () => {
+      root.render(h(QueryClientProvider, { client: new QueryClient() }, h(StudioHeader, props)));
+    });
+
+    const toolbar = el.querySelector('[role="toolbar"][aria-label="工作区面板"]');
+    expect(toolbar).toBeTruthy();
+
+    const fileTreeBtn = toolbar?.querySelector('button[title*="文件树"]') as HTMLButtonElement | null;
+    expect(fileTreeBtn).toBeTruthy();
+    expect(fileTreeBtn?.getAttribute("aria-pressed")).toBe("false");
+
+    await act(async () => {
+      fileTreeBtn!.click();
+    });
+    expect(useWorkbenchStore.getState().fileTreeOpen).toBe(true);
+    expect(fileTreeBtn?.getAttribute("aria-pressed")).toBe("true");
+    expect(fileTreeBtn?.getAttribute("title")).toContain("收起文件树");
+
+    await act(async () => {
+      fileTreeBtn!.click();
+    });
+    expect(useWorkbenchStore.getState().fileTreeOpen).toBe(false);
 
     await act(async () => root.unmount());
     el.remove();

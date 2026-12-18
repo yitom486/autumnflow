@@ -300,8 +300,8 @@ export default function App() {
 
   const sidebarPanel = usePanelRef();
   const treePanel = usePanelRef();
-  const panelIds = hasTabs ? ["sidebar", "filetree", "editor", "chat"] : ["sidebar", "filetree", "chat"];
-  const savedLayout = useDefaultLayout({ id: "acp-workbench-v1", panelIds, storage: localStorage });
+  const panelIds = hasTabs ? ["sidebar", "chat", "editor", "filetree"] : ["sidebar", "chat", "filetree"];
+  const savedLayout = useDefaultLayout({ id: "acp-workbench-v2", panelIds, storage: localStorage });
   useSyncPanel(sidebarPanel, sidebarOpen);
   useSyncPanel(treePanel, fileTreeOpen);
 
@@ -388,43 +388,9 @@ export default function App() {
         <ResizableHandle className={sidebarOpen ? "" : "w-0"} />
 
         <ResizablePanel
-          id="filetree"
-          panelRef={treePanel}
-          collapsible
-          collapsedSize={0}
-          minSize="160px"
-          defaultSize="256px"
-          maxSize="480px"
-          onResize={onTreeResize}
-          className="overflow-hidden"
-        >
-          <aside className="h-full bg-sidebar" aria-label="文件树">
-            {fileTreeOpen && (
-              <Suspense fallback={<div className="p-3"><Skeleton className="h-4 w-32" /></div>}>
-                <FileTreePanel cwd={view.effectiveCwd} />
-              </Suspense>
-            )}
-          </aside>
-        </ResizablePanel>
-        <ResizableHandle className={fileTreeOpen ? "" : "w-0"} />
-
-        {hasTabs && (
-          <>
-            <ResizablePanel id="editor" minSize="280px" defaultSize="50%" className="overflow-hidden">
-              <section className="h-full min-w-0" aria-label="编辑器">
-                <Suspense fallback={<div className="p-3"><Skeleton className="h-4 w-48" /></div>}>
-                  <EditorPane cwd={view.effectiveCwd} />
-                </Suspense>
-              </section>
-            </ResizablePanel>
-            <ResizableHandle />
-          </>
-        )}
-
-        <ResizablePanel
           id="chat"
           minSize="360px"
-          defaultSize={hasTabs ? "440px" : undefined}
+          defaultSize={hasTabs ? "480px" : undefined}
           className="overflow-hidden"
         >
           <SessionWorkspace cwd={terminalCwd} tasks={backgroundTasks}>
@@ -572,6 +538,40 @@ export default function App() {
               }
             />
           </SessionWorkspace>
+        </ResizablePanel>
+
+        {hasTabs && (
+          <>
+            <ResizableHandle />
+            <ResizablePanel id="editor" minSize="280px" defaultSize="50%" className="overflow-hidden">
+              <section className="h-full min-w-0 border-l border-border" aria-label="编辑器">
+                <Suspense fallback={<div className="p-3"><Skeleton className="h-4 w-48" /></div>}>
+                  <EditorPane cwd={view.effectiveCwd} />
+                </Suspense>
+              </section>
+            </ResizablePanel>
+          </>
+        )}
+
+        <ResizableHandle className={fileTreeOpen ? "" : "w-0"} />
+        <ResizablePanel
+          id="filetree"
+          panelRef={treePanel}
+          collapsible
+          collapsedSize={0}
+          minSize="160px"
+          defaultSize="256px"
+          maxSize="480px"
+          onResize={onTreeResize}
+          className="overflow-hidden"
+        >
+          <aside className="h-full border-l border-border bg-sidebar" aria-label="文件树">
+            {fileTreeOpen && (
+              <Suspense fallback={<div className="p-3"><Skeleton className="h-4 w-32" /></div>}>
+                <FileTreePanel cwd={view.effectiveCwd} />
+              </Suspense>
+            )}
+          </aside>
         </ResizablePanel>
       </ResizablePanelGroup>
 
