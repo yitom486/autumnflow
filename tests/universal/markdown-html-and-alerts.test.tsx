@@ -4,7 +4,7 @@ import { renderToString } from "react-dom/server";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import rehypeRaw from "rehype-raw";
-import { AcpBlockquote, AcpStandaloneMarkdown, inferCodeLanguage } from "@/components/assistant/AcpMarkdown";
+import { AcpBlockquote, AcpStandaloneMarkdown, inferCodeLanguage, preloadStreamdownMath } from "@/components/assistant/AcpMarkdown";
 import { preprocessMarkdown } from "@/lib/markdown-preprocess";
 
 describe("Markdown HTML and GitHub Alert Callouts", () => {
@@ -152,8 +152,7 @@ describe("Markdown HTML and GitHub Alert Callouts", () => {
   });
 
   it("renders block math even when $$ is followed by inline prose or not on its own line", async () => {
-    const { loadMathPlugins } = await import("@/components/assistant/math-plugins");
-    await loadMathPlugins();
+    await preloadStreamdownMath();
     const raw = `三、给软件/前端开发者的“单帧预算警示”
 帧率越高，留给前端代码的执行时间窗口就越窄：
 

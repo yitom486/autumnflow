@@ -4,7 +4,7 @@ import { ArrowLeft, ChevronDown, GitBranch } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
-import ReactMarkdown from "react-markdown";
+import { AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { ConversationList } from "../../../shared/contracts";
 import { withChordRef } from "@/lib/chord-client";
@@ -300,9 +300,7 @@ function SubagentViewer({
               {message.role === "user" ? "任务输入" : "子智能体"}
             </p>
             {message.content && (
-              <div className="acp-md">
-                <ReactMarkdown>{message.content}</ReactMarkdown>
-              </div>
+              <AcpStandaloneMarkdown content={message.content} className="text-sm" />
             )}
             {message.thought && (
               <details className="text-xs text-muted-foreground">

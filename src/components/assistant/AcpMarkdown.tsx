@@ -1,8 +1,4 @@
-import React, { Suspense, lazy, memo, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import {
-  useIsMarkdownCodeBlock,
-  type CodeHeaderProps,
-} from "@assistant-ui/react-markdown";
+import React, { Suspense, lazy, memo, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { cjk } from "@streamdown/cjk";
 import {
   defaultComponents,
@@ -11,20 +7,15 @@ import {
   useIsCodeFenceIncomplete,
   type PluginConfig,
 } from "streamdown";
-import remarkGfm from "remark-gfm";
-import rehypeRaw from "rehype-raw";
-import ReactMarkdown from "react-markdown";
 import { Check, Copy, CornerDownLeft, Info, Lightbulb, AlertCircle, AlertTriangle, Loader2, ShieldAlert } from "lucide-react";
 import { useMessagePartText, type TextMessagePartComponent } from "@assistant-ui/react";
 import {
   hasMath,
   normalizeDisplayMath,
   normalizeLooseEmphasis,
-  preprocessMarkdown,
 } from "@/lib/markdown-preprocess";
 import { extractOpenMermaidTail } from "@/lib/streaming-markdown";
 import { useSmoothStreamText } from "@/hooks/useSmoothStreamText";
-import { getMathPlugins, loadMathPlugins, subscribeMath } from "@/components/assistant/math-plugins";
 import { cn } from "@/lib/utils";
 import { AcpImageView, isSafeLinkHref, isSafeMediaSrc } from "@/components/assistant/AcpMedia";
 import { Citation } from "@/components/primitives/Citations";
@@ -52,7 +43,9 @@ type MdProps = React.HTMLAttributes<HTMLElement> & MarkdownNodeProps;
 type MdAnchorProps = React.AnchorHTMLAttributes<HTMLAnchorElement> & MarkdownNodeProps;
 type MdImageProps = React.ImgHTMLAttributes<HTMLImageElement> & MarkdownNodeProps;
 
-export interface ExtendedCodeHeaderProps extends CodeHeaderProps {
+export interface ExtendedCodeHeaderProps {
+  language?: string;
+  code: string;
   wrap?: boolean;
   onToggleWrap?: () => void;
 }
@@ -533,149 +526,6 @@ function MarkdownLink({ node: _node, className, href, children, ...props }: MdAn
   );
 }
 
-/** 结构语义 Memoized 组件映射，完整覆盖所有 GFM 标签并为表格赋予高稳定性布局 */
-const acpComponents = memoizeStableMarkdownComponents({
-  h1: ({ className, ...props }: MdProps) => (
-    <h1 className={cn("text-base font-bold text-foreground mt-3 mb-1.5", className)} {...props} />
-  ),
-  h2: ({ className, ...props }: MdProps) => (
-    <h2 className={cn("text-[15px] font-bold text-foreground mt-3 mb-1.5", className)} {...props} />
-  ),
-  h3: ({ className, ...props }: MdProps) => (
-    <h3 className={cn("text-sm font-bold text-foreground mt-2.5 mb-1", className)} {...props} />
-  ),
-  h4: ({ className, ...props }: MdProps) => (
-    <h4 className={cn("text-[13px] font-bold text-foreground mt-2 mb-1", className)} {...props} />
-  ),
-  h5: ({ className, ...props }: MdProps) => (
-    <h5 className={cn("text-[12px] font-bold text-foreground mt-2 mb-1", className)} {...props} />
-  ),
-  h6: ({ className, ...props }: MdProps) => (
-    <h6 className={cn("text-[11px] font-bold text-foreground mt-1.5 mb-1 text-muted-foreground", className)} {...props} />
-  ),
-  p: ({ className, ...props }: MdProps) => (
-    <p className={cn("my-1.5 leading-relaxed", className)} {...props} />
-  ),
-  ul: ({ className, ...props }: MdProps) => (
-    <ul className={cn("my-1.5 ml-4 list-disc space-y-1 marker:text-muted-foreground", className)} {...props} />
-  ),
-  ol: ({ className, ...props }: MdProps) => (
-    <ol className={cn("my-1.5 ml-4 list-decimal space-y-1 marker:text-muted-foreground", className)} {...props} />
-  ),
-  li: ({ className, ...props }: MdProps) => (
-    <li className={cn("leading-relaxed", className)} {...props} />
-  ),
-  blockquote: AcpBlockquote,
-  a: MarkdownLink,
-  strong: ({ className, ...props }: MdProps) => (
-    <strong className={cn("font-semibold", className)} {...props} />
-  ),
-  b: ({ className, ...props }: MdProps) => (
-    <b className={cn("font-semibold", className)} {...props} />
-  ),
-  em: ({ className, ...props }: MdProps) => (
-    <em className={cn("italic", className)} {...props} />
-  ),
-  i: ({ className, ...props }: MdProps) => (
-    <i className={cn("italic", className)} {...props} />
-  ),
-  hr: ({ className, ...props }: MdProps) => <hr className={cn("my-3 border-border", className)} {...props} />,
-  table: ({ className, ...props }: MdProps) => (
-    <div className="my-2 overflow-x-auto rounded-lg border border-border bg-card/40 transition-[height] duration-75">
-      <table className={cn("w-full text-xs border-collapse table-auto sm:table-fixed [contain:inline-size]", className)} {...props} />
-    </div>
-  ),
-  thead: ({ className, ...props }: MdProps) => (
-    <thead className={cn("bg-muted/70 sticky top-0 z-1", className)} {...props} />
-  ),
-  tbody: ({ className, ...props }: MdProps) => (
-    <tbody className={cn("divide-y divide-border/40", className)} {...props} />
-  ),
-  tr: ({ className, ...props }: MdProps) => (
-    <tr className={cn("transition-colors hover:bg-muted/30", className)} {...props} />
-  ),
-  th: ({ className, ...props }: MdProps) => (
-    <th className={cn("px-3 py-2 text-left font-semibold text-foreground border-b border-border break-words [overflow-wrap:anywhere] min-w-[70px]", className)} {...props} />
-  ),
-  td: ({ className, ...props }: MdProps) => (
-    <td className={cn("px-3 py-2 border-b border-border/60 align-top break-words [overflow-wrap:anywhere] min-w-[70px] tabular-nums", className)} {...props} />
-  ),
-  pre: ({ className, ...props }: MdProps) => (
-    <pre className={cn("overflow-x-auto rounded-b-lg border border-t-0 border-border bg-background/80 px-3 py-2.5 text-xs leading-relaxed font-mono text-foreground", className)} {...props} />
-  ),
-  code: function AcpCode({ className, ...props }: MdProps) {
-    const isBlock = useIsMarkdownCodeBlock();
-    if (!isBlock) {
-      return (
-        <code className={cn("rounded bg-muted px-1 py-0.5 font-mono text-[12px] text-foreground", className)} {...props} />
-      );
-    }
-    return <code className={className} {...props} />;
-  },
-  img: function AcpImg({ src, alt }: MdImageProps) {
-    return <LocalMarkdownImage src={typeof src === "string" ? src : undefined} alt={typeof alt === "string" ? alt : undefined} />;
-  },
-  kbd: ({ className, ...props }: MdProps) => (
-    <kbd
-      className={cn(
-        "inline-flex items-center justify-center font-mono text-[11px] font-semibold px-1.5 py-0.5 rounded border border-border bg-muted/80 text-foreground shadow-xs select-all mx-0.5 align-middle tracking-tight",
-        className
-      )}
-      {...props}
-    />
-  ),
-  mark: ({ className, ...props }: MdProps) => (
-    <mark className={cn("bg-primary/20 text-foreground px-1 py-0.5 rounded font-medium", className)} {...props} />
-  ),
-  del: ({ className, ...props }: MdProps) => (
-    <del className={cn("line-through opacity-70", className)} {...props} />
-  ),
-  s: ({ className, ...props }: MdProps) => (
-    <s className={cn("line-through opacity-70", className)} {...props} />
-  ),
-  ins: ({ className, ...props }: MdProps) => (
-    <ins className={cn("underline underline-offset-2 decoration-primary", className)} {...props} />
-  ),
-  u: ({ className, ...props }: MdProps) => (
-    <u className={cn("underline underline-offset-2", className)} {...props} />
-  ),
-  sub: ({ className, ...props }: MdProps) => (
-    <sub className={cn("text-[10px] align-sub", className)} {...props} />
-  ),
-  sup: ({ className, ...props }: MdProps) => (
-    <sup className={cn("text-[10px] align-super", className)} {...props} />
-  ),
-  abbr: ({ className, ...props }: MdProps) => (
-    <abbr
-      className={cn("underline decoration-dotted underline-offset-4 cursor-help", className)}
-      {...props}
-    />
-  ),
-  details: ({ className, ...props }: MdProps) => (
-    <details
-      className={cn(
-        "my-2 rounded-lg border border-border bg-muted/30 p-2.5 text-xs transition-colors open:bg-muted/50",
-        className
-      )}
-      {...props}
-    />
-  ),
-  summary: ({ className, ...props }: MdProps) => (
-    <summary
-      className={cn(
-        "font-medium text-foreground cursor-pointer select-none outline-none py-0.5 hover:text-primary transition-colors flex items-center gap-1.5",
-        className
-      )}
-      {...props}
-    />
-  ),
-  span: MarkdownSpan,
-  div: ({ className, ...props }: MdProps) => <div className={className} {...props} />,
-  section: ({ className, ...props }: MdProps) => <section className={className} {...props} />,
-  CodeHeader: AcpCodeHeader,
-  SyntaxHighlighter: AcpSyntaxHighlighter,
-});
-
 /**
  * 流式 Markdown 文本部件（MessagePrimitive.Parts 的 Text 槽）。
  * - 文本取自 part 上下文，无需传参
@@ -773,9 +623,6 @@ const GenUiMarkdownBlock: React.FC<{ code: string; streaming?: boolean }> = ({
   </Suspense>
 );
 
-const BASE_REMARK = [remarkGfm];
-const BASE_REHYPE = [rehypeRaw];
-
 type StreamdownPluginKey = "code" | "math";
 
 // Keep `@streamdown/cjk` eager (1.8 KB) so streaming Chinese text never triggers mid-stream remounts.
@@ -799,6 +646,39 @@ async function loadStreamdownPlugin(key: StreamdownPluginKey): Promise<void> {
     })();
   }
   await inflightStreamdownLoads[key];
+}
+
+/** 供 SSR/测试按需预加载 Streamdown 数学公式插件（KaTeX）。 */
+export function preloadStreamdownMath(): Promise<void> {
+  return loadStreamdownPlugin("math");
+}
+
+function useStreamdownPlugins(normalized: string, options?: { loadCode?: boolean }): PluginConfig {
+  const [, setPluginTick] = useState(0);
+  const loadCode = options?.loadCode !== false;
+  const needsCode = loadCode && (normalized.includes("```") || normalized.includes("~~~"));
+  const needsMath = useMemo(() => hasMath(normalized), [normalized]);
+
+  useEffect(() => {
+    let cancelled = false;
+    const needed: StreamdownPluginKey[] = [];
+    if (needsCode && !cachedStreamdownPlugins.code) needed.push("code");
+    if (needsMath && !cachedStreamdownPlugins.math) needed.push("math");
+    if (needed.length === 0) return;
+    void Promise.all(needed.map((k) => loadStreamdownPlugin(k))).then(() => {
+      if (!cancelled) setPluginTick((n) => n + 1);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsCode, needsMath]);
+
+  return useMemo<PluginConfig>(() => {
+    const out: PluginConfig = { cjk: cachedStreamdownPlugins.cjk };
+    if (loadCode && cachedStreamdownPlugins.code) out.code = cachedStreamdownPlugins.code;
+    if (cachedStreamdownPlugins.math) out.math = cachedStreamdownPlugins.math;
+    return out;
+  }, [loadCode, Boolean(cachedStreamdownPlugins.code), Boolean(cachedStreamdownPlugins.math)]);
 }
 
 const [defaultHardenFn, defaultHardenOpts] = Array.isArray(defaultRehypePlugins.harden)
@@ -1007,31 +887,7 @@ const AcpMarkdownContent = memo(() => {
    */
   const smoothText = useSmoothStreamText(part.text, isRunning);
   const normalized = useMemo(() => normalizeForStreamdown(smoothText), [smoothText]);
-  const [, setPluginTick] = useState(0);
-
-  const needsCode = normalized.includes("```") || normalized.includes("~~~");
-  const needsMath = useMemo(() => hasMath(normalized), [normalized]);
-
-  useEffect(() => {
-    let cancelled = false;
-    const needed: StreamdownPluginKey[] = [];
-    if (needsCode && !cachedStreamdownPlugins.code) needed.push("code");
-    if (needsMath && !cachedStreamdownPlugins.math) needed.push("math");
-    if (needed.length === 0) return;
-    void Promise.all(needed.map((k) => loadStreamdownPlugin(k))).then(() => {
-      if (!cancelled) setPluginTick((n) => n + 1);
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [needsCode, needsMath]);
-
-  const activePlugins = useMemo<PluginConfig>(() => {
-    const out: PluginConfig = { cjk: cachedStreamdownPlugins.cjk };
-    if (cachedStreamdownPlugins.code) out.code = cachedStreamdownPlugins.code;
-    if (cachedStreamdownPlugins.math) out.math = cachedStreamdownPlugins.math;
-    return out;
-  }, [Boolean(cachedStreamdownPlugins.code), Boolean(cachedStreamdownPlugins.math)]);
+  const activePlugins = useStreamdownPlugins(normalized);
 
   const openMermaidTail = useMemo(
     () => (isRunning ? extractOpenMermaidTail(smoothText) : null),
@@ -1081,8 +937,6 @@ export interface AcpStandaloneMarkdownProps {
   className?: string;
 }
 
-const InPreContext = React.createContext(false);
-
 const StandaloneCodeBlock: React.FC<{ language?: string; codeString: string }> = memo(({ language, codeString }) => {
   const isTree = useMemo(
     () => /([├└│─]|(?:^|\n)\s*[\w.-]+[/\\](\s*#|\s*$))/m.test(codeString),
@@ -1105,33 +959,43 @@ const StandaloneCodeBlock: React.FC<{ language?: string; codeString: string }> =
   );
 });
 
-const standaloneMarkdownComponents: NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]> = {
-  ...(acpComponents as unknown as NonNullable<React.ComponentProps<typeof ReactMarkdown>["components"]>),
-  pre: function StandalonePre({ children }: React.ComponentPropsWithoutRef<"pre">) {
-    return (
-      <InPreContext.Provider value={true}>
-        {children}
-      </InPreContext.Provider>
-    );
-  },
-  code: function StandaloneCode({ className: codeClassName, children, ...props }: React.ComponentPropsWithoutRef<"code">) {
-    const inPre = React.useContext(InPreContext);
-    const match = /language-([-\w]+)/.exec(codeClassName || "");
-    const codeString = String(children || "").replace(/\n$/, "");
-    if (inPre || match) {
-      const lang = match ? match[1] : "";
-      if (lang.toLowerCase() === "mermaid") {
+const standaloneStreamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>["components"]> = {
+  ...streamdownComponents,
+  strong: ({ node: _node, className, ...props }: MdProps) => (
+    <strong className={cn("font-semibold", className)} {...props} />
+  ),
+  code: function StandaloneStreamdownCode(props: React.ComponentProps<typeof defaultComponents.code>) {
+    const isBlock = (props as Record<string, unknown>)["data-block"] === "true";
+    const className = typeof props.className === "string" ? props.className : "";
+    const langMatch = /language-([-\w]+)/.exec(className);
+    const lang = langMatch?.[1] ?? "";
+    const lowerLang = lang.toLowerCase();
+
+    if (isBlock || langMatch) {
+      const codeString = extractNodeText(props.children).replace(/\n$/, "");
+      if (lowerLang === "mermaid") {
         return <MermaidBlock code={codeString} />;
       }
-      if (lang.toLowerCase() === "gen-ui" || lang.toLowerCase() === "genui") {
+      if (lowerLang === "gen-ui" || lowerLang === "genui") {
         return <GenUiMarkdownBlock code={codeString} streaming={false} />;
       }
-      return (
-        <StandaloneCodeBlock language={lang} codeString={codeString} />
-      );
+      if (
+        lowerLang === "react-preview" ||
+        lowerLang === "tsx-preview" ||
+        lowerLang === "jsx-preview" ||
+        lowerLang === "ui-preview"
+      ) {
+        return <ReactPreviewBlock code={codeString} />;
+      }
+      if (lowerLang === "html-preview") {
+        return <HtmlPreviewBlock code={codeString} />;
+      }
+      return <StandaloneCodeBlock language={lang} codeString={codeString} />;
     }
+
+    const { node: _node, children, ...rest } = props as MdProps & { "data-block"?: string };
     return (
-      <code className={cn("rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground", codeClassName)} {...props}>
+      <code className={cn("rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground", className)} {...rest}>
         {children}
       </code>
     );
@@ -1139,34 +1003,29 @@ const standaloneMarkdownComponents: NonNullable<React.ComponentProps<typeof Reac
 };
 
 /**
- * 独立 Markdown 渲染器（用于工作台 Markdown 文件高亮预览、阶段推进记录折叠区、独立弹窗等无需 assistant-ui PartContext 的场景）。
- * 完整支持 GFM 表格、Shiki 高亮代码块、Mermaid 流程图、GitHub Alert 呼出框及安全 HTML 标签。
+ * 独立 Markdown 渲染器（用于工作台 Markdown 文件高亮预览、阶段推进记录折叠区、Notebook、独立弹窗等无需 assistant-ui PartContext 的场景）。
+ * 与主聊天区共享单一 Streamdown 渲染引擎（静态模式），完整支持 GFM 表格、Shiki 高亮代码块、Mermaid、KaTeX 公式、GitHub Alert 与安全 HTML。
  */
 export const AcpStandaloneMarkdown: React.FC<AcpStandaloneMarkdownProps> = memo(({ content, className }) => {
-  const math = useSyncExternalStore(subscribeMath, getMathPlugins, getMathPlugins);
-  const needsMath = useMemo(() => hasMath(content), [content]);
-  useEffect(() => {
-    if (needsMath && !math) void loadMathPlugins();
-  }, [needsMath, math]);
-  const useMath = needsMath && !!math;
-  const remarkPlugins = useMemo(() => (useMath ? [...BASE_REMARK, ...math!.remark] : BASE_REMARK), [useMath, math]);
-  const fileCtx = useMessageFileContext();
-  const rehypePlugins = useMemo(() => [
-    ...BASE_REHYPE,
-    ...(fileCtx.cwd ? [rehypeFileReferences] : []),
-    ...(useMath ? math!.rehype : []),
-  ], [fileCtx.cwd, useMath, math]);
-  const processed = useMemo(() => (useMath ? preprocessMarkdown(math!.preprocess(content)) : preprocessMarkdown(content)), [useMath, math, content]);
+  const normalized = useMemo(() => normalizeForStreamdown(content), [content]);
+  const activePlugins = useStreamdownPlugins(normalized, { loadCode: false });
 
   return (
-    <div className={cn("acp-md text-xs leading-relaxed break-words text-foreground", className)}>
-      <ReactMarkdown
-        remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
-        components={standaloneMarkdownComponents}
+    <div className={cn("acp-md af-streamdown text-xs leading-relaxed break-words text-foreground", className)}>
+      <Streamdown
+        mode="static"
+        isAnimating={false}
+        animated={false}
+        parseIncompleteMarkdown={false}
+        components={standaloneStreamdownComponents}
+        plugins={activePlugins}
+        rehypePlugins={STREAMDOWN_REHYPE_PLUGINS}
+        controls={STREAMDOWN_CONTROLS}
+        shikiTheme={STREAMDOWN_SHIKI_THEME}
+        className="leading-relaxed"
       >
-        {processed}
-      </ReactMarkdown>
+        {normalized}
+      </Streamdown>
     </div>
   );
 });

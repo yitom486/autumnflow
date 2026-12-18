@@ -4,13 +4,10 @@
  * 大笔记本：分批挂载（滚到底再加载下一批）+ content-visibility:auto 跳过屏幕外单元格的渲染。
  */
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
-import remarkGfm from "remark-gfm";
 import { parseNotebook, type CellView, type OutputView } from "@/lib/notebook";
 import { getHighlighter, ensureLanguage } from "@/lib/shiki-highlighter";
 import { useThemeStore } from "@/stores/useThemeStore";
-import { hasMath } from "@/lib/markdown-preprocess";
-import { getMathPlugins, loadMathPlugins } from "@/components/assistant/math-plugins";
+import { AcpStandaloneMarkdown } from "@/components/assistant/AcpMarkdown";
 import { cn } from "@/lib/utils";
 
 const BATCH = 40;
@@ -38,21 +35,9 @@ const Code: React.FC<{ code: string; lang: string }> = ({ code, lang }) => {
   return <div className="nb-code text-[12.5px] [&_pre]:!bg-transparent [&_pre]:whitespace-pre-wrap [&_pre]:font-mono" dangerouslySetInnerHTML={{ __html: html }} />;
 };
 
-const Md: React.FC<{ text: string }> = ({ text }) => {
-  const needs = useMemo(() => hasMath(text), [text]);
-  const [math, setMath] = useState(getMathPlugins());
-  useEffect(() => {
-    if (needs && !math) void loadMathPlugins().then(setMath);
-  }, [needs, math]);
-  const use = needs && math;
-  return (
-    <div className="acp-md nb-md text-sm leading-relaxed">
-      <ReactMarkdown remarkPlugins={use ? [remarkGfm, ...math!.remark] : [remarkGfm]} rehypePlugins={use ? math!.rehype : []} skipHtml>
-        {use ? math!.preprocess(text) : text}
-      </ReactMarkdown>
-    </div>
-  );
-};
+const Md: React.FC<{ text: string }> = ({ text }) => (
+  <AcpStandaloneMarkdown content={text} className="nb-md text-sm" />
+);
 
 const Output: React.FC<{ o: OutputView }> = ({ o }) => {
   switch (o.kind) {
