@@ -4,7 +4,7 @@
  */
 
 const MAX_TOKENS = 512;
-const MAX_DEPTH = 24;
+const MAX_DEPTH = 32;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 type Token =
@@ -47,6 +47,14 @@ function tokenize(expr: string): Token[] {
           break;
         }
       }
+      // Scientific notation (e.g. 1e6, 2.5e-3, 1E+9)
+      if (j < n && (expr[j] === "e" || expr[j] === "E")) {
+        let k = j + 1;
+        if (k < n && (expr[k] === "+" || expr[k] === "-")) k += 1;
+        const digitStart = k;
+        while (k < n && expr[k]! >= "0" && expr[k]! <= "9") k += 1;
+        if (k > digitStart) j = k;
+      }
       tokens.push({ kind: "num", value: Number(expr.slice(i, j)) });
       i = j;
       continue;
@@ -76,8 +84,16 @@ function tokenize(expr: string): Token[] {
       tokens.push({ kind: "str", value: out });
       continue;
     }
+    const three = expr.slice(i, i + 3);
+    if (three === "===" || three === "!==") {
+      tokens.push({ kind: "op", value: three });
+      i += 3;
+      continue;
+    }
     const two = expr.slice(i, i + 2);
     if (
+      two === "**" ||
+      two === "??" ||
       two === "<=" ||
       two === ">=" ||
       two === "==" ||
@@ -240,6 +256,65 @@ const BUILTINS: Record<string, (args: unknown[]) => unknown> = {
   abs(args) {
     return Math.abs(toNum(args[0]));
   },
+  pow(args) {
+    const res = toNum(args[0]) ** toNum(args[1]);
+    return Number.isFinite(res) ? res : 0;
+  },
+  sqrt(args) {
+    const res = Math.sqrt(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  cbrt(args) {
+    const res = Math.cbrt(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  log(args) {
+    const res = Math.log(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  log2(args) {
+    const res = Math.log2(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  log10(args) {
+    const res = Math.log10(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  exp(args) {
+    const res = Math.exp(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  sin(args) {
+    const res = Math.sin(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  cos(args) {
+    const res = Math.cos(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  tan(args) {
+    const res = Math.tan(toNum(args[0]));
+    return Number.isFinite(res) ? res : 0;
+  },
+  trunc(args) {
+    return Math.trunc(toNum(args[0]));
+  },
+  sign(args) {
+    return Math.sign(toNum(args[0]));
+  },
+  fixed(args) {
+    const digits = Math.max(0, Math.min(12, Math.trunc(toNum(args[1] ?? 2))));
+    return toNum(args[0]).toFixed(digits);
+  },
+  format(args) {
+    const v = args[0];
+    if (typeof v === "number" && Number.isFinite(v)) return v.toLocaleString("en-US");
+    const n = Number(v);
+    return Number.isFinite(n) ? n.toLocaleString("en-US") : String(v ?? "");
+  },
+  fmt(args) {
+    return BUILTINS.format!(args);
+  },
   pct(args) {
     const num = toNum(args[0]);
     const den = toNum(args[1]);
@@ -260,6 +335,105 @@ const BUILTINS: Record<string, (args: unknown[]) => unknown> = {
     return String(v);
   },
 };
+
+const MATH_SENTINEL = Symbol("GenUiMath");
+const MATH_CONSTANTS: Record<string, number> = {
+  PI: Math.PI,
+  E: Math.E,
+  LN2: Math.LN2,
+  LN10: Math.LN10,
+  SQRT2: Math.SQRT2,
+};
+const MATH_METHOD_NAMES = new Set([
+  "pow",
+  "sqrt",
+  "cbrt",
+  "abs",
+  "round",
+  "floor",
+  "ceil",
+  "trunc",
+  "sign",
+  "min",
+  "max",
+  "log",
+  "log2",
+  "log10",
+  "exp",
+  "sin",
+  "cos",
+  "tan",
+]);
+
+function invokeSafeMethod(target: unknown, method: string, args: unknown[]): unknown {
+  if (FORBIDDEN_KEYS.has(method)) return undefined;
+
+  if (target === MATH_SENTINEL) {
+    if (!MATH_METHOD_NAMES.has(method)) throw new Error(`Unknown Math helper: ${method}`);
+    return BUILTINS[method]!(args);
+  }
+
+  if (typeof target === "number" && Number.isFinite(target)) {
+    switch (method) {
+      case "toFixed": {
+        const digits = Math.max(0, Math.min(12, Math.trunc(toNum(args[0] ?? 0))));
+        return target.toFixed(digits);
+      }
+      case "toPrecision": {
+        const p = Math.max(1, Math.min(15, Math.trunc(toNum(args[0] ?? 4))));
+        return target.toPrecision(p);
+      }
+      case "toLocaleString":
+        return target.toLocaleString("en-US");
+      case "toString":
+        return String(target);
+      default:
+        throw new Error(`Unsupported number method: ${method}`);
+    }
+  }
+
+  if (typeof target === "string") {
+    switch (method) {
+      case "includes":
+        return target.includes(String(args[0] ?? ""));
+      case "startsWith":
+        return target.startsWith(String(args[0] ?? ""));
+      case "endsWith":
+        return target.endsWith(String(args[0] ?? ""));
+      case "toLowerCase":
+        return target.toLowerCase();
+      case "toUpperCase":
+        return target.toUpperCase();
+      case "trim":
+        return target.trim();
+      case "slice": {
+        const start = Math.trunc(toNum(args[0] ?? 0));
+        return args.length > 1 ? target.slice(start, Math.trunc(toNum(args[1]))) : target.slice(start);
+      }
+      default:
+        throw new Error(`Unsupported string method: ${method}`);
+    }
+  }
+
+  if (Array.isArray(target)) {
+    switch (method) {
+      case "includes":
+        return BUILTINS.has!([target, args[0]]);
+      case "join":
+        return target.map((item) => (item === null || item === undefined ? "" : String(item))).join(
+          args.length > 0 ? String(args[0] ?? "") : ",",
+        );
+      case "slice": {
+        const start = Math.trunc(toNum(args[0] ?? 0));
+        return args.length > 1 ? target.slice(start, Math.trunc(toNum(args[1]))) : target.slice(start);
+      }
+      default:
+        throw new Error(`Unsupported array method: ${method}`);
+    }
+  }
+
+  throw new Error(`Cannot invoke method '${method}' on value`);
+}
 
 class ExprParser {
   private pos = 0;
@@ -306,7 +480,7 @@ class ExprParser {
 
   private parseTernary(depth: number): unknown {
     if (depth > MAX_DEPTH) throw new Error("Max expression depth exceeded");
-    const cond = this.parseOr(depth + 1);
+    const cond = this.parseNullish(depth);
     if (this.matchPunct("?")) {
       const whenTrue = this.parseTernary(depth + 1);
       if (!this.matchPunct(":")) throw new Error("Expected ':' in ternary");
@@ -316,31 +490,44 @@ class ExprParser {
     return cond;
   }
 
+  private parseNullish(depth: number): unknown {
+    let left = this.parseOr(depth);
+    while (this.matchOp("??")) {
+      const right = this.parseOr(depth);
+      left = left === null || left === undefined ? right : left;
+    }
+    return left;
+  }
+
   private parseOr(depth: number): unknown {
-    let left = this.parseAnd(depth + 1);
+    let left = this.parseAnd(depth);
     while (this.matchOp("||")) {
-      const right = this.parseAnd(depth + 1);
+      const right = this.parseAnd(depth);
       left = left || right;
     }
     return left;
   }
 
   private parseAnd(depth: number): unknown {
-    let left = this.parseEquality(depth + 1);
+    let left = this.parseEquality(depth);
     while (this.matchOp("&&")) {
-      const right = this.parseEquality(depth + 1);
+      const right = this.parseEquality(depth);
       left = left && right;
     }
     return left;
   }
 
   private parseEquality(depth: number): unknown {
-    let left = this.parseRelational(depth + 1);
+    let left = this.parseRelational(depth);
     while (true) {
-      if (this.matchOp("==")) {
-        left = looseEqual(left, this.parseRelational(depth + 1));
+      if (this.matchOp("===")) {
+        left = left === this.parseRelational(depth);
+      } else if (this.matchOp("!==")) {
+        left = left !== this.parseRelational(depth);
+      } else if (this.matchOp("==")) {
+        left = looseEqual(left, this.parseRelational(depth));
       } else if (this.matchOp("!=")) {
-        left = !looseEqual(left, this.parseRelational(depth + 1));
+        left = !looseEqual(left, this.parseRelational(depth));
       } else {
         break;
       }
@@ -349,16 +536,16 @@ class ExprParser {
   }
 
   private parseRelational(depth: number): unknown {
-    let left = this.parseAdditive(depth + 1);
+    let left = this.parseAdditive(depth);
     while (true) {
       if (this.matchOp("<")) {
-        left = toNum(left) < toNum(this.parseAdditive(depth + 1));
+        left = toNum(left) < toNum(this.parseAdditive(depth));
       } else if (this.matchOp("<=")) {
-        left = toNum(left) <= toNum(this.parseAdditive(depth + 1));
+        left = toNum(left) <= toNum(this.parseAdditive(depth));
       } else if (this.matchOp(">")) {
-        left = toNum(left) > toNum(this.parseAdditive(depth + 1));
+        left = toNum(left) > toNum(this.parseAdditive(depth));
       } else if (this.matchOp(">=")) {
-        left = toNum(left) >= toNum(this.parseAdditive(depth + 1));
+        left = toNum(left) >= toNum(this.parseAdditive(depth));
       } else {
         break;
       }
@@ -367,17 +554,17 @@ class ExprParser {
   }
 
   private parseAdditive(depth: number): unknown {
-    let left = this.parseMultiplicative(depth + 1);
+    let left = this.parseMultiplicative(depth);
     while (true) {
       if (this.matchOp("+")) {
-        const right = this.parseMultiplicative(depth + 1);
+        const right = this.parseMultiplicative(depth);
         if (typeof left === "string" || typeof right === "string") {
           left = String(left ?? "") + String(right ?? "");
         } else {
           left = toNum(left) + toNum(right);
         }
       } else if (this.matchOp("-")) {
-        left = toNum(left) - toNum(this.parseMultiplicative(depth + 1));
+        left = toNum(left) - toNum(this.parseMultiplicative(depth));
       } else {
         break;
       }
@@ -386,15 +573,15 @@ class ExprParser {
   }
 
   private parseMultiplicative(depth: number): unknown {
-    let left = this.parseUnary(depth + 1);
+    let left = this.parseUnary(depth);
     while (true) {
       if (this.matchOp("*")) {
-        left = toNum(left) * toNum(this.parseUnary(depth + 1));
+        left = toNum(left) * toNum(this.parseUnary(depth));
       } else if (this.matchOp("/")) {
-        const denom = toNum(this.parseUnary(depth + 1));
+        const denom = toNum(this.parseUnary(depth));
         left = denom === 0 ? 0 : toNum(left) / denom;
       } else if (this.matchOp("%")) {
-        const denom = toNum(this.parseUnary(depth + 1));
+        const denom = toNum(this.parseUnary(depth));
         left = denom === 0 ? 0 : toNum(left) % denom;
       } else {
         break;
@@ -404,22 +591,51 @@ class ExprParser {
   }
 
   private parseUnary(depth: number): unknown {
+    if (depth > MAX_DEPTH) throw new Error("Max expression depth exceeded");
     if (this.matchOp("!")) return !this.parseUnary(depth + 1);
     if (this.matchOp("-")) return -toNum(this.parseUnary(depth + 1));
     if (this.matchOp("+")) return toNum(this.parseUnary(depth + 1));
-    return this.parsePostfix(depth + 1);
+    return this.parsePower(depth);
+  }
+
+  private parsePower(depth: number): unknown {
+    const left = this.parsePostfix(depth);
+    if (this.matchOp("**")) {
+      const right = this.parseUnary(depth + 1);
+      const res = toNum(left) ** toNum(right);
+      return Number.isFinite(res) ? res : 0;
+    }
+    return left;
+  }
+
+  private parseArgs(depth: number): unknown[] {
+    const args: unknown[] = [];
+    if (!this.matchPunct(")")) {
+      do {
+        args.push(this.parseTernary(depth + 1));
+      } while (this.matchPunct(","));
+      if (!this.matchPunct(")")) throw new Error("Expected ')' after arguments");
+    }
+    return args;
   }
 
   private parsePostfix(depth: number): unknown {
-    let val = this.parsePrimary(depth + 1);
+    let val = this.parsePrimary(depth);
     while (true) {
       if (this.matchPunct(".")) {
         const next = this.peek();
         if (!next || next.kind !== "ident") throw new Error("Expected property name after '.'");
         this.consume();
         const key = next.value;
-        if (FORBIDDEN_KEYS.has(key)) {
+        if (this.matchPunct("(")) {
+          const args = this.parseArgs(depth + 1);
+          val = invokeSafeMethod(val, key, args);
+        } else if (FORBIDDEN_KEYS.has(key)) {
           val = undefined;
+        } else if (val === MATH_SENTINEL) {
+          val = Object.prototype.hasOwnProperty.call(MATH_CONSTANTS, key)
+            ? MATH_CONSTANTS[key]
+            : undefined;
         } else if (key === "length" && (Array.isArray(val) || typeof val === "string")) {
           val = val.length;
         } else if (val !== null && typeof val === "object" && Object.prototype.hasOwnProperty.call(val, key)) {
@@ -485,21 +701,17 @@ class ExprParser {
       if (name === "false") return false;
       if (name === "null") return null;
       if (this.matchPunct("(")) {
-        const args: unknown[] = [];
-        if (!this.matchPunct(")")) {
-          do {
-            args.push(this.parseTernary(depth + 1));
-          } while (this.matchPunct(","));
-          if (!this.matchPunct(")")) throw new Error("Expected ')' after arguments");
-        }
+        const args = this.parseArgs(depth + 1);
         const fn = BUILTINS[name];
         if (!fn) throw new Error(`Unknown helper: ${name}`);
         return fn(args);
       }
       if (FORBIDDEN_KEYS.has(name)) return undefined;
-      return Object.prototype.hasOwnProperty.call(this.scope, name)
-        ? this.scope[name]
-        : undefined;
+      if (Object.prototype.hasOwnProperty.call(this.scope, name)) {
+        return this.scope[name];
+      }
+      if (name === "Math") return MATH_SENTINEL;
+      return undefined;
     }
     throw new Error(`Unexpected token: ${t.kind}`);
   }

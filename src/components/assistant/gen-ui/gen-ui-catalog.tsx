@@ -593,10 +593,10 @@ export function renderGenUiElement(args: GenUiElementRenderArgs): React.ReactNod
       return (
         <div className="rounded-xl border border-border/70 bg-muted/30 px-3 py-2.5">
           <p className="text-[11px] text-muted-foreground">{label}</p>
-          <div className="mt-1 flex items-baseline gap-2">
+          <div className="mt-1 flex min-w-0 items-baseline gap-2">
             <span
               className={cn(
-                "text-lg font-semibold tracking-tight tabular-nums text-foreground",
+                "min-w-0 break-all text-lg font-semibold tracking-tight tabular-nums text-foreground",
                 tone === "success" && "text-success",
                 tone === "warning" && "text-warning",
                 tone === "destructive" && "text-destructive",

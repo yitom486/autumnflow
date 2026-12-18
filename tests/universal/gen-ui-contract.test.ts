@@ -152,6 +152,74 @@ describe("GenUI safe expression evaluator", () => {
       "吞吐 600 req/s（占比 33%）",
     );
   });
+
+  it("evaluates exponentiation (**), negative exponents, Math.* calls, strict equality, nullish coalescing, and safe methods", () => {
+    // Exact real-world bit-depth simulator spec emitted by Codex
+    const computed = {
+      levels: "2**bits",
+      colors: "2**(bits*3)",
+      maximum: "2**bits-1",
+      ratio: "2**((bits-8)*3)",
+    };
+
+    const s8 = evaluateGenUiComputed({ bits: 8 }, computed);
+    expect(s8.levels).toBe(256);
+    expect(s8.maximum).toBe(255);
+    expect(s8.colors).toBe(16_777_216);
+    expect(s8.ratio).toBe(1);
+    expect(resolveGenUiValue("{{levels}}", s8)).toBe(256);
+    expect(resolveGenUiValue("0 ～ {{maximum}}", s8)).toBe("0 ～ 255");
+    expect(resolveGenUiValue("{{colors}}", s8)).toBe(16_777_216);
+    expect(resolveGenUiValue("{{ratio}} 倍", s8)).toBe("1 倍");
+
+    // 10-bit & 6-bit (negative exponent) & 16-bit (48-bit RGB)
+    const s10 = evaluateGenUiComputed({ bits: 10 }, computed);
+    expect(s10.levels).toBe(1024);
+    expect(s10.maximum).toBe(1023);
+    expect(s10.colors).toBe(1_073_741_824);
+    expect(s10.ratio).toBe(64);
+
+    const s6 = evaluateGenUiComputed({ bits: 6 }, computed);
+    expect(s6.ratio).toBe(2 ** -6);
+
+    const s16 = evaluateGenUiComputed({ bits: 16 }, computed);
+    expect(s16.colors).toBe(2 ** 48);
+
+    // Right-associative power, scientific notation, Math.*, strict equality, ??, safe methods
+    const ext = evaluateGenUiComputed(
+      { mode: "hdr", scale: 1.5, missing: null, tags: ["AV1", "10-bit"] },
+      {
+        tower: "2 ** 3 ** 2",
+        sci: "1e6 * scale",
+        mathPow: "Math.pow(2, 10)",
+        mathLog: "Math.log2(1024)",
+        mathPi: "Math.round(Math.PI * 100) / 100",
+        strictEq: "mode === 'hdr' ? 'HDR' : 'SDR'",
+        strictNeq: "mode !== 'sdr'",
+        fallback: "missing ?? 42",
+        formatted: "(2**24).toLocaleString()",
+        fixedStr: "(1 / 3).toFixed(2)",
+        joined: "tags.join(' / ')",
+        hasAv1: "tags.includes('AV1')",
+        mathEscape: "Math.constructor",
+        strEscape: "'abc'.constructor",
+      },
+    );
+    expect(ext.tower).toBe(512);
+    expect(ext.sci).toBe(1_500_000);
+    expect(ext.mathPow).toBe(1024);
+    expect(ext.mathLog).toBe(10);
+    expect(ext.mathPi).toBe(3.14);
+    expect(ext.strictEq).toBe("HDR");
+    expect(ext.strictNeq).toBe(true);
+    expect(ext.fallback).toBe(42);
+    expect(ext.formatted).toBe("16,777,216");
+    expect(ext.fixedStr).toBe("0.33");
+    expect(ext.joined).toBe("AV1 / 10-bit");
+    expect(ext.hasAv1).toBe(true);
+    expect(ext.mathEscape).toBeUndefined();
+    expect(ext.strEscape).toBeUndefined();
+  });
 });
 
 describe("React artifact sucrase precompiler", () => {
