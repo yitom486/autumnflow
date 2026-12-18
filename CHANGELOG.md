@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.4] - 2026-12-18
+
+### Added
+- **多会话持久「已读 / 未读」与待确认徽标**：新增本地持久化会话已读水位跟踪（`acp_session_read_v1`），后台会话产生新回复或后台运行结束后自动显示未读圆点与 `未读` / `待确认` 徽标，项目折叠头同步汇总未读与待确认计数，进入会话自动消未读，并支持右键手动「标为未读 / 标为已读」。
+- **8 会话 LRU 热缓存池（零延迟切换活跃对话）**：引入 `WarmConversationPool`（上限 8 个活跃会话、10 分钟空闲自动驱逐、删除/异常即时清理），切换最近活跃对话直接同步命中热订阅数据，消除冷重载闪烁与延迟。
+- **顶部 TitleBar 全局分栏快捷图标与顶栏 `文件` 直达开关**：右上角新增常驻「会话侧栏 / 文件树」布局图标，并在顶栏新增 `文件` 切换按钮。
+### Changed
+- **AI-Native 工作台布局与顶栏紧凑分段工具条**：水平面板调整为 `会话侧栏 | AI 对话（主视图） | 编辑器/浏览器 | 文件树（最右侧）`（布局存储升至 `acp-workbench-v2`）；顶部 `变更 / 终端 / 浏览器 / 通道 / 运维 / 文件` 收拢进同一条紧凑分段胶囊，窄窗自动折叠进 `…` 菜单。
+- **统一单一 Markdown 引擎并瘦身首屏体积**：将 `AcpStandaloneMarkdown`、子会话查看器、`NotebookViewer` 等全部统一至 `Streamdown` 静态模式，移除重复的 `react-markdown`、`@assistant-ui/react-markdown` 与 `math-plugins.ts`；同时按需懒加载 `SettingsModal`、`CommandPalette`、`WorkspacePickerModal`、`ExternalHistoryDialog`、`ProjectSessionsModal` 与 `EditorialDiagramCard`，首屏 JS 降至 `970 KB` gzip，公式 chunk 缩减 `79 KB` gzip。
+### Fixed
+- **彻底解决主进程异常退出后孤儿 `host.cjs` 残留占用 25005 端口导致二次启动失败**：新增父进程存活看门狗（IPC `disconnect` + 父 PID/ppid 巡检）与 4 秒有界关停退出兜底，主进程退出链路增加 `SIGTERM -> SIGKILL` 升级清理。
+
 ## [0.3.3] - 2026-12-16
 
 ### Added
