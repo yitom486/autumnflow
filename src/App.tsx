@@ -1,4 +1,4 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AcpComposer } from "@/components/assistant/AcpComposer";
 import { SteerReceipts } from "@/components/assistant/SteerReceipts";
@@ -38,13 +38,22 @@ const EMPTY_MESSAGES: Message[] = [];
 const FileTreePanel = lazy(() => import("@/components/workbench/FileTreePanel"));
 const EditorPane = lazy(() => import("@/components/workbench/EditorPane"));
 
-function useSyncPanel(ref: ReturnType<typeof usePanelRef>, open: boolean) {
-  useEffect(() => {
+function useSyncPanel(
+  ref: ReturnType<typeof usePanelRef>,
+  open: boolean,
+  onSync?: () => void,
+) {
+  useLayoutEffect(() => {
     const p = ref.current;
     if (!p) return;
-    if (open && p.isCollapsed()) p.expand();
-    else if (!open && !p.isCollapsed()) p.collapse();
-  }, [ref, open]);
+    if (open && p.isCollapsed()) {
+      onSync?.();
+      p.expand();
+    } else if (!open && !p.isCollapsed()) {
+      onSync?.();
+      p.collapse();
+    }
+  }, [ref, open, onSync]);
 }
 
 interface StudioChatPaneProps {
@@ -300,12 +309,22 @@ export default function App() {
     },
   });
 
+  const suppressTreeResizeUntilRef = useRef(0);
+  const suppressTreeResize = useCallback(() => {
+    suppressTreeResizeUntilRef.current = Date.now() + 200;
+  }, []);
+
+  useLayoutEffect(() => {
+    suppressTreeResize();
+    useWorkbenchStore.getState().setActiveWorkspace(view.effectiveCwd);
+  }, [view.effectiveCwd, suppressTreeResize]);
+
   const sidebarPanel = usePanelRef();
   const treePanel = usePanelRef();
   const panelIds = hasTabs ? ["sidebar", "chat", "editor", "filetree"] : ["sidebar", "chat", "filetree"];
   const savedLayout = useDefaultLayout({ id: "acp-workbench-v2", panelIds, storage: localStorage });
   useSyncPanel(sidebarPanel, sidebarOpen);
-  useSyncPanel(treePanel, fileTreeOpen);
+  useSyncPanel(treePanel, fileTreeOpen, suppressTreeResize);
 
   const onSidebarResize = useCallback((size: PanelSize) => {
     const open = size.inPixels > 1;
@@ -315,6 +334,7 @@ export default function App() {
   }, []);
 
   const onTreeResize = useCallback((size: PanelSize) => {
+    if (Date.now() < suppressTreeResizeUntilRef.current) return;
     const open = size.inPixels > 1;
     if (open !== useWorkbenchStore.getState().fileTreeOpen) {
       useWorkbenchStore.getState().setFileTreeOpen(open);

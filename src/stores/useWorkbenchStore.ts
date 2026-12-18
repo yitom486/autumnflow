@@ -4,8 +4,20 @@
  * 双击或开始编辑 = 固定。dirty = text !== savedText。
  */
 import { create } from "zustand";
+import { normalizeCwd } from "@/lib/threads";
 
 export const BROWSER_TAB_ID = "__workbench_browser__";
+export const DEFAULT_WORKSPACE_KEY = "__default__";
+
+export function toWorkspaceKey(cwd?: string | null): string {
+  const normalized = normalizeCwd(cwd);
+  return normalized || DEFAULT_WORKSPACE_KEY;
+}
+
+export interface WorkspaceTabBucket {
+  tabs: EditorTab[];
+  activeId: string | null;
+}
 
 export interface EditorTab {
   /** Include the workspace so identical relative paths cannot share an editor buffer. */
@@ -45,6 +57,10 @@ export type SettingsTab = "general" | "gateway" | "about";
 interface WorkbenchState {
   sidebarOpen: boolean;
   fileTreeOpen: boolean;
+  defaultFileTreeOpen: boolean;
+  fileTreeByWorkspace: Record<string, boolean>;
+  activeWorkspaceKey: string;
+  workspaceTabs: Record<string, WorkspaceTabBucket>;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   paletteOpen: boolean;
@@ -57,6 +73,7 @@ interface WorkbenchState {
   workspacePickerOnSelect: ((path: string) => void) | null;
   tabs: EditorTab[];
   activeId: string | null;
+  setActiveWorkspace: (cwd?: string | null) => void;
   setSidebarOpen: (v: boolean) => void;
   setFileTreeOpen: (v: boolean) => void;
   openSettings: (tab?: SettingsTab) => void;
@@ -81,18 +98,67 @@ interface WorkbenchState {
 }
 
 const PREFS_KEY = "acp_workbench_prefs_v1";
-function loadPrefs(): { sidebarOpen: boolean; fileTreeOpen: boolean } {
+const MAX_STORED_WORKSPACE_PREFS = 100;
+
+interface PersistedPrefs {
+  sidebarOpen: boolean;
+  fileTreeOpen: boolean;
+  fileTreeByWorkspace: Record<string, boolean>;
+}
+
+function loadPrefs(): PersistedPrefs {
   try {
-    const d = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}");
-    return { sidebarOpen: d.sidebarOpen !== false, fileTreeOpen: d.fileTreeOpen === true };
+    const d = JSON.parse(localStorage.getItem(PREFS_KEY) || "{}") as Partial<PersistedPrefs> | null;
+    const rawMap = d?.fileTreeByWorkspace;
+    const fileTreeByWorkspace: Record<string, boolean> = {};
+    if (rawMap && typeof rawMap === "object") {
+      for (const [k, v] of Object.entries(rawMap)) {
+        if (typeof v === "boolean") fileTreeByWorkspace[k] = v;
+      }
+    }
+    return {
+      sidebarOpen: d?.sidebarOpen !== false,
+      fileTreeOpen: d?.fileTreeOpen === true,
+      fileTreeByWorkspace,
+    };
   } catch {
-    return { sidebarOpen: true, fileTreeOpen: false };
+    return { sidebarOpen: true, fileTreeOpen: false, fileTreeByWorkspace: {} };
   }
 }
-function savePrefs(p: { sidebarOpen: boolean; fileTreeOpen: boolean }) {
+
+function savePrefs(p: PersistedPrefs) {
   try {
-    localStorage.setItem(PREFS_KEY, JSON.stringify(p));
+    const keys = Object.keys(p.fileTreeByWorkspace);
+    let fileTreeByWorkspace = p.fileTreeByWorkspace;
+    if (keys.length > MAX_STORED_WORKSPACE_PREFS) {
+      fileTreeByWorkspace = Object.fromEntries(
+        keys.slice(-MAX_STORED_WORKSPACE_PREFS).map((k) => [k, p.fileTreeByWorkspace[k]!]),
+      );
+    }
+    localStorage.setItem(
+      PREFS_KEY,
+      JSON.stringify({
+        sidebarOpen: p.sidebarOpen,
+        fileTreeOpen: p.fileTreeOpen,
+        fileTreeByWorkspace,
+      }),
+    );
   } catch {}
+}
+
+function commitActiveBucket(
+  s: WorkbenchState,
+  tabs: EditorTab[],
+  activeId: string | null,
+): Pick<WorkbenchState, "tabs" | "activeId" | "workspaceTabs"> {
+  return {
+    tabs,
+    activeId,
+    workspaceTabs: {
+      ...s.workspaceTabs,
+      [s.activeWorkspaceKey]: { tabs, activeId },
+    },
+  };
 }
 
 const normalizeEol = (s: string) => (s ? s.replace(/\r\n/g, "\n") : s);
@@ -106,8 +172,15 @@ function revokeTabMedia(tab: EditorTab | undefined): void {
 export const isDirty = (t: EditorTab) =>
   t.kind === "file" && !t.loading && normalizeEol(t.text) !== normalizeEol(t.savedText);
 
+const initialPrefs = loadPrefs();
+
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
-  ...loadPrefs(),
+  sidebarOpen: initialPrefs.sidebarOpen,
+  fileTreeOpen: initialPrefs.fileTreeOpen,
+  defaultFileTreeOpen: initialPrefs.fileTreeOpen,
+  fileTreeByWorkspace: initialPrefs.fileTreeByWorkspace,
+  activeWorkspaceKey: DEFAULT_WORKSPACE_KEY,
+  workspaceTabs: {},
   settingsOpen: false,
   settingsTab: "general",
   paletteOpen: false,
@@ -120,13 +193,54 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   workspacePickerOnSelect: null,
   tabs: [],
   activeId: null,
+  setActiveWorkspace: (cwd) =>
+    set((s) => {
+      const nextKey = toWorkspaceKey(cwd);
+      if (nextKey === s.activeWorkspaceKey) return s;
+      const workspaceTabs: Record<string, WorkspaceTabBucket> = {
+        ...s.workspaceTabs,
+        [s.activeWorkspaceKey]: { tabs: s.tabs, activeId: s.activeId },
+      };
+      const restored = workspaceTabs[nextKey] ?? { tabs: [], activeId: null };
+      const nextFileTreeOpen =
+        nextKey === DEFAULT_WORKSPACE_KEY
+          ? s.defaultFileTreeOpen
+          : (s.fileTreeByWorkspace[nextKey] ?? s.defaultFileTreeOpen);
+      return {
+        activeWorkspaceKey: nextKey,
+        workspaceTabs,
+        tabs: restored.tabs,
+        activeId: restored.activeId,
+        fileTreeOpen: nextFileTreeOpen,
+      };
+    }),
   setSidebarOpen: (v) => {
     set({ sidebarOpen: v });
-    savePrefs({ sidebarOpen: v, fileTreeOpen: get().fileTreeOpen });
+    const curr = get();
+    savePrefs({
+      sidebarOpen: v,
+      fileTreeOpen: curr.defaultFileTreeOpen,
+      fileTreeByWorkspace: curr.fileTreeByWorkspace,
+    });
   },
   setFileTreeOpen: (v) => {
-    set({ fileTreeOpen: v });
-    savePrefs({ sidebarOpen: get().sidebarOpen, fileTreeOpen: v });
+    const curr = get();
+    if (curr.activeWorkspaceKey === DEFAULT_WORKSPACE_KEY) {
+      set({ fileTreeOpen: v, defaultFileTreeOpen: v });
+      savePrefs({
+        sidebarOpen: curr.sidebarOpen,
+        fileTreeOpen: v,
+        fileTreeByWorkspace: curr.fileTreeByWorkspace,
+      });
+      return;
+    }
+    const fileTreeByWorkspace = { ...curr.fileTreeByWorkspace, [curr.activeWorkspaceKey]: v };
+    set({ fileTreeOpen: v, fileTreeByWorkspace });
+    savePrefs({
+      sidebarOpen: curr.sidebarOpen,
+      fileTreeOpen: curr.defaultFileTreeOpen,
+      fileTreeByWorkspace,
+    });
   },
   openSettings: (tab = "general") => set({ settingsOpen: true, settingsTab: tab }),
   closeSettings: () => set({ settingsOpen: false }),
@@ -154,7 +268,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const existing = s.tabs.find((t) => t.id === tab.id);
       if (existing) {
         const tabs = tab.preview === false ? s.tabs.map((t) => (t.id === tab.id ? { ...t, preview: false } : t)) : s.tabs;
-        return { tabs, activeId: tab.id };
+        return commitActiveBucket(s, tabs, tab.id);
       }
       const preview = tab.preview !== false;
       let tabs = s.tabs;
@@ -166,12 +280,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           tabs = tabs.map((t) => (t.id === old.id ? { ...tab, preview } : t));
         } else tabs = [...tabs, { ...tab, preview }];
       } else tabs = [...tabs, { ...tab, preview }];
-      return { tabs, activeId: tab.id };
+      return commitActiveBucket(s, tabs, tab.id);
     }),
   openBrowserTab: () =>
     set((s) => {
       const existing = s.tabs.find((t) => t.id === BROWSER_TAB_ID);
-      if (existing) return { activeId: BROWSER_TAB_ID };
+      if (existing) return commitActiveBucket(s, s.tabs, BROWSER_TAB_ID);
       const tab: EditorTab = {
         id: BROWSER_TAB_ID,
         path: "内置浏览器",
@@ -181,19 +295,50 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         mtimeMs: null,
         preview: false,
       };
-      return { tabs: [...s.tabs, tab], activeId: BROWSER_TAB_ID };
+      return commitActiveBucket(s, [...s.tabs, tab], BROWSER_TAB_ID);
     }),
   patchTab: (id, patch) =>
-    set((s) => ({
-      tabs: s.tabs.map((t) => {
-        if (t.id !== id) return t;
-        if (patch.mediaUrl !== undefined && patch.mediaUrl !== t.mediaUrl) {
-          revokeTabMedia(t);
+    set((s) => {
+      const applyPatch = (list: EditorTab[]): { next: EditorTab[]; matched: boolean } => {
+        let matched = false;
+        const next = list.map((t) => {
+          if (t.id !== id) return t;
+          matched = true;
+          if (patch.mediaUrl !== undefined && patch.mediaUrl !== t.mediaUrl) {
+            revokeTabMedia(t);
+          }
+          return { ...t, ...patch };
+        });
+        return { next, matched };
+      };
+
+      const activeResult = applyPatch(s.tabs);
+      if (activeResult.matched) {
+        return commitActiveBucket(s, activeResult.next, s.activeId);
+      }
+
+      // Async read/save/watch resolved after user switched workspaces: patch its background bucket in place.
+      let changedKey: string | null = null;
+      let patchedBucket: WorkspaceTabBucket | null = null;
+      for (const [key, bucket] of Object.entries(s.workspaceTabs)) {
+        if (key === s.activeWorkspaceKey) continue;
+        const res = applyPatch(bucket.tabs);
+        if (res.matched) {
+          changedKey = key;
+          patchedBucket = { tabs: res.next, activeId: bucket.activeId };
+          break;
         }
-        return { ...t, ...patch };
-      }),
-    })),
-  pinTab: (id) => set((s) => ({ tabs: s.tabs.map((t) => (t.id === id ? { ...t, preview: false } : t)) })),
+      }
+      if (!changedKey || !patchedBucket) return s;
+      return {
+        workspaceTabs: {
+          ...s.workspaceTabs,
+          [changedKey]: patchedBucket,
+        },
+      };
+    }),
+  pinTab: (id) =>
+    set((s) => commitActiveBucket(s, s.tabs.map((t) => (t.id === id ? { ...t, preview: false } : t)), s.activeId)),
   closeTab: (id) =>
     set((s) => {
       const idx = s.tabs.findIndex((t) => t.id === id);
@@ -201,14 +346,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       revokeTabMedia(s.tabs[idx]);
       const tabs = s.tabs.filter((t) => t.id !== id);
       const activeId = s.activeId === id ? (tabs[idx] || tabs[idx - 1] || null)?.id ?? null : s.activeId;
-      return { tabs, activeId };
+      return commitActiveBucket(s, tabs, activeId);
     }),
   closeOthers: (id) =>
     set((s) => {
       for (const t of s.tabs) {
         if (t.id !== id && !isDirty(t)) revokeTabMedia(t);
       }
-      return { tabs: s.tabs.filter((t) => t.id === id || isDirty(t)), activeId: id };
+      const tabs = s.tabs.filter((t) => t.id === id || isDirty(t));
+      return commitActiveBucket(s, tabs, id);
     }),
   closeAll: () =>
     set((s) => {
@@ -216,7 +362,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         if (!isDirty(t)) revokeTabMedia(t);
       }
       const kept = s.tabs.filter(isDirty);
-      return { tabs: kept, activeId: kept[0]?.id ?? null };
+      return commitActiveBucket(s, kept, kept[0]?.id ?? null);
     }),
-  setActive: (id) => set({ activeId: id }),
+  setActive: (id) => set((s) => commitActiveBucket(s, s.tabs, id)),
 }));

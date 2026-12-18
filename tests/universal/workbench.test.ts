@@ -78,6 +78,43 @@ describe("workbench tabs", () => {
     s.patchTab("crlf", { text: "line1\nline2_modified\n" });
     expect(isDirty(useWorkbenchStore.getState().tabs[0])).toBe(true);
   });
+
+  it("isolates open tabs and fileTreeOpen per workspace and restores snapshots on switch back", () => {
+    useWorkbenchStore.setState({
+      activeWorkspaceKey: "__default__",
+      workspaceTabs: {},
+      tabs: [],
+      activeId: null,
+      fileTreeOpen: false,
+      defaultFileTreeOpen: false,
+      fileTreeByWorkspace: {},
+    });
+
+    const store = useWorkbenchStore.getState();
+    store.setActiveWorkspace("/repo/alhazen-study");
+    store.setFileTreeOpen(true);
+    store.openTab({ ...base, id: "alhazen-readme", path: "README.md", text: "edited", preview: false });
+    expect(useWorkbenchStore.getState().tabs.map((t) => t.id)).toEqual(["alhazen-readme"]);
+    expect(useWorkbenchStore.getState().fileTreeOpen).toBe(true);
+
+    // Switch to another workspace: untouched workspace starts clean (no leaked tabs, file tree collapsed)
+    store.setActiveWorkspace("/repo/simhub-mdd");
+    expect(useWorkbenchStore.getState().tabs).toEqual([]);
+    expect(useWorkbenchStore.getState().activeId).toBeNull();
+    expect(useWorkbenchStore.getState().fileTreeOpen).toBe(false);
+
+    // Async patch for the previous workspace's tab lands in background bucket without leaking here
+    store.patchTab("alhazen-readme", { text: "async-updated", mtimeMs: 99 });
+    expect(useWorkbenchStore.getState().tabs).toEqual([]);
+
+    // Switch back: original tabs, dirty state, async patch, and file tree state are restored
+    store.setActiveWorkspace("/repo/alhazen-study");
+    expect(useWorkbenchStore.getState().fileTreeOpen).toBe(true);
+    expect(useWorkbenchStore.getState().tabs.map((t) => t.id)).toEqual(["alhazen-readme"]);
+    expect(useWorkbenchStore.getState().tabs[0]?.text).toBe("async-updated");
+    expect(useWorkbenchStore.getState().tabs[0]?.mtimeMs).toBe(99);
+    expect(useWorkbenchStore.getState().activeId).toBe("alhazen-readme");
+  });
 });
 
 describe("git badges", () => {
