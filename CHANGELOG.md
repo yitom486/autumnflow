@@ -12,6 +12,15 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.6] - 2026-12-21
+
+### Added
+- **多账号隔离与宿主托管结构化登录体系（Antigravity / Codex / OpenCode）**：新增 `ManagedAccountsStore` 与 `HostSignInManager` 结构化登录状态机——Antigravity 支持宿主托管 `agy acp --login`、自动提取官方 Google OAuth 链接、窗口内粘贴回调地址或授权码完成登录，并按 Google `sub` 哈希归档 `0o600` 凭据快照且切号前自动保全未保存本机登录态；Codex / ChatGPT 支持独立 `CODEX_HOME` 多账号隔离（自动镜像非敏感 `config.toml`）与浏览器 OAuth / `--device-auth` 一次性设备码登录；OpenCode 支持独立 `XDG_DATA_HOME` 账号目录与内置终端登录；顶部 Agent 浮层常驻「账号与登录」入口，切号或登录完成后自动清旧额度、重连运行时并强刷 Quota。
+### Changed
+- **Causal Adaptive Drip 流式自适应帧节流与增量块级 Markdown 规范化**：借鉴 OpenCode Rust `line_reveal` 架构重构 `useSmoothStreamText`，引入连续漏桶速率控制（动态追踪到达速率 `arrRate` 与批间隔 `emaBatchDt`、不对称二阶速度平滑），搭配英文词边界与中/日/韩流畅切分、悬挂 Markdown 块前缀剥离、未闭合 GFM 表格行最多 180 ms 暂留防抖、10 步单调二分边界唤醒调度及空闲零空转；`AcpMarkdown` 同步接入增量顶层块缓存规范化器，每帧仅对末尾活跃块运行 LaTeX / 强调规范化。
+### Fixed
+- **修复 Generative UI 交互卡片数值不显示与 `Metric` 长数字溢出问题**：扩展 `shared/gen-ui-expr.ts` 表达式求值器完整支持 `**` 幂运算、`===`/`!==`、`??`、科学计数法、`Math.*` 函数与安全值方法，修复嵌套括号误触发深度上限 Bug，并优化 `Metric` 组件自适应排版以防超大数值裁剪。
+
 ## [0.3.5] - 2026-12-18
 
 ### Changed
