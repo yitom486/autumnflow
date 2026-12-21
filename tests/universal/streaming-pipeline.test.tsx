@@ -22,8 +22,11 @@ import {
   preprocessMarkdown,
 } from "@/lib/markdown-preprocess";
 import {
+  computeAdaptiveScrollParams,
   computeAnchorScrollDelta,
   getNextFollowScrollTop,
+  resetStreamPacing,
+  stepFollowSpring,
 } from "@/lib/scroll-follow";
 import { useStickToBottom } from "@/hooks/useStickToBottom";
 import { AcpMarkdownText } from "@/components/assistant/AcpMarkdown";
@@ -37,6 +40,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   document.body.innerHTML = "";
   useStudioStore.getState().resetStudio();
+  resetStreamPacing();
 });
 
 describe("streaming-markdown scanner and pacing", () => {
@@ -574,6 +578,45 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
       host.remove();
       vi.unstubAllGlobals();
     }
+  });
+
+  it("adapts 2nd-order spring scroll speed to slow vs fast streaming pacing with soft velocity cap and 60Hz/240Hz parity", () => {
+    const slowPacing = { active: true, visualRate: 55, backlogWeight: 15 };
+    const fastPacing = { active: true, visualRate: 420, backlogWeight: 180 };
+
+    // 1. Slow streaming uses a gentler spring and lower comfort speed ceiling than fast streaming
+    const slowParams = computeAdaptiveScrollParams(48, 700, slowPacing);
+    const fastParams = computeAdaptiveScrollParams(48, 700, fastPacing);
+    expect(slowParams.omega).toBeLessThan(fastParams.omega);
+    expect(slowParams.maxSpeedPxPerSec).toBeLessThan(fastParams.maxSpeedPxPerSec);
+
+    // 2. Over 64ms on a 48px jump, slow streaming glides measurably slower than fast streaming
+    let slowState = { top: 0, velocity: 0 };
+    let fastState = { top: 0, velocity: 0 };
+    for (let i = 0; i < 4; i++) {
+      slowState = stepFollowSpring(slowState, 48, 16, { viewportHeight: 700, pacing: slowPacing });
+      fastState = stepFollowSpring(fastState, 48, 16, { viewportHeight: 700, pacing: fastPacing });
+    }
+    expect(slowState.top).toBeGreaterThan(0);
+    expect(slowState.top).toBeLessThan(fastState.top);
+    expect(fastState.top).toBeLessThanOrEqual(48);
+
+    // 3. Soft velocity cap clamps medium jumps during slow reading, and elastically lifts on huge >1-screen dumps
+    const capped = stepFollowSpring({ top: 0, velocity: 0 }, 400, 16, { viewportHeight: 700, pacing: slowPacing });
+    expect(capped.velocity).toBeLessThanOrEqual(slowParams.maxSpeedPxPerSec + 0.01);
+    const hugeParams = computeAdaptiveScrollParams(1400, 700, slowPacing);
+    expect(hugeParams.maxSpeedPxPerSec).toBeGreaterThan(slowParams.maxSpeedPxPerSec * 3);
+
+    // 4. Refresh-rate independence: 60Hz (4 × 16ms) matches 240Hz (16 × 4ms)
+    let s60 = { top: 0, velocity: 0 };
+    for (let i = 0; i < 4; i++) {
+      s60 = stepFollowSpring(s60, 80, 16, { viewportHeight: 700, pacing: slowPacing });
+    }
+    let s240 = { top: 0, velocity: 0 };
+    for (let i = 0; i < 16; i++) {
+      s240 = stepFollowSpring(s240, 80, 4, { viewportHeight: 700, pacing: slowPacing });
+    }
+    expect(Math.abs(s60.top - s240.top)).toBeLessThan(0.05);
   });
 });
 

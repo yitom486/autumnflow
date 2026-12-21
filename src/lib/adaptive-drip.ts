@@ -411,6 +411,16 @@ export class AdaptiveDripEngine {
     this.hasObservedArrival = false;
   }
 
+  /** Remaining unrevealed buffer in visual-weight units (used by adaptive scroll follow). */
+  get backlogWeight(): number {
+    const remainingChars = Math.max(0, this.lastLen - this.cursor);
+    if (remainingChars <= 0) return 0;
+    const floorIdx = Math.min(this.lastLen, Math.floor(this.cursor));
+    const avgWeight =
+      Math.max(1, measureVisualWeight(this.lastText, floorIdx, this.lastLen) / Math.max(1, this.lastLen - floorIdx));
+    return remainingChars * avgWeight;
+  }
+
   snapToEnd(text: string, nowMs: number, live: boolean): void {
     const len = text.length;
     this.cursor = len;

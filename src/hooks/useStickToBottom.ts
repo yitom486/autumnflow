@@ -1,5 +1,10 @@
 import { useCallback, useEffect, useRef } from "react";
-import { captureReadingAnchor, getNextFollowScrollTop, readingAnchorTop, type ReadingAnchor } from "@/lib/scroll-follow";
+import {
+  captureReadingAnchor,
+  readingAnchorTop,
+  stepFollowSpring,
+  type ReadingAnchor,
+} from "@/lib/scroll-follow";
 
 /** 距底部小于该值视为“在底部”（与“回到底部”按钮隐藏的状态一致）。 */
 export const STICK_THRESHOLD_PX = 80;
@@ -58,6 +63,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const followRaf = useRef<number | null>(null);
   const followLastTs = useRef<number>(0);
   const followEasedTop = useRef<number>(0);
+  const followVelocity = useRef<number>(0);
 
   const syncScrollMetrics = useCallback((el: HTMLElement) => {
     lastTop.current = el.scrollTop;
@@ -70,6 +76,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       window.cancelAnimationFrame(followRaf.current);
       followRaf.current = null;
     }
+    followVelocity.current = 0;
   }, []);
 
   const snapToBottom = useCallback(() => {
@@ -84,6 +91,14 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const follow = useCallback(() => {
     const el = viewportRef.current;
     if (!el || !pinned.current) return;
+    if (
+      typeof document !== "undefined" &&
+      document.activeElement instanceof HTMLIFrameElement &&
+      el.contains(document.activeElement)
+    ) {
+      cancelFollowEase();
+      return;
+    }
 
     const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
     const delta = maxTop - el.scrollTop;
@@ -108,10 +123,12 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
     followLastTs.current = performance.now();
     followEasedTop.current = el.scrollTop;
+    followVelocity.current = 0;
     const tick = () => {
       const node = viewportRef.current;
       if (!node || !pinned.current) {
         followRaf.current = null;
+        followVelocity.current = 0;
         return;
       }
       // If the user or browser scrollIntoView moved upward before onScroll fired
@@ -119,6 +136,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       // instead of pulling scrollTop back down toward the bottom.
       if (node.scrollTop < Math.min(lastTop.current, followEasedTop.current) - 1.5) {
         followRaf.current = null;
+        followVelocity.current = 0;
         pinned.current = false;
         syncScrollMetrics(node);
         return;
@@ -133,13 +151,20 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         followEasedTop.current > node.scrollTop && followEasedTop.current - node.scrollTop <= 1.5
           ? followEasedTop.current
           : node.scrollTop;
-      const nextTop = getNextFollowScrollTop(baseTop, targetMax, dt);
-      followEasedTop.current = nextTop;
-      node.scrollTop = nextTop;
+      const step = stepFollowSpring(
+        { top: baseTop, velocity: followVelocity.current },
+        targetMax,
+        dt,
+        { viewportHeight: node.clientHeight },
+      );
+      followEasedTop.current = step.top;
+      followVelocity.current = step.velocity;
+      node.scrollTop = step.top;
 
-      if (Math.abs(targetMax - nextTop) <= 1.5) {
+      if (step.settled || Math.abs(targetMax - step.top) <= 1.5) {
         node.scrollTop = targetMax;
         followEasedTop.current = targetMax;
+        followVelocity.current = 0;
         syncScrollMetrics(node);
         followRaf.current = null;
         return;
@@ -149,7 +174,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     };
 
     followRaf.current = window.requestAnimationFrame(tick);
-  }, [smoothFollow, instantThresholdPx, snapToBottom, syncScrollMetrics]);
+  }, [smoothFollow, instantThresholdPx, cancelFollowEase, snapToBottom, syncScrollMetrics]);
 
   const applyPending = useCallback(() => {
     const el = viewportRef.current;

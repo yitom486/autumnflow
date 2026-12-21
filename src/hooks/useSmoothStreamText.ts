@@ -6,6 +6,7 @@ import {
   snapToSafeCodepointEnd,
   type DripPhase,
 } from "@/lib/adaptive-drip";
+import { reportStreamPacing, resetStreamPacing } from "@/lib/scroll-follow";
 
 export const SMOOTHING_TIME_CONSTANT_MS = 60;
 /**
@@ -112,6 +113,7 @@ export function useSmoothStreamText(
     ) {
       cancelScheduled();
       engine.snapToEnd(text, nowMs, isStreaming);
+      if (!isStreaming) resetStreamPacing();
       setDisplayedLen(text.length);
       return;
     }
@@ -142,15 +144,24 @@ export function useSmoothStreamText(
     const tick = () => {
       rafRef.current = null;
       const { text: currentText, isStreaming: currentLive } = latestRef.current;
+      const tickNow = clockNow();
       const result = engine.step({
         text: currentText,
         live: currentLive,
         // Use a single consistent monotonic clock (performance.now) across ingest() & tick()
         // so Chromium vsync vs performance.now skew never distorts dt.
-        nowMs: clockNow(),
+        nowMs: tickNow,
         coalesce: isDocumentHidden(),
         stepMs: DRIP_FRAME_STEP_MS,
       });
+      reportStreamPacing(
+        {
+          active: currentLive && result.nextWakeMs !== null,
+          visualRate: engine.rate,
+          backlogWeight: engine.backlogWeight,
+        },
+        tickNow,
+      );
       if (result.shownChanged) {
         setDisplayedLen(result.shown);
       }
@@ -170,6 +181,14 @@ export function useSmoothStreamText(
       coalesce: isDocumentHidden(),
       stepMs: DRIP_FRAME_STEP_MS,
     });
+    reportStreamPacing(
+      {
+        active: ingested.nextWakeMs !== null,
+        visualRate: engine.rate,
+        backlogWeight: engine.backlogWeight,
+      },
+      nowMs,
+    );
     if (ingested.shownChanged) {
       setDisplayedLen(ingested.shown);
     }
