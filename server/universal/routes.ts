@@ -5,7 +5,7 @@
  * (`/api/chord` WebSocket). This router retains OS/workspace/file/git/search/
  * PTY/capabilities/active-work/DeepSeek-credential HTTP endpoints.
  */
-import { Hono } from "hono";
+import { Hono, type Context, type Next } from "hono";
 import { corsHeaders, requireAuth } from "./security";
 import { json } from "./http/shared";
 import { agentsRouter } from "./http/agents";
@@ -29,6 +29,17 @@ const universal = new Hono().basePath("/api/universal");
 
 universal.use("*", async (c, next) => {
   if (c.req.method === "OPTIONS") return new Response(null, { status: 204 });
+  // Read-only sandboxed preview mounts authenticate via opaque 256-bit capability token
+  // in the URL path + loopback Host check inside filesRouter (so sandboxed iframes without
+  // allow-same-origin can stream 100MB HTML & relative images/videos/audio securely).
+  const pathname = new URL(c.req.url).pathname;
+  if (
+    (c.req.method === "GET" || c.req.method === "HEAD") &&
+    /^\/api\/universal\/fs\/preview(?:-slice)?\/[a-f0-9]{64}\//.test(pathname)
+  ) {
+    await next();
+    return;
+  }
   const denied = requireAuth(c.req.raw);
   if (denied) return denied;
   await next();
@@ -36,7 +47,7 @@ universal.use("*", async (c, next) => {
 
 // When attached to a detached StudioCore daemon, forward StudioCore-backed
 // utility routes transparently so the gateway never opens SQLite or spawns agents.
-universal.all("/agents*", async (c, next) => {
+const proxyAgentsToDaemon = async (c: Context, next: Next) => {
   const daemon = getActiveDaemonClient();
   const pathname = new URL(c.req.url).pathname;
   if (!daemon || /\/credentials\/?$/.test(pathname)) {
@@ -44,23 +55,21 @@ universal.all("/agents*", async (c, next) => {
   }
   const suffix = pathname.slice("/api/universal".length);
   return daemon.proxyUniversalRequest(`/daemon/universal${suffix}`, c.req.raw);
-});
+};
+universal.all("/agents", proxyAgentsToDaemon);
+universal.all("/agents/*", proxyAgentsToDaemon);
 
-universal.all("/capabilities*", async (c, next) => {
+const proxyToDaemon = async (c: Context, next: Next) => {
   const daemon = getActiveDaemonClient();
   if (!daemon) return next();
   const pathname = new URL(c.req.url).pathname;
   const suffix = pathname.slice("/api/universal".length);
   return daemon.proxyUniversalRequest(`/daemon/universal${suffix}`, c.req.raw);
-});
-
-universal.all("/observability*", async (c, next) => {
-  const daemon = getActiveDaemonClient();
-  if (!daemon) return next();
-  const pathname = new URL(c.req.url).pathname;
-  const suffix = pathname.slice("/api/universal".length);
-  return daemon.proxyUniversalRequest(`/daemon/universal${suffix}`, c.req.raw);
-});
+};
+universal.all("/capabilities", proxyToDaemon);
+universal.all("/capabilities/*", proxyToDaemon);
+universal.all("/observability", proxyToDaemon);
+universal.all("/observability/*", proxyToDaemon);
 
 universal.route("/agents", agentsRouter);
 universal.route("/active-work", activeWorkRouter);

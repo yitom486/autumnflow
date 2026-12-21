@@ -36,8 +36,12 @@ export interface EditorTab {
   /** AI / 外部修改后自动重载时，新增或修改的行（1-based），短暂高亮 */
   flashLines?: number[];
   flashAt?: number;
-  /** 视图：Markdown 只读渲染（.md 默认）/ 可视化编辑 / HTML & SVG 预览 / 源码 / 笔记本预览（.ipynb 默认）/ 媒体（图片/PDF） */
-  view?: "preview" | "wysiwyg" | "source" | "notebook" | "media";
+  /** 视图：Markdown 只读渲染 / 可视化编辑 / HTML & SVG 预览 / 源码 / 笔记本 / 媒体（图片/PDF/音视频） / 2GB 分块大文件视图 */
+  view?: "preview" | "wysiwyg" | "source" | "notebook" | "media" | "large";
+  /** 超过 2MB（最高 2GB）的大文件标记：只读流式/分块加载，不把全量内容装进内存 */
+  largeFile?: boolean;
+  /** 工作区只读流式预览挂载令牌（供原生 HTML / 音视频 / PDF 零缓冲流式预览） */
+  mountToken?: string;
   /** 二进制预览（图片 / PDF）生成的 blob URL */
   mediaUrl?: string;
   /** 媒体 / 原始文件 MIME 类型 */
@@ -170,7 +174,7 @@ function revokeTabMedia(tab: EditorTab | undefined): void {
 }
 
 export const isDirty = (t: EditorTab) =>
-  t.kind === "file" && !t.loading && normalizeEol(t.text) !== normalizeEol(t.savedText);
+  t.kind === "file" && !t.loading && !t.largeFile && normalizeEol(t.text) !== normalizeEol(t.savedText);
 
 const initialPrefs = loadPrefs();
 

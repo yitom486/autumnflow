@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { ExternalLink, FileText, ZoomIn, ZoomOut } from "lucide-react";
+import { ExternalLink, FileText, Film, Volume2, ZoomIn, ZoomOut } from "lucide-react";
 import type { EditorTab } from "@/stores/useWorkbenchStore";
-import { isPdfFile, isSvgFile } from "@/lib/file-kinds";
+import { isAudioFile, isPdfFile, isSvgFile, isVideoFile } from "@/lib/file-kinds";
 import { cn } from "@/lib/utils";
 
 export interface MediaFilePreviewProps {
@@ -15,7 +15,8 @@ function formatBytes(bytes: number | undefined): string | null {
   if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return null;
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
 function joinDesktopPath(cwd: string, rel: string): string {
@@ -28,6 +29,8 @@ function joinDesktopPath(cwd: string, rel: string): string {
 export const MediaFilePreview: React.FC<MediaFilePreviewProps> = ({ tab, cwd }) => {
   const svg = isSvgFile(tab.path);
   const pdf = isPdfFile(tab.path);
+  const video = isVideoFile(tab.path);
+  const audio = isAudioFile(tab.path);
   const [svgUrl, setSvgUrl] = useState<string>("");
   const [zoom, setZoom] = useState<number | "fit">("fit");
   const [backdrop, setBackdrop] = useState<BackdropMode>("checker");
@@ -57,6 +60,52 @@ export const MediaFilePreview: React.FC<MediaFilePreviewProps> = ({ tab, cwd }) 
   const effectiveUrl = svg ? svgUrl : (tab.mediaUrl ?? "");
   const canOpenDesktop = Boolean(cwd && window.autumnflow?.openPath);
   const sizeLabel = formatBytes(tab.fileSize);
+
+  if (video || audio) {
+    return (
+      <div className="flex h-full flex-col bg-background">
+        <div className="flex h-8 shrink-0 items-center justify-between border-b border-border bg-muted/20 px-3 text-[11px] text-muted-foreground">
+          <span className="inline-flex items-center gap-1.5">
+            {video ? <Film className="h-3.5 w-3.5 text-primary/80" /> : <Volume2 className="h-3.5 w-3.5 text-primary/80" />}
+            <span>{video ? "流式视频播放（支持 2GB Range 拖拽）" : "流式音频播放"}</span>
+            {sizeLabel && <span className="font-mono text-muted-foreground/80">· {sizeLabel}</span>}
+          </span>
+          {canOpenDesktop && (
+            <button
+              type="button"
+              onClick={() => {
+                if (cwd) void window.autumnflow?.openPath?.(joinDesktopPath(cwd, tab.path));
+              }}
+              className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
+              title="使用系统默认应用打开"
+            >
+              <ExternalLink className="h-3 w-3" />
+              <span>系统打开</span>
+            </button>
+          )}
+        </div>
+        <div className="flex flex-1 items-center justify-center p-6 bg-muted/10">
+          {effectiveUrl ? (
+            video ? (
+              <video
+                src={effectiveUrl}
+                controls
+                preload="metadata"
+                className="max-h-full max-w-full rounded-lg border border-border bg-background shadow-sm"
+              />
+            ) : (
+              <div className="w-full max-w-lg rounded-xl border border-border bg-card p-6 space-y-3 shadow-sm">
+                <div className="truncate font-mono text-xs text-muted-foreground">{tab.path}</div>
+                <audio src={effectiveUrl} controls preload="metadata" className="w-full" />
+              </div>
+            )
+          ) : (
+            <div className="text-xs text-muted-foreground">媒体流不可用</div>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (pdf) {
     return (

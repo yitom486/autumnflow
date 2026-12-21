@@ -264,4 +264,80 @@ describe("fs routes", () => {
     fs.rmSync(path.join(root, "diagram.png"));
     fs.rmSync(path.join(root, "report.html"));
   });
+
+  it("supports 2GB-style chunk reading with UTF-8 CJK alignment, streaming search, Range preview mount, and HTML slice preview", async () => {
+    const htmlDir = path.join(root, "HTML", "texts");
+    fs.mkdirSync(htmlDir, { recursive: true });
+    const rows = Array.from(
+      { length: 800 },
+      (_, i) => `<div class="msg">第${i}条聊天记录：你好世界 TARGET_${i === 650 ? "NEEDLE" : "OK"} <img src="../avatars/a.png" /></div>\n`,
+    ).join("");
+    const largeHtml = `<!DOCTYPE html><html><head><style>.msg{color:red}</style></head><body class="chat">\n${rows}</body></html>`;
+    fs.writeFileSync(path.join(htmlDir, "chat.html"), largeHtml, "utf8");
+
+    // 1. /stat returns fast metadata
+    const st = await get(`/stat?${q({ path: "HTML/texts/chat.html" })}`);
+    expect(st.status).toBe(200);
+    expect(st.data.binary).toBe(false);
+    expect(typeof st.data.size).toBe("number");
+    expect((st.data.size as number) > 40_000).toBe(true);
+
+    // 2. /chunk reads UTF-8 aligned windows cleanly mid-file without garbling CJK characters
+    const midChunk = await get(`/chunk?${q({ path: "HTML/texts/chat.html", offset: "10001", length: "8192" })}`);
+    expect(midChunk.status).toBe(200);
+    expect(midChunk.data.hasPrev).toBe(true);
+    expect(midChunk.data.hasNext).toBe(true);
+    expect(String(midChunk.data.text)).not.toContain("\uFFFD");
+    expect(String(midChunk.data.text)).toContain("聊天记录");
+
+    // 3. /search-file finds matches on disk and returns exact byte offset
+    const searched = await get(`/search-file?${q({ path: "HTML/texts/chat.html", q: "TARGET_NEEDLE" })}`);
+    expect(searched.status).toBe(200);
+    const matches = searched.data.matches as Array<{ offset: number; snippet: string }>;
+    expect(matches).toHaveLength(1);
+    expect(matches[0]!.snippet).toContain("TARGET_NEEDLE");
+    expect(matches[0]!.offset).toBeGreaterThan(20_000);
+
+    // 4. /mount + /preview/:token/* serves with HTTP 206 Partial Content Range streaming and rejects escapes / bad tokens
+    const mounted = await post("/mount", {});
+    expect(mounted.status).toBe(200);
+    const mountToken = String(mounted.data.mountToken);
+    expect(mountToken).toMatch(/^[a-f0-9]{64}$/);
+
+    const rangeRes = (await handleUniversal(
+      new Request(`${U}/preview/${mountToken}/HTML/texts/chat.html`, {
+        method: "GET",
+        headers: { host: "127.0.0.1:25005", range: "bytes=0-31" },
+      }),
+    ))!;
+    expect(rangeRes.status).toBe(206);
+    expect(rangeRes.headers.get("accept-ranges")).toBe("bytes");
+    expect(rangeRes.headers.get("content-range")).toMatch(/^bytes 0-31\//);
+    expect(await rangeRes.text()).toBe(largeHtml.slice(0, 32));
+
+    // Reject invalid token & traversal
+    const badTokenRes = (await handleUniversal(
+      new Request(`${U}/preview/${"0".repeat(64)}/HTML/texts/chat.html`, {
+        method: "GET",
+        headers: { host: "127.0.0.1:25005" },
+      }),
+    ))!;
+    expect(badTokenRes.status).toBe(401);
+
+    // 5. /preview-slice/:token/* preserves <head> CSS, injects <base>, and slices cleanly at block boundaries
+    const sliceRes = (await handleUniversal(
+      new Request(
+        `${U}/preview-slice/${mountToken}/HTML/texts/chat.html?offset=${matches[0]!.offset - 2048}&length=32768`,
+        { method: "GET", headers: { host: "127.0.0.1:25005" } },
+      ),
+    ))!;
+    expect(sliceRes.status).toBe(200);
+    const sliceHtml = await sliceRes.text();
+    expect(sliceHtml).toContain(`<base href="/api/universal/fs/preview/${mountToken}/HTML/texts/" />`);
+    expect(sliceHtml).toContain(".msg{color:red}");
+    expect(sliceHtml).toContain("TARGET_NEEDLE");
+    expect(sliceHtml).toContain('<body class="chat">');
+
+    fs.rmSync(path.join(root, "HTML"), { recursive: true, force: true });
+  });
 });

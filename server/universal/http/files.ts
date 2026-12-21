@@ -14,16 +14,27 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import ignore from "ignore";
 import { z } from "zod";
-import { dangerousRootReason } from "../security";
+import { dangerousRootReason, isLoopbackHost } from "../security";
 import { resolveAppHome } from "../app-paths";
 import { json, jsonBody } from "./shared";
 import { errorMessage } from "../errors";
+import {
+  FS_LARGE_FILE_MAX,
+  createStreamingFileResponse,
+  issuePreviewMount,
+  readFileChunk,
+  readHtmlSlice,
+  resolvePreviewMount,
+  searchLargeFile,
+  sniffBinary,
+} from "./large-files";
 
 export const filesRouter = new Hono();
 
-export const FS_READ_MAX = 2 * 1024 * 1024; // 编辑器单文件上限 2MB
-export const FS_NOTEBOOK_MAX = 20 * 1024 * 1024; // .ipynb 带图片输出，放宽到 20MB（只读查看）
-export const FS_RAW_MAX = 25 * 1024 * 1024; // 原生富媒体预览（图片 / PDF / HTML 资源）上限 25MB
+export const FS_READ_MAX = 2 * 1024 * 1024; // 编辑器全量可编辑上限 2MB（超过自动切换 2GB 流式/分块查看）
+export const FS_NOTEBOOK_MAX = 50 * 1024 * 1024; // .ipynb 带图片输出，放宽到 50MB（只读查看）
+export const FS_RAW_MAX = FS_LARGE_FILE_MAX; // 流式媒体与大文件预览上限 2GB
+export { FS_LARGE_FILE_MAX };
 export const FS_LIST_MAX = 5000;
 /** Pure VCS / OS internal metadata hidden by default (matches VS Code `files.exclude`). */
 const SYSTEM_HIDDEN_NAMES = new Set([".git", ".DS_Store", "Thumbs.db"]);
@@ -264,10 +275,183 @@ filesRouter.get("/read", handle(async (c) => {
   const st = await fs.promises.stat(abs);
   if (!st.isFile()) throw new FsError(400, "不是文件");
   const max = /\.ipynb$/i.test(rel) ? FS_NOTEBOOK_MAX : FS_READ_MAX;
-  if (st.size > max) return json({ ok: false, error: `文件超过 ${max / 1024 / 1024}MB，暂不支持在编辑器中打开`, size: st.size }, 413);
+  if (st.size > max) {
+    return json(
+      {
+        ok: false,
+        error: `文件超过 ${max / 1024 / 1024}MB，暂不支持全量编辑（请使用流式/分块大文件视图打开）`,
+        size: st.size,
+        mtimeMs: Math.round(st.mtimeMs),
+        largeFile: st.size <= FS_LARGE_FILE_MAX,
+        maxLargeSize: FS_LARGE_FILE_MAX,
+      },
+      413,
+    );
+  }
   const buf = await fs.promises.readFile(abs);
   if (buf.subarray(0, 8000).includes(0)) return json({ ok: false, error: "二进制文件不支持在编辑器中打开", binary: true }, 415);
   return json({ ok: true, path: rel, text: buf.toString("utf8"), size: st.size, mtimeMs: Math.round(st.mtimeMs) });
+}));
+
+// GET /stat?cwd=&path= : 毫秒级文件元数据 + 8KB 二进制嗅探（用于判断是否走 2GB 流式/分块视图）
+filesRouter.get("/stat", handle(async (c) => {
+  const root = resolveRoot(c.req.query("cwd") || "");
+  const { abs, rel } = resolveInside(root, c.req.query("path") || "");
+  const st = await fs.promises.stat(abs);
+  if (!st.isFile()) throw new FsError(400, "不是文件");
+  const binary = await sniffBinary(abs, st.size);
+  return json({
+    ok: true,
+    path: rel,
+    size: st.size,
+    mtimeMs: Math.round(st.mtimeMs),
+    binary,
+    mimeType: mimeTypeForPath(rel),
+    maxLargeSize: FS_LARGE_FILE_MAX,
+  });
+}));
+
+// GET /chunk?cwd=&path=&offset=&length=&alignLines= : 2GB 大文本/JSONL/JSON/MD/HTML 源码分块流式读取
+filesRouter.get("/chunk", handle(async (c) => {
+  const root = resolveRoot(c.req.query("cwd") || "");
+  const { abs, rel } = resolveInside(root, c.req.query("path") || "");
+  const st = await fs.promises.stat(abs);
+  if (!st.isFile()) throw new FsError(400, "不是文件");
+  if (st.size > FS_LARGE_FILE_MAX) {
+    return json({ ok: false, error: "文件超过 2GB 上限，请使用系统应用打开", size: st.size }, 413);
+  }
+  const offset = Number(c.req.query("offset") || "0");
+  const length = Number(c.req.query("length") || "131072");
+  const alignLines = c.req.query("alignLines") !== "0";
+  const chunk = await readFileChunk(abs, st, {
+    offset: Number.isFinite(offset) ? offset : 0,
+    length: Number.isFinite(length) && length > 0 ? length : undefined,
+    alignLines,
+  });
+  return json({ ok: true, path: rel, ...chunk });
+}));
+
+// GET /search-file?cwd=&path=&q=&offset=&limit=&caseSensitive= : 2GB 磁盘流式全文检索
+filesRouter.get("/search-file", handle(async (c) => {
+  const root = resolveRoot(c.req.query("cwd") || "");
+  const { abs, rel } = resolveInside(root, c.req.query("path") || "");
+  const st = await fs.promises.stat(abs);
+  if (!st.isFile()) throw new FsError(400, "不是文件");
+  if (st.size > FS_LARGE_FILE_MAX) {
+    return json({ ok: false, error: "文件超过 2GB 上限", size: st.size }, 413);
+  }
+  const q = c.req.query("q") || "";
+  if (!q.trim()) return json({ ok: true, path: rel, matches: [], scannedBytes: 0, totalBytes: st.size, truncated: false, nextOffset: null });
+  const startOffset = Number(c.req.query("offset") || "0");
+  const limit = Number(c.req.query("limit") || "50");
+  const caseSensitive = c.req.query("caseSensitive") === "1";
+  const res = await searchLargeFile(abs, st, {
+    query: q,
+    startOffset: Number.isFinite(startOffset) ? startOffset : 0,
+    limit: Number.isFinite(limit) ? limit : 50,
+    caseSensitive,
+  });
+  return json({ ok: true, path: rel, ...res });
+}));
+
+const mountBody = z.object({ cwd: z.string() });
+// POST /mount : 为已鉴权工作区签发只读 256-bit 预览挂载令牌（用于原生流式 HTML / 媒体 / 相对子资源加载）
+filesRouter.post("/mount", jsonBody(mountBody), handle((c) => {
+  const b = c.get("body") as z.infer<typeof mountBody>;
+  const root = resolveRoot(b.cwd);
+  const mountToken = issuePreviewMount(root);
+  return json({ ok: true, mountToken, root });
+}));
+
+function assertPreviewLoopback(c: Context): void {
+  const host = (c.req.header("host") || "").trim().replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+  if (host && !isLoopbackHost(host)) {
+    throw new FsError(403, "预览流仅限本机回环地址访问");
+  }
+}
+
+function decodeRelPath(rawWildcard: string): string {
+  const stripped = rawWildcard.replace(/^\/+/, "");
+  try {
+    return stripped
+      .split("/")
+      .map((seg) => decodeURIComponent(seg))
+      .join("/");
+  } catch {
+    throw new FsError(400, "路径编码无效");
+  }
+}
+
+// GET|HEAD /preview/:mountToken/* : 2GB 零缓冲原生流式与 HTTP 206 Range 静态挂载（HTML + 相对图片/音视频/样式/PDF）
+const handlePreviewServe = handle(async (c) => {
+  assertPreviewLoopback(c);
+  const mountToken = c.req.param("mountToken") || "";
+  const root = resolvePreviewMount(mountToken);
+  if (!root) throw new FsError(401, "预览挂载令牌无效或已过期");
+  const pathname = new URL(c.req.url).pathname;
+  const prefix = `/api/universal/fs/preview/${mountToken}/`;
+  const idx = pathname.indexOf(prefix);
+  if (idx < 0) throw new FsError(400, "缺少文件路径");
+  const relRaw = decodeRelPath(pathname.slice(idx + prefix.length));
+  const { abs } = resolveInside(root, relRaw);
+  const st = await fs.promises.stat(abs);
+  if (!st.isFile()) throw new FsError(400, "不是文件");
+  if (st.size > FS_LARGE_FILE_MAX) {
+    return json({ ok: false, error: "文件超过 2GB 预览上限", size: st.size }, 413);
+  }
+  const mime = mimeTypeForPath(relRaw);
+  return createStreamingFileResponse(abs, st, mime, {
+    rangeHeader: c.req.header("range"),
+    headOnly: c.req.method === "HEAD",
+    extraHeaders: {
+      "Cross-Origin-Resource-Policy": "cross-origin",
+      "Access-Control-Allow-Origin": "*",
+    },
+  });
+});
+
+filesRouter.get("/preview/:mountToken/*", handlePreviewServe);
+filesRouter.on("HEAD", "/preview/:mountToken/*", handlePreviewServe);
+
+// GET /preview-slice/:mountToken/*?offset=&length= : 100MB~2GB 超大 HTML 分段极速预览（保留原 head CSS + base 相对资源）
+filesRouter.get("/preview-slice/:mountToken/*", handle(async (c) => {
+  assertPreviewLoopback(c);
+  const mountToken = c.req.param("mountToken") || "";
+  const root = resolvePreviewMount(mountToken);
+  if (!root) throw new FsError(401, "预览挂载令牌无效或已过期");
+  const pathname = new URL(c.req.url).pathname;
+  const prefix = `/api/universal/fs/preview-slice/${mountToken}/`;
+  const idx = pathname.indexOf(prefix);
+  if (idx < 0) throw new FsError(400, "缺少文件路径");
+  const relRaw = decodeRelPath(pathname.slice(idx + prefix.length));
+  const { abs, rel } = resolveInside(root, relRaw);
+  const st = await fs.promises.stat(abs);
+  if (!st.isFile()) throw new FsError(400, "不是文件");
+  if (st.size > FS_LARGE_FILE_MAX) {
+    return json({ ok: false, error: "文件超过 2GB 预览上限", size: st.size }, 413);
+  }
+  const offset = Number(c.req.query("offset") || "0");
+  const length = Number(c.req.query("length") || "262144");
+  const sliced = await readHtmlSlice(abs, st, {
+    mountToken,
+    relPath: rel,
+    offset: Number.isFinite(offset) ? offset : 0,
+    length: Number.isFinite(length) && length > 0 ? length : undefined,
+  });
+  return new Response(sliced.html, {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "Cross-Origin-Resource-Policy": "cross-origin",
+      "X-Slice-Start": String(sliced.sliceStart),
+      "X-Slice-End": String(sliced.sliceEnd),
+      "X-Body-Start": String(sliced.bodyStart),
+      "X-File-Size": String(sliced.size),
+      "X-File-Mtime": String(sliced.mtimeMs),
+    },
+  });
 }));
 
 const RAW_MIME_MAP: Record<string, string> = {
@@ -289,8 +473,27 @@ const RAW_MIME_MAP: Record<string, string> = {
   js: "text/javascript; charset=utf-8",
   mjs: "text/javascript; charset=utf-8",
   json: "application/json; charset=utf-8",
+  jsonl: "application/x-ndjson; charset=utf-8",
+  ndjson: "application/x-ndjson; charset=utf-8",
+  csv: "text/csv; charset=utf-8",
+  tsv: "text/tab-separated-values; charset=utf-8",
   xml: "application/xml; charset=utf-8",
+  yaml: "text/yaml; charset=utf-8",
+  yml: "text/yaml; charset=utf-8",
   txt: "text/plain; charset=utf-8",
+  log: "text/plain; charset=utf-8",
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  webm: "video/webm",
+  mov: "video/quicktime",
+  mkv: "video/x-matroska",
+  mp3: "audio/mpeg",
+  wav: "audio/wav",
+  ogg: "audio/ogg",
+  opus: "audio/opus",
+  m4a: "audio/mp4",
+  flac: "audio/flac",
+  aac: "audio/aac",
   woff2: "font/woff2",
   woff: "font/woff",
   ttf: "font/ttf",
@@ -302,27 +505,33 @@ function mimeTypeForPath(rel: string): string {
   return RAW_MIME_MAP[ext] ?? "application/octet-stream";
 }
 
-// GET /raw?cwd=&path= : 二进制/富媒体原始文件流（本地图片、PDF、HTML 内联资源）
+// GET /raw?cwd=&path= : 二进制/富媒体原始文件流（支持 HTTP Range，零缓冲流式输出至 2GB）
 filesRouter.get("/raw", handle(async (c) => {
   const root = resolveRoot(c.req.query("cwd") || "");
   const { abs, rel } = resolveInside(root, c.req.query("path") || "");
   const st = await fs.promises.stat(abs);
   if (!st.isFile()) throw new FsError(400, "不是文件");
-  if (st.size > FS_RAW_MAX) {
-    return json({ ok: false, error: `文件超过 ${FS_RAW_MAX / 1024 / 1024}MB，暂不支持在应用内预览`, size: st.size }, 413);
+  const inlineMaxRaw = Number(c.req.query("inlineMax") || "0");
+  if (Number.isFinite(inlineMaxRaw) && inlineMaxRaw > 0 && st.size > inlineMaxRaw) {
+    return json(
+      {
+        ok: false,
+        error: "文件较大，自动切换为流式预览",
+        size: st.size,
+        mtimeMs: Math.round(st.mtimeMs),
+        mimeType: mimeTypeForPath(rel),
+        largeFile: st.size <= FS_LARGE_FILE_MAX,
+      },
+      413,
+    );
   }
-  const buf = await fs.promises.readFile(abs);
+  if (st.size > FS_RAW_MAX) {
+    return json({ ok: false, error: `文件超过 ${Math.round(FS_RAW_MAX / 1024 / 1024)}MB，暂不支持在应用内预览`, size: st.size }, 413);
+  }
   const mime = mimeTypeForPath(rel);
-  return new Response(new Uint8Array(buf), {
-    status: 200,
-    headers: {
-      "Content-Type": mime,
-      "Content-Disposition": "inline",
-      "X-Content-Type-Options": "nosniff",
-      "Cache-Control": "no-store",
-      "X-File-Size": String(st.size),
-      "X-File-Mtime": String(Math.round(st.mtimeMs)),
-    },
+  return createStreamingFileResponse(abs, st, mime, {
+    rangeHeader: c.req.header("range"),
+    headOnly: false,
   });
 }));
 

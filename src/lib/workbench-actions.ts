@@ -1,8 +1,20 @@
 /** 编辑器动作：打开 / 保存 / 冲突处理 / 响应文件监听。纯函数式地操作 useWorkbenchStore。 */
 import { useWorkbenchStore, isDirty, type EditorTab } from "@/stores/useWorkbenchStore";
-import { fsRead, fsReadRaw, fsWrite, changedLines, FsApiError, type FsWatchEvent } from "@/lib/fs-api";
+import {
+  fsMount,
+  fsPreviewUrl,
+  fsRead,
+  fsReadRaw,
+  fsStat,
+  fsWrite,
+  changedLines,
+  FsApiError,
+  type FsWatchEvent,
+} from "@/lib/fs-api";
 import { gitFile } from "@/lib/universal-api";
-import { isBinaryPreviewFile } from "@/lib/file-kinds";
+import { isAudioFile, isBinaryPreviewFile, isHtmlFile, isVideoFile } from "@/lib/file-kinds";
+
+const INLINE_MEDIA_MAX = 16 * 1024 * 1024; // ≤16MB 图片/PDF 兼容 Blob 预览；>16MB 或音视频直接走 2GB HTTP Range 流式挂载
 
 const st = () => useWorkbenchStore.getState();
 
@@ -16,6 +28,7 @@ export async function openFile(
   );
   const id = existing?.id ?? JSON.stringify(["file", cwd, path]);
   const binary = isBinaryPreviewFile(path);
+  const streamMedia = isVideoFile(path) || isAudioFile(path);
   st().openTab({
     id,
     cwd,
@@ -28,42 +41,135 @@ export async function openFile(
     preview: !opts.pin,
     ...(binary ? { view: "media" as const } : {}),
     ...(opts.external ? { external: true } : {}),
+    ...(existing?.largeFile ? { largeFile: true, mountToken: existing.mountToken } : {}),
     ...(existing?.mediaUrl ? { mediaUrl: existing.mediaUrl, mimeType: existing.mimeType, fileSize: existing.fileSize } : {}),
   });
   if (existing && !existing.error) {
     // 已打开：只定位（搜索结果跳行用），不重读
-    if (opts.line && !binary) st().patchTab(id, { view: "source", flashLines: [opts.line], flashAt: Date.now() });
+    if (opts.line && !binary && !existing.largeFile) {
+      st().patchTab(id, { view: "source", flashLines: [opts.line], flashAt: Date.now() });
+    }
     return;
   }
   try {
-    if (binary) {
-      const raw = await fsReadRaw(cwd, path);
-      const mediaUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(raw.blob) : "";
+    if (streamMedia) {
+      const [info, mountToken] = await Promise.all([fsStat(cwd, path), fsMount(cwd)]);
       st().patchTab(id, {
-        mediaUrl,
-        mimeType: raw.mimeType,
-        fileSize: raw.size,
-        mtimeMs: raw.mtimeMs,
+        mediaUrl: fsPreviewUrl(mountToken, path),
+        mountToken,
+        mimeType: info.mimeType,
+        fileSize: info.size,
+        mtimeMs: info.mtimeMs,
+        largeFile: info.size > INLINE_MEDIA_MAX,
         view: "media",
         loading: false,
-        error: mediaUrl ? undefined : "当前环境不支持本地媒体预览",
+        error: undefined,
       });
       return;
     }
+    if (binary) {
+      try {
+        const raw = await fsReadRaw(cwd, path, { inlineMax: INLINE_MEDIA_MAX });
+        const mediaUrl = typeof URL.createObjectURL === "function" ? URL.createObjectURL(raw.blob) : "";
+        st().patchTab(id, {
+          mediaUrl,
+          mimeType: raw.mimeType,
+          fileSize: raw.size,
+          mtimeMs: raw.mtimeMs,
+          view: "media",
+          loading: false,
+          error: mediaUrl ? undefined : "当前环境不支持本地媒体预览",
+        });
+        return;
+      } catch (err) {
+        if (err instanceof FsApiError && err.status === 413) {
+          const meta = (err.data && typeof err.data === "object" ? err.data : {}) as {
+            size?: number;
+            mtimeMs?: number;
+            mimeType?: string;
+            largeFile?: boolean;
+          };
+          if (meta.largeFile) {
+            const mountToken = await fsMount(cwd);
+            st().patchTab(id, {
+              mediaUrl: fsPreviewUrl(mountToken, path),
+              mountToken,
+              mimeType: meta.mimeType,
+              fileSize: meta.size,
+              mtimeMs: meta.mtimeMs ?? null,
+              largeFile: true,
+              view: "media",
+              loading: false,
+              error: undefined,
+            });
+            return;
+          }
+        }
+        throw err;
+      }
+    }
+
     const f = await fsRead(cwd, path);
     const hasCrlf = f.text.includes("\r\n");
     const normalized = f.text.replace(/\r\n/g, "\n");
+    let mountToken: string | undefined;
+    if (isHtmlFile(path)) {
+      mountToken = await fsMount(cwd).catch(() => undefined);
+    }
     st().patchTab(id, {
       text: normalized,
       savedText: normalized,
       eol: hasCrlf ? "\r\n" : "\n",
       mtimeMs: f.mtimeMs,
       fileSize: f.size,
+      largeFile: false,
+      ...(mountToken ? { mountToken } : {}),
       loading: false,
       error: undefined,
       ...(opts.line ? { view: "source" as const, flashLines: [opts.line], flashAt: Date.now() } : null),
     });
   } catch (e) {
+    // 文件 > 2MB（最高 2GB）：无缝切换至零内存流式/分块视图，不再报错拦住用户
+    if (e instanceof FsApiError && e.status === 413) {
+      const meta = (e.data && typeof e.data === "object" ? e.data : {}) as {
+        size?: number;
+        mtimeMs?: number;
+        largeFile?: boolean;
+      };
+      if (meta.largeFile) {
+        if (isHtmlFile(path)) {
+          try {
+            const mountToken = await fsMount(cwd);
+            st().patchTab(id, {
+              text: "",
+              savedText: "",
+              largeFile: true,
+              mountToken,
+              fileSize: meta.size,
+              mtimeMs: meta.mtimeMs ?? null,
+              view: "preview",
+              loading: false,
+              error: undefined,
+            });
+            return;
+          } catch (mountErr) {
+            st().patchTab(id, { loading: false, error: (mountErr as Error).message });
+            return;
+          }
+        }
+        st().patchTab(id, {
+          text: "",
+          savedText: "",
+          largeFile: true,
+          fileSize: meta.size,
+          mtimeMs: meta.mtimeMs ?? null,
+          view: "large",
+          loading: false,
+          error: undefined,
+        });
+        return;
+      }
+    }
     st().patchTab(id, { loading: false, error: (e as Error).message });
   }
 }
@@ -137,7 +243,7 @@ export function acceptDisk(id: string) {
 export async function applyWatchEvents(cwd: string, events: FsWatchEvent[]) {
   const touched = new Set(events.map((e) => e.path));
   const removed = new Set(events.filter((e) => e.type === "unlink").map((e) => e.path));
-  const tabs = st().tabs.filter((t: EditorTab) => t.kind === "file" && (!t.cwd || t.cwd === cwd) && touched.has(t.path) && !t.loading);
+  const tabs = st().tabs.filter((t: EditorTab) => t.kind === "file" && !t.largeFile && (!t.cwd || t.cwd === cwd) && touched.has(t.path) && !t.loading);
   await Promise.all(
     tabs.map(async (t) => {
       if (removed.has(t.path)) {

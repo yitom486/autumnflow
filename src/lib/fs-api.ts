@@ -23,6 +23,37 @@ export interface FsRawFile {
   size: number;
   mtimeMs: number | null;
 }
+export interface FsStatResult {
+  path: string;
+  size: number;
+  mtimeMs: number;
+  binary: boolean;
+  mimeType: string;
+  maxLargeSize: number;
+}
+export interface FsChunkResult {
+  path: string;
+  text: string;
+  startOffset: number;
+  endOffset: number;
+  size: number;
+  mtimeMs: number;
+  hasPrev: boolean;
+  hasNext: boolean;
+  binary: boolean;
+}
+export interface FsSearchFileMatch {
+  offset: number;
+  snippet: string;
+}
+export interface FsSearchFileResult {
+  path: string;
+  matches: FsSearchFileMatch[];
+  scannedBytes: number;
+  totalBytes: number;
+  truncated: boolean;
+  nextOffset: number | null;
+}
 export class FsApiError extends Error {
   constructor(public status: number, message: string, public data: unknown = {}) {
     super(message);
@@ -67,8 +98,88 @@ export const fsList = (
     })}`
   );
 export const fsRead = (cwd: string, path: string) => call<FsFile>(`${BASE}/read?${new URLSearchParams({ cwd, path })}`);
-export async function fsReadRaw(cwd: string, path: string): Promise<FsRawFile> {
-  const res = await apiFetch(`${BASE}/raw?${new URLSearchParams({ cwd, path })}`);
+export const fsStat = (cwd: string, path: string) => call<FsStatResult>(`${BASE}/stat?${new URLSearchParams({ cwd, path })}`);
+export const fsReadChunk = (
+  cwd: string,
+  path: string,
+  opts: { offset?: number; length?: number; alignLines?: boolean } = {},
+) =>
+  call<FsChunkResult>(
+    `${BASE}/chunk?${new URLSearchParams({
+      cwd,
+      path,
+      offset: String(Math.max(0, Math.floor(opts.offset ?? 0))),
+      ...(opts.length ? { length: String(opts.length) } : {}),
+      ...(opts.alignLines === false ? { alignLines: "0" } : {}),
+    })}`,
+  );
+export const fsSearchFile = (
+  cwd: string,
+  path: string,
+  query: string,
+  opts: { offset?: number; limit?: number; caseSensitive?: boolean } = {},
+) =>
+  call<FsSearchFileResult>(
+    `${BASE}/search-file?${new URLSearchParams({
+      cwd,
+      path,
+      q: query,
+      ...(opts.offset ? { offset: String(opts.offset) } : {}),
+      ...(opts.limit ? { limit: String(opts.limit) } : {}),
+      ...(opts.caseSensitive ? { caseSensitive: "1" } : {}),
+    })}`,
+  );
+
+const mountCache = new Map<string, Promise<string>>();
+/** 为工作区申请只读流式预览挂载令牌（同工作区内存复用）。 */
+export function fsMount(cwd: string): Promise<string> {
+  const existing = mountCache.get(cwd);
+  if (existing) return existing;
+  const req = post<{ mountToken: string }>("/mount", { cwd })
+    .then((r) => r.mountToken)
+    .catch((err) => {
+      mountCache.delete(cwd);
+      throw err;
+    });
+  mountCache.set(cwd, req);
+  return req;
+}
+
+function encodeRelSegments(relPath: string): string {
+  return relPath
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/");
+}
+
+/** 构造 2GB 零缓冲原生流式 / HTTP Range 预览 URL（支持相对资源解析）。 */
+export function fsPreviewUrl(mountToken: string, relPath: string): string {
+  return `${BASE}/preview/${mountToken}/${encodeRelSegments(relPath)}`;
+}
+
+/** 构造 100MB~2GB 超大 HTML 分段极速预览 URL（保留原 head CSS + base 相对资源）。 */
+export function fsHtmlSliceUrl(
+  mountToken: string,
+  relPath: string,
+  offset = 0,
+  length = 262_144,
+): string {
+  const params = new URLSearchParams({
+    offset: String(Math.max(0, Math.floor(offset))),
+    length: String(length),
+  });
+  return `${BASE}/preview-slice/${mountToken}/${encodeRelSegments(relPath)}?${params.toString()}`;
+}
+
+export async function fsReadRaw(cwd: string, path: string, opts: { inlineMax?: number } = {}): Promise<FsRawFile> {
+  const params = new URLSearchParams({
+    cwd,
+    path,
+    ...(opts.inlineMax ? { inlineMax: String(opts.inlineMax) } : {}),
+  });
+  const res = await apiFetch(`${BASE}/raw?${params.toString()}`);
   if (!res.ok) {
     let data: unknown = {};
     try {

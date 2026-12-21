@@ -30,12 +30,14 @@ const MarkdownWysiwyg = lazy(() => import("./MarkdownWysiwyg"));
 const HtmlFilePreview = lazy(() => import("./HtmlFilePreview"));
 const MediaFilePreview = lazy(() => import("./MediaFilePreview"));
 const BrowserPane = lazy(() => import("./BrowserPane"));
+const LargeFileViewer = lazy(() => import("./LargeFileViewer"));
 
 export const isNotebook = isNotebookFile;
 export const isMarkdown = isMarkdownFile;
-export function viewOf(t: EditorTab): "preview" | "wysiwyg" | "source" | "notebook" | "media" {
+export function viewOf(t: EditorTab): "preview" | "wysiwyg" | "source" | "notebook" | "media" | "large" {
   if (t.view) return t.view;
   if (isBinaryPreviewFile(t.path)) return "media";
+  if (t.largeFile) return isHtmlFile(t.path) ? "preview" : "large";
   if (isNotebook(t.path)) return "notebook";
   if (isMarkdown(t.path) || isHtmlFile(t.path) || isSvgFile(t.path)) return "preview";
   return "source";
@@ -419,13 +421,17 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
             <button title="统一对比" onClick={() => setDiffMode("unified")} className={cn("rounded p-1 hover:bg-accent", diffMode === "unified" && "text-foreground bg-accent")}><Rows2 className="h-3.5 w-3.5" /></button>
           </div>
         )}
-        {active?.kind === "file" && (isMarkdown(active.path) || isNotebook(active.path) || isHtmlFile(active.path) || isSvgFile(active.path)) && (
+        {active?.kind === "file" &&
+          ((!active.largeFile && (isMarkdown(active.path) || isNotebook(active.path) || isHtmlFile(active.path) || isSvgFile(active.path))) ||
+            (active.largeFile && isHtmlFile(active.path))) && (
           <div className="mr-1 flex h-6 items-center rounded-md border border-border p-0.5 text-[11px]" role="group" aria-label="视图">
-            {(isNotebook(active.path)
-              ? (["notebook", "source"] as const)
-              : isMarkdown(active.path)
-                ? (["preview", "wysiwyg", "source"] as const)
-                : (["preview", "source"] as const)
+            {(active.largeFile && isHtmlFile(active.path)
+              ? (["preview", "large"] as const)
+              : isNotebook(active.path)
+                ? (["notebook", "source"] as const)
+                : isMarkdown(active.path)
+                  ? (["preview", "wysiwyg", "source"] as const)
+                  : (["preview", "source"] as const)
             ).map((v) => (
               <button
                 key={v}
@@ -445,7 +451,7 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
             ))}
           </div>
         )}
-        {active?.kind === "file" && cwd && !activeBinary && (
+        {active?.kind === "file" && cwd && !activeBinary && !active.largeFile && (
           <div className="flex h-full items-center gap-1 px-2 text-[11px] text-muted-foreground">
             <button
               className="rounded px-1.5 py-0.5 hover:bg-accent hover:text-foreground flex items-center gap-1"
@@ -484,7 +490,7 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground">在文件树里单击预览、双击固定打开文件</div>
         ) : active.loading ? (
           <div className="flex h-full items-center justify-center text-xs text-muted-foreground"><Loader2 className="mr-2 h-4 w-4 animate-spin" />正在打开…</div>
-        ) : active.error && active.kind === "file" && !active.text && !active.mediaUrl ? (
+        ) : active.error && active.kind === "file" && !active.text && !active.mediaUrl && !active.largeFile ? (
           <div className="flex h-full items-center justify-center text-xs text-destructive">{active.error}</div>
         ) : active.kind === "browser" ? (
           <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载内置浏览器…</div>}>
@@ -496,13 +502,25 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
           <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载预览…</div>}>
             <MediaFilePreview tab={active} cwd={cwd} />
           </Suspense>
+        ) : viewOf(active) === "large" && cwd ? (
+          <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载大文件流式视图…</div>}>
+            <LargeFileViewer key={active.id} cwd={cwd} path={active.path} fileSize={active.fileSize} />
+          </Suspense>
         ) : viewOf(active) === "notebook" ? (
           <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载笔记本查看器…</div>}>
             <NotebookViewer text={active.text} />
           </Suspense>
         ) : viewOf(active) === "preview" && isHtmlFile(active.path) ? (
           <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载 HTML 预览…</div>}>
-            <HtmlFilePreview code={active.text} cwd={cwd} path={active.path} extraRoots={extraRoots} />
+            <HtmlFilePreview
+              code={active.text}
+              cwd={cwd}
+              path={active.path}
+              extraRoots={extraRoots}
+              mountToken={active.mountToken}
+              fileSize={active.fileSize}
+              largeFile={active.largeFile}
+            />
           </Suspense>
         ) : viewOf(active) === "preview" && isSvgFile(active.path) ? (
           <Suspense fallback={<div className="p-4 text-xs text-muted-foreground">正在加载 SVG 预览…</div>}>
@@ -569,7 +587,10 @@ export const EditorPane: React.FC<{ cwd: string | null }> = ({ cwd: workspace })
           {active.kind === "file" && activeBinary && (
             <span>{active.mimeType || "只读预览"}</span>
           )}
-          {active.kind === "file" && !activeBinary && (active.saving ? <span className="text-primary animate-pulse">保存中…</span> : isDirty(active) ? <span className="text-warning">● 未保存 · Ctrl/⌘+S 保存</span> : <span>已保存</span>)}
+          {active.kind === "file" && active.largeFile && !activeBinary && (
+            <span>大文件流式只读（上限 2GB）</span>
+          )}
+          {active.kind === "file" && !activeBinary && !active.largeFile && (active.saving ? <span className="text-primary animate-pulse">保存中…</span> : isDirty(active) ? <span className="text-warning">● 未保存 · Ctrl/⌘+S 保存</span> : <span>已保存</span>)}
           {active.kind === "diff" && <span>HEAD ↔ 工作区（只读）</span>}
           {active.kind === "browser" && <span>原生 Chromium · 支持 Agent 低成本 AXTree 操控</span>}
         </div>
