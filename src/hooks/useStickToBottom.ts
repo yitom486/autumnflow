@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef } from "react";
 import {
   captureReadingAnchor,
+  readStreamPacing,
   readingAnchorTop,
   stepFollowSpring,
   type ReadingAnchor,
@@ -12,8 +13,19 @@ export const STICK_THRESHOLD_PX = 80;
 /** 小数 DPI（125%/150%）下贴底 `scrollHeight - scrollTop - clientHeight` 可能有 ~1.5px 误差。 */
 const AT_BOTTOM_TOLERANCE_PX = 2;
 
-/** 仅对极小亚像素/边框抖动（≤ 4px）同步贴底；所有逐行增高（~22px+）与大块展开统一走 48ms 指数阻尼平滑上移。 */
+/** 仅对极小亚像素/边框抖动（≤ 4px）同步贴底；所有逐行增高（~22px+）与大块展开统一走二阶临界阻尼弹簧平滑上移。 */
 export const DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX = 4;
+
+/** 默认会话恢复瞬时落位窗口（ms），供 `restoreTo(null, undefined, { settleMs })` 显式启用。 */
+export const DEFAULT_RESTORE_SETTLE_WINDOW_MS = 600;
+
+export interface RestoreToOptions {
+  /**
+   * 切回/重新打开已贴底会话后，允许懒加载代码块（Shiki）、公式、表格与消息切片在该窗口内（ms）
+   * 同步瞬间落位到底部，避免历史长会话从顶部一路动画滚到底部。
+   */
+  settleMs?: number;
+}
 
 export interface UseStickToBottomOptions {
   /** Enable refresh-rate-independent exponential easing for large block expansions (default: true). */
@@ -64,6 +76,8 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const followLastTs = useRef<number>(0);
   const followEasedTop = useRef<number>(0);
   const followVelocity = useRef<number>(0);
+  /** 恢复到贴底会话后的瞬时落位窗口（ms 时间戳），窗口内历史内容水合直接同步贴底不从顶往下滚。 */
+  const restoreSettleUntilMs = useRef<number>(0);
 
   const syncScrollMetrics = useCallback((el: HTMLElement) => {
     lastTop.current = el.scrollTop;
@@ -113,6 +127,15 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
     const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
     const delta = maxTop - el.scrollTop;
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const inRestoreSettle = restoreSettleUntilMs.current > 0 && nowMs <= restoreSettleUntilMs.current;
+    if (restoreSettleUntilMs.current > 0 && nowMs > restoreSettleUntilMs.current) {
+      restoreSettleUntilMs.current = 0;
+    }
+    if (inRestoreSettle && (!readStreamPacing(nowMs).active || delta > 120)) {
+      snapToBottom();
+      return;
+    }
     const reducedMotion =
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
@@ -203,13 +226,20 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
   /** 放回某个位置；null = 立即贴底。 */
   const restoreTo = useCallback(
-    (top: number | null, anchor?: ReadingAnchor) => {
+    (top: number | null, anchor?: ReadingAnchor, restoreOptions?: RestoreToOptions) => {
       cancelFollowEase();
       readingAnchor.current = top === null ? undefined : anchor;
       setPinned(top === null);
       pendingTop.current = top;
-      if (top === null) snapToBottom();
-      else applyPending();
+      if (top === null) {
+        const settleMs = restoreOptions?.settleMs ?? 0;
+        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+        restoreSettleUntilMs.current = settleMs > 0 ? nowMs + settleMs : 0;
+        snapToBottom();
+      } else {
+        restoreSettleUntilMs.current = 0;
+        applyPending();
+      }
     },
     [cancelFollowEase, setPinned, snapToBottom, applyPending]
   );
@@ -230,6 +260,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
   const pauseFollowing = useCallback(() => {
     cancelFollowEase();
+    restoreSettleUntilMs.current = 0;
     setPinned(false);
     pendingTop.current = null;
     readingAnchor.current = undefined;

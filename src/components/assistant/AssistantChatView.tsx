@@ -98,7 +98,7 @@ import type { AgentCapabilitiesView, AgentSessionControlsView } from "../../../s
 import { partitionTurnContent } from "@/lib/threads";
 import type { UsageState } from "@/stores/useStudioStore";
 import { activeKey, sessionOf, useStudioStore } from "@/stores/useStudioStore";
-import { useStickToBottom } from "@/hooks/useStickToBottom";
+import { DEFAULT_RESTORE_SETTLE_WINDOW_MS, useStickToBottom } from "@/hooks/useStickToBottom";
 import { cn } from "@/lib/utils";
 import { MessageScroller } from "@/components/primitives/MessageScroller";
 import { ActionSwap, MagneticButton } from "@/components/atoms/MotionButtons";
@@ -1778,7 +1778,11 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     boundMessages.current = messages;
     if (boundKey.current === viewKey) return;
     const saved = sessionOf(useStudioStore.getState(), viewKey).ui.scroll;
-    restoreTo(saved && !saved.pinned ? saved.top : null, saved?.anchor);
+    restoreTo(
+      saved && !saved.pinned ? saved.top : null,
+      saved?.anchor,
+      { settleMs: DEFAULT_RESTORE_SETTLE_WINDOW_MS },
+    );
     boundKey.current = viewKey;
   }, [viewKey, contentReady, messages, restoreTo]);
 

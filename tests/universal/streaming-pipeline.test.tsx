@@ -644,6 +644,113 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
     }
     expect(Math.abs(s60.top - s240.top)).toBeLessThan(0.05);
   });
+
+  it("snaps synchronously without top-to-bottom spring animation when reopening a bottom-pinned session", async () => {
+    let now = 2000;
+    const rafQueue: Array<(ts: number) => void> = [];
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let resizeCb: ResizeObserverCallback | null = null;
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    let scrollTop = 0;
+    let scrollHeight = 500;
+    const clientHeight = 500;
+    let viewportEl: HTMLDivElement | null = null;
+    let contentEl: HTMLDivElement | null = null;
+    let restoreFn: ((top: number | null, anchor?: undefined, opts?: { settleMs?: number }) => void) | null = null;
+
+    function Harness() {
+      const { viewportRef, contentRef, restoreTo } = useStickToBottom<HTMLDivElement>();
+      restoreFn = restoreTo;
+      return (
+        <div
+          ref={(el) => {
+            viewportRef.current = el;
+            viewportEl = el;
+          }}
+        >
+          <div
+            ref={(el) => {
+              contentRef.current = el;
+              contentEl = el;
+            }}
+          />
+        </div>
+      );
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => {
+        root.render(<Harness />);
+      });
+      const viewport = viewportEl!;
+      const content = contentEl!;
+      Object.defineProperty(viewport, "scrollTop", {
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = Math.max(0, Math.min(v, Math.max(0, scrollHeight - clientHeight)));
+        },
+        configurable: true,
+      });
+      Object.defineProperty(viewport, "scrollHeight", { get: () => scrollHeight, configurable: true });
+      Object.defineProperty(viewport, "clientHeight", { get: () => clientHeight, configurable: true });
+
+      // Reopen bottom-pinned conversation (`restoreTo(null, undefined, { settleMs: 600 })` before lazy markdown/Shiki expands)
+      restoreFn!(null, undefined, { settleMs: 600 });
+      expect(scrollTop).toBe(0);
+
+      // Wave 1 (50ms): historical messages mount -> 2500px; must snap instantly (zero rAF animation!)
+      now += 50;
+      scrollHeight = 2500;
+      resizeCb!(
+        [{ target: content, contentRect: { width: 600, height: 2500 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollTop).toBe(2000);
+      expect(rafQueue).toHaveLength(0);
+
+      // Wave 2 (150ms): lazy Shiki code blocks expand -> 4200px; still snaps instantly
+      now += 150;
+      scrollHeight = 4200;
+      resizeCb!(
+        [{ target: content, contentRect: { width: 600, height: 4200 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollTop).toBe(3700);
+      expect(rafQueue).toHaveLength(0);
+
+      // After settle window (> 600ms), normal live growth resumes smooth 2nd-order spring
+      now += 650;
+      scrollHeight = 4236;
+      resizeCb!(
+        [{ target: content, contentRect: { width: 600, height: 4236 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollTop).toBe(3700);
+      expect(rafQueue.length).toBeGreaterThan(0);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("snapshot-vs-delta streaming, projection ref stability, and tool card windowing", () => {
