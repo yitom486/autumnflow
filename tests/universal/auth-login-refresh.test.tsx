@@ -4,15 +4,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UniversalAuthModal } from "../../src/components/universal/AuthModal";
 import type { AgentSummary } from "../../src/lib/universal-api";
 
-const { refreshAgentLogin, authenticateAgent } = vi.hoisted(() => ({
+const { refreshAgentLogin, authenticateAgent, fetchAgentAccounts } = vi.hoisted(() => ({
   refreshAgentLogin: vi.fn(),
   authenticateAgent: vi.fn(),
+  fetchAgentAccounts: vi.fn(),
 }));
 
 vi.mock("../../src/lib/universal-api", async original => ({
   ...(await original<typeof import("../../src/lib/universal-api")>()),
   refreshAgentLogin,
   authenticateAgent,
+  fetchAgentAccounts,
 }));
 
 function codexAgent(): AgentSummary {
@@ -32,7 +34,29 @@ function codexAgent(): AgentSummary {
 beforeEach(() => {
   refreshAgentLogin.mockReset();
   authenticateAgent.mockReset();
+  fetchAgentAccounts.mockReset();
   refreshAgentLogin.mockResolvedValue({ refreshed: { auth: true, config: false } });
+  fetchAgentAccounts.mockResolvedValue({
+    agentId: "codex",
+    provider: "codex",
+    supportedModes: ["browser", "device-code"],
+    activeAccountId: "system-default",
+    accounts: [
+      {
+        id: "system-default",
+        provider: "codex",
+        label: "系统默认 (~/.codex)",
+        email: null,
+        subtitle: "未登录",
+        isSystemDefault: true,
+        active: true,
+        signedIn: false,
+        createdAt: 0,
+      },
+    ],
+    flow: null,
+    canSaveCurrentSnapshot: false,
+  });
 });
 
 afterEach(() => {

@@ -4,7 +4,9 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import type { AgentSummary, PendingElicitation } from "@/lib/universal-api";
 import { authenticateAgent, refreshAgentLogin } from "@/lib/universal-api";
+import { resolveAccountProvider } from "../../../shared/agent-accounts";
 import { AcpAuthTerminal } from "./AcpAuthTerminal";
+import { AccountManagerSection } from "./AccountManagerSection";
 import { ElicitationCard, type ElicitationCardProps } from "./ElicitationCard";
 
 function errorMessage(err: unknown): string {
@@ -52,6 +54,7 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({
   const activeMethod = methodId || methods[0]?.id || "";
   const nativeCodex = agent?.runtimeId === "codex-native";
   const canRefreshLocalLogin = agent?.id === "codex" || /codex-acp/i.test(agent?.command || "");
+  const accountProvider = resolveAccountProvider(agent?.id, agent?.runtimeId, agent?.command);
 
   const refreshLocalLogin = async () => {
     if (!agent) return;
@@ -90,12 +93,12 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-background/80">
-      <div role="dialog" aria-modal="true" aria-label="智能体认证" className="w-full max-w-lg max-h-[90vh] overflow-y-auto rounded-2xl border border-border bg-card p-6 text-foreground space-y-4">
+      <div role="dialog" aria-modal="true" aria-label="智能体认证" className="w-full max-w-xl max-h-[90vh] overflow-y-auto rounded-2xl border border-border bg-card p-6 text-foreground space-y-4">
         <div className="flex items-center justify-between border-b border-border pb-3">
           <div className="flex items-center gap-2">
             <ShieldCheck className="w-5 h-5 text-success" />
             <div>
-              <h2 className="font-bold">认证 · {agent?.title || agent?.id}</h2>
+              <h2 className="font-bold">账号与认证 · {agent?.title || agent?.id}</h2>
               <p className="text-xs text-muted-foreground font-mono">{agent?.command} {(agent?.args || []).join(" ")}</p>
             </div>
           </div>
@@ -103,6 +106,17 @@ export const UniversalAuthModal: React.FC<UniversalAuthModalProps> = ({
             <X className="w-5 h-5" />
           </button>
         </div>
+
+        {accountProvider && agent && (
+          <AccountManagerSection
+            agentId={agent.id}
+            onAuthenticated={onAuthenticated}
+            onStartTerminal={(term) => {
+              setMsg(null);
+              setTerminal(term);
+            }}
+          />
+        )}
 
         {authOk === true && (
           <div className="p-3 rounded-xl bg-success/10 border border-success/30 text-xs text-success">

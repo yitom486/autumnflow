@@ -915,6 +915,114 @@ export async function authenticateAgent(agentId: string, methodId: string) {
   return res;
 }
 
+export type {
+  AccountProviderId,
+  AgentAccountsSnapshot,
+  HostSignInFlowView,
+  ManagedAccountView,
+  SignInMode,
+  SignInPhase,
+} from "../../shared/agent-accounts";
+
+async function accountApiRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await apiFetch(path, {
+    headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) },
+    ...init,
+  });
+  const data = (await res.json()) as { ok?: boolean; error?: string } & T;
+  if (!res.ok || data.ok === false) {
+    throw new Error(data.error || `请求失败 (${res.status})`);
+  }
+  return data;
+}
+
+export async function fetchAgentAccounts(agentId: string) {
+  const data = await accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+  }>(`/api/universal/agents/${encodeURIComponent(agentId)}/accounts`);
+  return data.snapshot;
+}
+
+export async function selectAgentAccount(agentId: string, accountId: string) {
+  const data = await accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+  }>(`/api/universal/agents/${encodeURIComponent(agentId)}/accounts/select`, {
+    method: "POST",
+    body: JSON.stringify({ accountId }),
+  });
+  return data.snapshot;
+}
+
+export async function createAgentAccount(agentId: string, label?: string) {
+  const data = await accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+  }>(`/api/universal/agents/${encodeURIComponent(agentId)}/accounts/create`, {
+    method: "POST",
+    body: JSON.stringify({ label }),
+  });
+  return data.snapshot;
+}
+
+export async function saveCurrentAgentAccount(agentId: string, label?: string) {
+  const data = await accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+  }>(`/api/universal/agents/${encodeURIComponent(agentId)}/accounts/save-current`, {
+    method: "POST",
+    body: JSON.stringify({ label }),
+  });
+  return data.snapshot;
+}
+
+export async function deleteAgentAccount(agentId: string, accountId: string) {
+  const data = await accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+  }>(
+    `/api/universal/agents/${encodeURIComponent(agentId)}/accounts/${encodeURIComponent(accountId)}`,
+    { method: "DELETE" },
+  );
+  return data.snapshot;
+}
+
+export async function startAgentSignIn(
+  agentId: string,
+  opts: {
+    mode?: import("../../shared/agent-accounts").SignInMode;
+    accountId?: string;
+    label?: string;
+  } = {},
+) {
+  return accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+    terminal?: { ptyId: string; cwd: string };
+  }>(`/api/universal/agents/${encodeURIComponent(agentId)}/sign-in/start`, {
+    method: "POST",
+    body: JSON.stringify(opts),
+  });
+}
+
+export async function submitAgentSignInCode(agentId: string, flowId: string, code: string) {
+  const data = await accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+  }>(
+    `/api/universal/agents/${encodeURIComponent(agentId)}/sign-in/${encodeURIComponent(flowId)}/code`,
+    {
+      method: "POST",
+      body: JSON.stringify({ code }),
+    },
+  );
+  return data.snapshot;
+}
+
+export async function cancelAgentSignIn(agentId: string, flowId: string) {
+  const data = await accountApiRequest<{
+    snapshot: import("../../shared/agent-accounts").AgentAccountsSnapshot;
+  }>(
+    `/api/universal/agents/${encodeURIComponent(agentId)}/sign-in/${encodeURIComponent(flowId)}/cancel`,
+    { method: "POST" },
+  );
+  return data.snapshot;
+}
+
 export async function logoutAgent(agentId: string) {
   return withChordRef(AgentRuntime, { agentId }, (ref) => ref.logout(BACKGROUND_CONTEXT));
 }

@@ -350,15 +350,25 @@ export const AgentStatusChip: React.FC<{
                   </span>
                 </div>
               )}
-              {!connected ? (
+              {!connected && (
                 <Button size="sm" onClick={() => { onConnect(); }} disabled={connecting} className="h-7 px-2.5 text-xs gap-1.5">
                   <Plug className="w-3 h-3" /> {connecting ? "连接中" : "连接"}
                 </Button>
-              ) : authOk === false ? (
-                <Button size="sm" variant="outline" onClick={() => { setOpen(false); onOpenAuth(); }} className="h-7 px-2.5 text-xs gap-1.5 border-warning/40 text-warning hover:bg-warning/10">
-                  <ShieldAlert className="w-3 h-3" /> 去认证
-                </Button>
-              ) : null}
+              )}
+              <Button
+                size="sm"
+                variant={authOk === false ? "outline" : "ghost"}
+                onClick={() => { setOpen(false); onOpenAuth(); }}
+                className={
+                  authOk === false
+                    ? "h-7 px-2.5 text-xs gap-1.5 border-warning/40 text-warning hover:bg-warning/10"
+                    : "h-7 px-2.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
+                }
+                title="管理账号、重新登录或一键切换账号"
+              >
+                {authOk === false ? <ShieldAlert className="w-3 h-3" /> : <KeyRound className="w-3 h-3" />}
+                {authOk === false ? "去认证" : "账号与登录"}
+              </Button>
               {connected && (
                 <Button size="sm" variant="ghost" onClick={() => { setOpen(false); onLogout(); }} className="h-7 px-2.5 text-xs gap-1.5 text-muted-foreground hover:text-destructive">
                   <LogOut className="w-3 h-3" /> 退出登录

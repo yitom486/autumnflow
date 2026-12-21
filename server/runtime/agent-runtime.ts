@@ -9,6 +9,8 @@
  * rewinding, and compaction work uniformly across every runtime.
  */
 import { terminalContext, terminalPrompt } from "../../shared/terminal-context";
+import { resolveAccountProvider } from "../../shared/agent-accounts";
+import { getManagedAccountsStore } from "./accounts-store";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk/unstable";
@@ -263,6 +265,7 @@ export class ManagedAgentRuntime {
   private startedAt: string | null = null;
   private lastQuota: AcpAgentQuota | null = null;
   private configuredMcpServers: unknown[] = [];
+  private readonly pendingTerminalAccounts = new Map<string, { provider: "opencode"; accountId: string }>();
 
   constructor(profile: RuntimeAgentProfile, callbacks: ManagedRuntimeCallbacks = {}) {
     this.profile = profile;
@@ -356,8 +359,16 @@ export class ManagedAgentRuntime {
 
   private buildExtraEnv(): Record<string, string | undefined> {
     const env: Record<string, string | undefined> = { ...this.profile.env };
-    if (this.profile.runtimeId === "codex-native") {
-      const codexHome = resolveNativeCodexHome({ ...process.env, ...this.profile.env });
+    const provider = resolveAccountProvider(
+      this.profile.id,
+      this.profile.runtimeId,
+      this.profile.command,
+    );
+    if (provider) {
+      Object.assign(env, getManagedAccountsStore().resolveRuntimeEnv(provider));
+    }
+    if (this.profile.runtimeId === "codex-native" && !env.CODEX_HOME) {
+      const codexHome = resolveNativeCodexHome({ ...process.env, ...env });
       if (codexHome) env.CODEX_HOME = codexHome;
     }
     return env;
@@ -831,14 +842,47 @@ export class ManagedAgentRuntime {
     return { ok: true };
   }
 
+  startManagedTerminalAuth(
+    args: string[],
+    extraEnv: Record<string, string>,
+    meta?: { provider: "opencode"; accountId: string },
+  ): { ptyId: string; cwd: string } {
+    const executable = whichCommand(this.profile.command) || this.profile.command;
+    const method: acp.AuthMethodTerminal = {
+      id: "managed-terminal-login",
+      name: "终端登录",
+      args,
+      env: extraEnv,
+    };
+    const terminal = this.terminalAuth.start(executable, method, args);
+    if (meta) {
+      this.pendingTerminalAccounts.set(terminal.ptyId, meta);
+    }
+    return terminal;
+  }
+
   async finishTerminalAuth(ptyId: string): Promise<AgentRuntimeStatusView> {
+    const pendingMeta = this.pendingTerminalAccounts.get(ptyId);
+    this.pendingTerminalAccounts.delete(ptyId);
     this.terminalAuth.finish(ptyId);
-    await this.disconnect("Completing terminal authentication");
-    return this.connect();
+    if (pendingMeta?.provider === "opencode") {
+      getManagedAccountsStore().refreshOpenCodeAccountMetadata(pendingMeta.accountId, true);
+    }
+    return this.reconnectAfterAccountChange("Completing terminal authentication");
   }
 
   cancelTerminalAuth(ptyId: string): void {
+    this.pendingTerminalAccounts.delete(ptyId);
     this.terminalAuth.cancel(ptyId);
+  }
+
+  async reconnectAfterAccountChange(reason = "Account changed"): Promise<AgentRuntimeStatusView> {
+    this.lastQuota = null;
+    this.emitStatus();
+    await this.disconnect(reason);
+    const status = await this.connect();
+    void this.refreshQuota(undefined, true).catch(() => {});
+    return status;
   }
 
   async logout(): Promise<void> {
