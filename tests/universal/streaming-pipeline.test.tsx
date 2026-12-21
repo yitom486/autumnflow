@@ -222,11 +222,30 @@ describe("smooth stream math and surrogate safety", () => {
     expect(rendered.length).toBeGreaterThan(afterFirst4ms);
     expect(rendered.length).toBeLessThan(grown.length);
 
-    // Turn finishes -> immediately snaps to full text synchronously
+    // Turn finishes with remaining buffer -> smoothly drains over 90ms instead of popping in 1 frame
     await act(async () => {
       root.render(<Harness text={grown} running={false} />);
     });
+    expect(rendered.length).toBeLessThan(grown.length);
+    expect(rafQueue.length).toBeGreaterThan(0);
+
+    // Advance 45ms -> halfway drained
+    await act(async () => {
+      now += 45;
+      const cb = rafQueue.shift()!;
+      cb(now);
+    });
+    expect(rendered.length).toBeGreaterThan(afterFirst4ms);
+    expect(rendered.length).toBeLessThan(grown.length);
+
+    // Advance past 90ms -> finishes cleanly at full text and disarms
+    await act(async () => {
+      now += 60;
+      const cb = rafQueue.shift()!;
+      cb(now);
+    });
     expect(rendered).toBe(grown);
+    expect(rafQueue).toHaveLength(0);
 
     await act(async () => root.unmount());
     host.remove();
@@ -558,12 +577,14 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
       scrollHeight = 1024;
       observeResize();
       expect(scrollTop).toBe(600);
+      expect(viewport.dataset.stickPinned).toBe("true");
       expect(rafQueue.length).toBeGreaterThan(0);
 
       now += 16;
       rafQueue.shift()!(now);
       expect(scrollTop).toBeGreaterThan(600);
       expect(scrollTop).toBeLessThan(624);
+      expect(viewport.dataset.stickPinned).toBe("true");
 
       let frames = 1;
       while (rafQueue.length > 0 && frames < 20) {
@@ -573,6 +594,11 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
       }
       expect(scrollTop).toBe(624);
       expect(frames).toBeGreaterThanOrEqual(4);
+      expect(viewport.dataset.stickPinned).toBe("true");
+
+      // User wheels upward -> immediately detaches and exposes Jump-to-latest
+      viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -40, bubbles: true }));
+      expect(viewport.dataset.stickPinned).toBe("false");
     } finally {
       await act(async () => root.unmount());
       host.remove();

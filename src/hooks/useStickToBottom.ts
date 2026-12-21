@@ -71,6 +71,17 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     lastClientHeight.current = el.clientHeight;
   }, []);
 
+  const setPinned = useCallback((next: boolean) => {
+    pinned.current = next;
+    const el = viewportRef.current;
+    if (el) {
+      const value = next ? "true" : "false";
+      if (el.dataset.stickPinned !== value) {
+        el.dataset.stickPinned = value;
+      }
+    }
+  }, []);
+
   const cancelFollowEase = useCallback(() => {
     if (followRaf.current !== null && typeof window !== "undefined") {
       window.cancelAnimationFrame(followRaf.current);
@@ -137,7 +148,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       if (node.scrollTop < Math.min(lastTop.current, followEasedTop.current) - 1.5) {
         followRaf.current = null;
         followVelocity.current = 0;
-        pinned.current = false;
+        setPinned(false);
         syncScrollMetrics(node);
         return;
       }
@@ -174,7 +185,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     };
 
     followRaf.current = window.requestAnimationFrame(tick);
-  }, [smoothFollow, instantThresholdPx, cancelFollowEase, snapToBottom, syncScrollMetrics]);
+  }, [smoothFollow, instantThresholdPx, cancelFollowEase, setPinned, snapToBottom, syncScrollMetrics]);
 
   const applyPending = useCallback(() => {
     const el = viewportRef.current;
@@ -195,12 +206,12 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     (top: number | null, anchor?: ReadingAnchor) => {
       cancelFollowEase();
       readingAnchor.current = top === null ? undefined : anchor;
-      pinned.current = top === null;
+      setPinned(top === null);
       pendingTop.current = top;
       if (top === null) snapToBottom();
       else applyPending();
     },
-    [cancelFollowEase, snapToBottom, applyPending]
+    [cancelFollowEase, setPinned, snapToBottom, applyPending]
   );
 
   // Read geometry only when leaving a session or prepending a page, never
@@ -219,11 +230,11 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
   const pauseFollowing = useCallback(() => {
     cancelFollowEase();
-    pinned.current = false;
+    setPinned(false);
     pendingTop.current = null;
     readingAnchor.current = undefined;
     if (viewportRef.current) syncScrollMetrics(viewportRef.current);
-  }, [cancelFollowEase, syncScrollMetrics]);
+  }, [cancelFollowEase, setPinned, syncScrollMetrics]);
 
   const preserveReadingPosition = useCallback(() => {
     pauseFollowing();
@@ -235,6 +246,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     const content = contentRef.current;
     if (!el || !content) return;
     syncScrollMetrics(el);
+    el.dataset.stickPinned = pinned.current ? "true" : "false";
 
     const onScroll = () => {
       const delta = el.scrollTop - lastTop.current;
@@ -249,7 +261,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       // Layout-only scroll events must not detach a pinned bottom reader
       // or reattach a paused reader near the bottom.
       if (delta < -1 && remaining > AT_BOTTOM_TOLERANCE_PX && userScrollbarMove) pauseFollowing();
-      else if (delta > 0 && remaining <= AT_BOTTOM_TOLERANCE_PX) pinned.current = true;
+      else if (delta > 0 && remaining <= AT_BOTTOM_TOLERANCE_PX) setPinned(true);
     };
     const onPointerDown = (e: PointerEvent) => {
       if (e.target !== el) {
@@ -345,7 +357,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       el.removeEventListener("click", onDisclosure, true);
       ro.disconnect();
     };
-  }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase, syncScrollMetrics]);
+  }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase, setPinned, syncScrollMetrics]);
 
   return { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending };
 }

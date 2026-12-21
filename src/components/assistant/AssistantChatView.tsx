@@ -1862,7 +1862,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           scrollToBottomOnThreadSwitch={false}
           tabIndex={0}
           aria-label="会话消息"
-          className="flex-1 overflow-y-auto [overflow-anchor:none] [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+          className="group/viewport flex-1 overflow-y-auto [overflow-anchor:none] [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           <ThreadPrimitive.Empty>
             {conversationLoadError ? (
@@ -1977,7 +1977,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
                 size="sm"
                 data-testid="scroll-to-bottom"
                 onClick={() => restoreTo(null)}
-                className="absolute bottom-4 h-9 pointer-events-auto rounded-full border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 hover:text-primary-foreground disabled:invisible"
+                className="absolute bottom-4 h-9 pointer-events-auto rounded-full border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 hover:text-primary-foreground disabled:invisible group-data-[stick-pinned=true]/viewport:invisible group-data-[stick-pinned=true]/viewport:pointer-events-none"
               >
                 <ArrowDown className="size-4 text-primary-foreground" />
                 跳到最新

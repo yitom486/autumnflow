@@ -889,6 +889,7 @@ const AcpMarkdownContent = memo(() => {
    * - 代码高亮（`@streamdown/code`）与公式（`@streamdown/math`）按需懒加载，不阻塞首屏。
    */
   const smoothText = useSmoothStreamText(part.text, isRunning);
+  const isVisuallyStreaming = isRunning || smoothText.length < part.text.length;
   const incrementalNormalizeRef = useRef<((md: string) => string) | null>(null);
   if (incrementalNormalizeRef.current === null) {
     incrementalNormalizeRef.current = createIncrementalBlockTransform(normalizeForStreamdown);
@@ -900,16 +901,16 @@ const AcpMarkdownContent = memo(() => {
   const activePlugins = useStreamdownPlugins(normalized);
 
   const openMermaidTail = useMemo(
-    () => (isRunning ? extractOpenMermaidTail(smoothText) : null),
-    [isRunning, smoothText],
+    () => (isVisuallyStreaming ? extractOpenMermaidTail(smoothText) : null),
+    [isVisuallyStreaming, smoothText],
   );
   const streamCtx = useMemo<StreamingMarkdownContextValue>(
-    () => ({ isStreaming: isRunning, openMermaidTail }),
-    [isRunning, openMermaidTail],
+    () => ({ isStreaming: isVisuallyStreaming, openMermaidTail }),
+    [isVisuallyStreaming, openMermaidTail],
   );
 
-  const everStreamedRef = useRef(isRunning);
-  if (isRunning) {
+  const everStreamedRef = useRef(isVisuallyStreaming);
+  if (isVisuallyStreaming) {
     everStreamedRef.current = true;
   }
 
@@ -917,12 +918,12 @@ const AcpMarkdownContent = memo(() => {
     <StreamingMarkdownContext.Provider value={streamCtx}>
       <div className="acp-md af-streamdown acp-preview-body min-w-0 max-w-full text-sm leading-relaxed break-words text-foreground">
         <Streamdown
-          mode={isRunning || everStreamedRef.current ? "streaming" : "static"}
-          isAnimating={isRunning}
+          mode={isVisuallyStreaming || everStreamedRef.current ? "streaming" : "static"}
+          isAnimating={isVisuallyStreaming}
           animated={false}
           components={streamdownComponents}
           caret={undefined}
-          parseIncompleteMarkdown={isRunning}
+          parseIncompleteMarkdown={isVisuallyStreaming}
           plugins={activePlugins}
           rehypePlugins={STREAMDOWN_REHYPE_PLUGINS}
           controls={STREAMDOWN_CONTROLS}

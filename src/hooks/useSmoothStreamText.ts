@@ -106,10 +106,10 @@ export function useSmoothStreamText(
 
     if (
       bypassInTest ||
-      !isStreaming ||
       typeof window === "undefined" ||
       typeof window.requestAnimationFrame !== "function" ||
-      reducedMotion
+      reducedMotion ||
+      (!isStreaming && engine.shownLength >= text.length)
     ) {
       cancelScheduled();
       engine.snapToEnd(text, nowMs, isStreaming);
@@ -154,14 +154,28 @@ export function useSmoothStreamText(
         coalesce: isDocumentHidden(),
         stepMs: DRIP_FRAME_STEP_MS,
       });
-      reportStreamPacing(
-        {
-          active: currentLive && result.nextWakeMs !== null,
-          visualRate: engine.rate,
-          backlogWeight: engine.backlogWeight,
-        },
-        tickNow,
-      );
+      const stillActive = result.nextWakeMs !== null;
+      if (stillActive) {
+        reportStreamPacing(
+          {
+            active: true,
+            visualRate: engine.rate,
+            backlogWeight: engine.backlogWeight,
+          },
+          tickNow,
+        );
+      } else if (!currentLive) {
+        resetStreamPacing();
+      } else {
+        reportStreamPacing(
+          {
+            active: false,
+            visualRate: engine.rate,
+            backlogWeight: 0,
+          },
+          tickNow,
+        );
+      }
       if (result.shownChanged) {
         setDisplayedLen(result.shown);
       }
@@ -176,19 +190,32 @@ export function useSmoothStreamText(
 
     const ingested = engine.ingest({
       text,
-      live: true,
+      live: isStreaming,
       nowMs,
       coalesce: isDocumentHidden(),
       stepMs: DRIP_FRAME_STEP_MS,
     });
-    reportStreamPacing(
-      {
-        active: ingested.nextWakeMs !== null,
-        visualRate: engine.rate,
-        backlogWeight: engine.backlogWeight,
-      },
-      nowMs,
-    );
+    if (ingested.nextWakeMs !== null) {
+      reportStreamPacing(
+        {
+          active: true,
+          visualRate: engine.rate,
+          backlogWeight: engine.backlogWeight,
+        },
+        nowMs,
+      );
+    } else if (!isStreaming) {
+      resetStreamPacing();
+    } else {
+      reportStreamPacing(
+        {
+          active: false,
+          visualRate: engine.rate,
+          backlogWeight: 0,
+        },
+        nowMs,
+      );
+    }
     if (ingested.shownChanged) {
       setDisplayedLen(ingested.shown);
     }
@@ -212,7 +239,7 @@ export function useSmoothStreamText(
     };
   }, []);
 
-  if (bypassInTest || !isStreaming || displayedLen >= text.length) {
+  if (bypassInTest || displayedLen >= text.length) {
     return text;
   }
   return text.slice(0, snapToSafeCodepointEnd(text, displayedLen));

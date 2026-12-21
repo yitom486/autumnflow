@@ -250,6 +250,39 @@ describe("AdaptiveDripEngine state machine", () => {
     expect(c2.shown).toBe(5);
     expect(c2.nextWakeMs).toBeNull();
   });
+
+  it("drains remaining tail buffer linearly over 90ms when live flips false, and snaps immediately if already caught up", () => {
+    const engine = new AdaptiveDripEngine("前文：", 1000, true);
+    const text = "前文：这是一段在回合结束时还没吐完的收尾文字。";
+    engine.ingest({ text, live: true, nowMs: 1000 });
+    // Advance one frame so buffer still has remaining tail
+    const liveStep = engine.step({ text, live: true, nowMs: 1016 });
+    expect(liveStep.shown).toBeLessThan(text.length);
+
+    // Turn ends (`live: false`) -> enters 90ms draining phase instead of popping instantly
+    const endIngest = engine.ingest({ text, live: false, nowMs: 1020 });
+    expect(endIngest.phase).toBe("draining");
+    expect(endIngest.nextWakeMs).not.toBeNull();
+
+    // Halfway through 90ms drain (~45ms) -> smoothly progressing, not snapped yet
+    const mid = engine.step({ text, live: false, nowMs: 1020 + DRIP_DRAIN_MS / 2 });
+    expect(mid.phase).toBe("draining");
+    expect(mid.shown).toBeGreaterThan(liveStep.shown);
+    expect(mid.shown).toBeLessThan(text.length);
+
+    // At 90ms -> cleanly finishes in `done` phase and disarms
+    const done = engine.step({ text, live: false, nowMs: 1020 + DRIP_DRAIN_MS + 1 });
+    expect(done.shown).toBe(text.length);
+    expect(done.phase).toBe("done");
+    expect(done.nextWakeMs).toBeNull();
+
+    // Already caught-up engine finishes immediately with zero extra frames
+    const caughtUp = new AdaptiveDripEngine("已完整显示", 2000, true);
+    const instantEnd = caughtUp.ingest({ text: "已完整显示", live: false, nowMs: 2010 });
+    expect(instantEnd.shown).toBe(5);
+    expect(instantEnd.phase).toBe("done");
+    expect(instantEnd.nextWakeMs).toBeNull();
+  });
 });
 
 describe("createIncrementalBlockTransform for Streamdown normalization", () => {

@@ -411,6 +411,11 @@ export class AdaptiveDripEngine {
     this.hasObservedArrival = false;
   }
 
+  /** Number of characters currently revealed by the drip engine. */
+  get shownLength(): number {
+    return this.shown;
+  }
+
   /** Remaining unrevealed buffer in visual-weight units (used by adaptive scroll follow). */
   get backlogWeight(): number {
     const remainingChars = Math.max(0, this.lastLen - this.cursor);
@@ -450,10 +455,32 @@ export class AdaptiveDripEngine {
     const jumpSize = len - this.shown;
     const isSnapshotJump = jumpSize >= DRIP_SNAPSHOT_SNAP_THRESHOLD_CHARS;
 
-    if (instant || !live || !isAppend || len < this.lastLen || isSnapshotJump) {
+    if (instant || !isAppend || len < this.lastLen || isSnapshotJump) {
       const shownChanged = this.shown !== len;
       this.snapToEnd(text, nowMs, live);
       return { shown: this.shown, shownChanged, phase: this.phase, nextWakeMs: null };
+    }
+
+    if (!live) {
+      if (coalesce || this.shown >= len) {
+        const shownChanged = this.shown !== len;
+        this.snapToEnd(text, nowMs, false);
+        return { shown: this.shown, shownChanged, phase: this.phase, nextWakeMs: null };
+      }
+      if (len > this.lastLen) {
+        this.recordArrival(text, nowMs);
+      }
+      if (this.phase !== "draining") {
+        this.phase = "draining";
+        this.drainStartedAtMs = nowMs;
+        this.drainFrom = this.shown;
+      }
+      return {
+        shown: this.shown,
+        shownChanged: false,
+        phase: this.phase,
+        nextWakeMs: stepMs,
+      };
     }
 
     if (coalesce) {
@@ -530,7 +557,7 @@ export class AdaptiveDripEngine {
     const jumpSize = len - this.shown;
     const isSnapshotJump = jumpSize >= DRIP_SNAPSHOT_SNAP_THRESHOLD_CHARS;
 
-    if (instant || !live || !isAppend || len < this.lastLen || isSnapshotJump) {
+    if (instant || !isAppend || len < this.lastLen || isSnapshotJump) {
       const shownChanged = this.shown !== len;
       this.snapToEnd(text, nowMs, live);
       return { shown: this.shown, shownChanged, phase: this.phase, nextWakeMs: null };
@@ -540,13 +567,18 @@ export class AdaptiveDripEngine {
       return this.stepCoalesced(text, live, nowMs);
     }
 
+    if (!live && this.shown >= len) {
+      this.snapToEnd(text, nowMs, false);
+      return { shown: this.shown, shownChanged: false, phase: "done", nextWakeMs: null };
+    }
+
     const wasBehind =
       (this.phase === "streaming" && this.cursor < this.lastLen) ||
       (this.phase === "draining" && this.shown < this.lastLen);
-    const stalled = wasBehind && nowMs - this.lastTickMs > DRIP_STALL_SNAP_MS;
+    const stalled = live && wasBehind && nowMs - this.lastTickMs > DRIP_STALL_SNAP_MS;
 
     // Fresh turn starting from empty
-    if (this.lastLen === 0 && this.shown === 0 && len > 0 && len <= DRIP_INITIAL_SEED_MAX_CHARS) {
+    if (live && this.lastLen === 0 && this.shown === 0 && len > 0 && len <= DRIP_INITIAL_SEED_MAX_CHARS) {
       return this.ingest(input);
     }
 
@@ -554,10 +586,12 @@ export class AdaptiveDripEngine {
       this.recordArrival(text, nowMs);
     }
 
-    if (stalled && this.shown < len) {
-      this.phase = "draining";
-      this.drainStartedAtMs = nowMs;
-      this.drainFrom = this.shown;
+    if ((!live || stalled) && this.shown < len) {
+      if (this.phase !== "draining") {
+        this.phase = "draining";
+        this.drainStartedAtMs = nowMs;
+        this.drainFrom = this.shown;
+      }
     } else if (this.phase === "draining" && this.shown < len) {
       // Keep draining smoothly across 90ms recovery window.
     } else {
@@ -614,7 +648,7 @@ export class AdaptiveDripEngine {
     const shownChanged = snapped !== this.shown;
     this.shown = snapped;
     if (this.shown >= len) {
-      this.phase = "streaming";
+      this.phase = live ? "streaming" : "done";
     }
 
     let nextWakeMs: number | null = null;
