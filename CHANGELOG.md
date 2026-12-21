@@ -10,6 +10,11 @@
 ## [Unreleased]
 
 ### Added
+<!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.3.8] - 2026-12-22
+
+### Added
 - **工作台 2GB 大文件流式/分块引擎与 100MB+ HTML 毫秒级流畅预览**：解除 `2MB` 打开拦截，文件查看上限提升至 **2GB**（服务端恒定低内存）：
   - 新增本机回环只读挂载（`POST /fs/mount` + `GET /fs/preview/:token/*`，支持完整 HTTP `206 Partial Content` Range 流式输出）与 HTML 分段切片引擎（`GET /fs/preview-slice/:token/*`）：超过 `8MB` 的超大 HTML（如 100MB 聊天导出记录）默认按 `256KB` 块级标签对齐分段渲染，保留原始 `<head>` 样式与相对图片/头像/音视频资源，毫秒首屏且 60fps 流畅滚动，并支持一键切回「完整原生」「2GB 分块源码」「内置浏览器」或「系统打开」。
   - 新增懒加载大文件查看器 `LargeFileViewer`（`GET /fs/chunk` UTF-8/换行对齐分块 + `GET /fs/search-file` 2GB 磁盘流式全文检索）：支持 JSONL/NDJSON 结构化记录卡片、Markdown 分段阅读、CSV/TSV 分段表格、JSON/TXT/日志/代码分块浏览与字节进度条瞬间定位。
@@ -676,7 +681,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.8...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -713,3 +718,4 @@
 [0.3.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.1
 [0.3.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.2
 [0.3.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.3
+[0.3.8]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.8
