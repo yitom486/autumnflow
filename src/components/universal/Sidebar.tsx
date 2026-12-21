@@ -509,7 +509,10 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
   }, [projectGroups, collapsedProjects, expandedProjects, p.activeSessionId, p.currentWorkspace, p.onSelectWorkspace, p.onNewSession]);
 
   return (
-    <aside className="w-60 shrink-0 border-r border-border bg-sidebar flex flex-col text-xs overflow-hidden select-none z-10 transition-colors">
+    <aside
+      data-slot="af-sidebar"
+      className="w-60 shrink-0 border-r border-border bg-sidebar flex flex-col text-xs overflow-hidden select-none z-10 transition-colors"
+    >
       {/* 1. 顶部：新会话为主操作，搜索 / 清理 / 刷新为次要图标 */}
       <div className="h-12 px-2 flex items-center gap-1 border-b border-border shrink-0">
         <button

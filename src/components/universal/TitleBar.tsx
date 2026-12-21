@@ -13,16 +13,20 @@ import {
   X,
   PanelLeft,
   PanelRight,
+  Palette,
+  Image as ImageIcon,
 } from "lucide-react";
+import { BUILTIN_THEME_SKINS, BUILTIN_THEME_SKIN_MAP } from "@/lib/theme-presets";
 import { useThemeStore, THEMES, type ThemeId } from "@/stores/useThemeStore";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 
 export const TitleBar: React.FC = () => {
-  const { theme, setTheme } = useThemeStore();
+  const { theme, skin, customTheme, wallpaper, setTheme, setSkin } = useThemeStore();
   const sidebarOpen = useWorkbenchStore((s) => s.sidebarOpen);
   const fileTreeOpen = useWorkbenchStore((s) => s.fileTreeOpen);
   const setSidebarOpen = useWorkbenchStore((s) => s.setSidebarOpen);
   const setFileTreeOpen = useWorkbenchStore((s) => s.setFileTreeOpen);
+  const openSettings = useWorkbenchStore((s) => s.openSettings);
   const [themeMenuOpen, setThemeMenuOpen] = useState(false);
   const themeMenuRef = useRef<HTMLDivElement>(null);
 
@@ -53,6 +57,9 @@ export const TitleBar: React.FC = () => {
   }, [themeMenuOpen]);
 
   const currentThemeMeta = THEMES[theme] || THEMES.dark;
+  const currentSkinLabel =
+    skin === "custom" ? "自定义" : (BUILTIN_THEME_SKIN_MAP[skin]?.name ?? "秋水默认");
+  const isLightMode = !currentThemeMeta.isDark;
 
   const getThemeIcon = (id: ThemeId) => {
     switch (id) {
@@ -79,7 +86,8 @@ export const TitleBar: React.FC = () => {
 
   return (
     <div
-      className={`h-[32px] border-b border-[hsl(var(--titlebar-border))] bg-[hsl(var(--titlebar-bg))] text-foreground flex items-center justify-between select-none app-drag shrink-0 z-30 transition-colors ${
+      data-slot="af-titlebar"
+      className={`relative z-30 h-[32px] border-b border-[hsl(var(--titlebar-border))] bg-[hsl(var(--titlebar-bg))] text-foreground flex items-center justify-between select-none app-drag shrink-0 transition-colors ${
         isMac ? "pl-[76px] pr-3" : isElectron ? "pl-3 pr-0" : "px-3"
       }`}
     >
@@ -158,47 +166,107 @@ export const TitleBar: React.FC = () => {
               title="选择主题"
               className="h-6 px-2 rounded-md hover:bg-muted/80 text-muted-foreground hover:text-foreground flex items-center gap-1.5 text-[11px] font-medium transition-colors border border-transparent hover:border-border/60"
             >
-              <span className="text-[11px] font-medium">{currentThemeMeta.name}</span>
+              <span className="text-[11px] font-medium">
+                {skin === "autumn" ? currentThemeMeta.name : `${currentSkinLabel} · ${currentThemeMeta.name}`}
+              </span>
               <ChevronDown className="w-3 h-3 text-muted-foreground/60" />
             </button>
 
             {themeMenuOpen && (
-              <div className="absolute right-0 top-full mt-1.5 w-60 rounded-lg border border-border bg-popover p-1 shadow-lg text-xs z-50 space-y-0.5">
-                <div className="px-2 py-1.5 text-[11px] font-medium text-muted-foreground flex items-center justify-between">
-                  <span>主题</span>
+              <div className="absolute right-0 top-full mt-1.5 w-68 rounded-lg border border-border bg-popover p-1.5 shadow-lg text-xs z-50 space-y-1.5">
+                <div>
+                  <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground flex items-center justify-between">
+                    <span>主题风格（明/暗双套）</span>
+                    {wallpaper.enabled && wallpaper.hasImage && (
+                      <span className="inline-flex items-center gap-1 text-[10px] text-primary">
+                        <ImageIcon className="h-3 w-3" /> 壁纸开
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 px-1">
+                    {BUILTIN_THEME_SKINS.map((item) => {
+                      const active = skin === item.id;
+                      const preview = isLightMode ? item.lightPreview : item.darkPreview;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setSkin(item.id)}
+                          className={`flex items-center gap-2 rounded-md px-2 py-1.5 text-left transition-colors cursor-pointer ${
+                            active
+                              ? "bg-accent text-foreground font-medium"
+                              : "hover:bg-muted/70 text-muted-foreground hover:text-foreground"
+                          }`}
+                        >
+                          <span
+                            className="flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-full border border-border/70"
+                            style={{ backgroundColor: preview.bg }}
+                          >
+                            <span
+                              className="h-1.5 w-1.5 rounded-full"
+                              style={{ backgroundColor: preview.accent }}
+                            />
+                          </span>
+                          <span className="truncate text-[11px]">{item.name}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
                 </div>
 
-                {(Object.keys(THEMES) as ThemeId[]).map((id) => {
-                  const item = THEMES[id];
-                  const active = theme === id;
-                  return (
-                    <button
-                      key={id}
-                      type="button"
-                      onClick={() => {
-                        setTheme(id);
-                        setThemeMenuOpen(false);
-                      }}
-                      className={`w-full flex items-start gap-2.5 px-2.5 py-2 rounded-md text-left transition-colors cursor-pointer ${
-                        active
-                          ? "bg-accent text-foreground font-medium"
-                          : "hover:bg-muted/70 text-muted-foreground hover:text-foreground"
-                      }`}
-                    >
-                      <div className="mt-0.5 shrink-0">{getThemeIcon(id)}</div>
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center justify-between">
-                          <span className="text-xs font-semibold">{item.name}</span>
+                <div className="border-t border-border/70 pt-1">
+                  <div className="px-2 py-1 text-[11px] font-medium text-muted-foreground">
+                    明暗模式
+                  </div>
+                  {(Object.keys(THEMES) as ThemeId[]).map((id) => {
+                    const item = THEMES[id];
+                    const active = theme === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => {
+                          setTheme(id);
+                          setThemeMenuOpen(false);
+                        }}
+                        className={`w-full flex items-center gap-2.5 px-2.5 py-1.5 rounded-md text-left transition-colors cursor-pointer ${
+                          active
+                            ? "bg-accent text-foreground font-medium"
+                            : "hover:bg-muted/70 text-muted-foreground hover:text-foreground"
+                        }`}
+                      >
+                        <div className="shrink-0">{getThemeIcon(id)}</div>
+                        <div className="flex-1 min-w-0 flex items-center justify-between">
+                          <span className="text-xs font-medium">{item.name}</span>
                           <span className="text-[10px] font-mono opacity-60">{item.badge}</span>
                         </div>
-                        <p className="text-[10px] text-muted-foreground line-clamp-1 mt-0.5">
-                          {item.description}
-                        </p>
-                      </div>
-                      {active && <Check className="w-3.5 h-3.5 text-foreground shrink-0 mt-1" />}
-                    </button>
-                  );
-                })}
+                        {active && <Check className="w-3.5 h-3.5 text-foreground shrink-0" />}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <div className="border-t border-border/70 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setThemeMenuOpen(false);
+                      openSettings("appearance");
+                    }}
+                    className="w-full flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md text-left text-xs text-foreground hover:bg-accent transition-colors cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <Palette className="h-3.5 w-3.5 text-primary" />
+                      <span>自定义配色与背景照片…</span>
+                    </span>
+                    {skin === "custom" && (
+                      <span
+                        className="h-2.5 w-2.5 rounded-full border border-border"
+                        style={{ backgroundColor: customTheme.accentHex }}
+                      />
+                    )}
+                  </button>
+                </div>
               </div>
             )}
           </div>

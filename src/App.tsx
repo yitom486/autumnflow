@@ -18,6 +18,7 @@ import { SessionWorkspace } from "@/components/workbench/SessionWorkspace";
 import { StudioModals } from "@/components/universal/StudioModals";
 import { Skeleton } from "@/components/ui/skeleton";
 import { TitleBar } from "@/components/universal/TitleBar";
+import { WallpaperLayer } from "@/components/universal/WallpaperLayer";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { ResizablePanelGroup, ResizablePanel, ResizableHandle } from "@/components/ui/resizable";
 import { usePanelRef, useDefaultLayout, type PanelSize } from "react-resizable-panels";
@@ -358,13 +359,14 @@ export default function App() {
     (activeConversationId != null ? String(activeConversationId) : null);
 
   return (
-    <div className="flex flex-col h-screen w-screen bg-background text-foreground overflow-hidden select-text">
+    <div className="relative flex flex-col h-screen w-screen bg-background text-foreground overflow-hidden select-text">
+      <WallpaperLayer scope="window" />
       <TitleBar />
 
       <ResizablePanelGroup
         id="acp-workbench"
         orientation="horizontal"
-        className="flex-1 min-h-0 overflow-hidden"
+        className="relative z-10 flex-1 min-h-0 overflow-hidden"
         defaultLayout={savedLayout.defaultLayout}
         onLayoutChanged={savedLayout.onLayoutChanged}
       >
@@ -590,7 +592,11 @@ export default function App() {
           onResize={onTreeResize}
           className="overflow-hidden"
         >
-          <aside className="h-full border-l border-border bg-sidebar" aria-label="文件树">
+          <aside
+            data-slot="af-filetree-aside"
+            className="h-full border-l border-border bg-sidebar"
+            aria-label="文件树"
+          >
             {fileTreeOpen && (
               <Suspense fallback={<div className="p-3"><Skeleton className="h-4 w-32" /></div>}>
                 <FileTreePanel cwd={view.effectiveCwd} />

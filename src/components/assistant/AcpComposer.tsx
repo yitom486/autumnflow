@@ -790,7 +790,10 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
   };
 
   return (
-    <div className="pl-4 pr-[22px] md:pl-6 md:pr-[30px] py-4 bg-background shrink-0 select-none">
+    <div
+      data-slot="af-composer-dock"
+      className="pl-4 pr-[22px] md:pl-6 md:pr-[30px] py-4 bg-background shrink-0 select-none"
+    >
       <div className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto space-y-2">
         {notice && (
           <div role="alert" className="flex items-start gap-2 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-[12px] text-foreground">

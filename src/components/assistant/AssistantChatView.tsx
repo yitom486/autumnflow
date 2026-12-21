@@ -99,6 +99,7 @@ import { partitionTurnContent } from "@/lib/threads";
 import type { UsageState } from "@/stores/useStudioStore";
 import { activeKey, sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { DEFAULT_RESTORE_SETTLE_WINDOW_MS, useStickToBottom } from "@/hooks/useStickToBottom";
+import { WallpaperLayer } from "@/components/universal/WallpaperLayer";
 import { cn } from "@/lib/utils";
 import { MessageScroller } from "@/components/primitives/MessageScroller";
 import { ActionSwap, MagneticButton } from "@/components/atoms/MotionButtons";
@@ -1828,6 +1829,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     <MessageFileContext.Provider value={fileContextValue}>
     <MessageWorkspace.Provider value={contentReady ? cwd ?? null : null}>
     <ThreadPrimitive.Root
+      data-slot="af-chat-canvas"
       className="flex-1 flex flex-col min-h-0 bg-background relative overflow-hidden"
       aria-busy={!contentReady}
       onDragOver={handleDragOver}
@@ -1835,6 +1837,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
     >
+      <WallpaperLayer scope="chat" />
       {dragOver && (
         <div className="absolute inset-0 z-50 flex flex-col items-center justify-center bg-background/85 backdrop-blur-xs border-2 border-dashed border-primary/70 rounded-xl m-2 pointer-events-none transition-all animate-in fade-in duration-150">
           <div className="flex h-12 w-12 items-center justify-center rounded-full bg-primary/10 text-primary mb-3 ring-8 ring-primary/5">

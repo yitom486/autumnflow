@@ -225,7 +225,7 @@ for (const shell of ["bash", "zsh"]) {
         destroyPtySession(id);
         server.close();
         vi.unstubAllEnvs();
-        rmSync(home, { recursive: true, force: true });
+        rmSync(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         await Promise.all(clients.map((client) => client.close()));
         revokeTerminalAccess(41);
         revokeTerminalAccess(42);

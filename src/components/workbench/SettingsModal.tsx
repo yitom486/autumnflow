@@ -1,9 +1,10 @@
 import React, { useEffect } from "react";
-import { X, Settings2, Info, RefreshCw, Download, RotateCw, ExternalLink, CheckCircle2, AlertTriangle, FolderOpen, Copy, Server } from "lucide-react";
+import { X, Settings2, Info, RefreshCw, Download, RotateCw, ExternalLink, CheckCircle2, AlertTriangle, FolderOpen, Copy, Server, Palette } from "lucide-react";
 import { useWorkbenchStore, type SettingsTab } from "@/stores/useWorkbenchStore";
 import { useUpdateStore } from "@/stores/useUpdateStore";
 import { useThemeStore, THEMES, type ThemeId } from "@/stores/useThemeStore";
 import { useStudioStore } from "@/stores/useStudioStore";
+import { AppearancePanel } from "@/components/workbench/AppearancePanel";
 import { getGatewayBase, getGatewayToken, isCookieAuth, isLoopbackBase, setGatewayBase, setGatewayToken, verifyGatewayToken } from "@/lib/gateway-auth";
 import { cn } from "@/lib/utils";
 
@@ -53,20 +54,30 @@ const GeneralPanel: React.FC = () => {
   const wb = window.autumnflow?.workbench;
   const fileTreeOpen = useWorkbenchStore((s) => s.fileTreeOpen);
   const setFileTreeOpen = useWorkbenchStore((s) => s.setFileTreeOpen);
+  const openSettings = useWorkbenchStore((s) => s.openSettings);
   return (
     <div>
       <h3 className="text-sm font-semibold mb-1">外观</h3>
-      <Row title="主题" desc="深色 / 黑 / 柔和 / 浅色，切换时整页淡入淡出。">
-        <select
-          value={theme}
-          onChange={(e) => setTheme(e.target.value as ThemeId)}
-          className="h-8 rounded-md border border-border bg-background px-2 text-xs"
-          aria-label="主题"
-        >
-          {(Object.keys(THEMES) as ThemeId[]).map((id) => (
-            <option key={id} value={id}>{THEMES[id].name}</option>
-          ))}
-        </select>
+      <Row title="明暗模式" desc="深色 / 纯黑 / 暗灰 / 浅色，每套主题均区分明暗版本。">
+        <div className="flex items-center gap-2">
+          <select
+            value={theme}
+            onChange={(e) => setTheme(e.target.value as ThemeId)}
+            className="h-8 rounded-md border border-border bg-background px-2 text-xs"
+            aria-label="主题"
+          >
+            {(Object.keys(THEMES) as ThemeId[]).map((id) => (
+              <option key={id} value={id}>{THEMES[id].name}</option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className={btn}
+            onClick={() => openSettings("appearance")}
+          >
+            <Palette className="h-3.5 w-3.5" /> 主题与壁纸
+          </button>
+        </div>
       </Row>
       <Row title="显示文件树" desc="快捷键 Ctrl/⌘+Shift+E">
         <Switch checked={fileTreeOpen} onChange={setFileTreeOpen} label="显示文件树" />
@@ -367,12 +378,13 @@ export const SettingsModal: React.FC = () => {
   if (!open) return null;
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
     { id: "general", label: "通用", icon: <Settings2 className="h-4 w-4" /> },
+    { id: "appearance", label: "外观与主题", icon: <Palette className="h-4 w-4" /> },
     { id: "gateway", label: "网关", icon: <Server className="h-4 w-4" /> },
     { id: "about", label: "关于与更新", icon: <Info className="h-4 w-4" /> },
   ];
   return (
     <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/40 p-6" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div role="dialog" aria-label="设置" className="flex h-[560px] w-[760px] max-w-full overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl">
+      <div role="dialog" aria-label="设置" className="flex h-[620px] w-[820px] max-w-full max-h-[90vh] overflow-hidden rounded-xl border border-border bg-popover text-popover-foreground shadow-2xl">
         <nav className="w-48 shrink-0 border-r border-border bg-muted/40 p-2">
           <div className="px-2 py-2 text-xs font-semibold text-muted-foreground">设置</div>
           {tabs.map((t) => (
@@ -394,7 +406,15 @@ export const SettingsModal: React.FC = () => {
             <X className="h-4 w-4" />
           </button>
           <h2 className="mb-4 text-base font-semibold">{tabs.find((t) => t.id === tab)?.label}</h2>
-          {tab === "general" ? <GeneralPanel /> : tab === "gateway" ? <GatewayPanel /> : <AboutPanel />}
+          {tab === "general" ? (
+            <GeneralPanel />
+          ) : tab === "appearance" ? (
+            <AppearancePanel />
+          ) : tab === "gateway" ? (
+            <GatewayPanel />
+          ) : (
+            <AboutPanel />
+          )}
         </div>
       </div>
     </div>
