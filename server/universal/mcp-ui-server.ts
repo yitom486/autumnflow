@@ -26,7 +26,7 @@ import {
   localhostHostValidation,
   localhostOriginValidation,
   toNodeHandler,
-} from "@modelcontextprotocol/node";
+} from "./mcp-node-adapter";
 import { z } from "zod";
 import { listStudioSkills, getStudioSkill } from "./studio-skills";
 import { STUDIO_MCP_INSTRUCTIONS } from "./studio-tool-guidance";
