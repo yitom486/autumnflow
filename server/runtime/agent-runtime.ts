@@ -604,10 +604,23 @@ export class ManagedAgentRuntime {
     const isNative = Boolean(this.runtimePlugin.transport);
     const supportsHttp = isNative || parseMcpHttpSupported(initCaps);
 
-    const servers: unknown[] = [...this.configuredMcpServers, ...(extra ?? [])];
-    const hasStudioUi = servers.some(
-      (s) => s !== null && typeof s === "object" && (s as { name?: unknown }).name === "studio-ui",
-    );
+    // Deduplicate by `name`: later entries (project-level / session-level) win over
+    // global `~/.autumnflow/resources/mcp.json`, while built-in `studio-ui` stays protected.
+    const byName = new Map<string, unknown>();
+    const unnamed: unknown[] = [];
+    for (const entry of [...this.configuredMcpServers, ...(extra ?? [])]) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const rawName = (entry as { name?: unknown }).name;
+      const name = typeof rawName === "string" ? rawName.trim() : "";
+      if (!name) {
+        unnamed.push(entry);
+        continue;
+      }
+      byName.set(name, entry);
+    }
+
+    const servers: unknown[] = [...byName.values(), ...unnamed];
+    const hasStudioUi = byName.has("studio-ui");
     const mcpInfo = getMcpUiServerInfo();
     if (supportsHttp && mcpInfo && !hasStudioUi) {
       const headers: Array<{ name: string; value: string }> = [];

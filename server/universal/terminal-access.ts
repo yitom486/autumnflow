@@ -5,7 +5,12 @@ import { AsyncLocalStorage } from "node:async_hooks";
 // never a caller-selectable conversation ID in the tool arguments.
 export const terminalHeader = "x-autumnflow-terminal";
 export const terminalRequest = new AsyncLocalStorage<string | undefined>();
-const grants = new Map<string, number>();
+interface TerminalGrant {
+  conversationId: number;
+  cwd: string | null;
+}
+
+const grants = new Map<string, TerminalGrant>();
 
 export function prepareTerminalAccess() {
   const header = { name: terminalHeader, value: randomBytes(32).toString("hex") };
@@ -13,17 +18,23 @@ export function prepareTerminalAccess() {
     header,
     // Only activate after the engine opens successfully and the conversation
     // exists. Imports don't have a durable conversation ID until that point.
-    bind(conversationId: number) {
+    bind(conversationId: number, cwd?: string | null) {
       revokeTerminalAccess(conversationId);
-      grants.set(header.value, conversationId);
+      grants.set(header.value, { conversationId, cwd: cwd?.trim() ? cwd.trim() : null });
     },
   };
 }
 
 export function revokeTerminalAccess(conversationId: number) {
-  for (const [token, id] of grants) if (id === conversationId) grants.delete(token);
+  for (const [token, grant] of grants) {
+    if (grant.conversationId === conversationId) grants.delete(token);
+  }
 }
 
 export function terminalConversation() {
-  return grants.get(terminalRequest.getStore() ?? "");
+  return grants.get(terminalRequest.getStore() ?? "")?.conversationId;
+}
+
+export function terminalWorkspaceCwd(): string | null {
+  return grants.get(terminalRequest.getStore() ?? "")?.cwd ?? null;
 }

@@ -14,6 +14,12 @@ export interface SlashCommand {
   hint?: string;
   /** Built into AutumnFlow (client action or prompt-expanding shortcut). */
   local?: boolean;
+  /** Defined by project `.agents/commands/*.md` or `.agent/commands/*.md`. */
+  project?: boolean;
+  /** Markdown prompt template for project-defined slash commands. */
+  promptTemplate?: string;
+  /** Source file relative path for project-defined commands. */
+  source?: string;
   /** `"prompt"` expands into a directed user prompt sent to the agent; default `"action"` runs locally. */
   kind?: "action" | "prompt";
 }
@@ -107,10 +113,26 @@ export function expandPromptCommand(text: string, agent: SlashCommand[]): Expand
   const m = trimmed.match(/^\/(\S+)(?:\s+([\s\S]*))?$/);
   if (!m) return null;
   const name = m[1];
-  if (agent.some((c) => c.name === name)) return null;
+  const arg = (m[2] || "").trim();
+
+  // Check agent-supplied & project-defined commands first.
+  const matched = agent.find((c) => c.name === name);
+  if (matched) {
+    if (matched.project && matched.promptTemplate) {
+      const tpl = matched.promptTemplate;
+      const hasPlaceholder = /\$ARGUMENTS|\{\{\s*args\s*\}\}/.test(tpl);
+      const prompt = hasPlaceholder
+        ? tpl.replace(/\$ARGUMENTS|\{\{\s*args\s*\}\}/g, arg).trim()
+        : arg
+          ? `${tpl}\n\n${arg}`
+          : tpl;
+      return { name, arg, displayText: trimmed, prompt };
+    }
+    return null;
+  }
+
   const cmd = LOCAL_COMMANDS.find((c) => c.name === name && c.kind === "prompt");
   if (!cmd) return null;
-  const arg = (m[2] || "").trim();
 
   if (name === "diagram") {
     const prompt = arg

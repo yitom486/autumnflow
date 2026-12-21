@@ -10,7 +10,12 @@
  * - `prompt_form`: Human-in-the-loop interactive form inputs.
  */
 import http from "node:http";
-import { terminalConversation, terminalHeader, terminalRequest } from "./terminal-access";
+import {
+  terminalConversation,
+  terminalHeader,
+  terminalRequest,
+  terminalWorkspaceCwd,
+} from "./terminal-access";
 import { querySessionTerminals } from "../daemon/terminal-relay";
 import {
   LATEST_PROTOCOL_VERSION,
@@ -29,6 +34,7 @@ import {
 } from "./mcp-node-adapter";
 import { z } from "zod";
 import { listStudioSkills, getStudioSkill } from "./studio-skills";
+import { listProjectSkills, getProjectSkill } from "./project-extensions";
 import { STUDIO_MCP_INSTRUCTIONS } from "./studio-tool-guidance";
 import { getStudioToolDescriptor } from "./studio-tools";
 import { studioMcpHealth } from "../runtime/mcp-health";
@@ -795,7 +801,7 @@ export function createMcpUiServer(
     }
   );
 
-  // 5. 按需检索 Studio 内置技能目录
+  // 5. 按需检索 Studio 内置技能 + 当前项目级（.agents/skills / .agent/skills / 插件）技能目录
   registerStudioTool(
     "list_studio_skills",
     {
@@ -803,38 +809,78 @@ export function createMcpUiServer(
       inputSchema: {},
     },
     async () => {
-      const skills = listStudioSkills().filter((skill) => isSkillEnabled(skill.name));
+      const studioSkills = listStudioSkills()
+        .filter((skill) => isSkillEnabled(skill.name))
+        .map((s) => ({ ...s, scope: "studio" as const, source: null as string | null }));
+      const workspaceCwd = terminalWorkspaceCwd();
+      const projectSkills = workspaceCwd
+        ? listProjectSkills(workspaceCwd).map((s) => ({
+            name: s.name,
+            title: s.title,
+            description: s.description,
+            scope: "project" as const,
+            source: s.source,
+          }))
+        : [];
+      const seenProject = new Set(projectSkills.map((s) => s.name));
+      const merged = [
+        ...projectSkills,
+        ...studioSkills.filter((s) => !seenProject.has(s.name)),
+      ];
       return {
         content: [
           {
             type: "text",
             text:
-              `当前 AutumnFlow 已加载 ${skills.length} 个内置专业技能：\n` +
-              skills.map((s) => `- **${s.name}**: ${s.title} — ${s.description}`).join("\n"),
+              `当前 AutumnFlow 已加载 ${merged.length} 个可用技能（项目级 ${projectSkills.length} 个，内置 ${studioSkills.length} 个）：\n` +
+              merged
+                .map((s) =>
+                  `- **${s.name}**${s.scope === "project" ? " [项目级]" : ""}: ${s.title} — ${s.description}`,
+                )
+                .join("\n"),
           },
         ],
-        structuredContent: { skills },
+        structuredContent: { skills: merged },
       };
     }
   );
 
-  // 6. 按需读取 Studio 技能指导与 Schema 规范
+  // 6. 按需读取 Studio / 项目级技能指导与 Schema 规范
   registerStudioTool(
     "get_studio_skill",
     {
       description: getStudioToolDescriptor("get_studio_skill")!.description,
       inputSchema: {
-        name: z.string().describe("必填技能标识。图表规范传 'diagram-design'，交互卡片规范传 'generative-ui'；不确定时先调用 list_studio_skills 获取 name，不能省略此字段。"),
+        name: z.string().describe("必填技能标识。图表规范传 'diagram-design'，交互卡片规范传 'generative-ui'；也可传项目级技能名，不确定时先调用 list_studio_skills 获取 name，不能省略此字段。"),
       },
     },
     async ({ name }) => {
+      const workspaceCwd = terminalWorkspaceCwd();
+      const projectSkill = workspaceCwd ? getProjectSkill(workspaceCwd, name) : null;
+      if (projectSkill) {
+        return {
+          content: [
+            {
+              type: "text",
+              text: projectSkill.content,
+            },
+          ],
+          structuredContent: {
+            name: projectSkill.name,
+            title: projectSkill.title,
+            path: projectSkill.path,
+            scope: "project",
+            source: projectSkill.source,
+          },
+        };
+      }
       const skill = isSkillEnabled(name) ? getStudioSkill(name) : null;
       if (!skill) {
         return {
           content: [
             {
               type: "text",
-              text: `未找到名称为 "${name}" 的 Studio 技能。可用技能可通过 list_studio_skills 工具查看。`,
+              text: `未找到名称为 "${name}" 的技能。可用技能可通过 list_studio_skills 工具查看。`,
             },
           ],
           isError: true,
@@ -847,7 +893,7 @@ export function createMcpUiServer(
             text: skill.content,
           },
         ],
-        structuredContent: { name: skill.name, title: skill.title, path: skill.path },
+        structuredContent: { name: skill.name, title: skill.title, path: skill.path, scope: "studio" },
       };
     }
   );

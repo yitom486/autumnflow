@@ -2,7 +2,9 @@ import { afterAll, describe, expect, it } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import ignore from "ignore";
 import { handleUniversal } from "../../server/universal/routes";
+import { shouldIgnoreWatchPath } from "../../server/universal/http/files";
 import { authedRequest } from "../helpers/gateway-auth";
 
 const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "acp-fs-")));
@@ -339,5 +341,25 @@ describe("fs routes", () => {
     expect(sliceHtml).toContain('<body class="chat">');
 
     fs.rmSync(path.join(root, "HTML"), { recursive: true, force: true });
+  });
+
+  it("watch filter skips recursive cache/gitignored interiors without swallowing top-level dir creation", () => {
+    const ig = ignore().add(".env\n.plan/\n");
+    // .git and anything inside .git are always ignored
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".git"), ig)).toBe(true);
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".git", "HEAD"), ig)).toBe(true);
+    // Top-level cache/dot directories & gitignored entries must NOT be swallowed so FileTree refreshes live
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".ruff_cache"), ig)).toBe(false);
+    expect(shouldIgnoreWatchPath(root, path.join(root, "node_modules"), ig)).toBe(false);
+    expect(shouldIgnoreWatchPath(root, path.join(root, "dist"), ig)).toBe(false);
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".env"), ig)).toBe(false);
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".plan"), ig)).toBe(false);
+    // Heavy interiors of cache & gitignored dirs remain skipped to protect gateway performance
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".ruff_cache", "0.8.0", "cache"), ig)).toBe(true);
+    expect(shouldIgnoreWatchPath(root, path.join(root, "node_modules", "pkg", "index.js"), ig)).toBe(true);
+    expect(shouldIgnoreWatchPath(root, path.join(root, "dist", "bundle.js"), ig)).toBe(true);
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".plan", "notes.md"), ig)).toBe(true);
+    // Normal workspace files are watched
+    expect(shouldIgnoreWatchPath(root, path.join(root, "src", "a.ts"), ig)).toBe(false);
   });
 });

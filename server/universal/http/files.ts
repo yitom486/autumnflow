@@ -53,7 +53,41 @@ const WATCH_IGNORED_DIRS = [
   ".ruff_cache", ".tox", ".parcel-cache", ".sass-cache", ".terraform",
   "dist", "build", "out", "target", "vendor", "coverage", ".nyc_output",
 ];
-const WATCH_IGNORED_RE = new RegExp(`[\\\\/](${WATCH_IGNORED_DIRS.join("|")})([\\\\/]|$)`);
+const WATCH_IGNORED_SET = new Set(WATCH_IGNORED_DIRS);
+
+/**
+ * 判断 chokidar 是否应跳过监听某个路径。
+ *
+ * - `.git` 及其全部后代彻底跳过（文件树默认隐藏 `.git`，且 git 内部对象高频变动）；
+ * - 缓存/构建目录（`.ruff_cache`、`.cache`、`.venv`、`dist`、`node_modules` 等）与
+ *   `.gitignore` 命中的目录：**只跳过其内部后代路径的递归监听**，不吞掉目录/条目
+ *   自身的创建与删除（`addDir`/`unlinkDir`/`add`/`unlink`），从而既避免十万级缓存
+ *   文件拖慢网关，又能让 Agent 新建的隐藏/缓存/忽略目录立刻出现在文件树中。
+ */
+export function shouldIgnoreWatchPath(
+  root: string,
+  targetPath: string,
+  ignoreMatcher: ReturnType<typeof ignore>,
+): boolean {
+  if (/\.acp-\d+-\d+\.tmp$/.test(targetPath)) return true;
+  const rel = path.relative(root, targetPath).split(path.sep).join("/");
+  if (!rel || rel === "." || rel.startsWith("..")) return false;
+  const segments = rel.split("/").filter(Boolean);
+  if (segments.length === 0) return false;
+
+  // `.git` itself and everything beneath it are always ignored.
+  if (segments.includes(".git")) return true;
+
+  // Skip descending inside heavy cache / build directories, while still allowing
+  // top-level addDir/unlinkDir events for the directory entry itself.
+  for (let i = 0; i < segments.length - 1; i += 1) {
+    if (WATCH_IGNORED_SET.has(segments[i])) return true;
+    const ancestorRel = segments.slice(0, i + 1).join("/");
+    if (matchesIgnore(ignoreMatcher, ancestorRel)) return true;
+  }
+
+  return false;
+}
 
 /**
  * 工作区的 .gitignore 规则（VS Code 的默认行为：被忽略的文件不进文件树）。
@@ -628,13 +662,7 @@ filesRouter.get("/watch", handle(async (c) => {
       send({ type: "ready", root });
       watcher = watch(root, {
         ignoreInitial: true,
-        ignored: (p: string) => {
-          if (/\.acp-\d+-\d+\.tmp$/.test(p)) return true;
-          if (WATCH_IGNORED_RE.test(p)) return true;
-          // 被 .gitignore 忽略的目录同样不监听（与文件树显示的一致）
-          const rel = path.relative(root, p).split(path.sep).join("/");
-          return rel ? matchesIgnore(ignoreMatcher, rel) : false;
-        },
+        ignored: (p: string) => shouldIgnoreWatchPath(root, p, ignoreMatcher),
         awaitWriteFinish: { stabilityThreshold: 80, pollInterval: 20 },
         depth: 20,
       });

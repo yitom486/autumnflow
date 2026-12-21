@@ -15,6 +15,11 @@
  *   execute cleanly through `AcpClientEngine`.
  */
 import { prepareTerminalAccess, revokeTerminalAccess } from "../universal/terminal-access";
+import {
+  buildProjectRulesPromptPrefix,
+  resolveActiveProjectMcpServers,
+  resolveValidWorkspaceRoot,
+} from "../universal/project-extensions";
 import { randomUUID } from "node:crypto";
 import {
   mergeTopLevelModelsIntoConfigOptions,
@@ -199,6 +204,8 @@ export class RuntimeManager {
   private readonly openedSessions = new Map<number, string>();
   /** `conversationId` -> `agentId` for currently opened runtime sessions */
   private readonly openedSessionAgents = new Map<number, string>();
+  /** Conversations that already received `.agents/rules` injection in this runtime lifecycle */
+  private readonly projectRulesDelivered = new Set<number>();
   private readonly attachedListeners = new Set<(ids: number[]) => void>();
   private lastEmittedAttachedKey = "";
   /** Temporary replay collectors for `importRemoteSession` */
@@ -573,6 +580,10 @@ export class RuntimeManager {
 
     const desiredModeId = meta.modeId?.trim() || null;
 
+    const projectMcpServers = resolveActiveProjectMcpServers(meta.cwd);
+    const sessionMcpServers = Array.isArray(meta.mcpServers) ? meta.mcpServers : [];
+    const mergedMcpServers: unknown[] = [...projectMcpServers, ...sessionMcpServers];
+
     const access = prepareTerminalAccess();
     const opened = await runtime.openSession({
       terminalAccessHeader: access.header,
@@ -581,12 +592,13 @@ export class RuntimeManager {
       resumeSessionId: meta.externalSessionId,
       restorePolicy: options?.restorePolicy ?? "restore-or-create",
       codeMode: meta.codeMode,
+      mcpServers: mergedMcpServers,
       trustedMcpTools: meta.trustedMcpTools,
       suppressReplayUpdates: options?.suppressReplayUpdates ?? true,
     });
 
     const sessionId = opened.sessionId;
-    access.bind(conversationId);
+    access.bind(conversationId, meta.cwd);
     this.markSessionAttached(meta.agentId, conversationId, sessionId);
 
     // Re-apply persisted conversation mode via standard ACP `session/set_mode`
@@ -684,10 +696,34 @@ export class RuntimeManager {
       revokeTerminalAccess(conversationId);
       this.openedSessions.delete(conversationId);
       this.openedSessionAgents.delete(conversationId);
+      this.projectRulesDelivered.delete(conversationId);
       this.emitAttachedSessions();
     } finally {
       this.deletingConversations.delete(conversationId);
     }
+  }
+
+  /**
+   * Detach cached live session bindings for idle conversations in a workspace
+   * so that newly trusted or toggled project MCP servers are injected on the next turn
+   * via transparent ACP resume/reopen without interrupting running turns.
+   */
+  async detachIdleSessionsForWorkspace(rawCwd: string): Promise<number> {
+    const targetRoot = resolveValidWorkspaceRoot(rawCwd);
+    if (!targetRoot) return 0;
+    let detached = 0;
+    for (const [conversationId] of [...this.openedSessions]) {
+      if (this.activeTurns.has(conversationId)) continue;
+      const meta = await this.kernel.snapshotMeta(conversationId);
+      const convRoot = resolveValidWorkspaceRoot(meta?.cwd);
+      if (convRoot && convRoot === targetRoot) {
+        this.openedSessions.delete(conversationId);
+        this.openedSessionAgents.delete(conversationId);
+        detached += 1;
+      }
+    }
+    if (detached > 0) this.emitAttachedSessions();
+    return detached;
   }
 
   async listRemoteSessions(agentId: string, options: AcpListSessionsOptions = {}): Promise<AcpSessionPage> {
@@ -711,12 +747,14 @@ export class RuntimeManager {
     this.replayCollectors.set(collectorKey, collector);
 
     try {
+      const projectMcpServers = resolveActiveProjectMcpServers(options.cwd);
       const access = prepareTerminalAccess();
       const opened = await runtime.openSession({
         terminalAccessHeader: access.header,
         cwd: options.cwd ?? null,
         resumeSessionId: externalSessionId,
         restorePolicy: "restore-only",
+        mcpServers: projectMcpServers,
         suppressReplayUpdates: false,
       });
 
@@ -728,7 +766,7 @@ export class RuntimeManager {
         origin: "imported",
       });
 
-      access.bind(conversationId);
+      access.bind(conversationId, options.cwd ?? null);
       this.markSessionAttached(agentId, conversationId, opened.sessionId);
 
       const commands = await runtime.waitForAvailableCommands(opened.sessionId, 150);
@@ -995,7 +1033,19 @@ export class RuntimeManager {
           "immediate",
         );
 
-        const acpBlocks = toAcpPromptBlocks(blocks);
+        const metaForRules = await this.kernel.snapshotMeta(conversationId);
+        let rulesPrefix: string | null = null;
+        if (!this.projectRulesDelivered.has(conversationId)) {
+          rulesPrefix = buildProjectRulesPromptPrefix(metaForRules?.cwd);
+          this.projectRulesDelivered.add(conversationId);
+        }
+
+        const rawAcpBlocks = toAcpPromptBlocks(blocks);
+        const acpBlocks =
+          rulesPrefix && rawAcpBlocks.length > 0
+            ? [{ type: "text" as const, text: rulesPrefix }, ...rawAcpBlocks]
+            : rawAcpBlocks;
+        const wireText = rulesPrefix ? `${rulesPrefix}\n\n${text}` : text;
         const res = await telemetry.span(
           "autumnflow.agent.prompt",
           {
@@ -1007,7 +1057,7 @@ export class RuntimeManager {
           () =>
             acpBlocks.length > 0
               ? runtime.promptSession(externalSessionId, "", { blocks: acpBlocks })
-              : runtime.promptSession(externalSessionId, text),
+              : runtime.promptSession(externalSessionId, wireText),
         );
 
         if (handle.cancelled) {

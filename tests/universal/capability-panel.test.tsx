@@ -3,10 +3,20 @@ import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CapabilityPanel } from "../../src/components/universal/CapabilityPanel";
 
-const { useStudioCatalog, getMcpInfo, setCapability } = vi.hoisted(() => ({
+const {
+  useStudioCatalog,
+  getMcpInfo,
+  setCapability,
+  getProjectCapabilities,
+  setProjectMcpTrustApi,
+  setProjectExtensionEnabledApi,
+} = vi.hoisted(() => ({
   useStudioCatalog: vi.fn(),
   getMcpInfo: vi.fn(),
   setCapability: vi.fn(),
+  getProjectCapabilities: vi.fn(),
+  setProjectMcpTrustApi: vi.fn(),
+  setProjectExtensionEnabledApi: vi.fn(),
 }));
 
 vi.mock("../../src/hooks/useChordStudio", () => ({
@@ -16,6 +26,9 @@ vi.mock("../../src/hooks/useChordStudio", () => ({
 vi.mock("../../src/lib/universal-api", async (original) => ({
   ...(await original<typeof import("../../src/lib/universal-api")>()),
   getMcpInfo,
+  getProjectCapabilities,
+  setProjectMcpTrustApi,
+  setProjectExtensionEnabledApi,
 }));
 
 function makeCatalogState(overrides?: {
@@ -77,12 +90,16 @@ beforeEach(() => {
   useStudioCatalog.mockReset();
   getMcpInfo.mockReset();
   setCapability.mockReset();
+  getProjectCapabilities.mockReset();
+  setProjectMcpTrustApi.mockReset();
+  setProjectExtensionEnabledApi.mockReset();
   useStudioCatalog.mockReturnValue(makeCatalogState());
   getMcpInfo.mockResolvedValue({
     name: "studio-ui",
     url: "http://127.0.0.1:25920/mcp",
     port: 25920,
   });
+  getProjectCapabilities.mockResolvedValue(null);
   setCapability.mockResolvedValue({ tools: {}, skills: {} });
 });
 
@@ -182,6 +199,65 @@ describe("capability panel (Chord StudioCatalog)", () => {
       expect(panel()).toBeNull();
       expect(useStudioCatalog).not.toHaveBeenCalled();
       expect(getMcpInfo).not.toHaveBeenCalled();
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("displays project-level .agents MCP trust gate and lets user approve trust", async () => {
+    const untrustedSnap = {
+      cwd: "/repo/demo",
+      sourcesFound: [".agents/mcp.json"],
+      trustStatus: "untrusted" as const,
+      mcpTrusted: false,
+      mcpFingerprint: "a".repeat(64),
+      trustedAt: null,
+      mcpServers: [
+        {
+          name: "pg-local",
+          transport: "stdio" as const,
+          command: "npx",
+          args: ["-y", "pg-mcp"],
+          envKeys: ["DATABASE_URL"],
+          url: null,
+          headerKeys: [],
+          source: ".agents/mcp.json",
+          pluginName: null,
+          enabled: true,
+          active: false,
+        },
+      ],
+      skills: [],
+      plugins: [],
+      commands: [],
+      rules: [],
+      warnings: [],
+    };
+    const trustedSnap = {
+      ...untrustedSnap,
+      trustStatus: "trusted" as const,
+      mcpTrusted: true,
+      trustedAt: Date.now(),
+      mcpServers: [{ ...untrustedSnap.mcpServers[0]!, active: true }],
+    };
+    getProjectCapabilities.mockResolvedValue(untrustedSnap);
+    setProjectMcpTrustApi.mockResolvedValue({ project: trustedSnap, detachedSessions: 1 });
+
+    const view = await renderPanel({ cwd: "/repo/demo" });
+    try {
+      const text = panel()?.textContent ?? "";
+      expect(text).toContain("pg-local");
+      expect(text).toContain("MCP 待信任");
+      expect(text).toContain("信任并启用项目 MCP");
+
+      const trustBtn = Array.from(panel()!.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("信任并启用项目 MCP"),
+      );
+      expect(trustBtn).toBeTruthy();
+      await act(async () => trustBtn!.click());
+      expect(setProjectMcpTrustApi).toHaveBeenCalledWith("/repo/demo", true, "a".repeat(64));
+      expect(panel()?.textContent ?? "").toContain("MCP 已信任");
+      expect(panel()?.textContent ?? "").toContain("1 个空闲会话");
     } finally {
       await view.unmount();
     }

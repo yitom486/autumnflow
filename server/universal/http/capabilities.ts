@@ -14,6 +14,11 @@ import {
 } from "../mcp-ui-server";
 import { STUDIO_UI_TOOLS, getStudioToolDescriptor } from "../studio-tools";
 import { listStudioSkills } from "../studio-skills";
+import {
+  inspectProjectExtensions,
+  setProjectExtensionEnabled,
+  setProjectMcpTrust,
+} from "../project-extensions";
 
 export const capabilitiesRouter = new Hono();
 
@@ -87,4 +92,56 @@ capabilitiesRouter.post("/skill", jsonBody(toggleBody), async (c) => {
   await core.kernel.setCapabilityEnabled("skills", name, body.enabled);
   setStudioSkillEnabled(name, body.enabled);
   return json({ ok: true, name, enabled: body.enabled });
+});
+
+capabilitiesRouter.get("/project", (c) => {
+  const cwd = (c.req.query("cwd") || "").trim();
+  if (!cwd) {
+    return json({ ok: false, error: "cwd 不能为空" }, 400);
+  }
+  const project = inspectProjectExtensions(cwd);
+  if (!project) {
+    return json({ ok: false, error: "无效的工作区目录" }, 400);
+  }
+  return json({ ok: true, project });
+});
+
+const projectTrustBody = z.object({
+  cwd: z.string().min(1),
+  trusted: z.boolean(),
+  fingerprint: z.string().optional(),
+});
+
+capabilitiesRouter.post("/project/trust", jsonBody(projectTrustBody), async (c) => {
+  const body = c.get("body") as z.infer<typeof projectTrustBody>;
+  try {
+    const project = setProjectMcpTrust(body.cwd, body.trusted, body.fingerprint);
+    const core = await startStudioCore();
+    const detachedSessions = await core.runtimeManager.detachIdleSessionsForWorkspace(project.cwd);
+    return json({ ok: true, project, detachedSessions });
+  } catch (err) {
+    return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
+const projectToggleBody = z.object({
+  cwd: z.string().min(1),
+  kind: z.enum(["server", "skill", "plugin"]),
+  name: z.string().min(1),
+  enabled: z.boolean(),
+});
+
+capabilitiesRouter.post("/project/toggle", jsonBody(projectToggleBody), async (c) => {
+  const body = c.get("body") as z.infer<typeof projectToggleBody>;
+  try {
+    const project = setProjectExtensionEnabled(body.cwd, body.kind, body.name, body.enabled);
+    let detachedSessions = 0;
+    if (body.kind === "server" || body.kind === "plugin") {
+      const core = await startStudioCore();
+      detachedSessions = await core.runtimeManager.detachIdleSessionsForWorkspace(project.cwd);
+    }
+    return json({ ok: true, project, detachedSessions });
+  } catch (err) {
+    return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+  }
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   useAgentRuntime,
   useConversationList,
@@ -13,7 +13,8 @@ import {
   interactionsToPending,
   runtimeDtoToAgentSummary,
 } from "@/lib/durable-view-adapter";
-import { normalizeAgentCommands } from "@/lib/slash-commands";
+import { getProjectCapabilities, type ProjectCommandView } from "@/lib/universal-api";
+import { normalizeAgentCommands, type SlashCommand } from "@/lib/slash-commands";
 import { findConfigOption, type ConfigOptionLike } from "@/lib/universal-api";
 import { isSessionUnread, useSessionReadStore } from "@/lib/session-read-state";
 import { useStudioStore, type StudioShallow } from "@/stores/useStudioStore";
@@ -252,10 +253,49 @@ export function useStudioSessionView(s: StudioShallow) {
     return undefined;
   }, [convView.modelVariants?.currentRawValue, modelOption?.currentValue]);
   const goalText = useMemo(() => extractGoalText(convView.meta?.goal), [convView.meta?.goal]);
-  const availableCommands = useMemo(
-    () => normalizeAgentCommands(convView.meta?.availableCommands ?? []),
-    [convView.meta?.availableCommands],
-  );
+  const headerSessionTitle = convView.meta?.title || undefined;
+  const sessionCwd = convView.meta?.cwd || null;
+  const isWsl = Boolean(typeof localStorage !== "undefined" && localStorage.getItem("acp_wsl_native_distro"));
+  const rawEffective = s.currentWorkspace || sessionCwd;
+  const effectiveCwd =
+    isWsl && rawEffective && /^\/mnt\/[a-zA-Z](\/|$)/i.test(rawEffective)
+      ? s.currentWorkspace && !/^\/mnt\//i.test(s.currentWorkspace)
+        ? s.currentWorkspace
+        : null
+      : rawEffective;
+
+  const [projectCommands, setProjectCommands] = useState<ProjectCommandView[]>([]);
+  useEffect(() => {
+    if (!effectiveCwd) {
+      setProjectCommands([]);
+      return;
+    }
+    let cancelled = false;
+    void getProjectCapabilities(effectiveCwd).then((snap) => {
+      if (!cancelled) setProjectCommands(snap?.commands ?? []);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [effectiveCwd]);
+
+  const availableCommands = useMemo<SlashCommand[]>(() => {
+    const agentCmds = normalizeAgentCommands(convView.meta?.availableCommands ?? []);
+    if (projectCommands.length === 0) return agentCmds;
+    const seen = new Set(agentCmds.map((c) => c.name));
+    const extras: SlashCommand[] = projectCommands
+      .filter((c) => !seen.has(c.name))
+      .map((c) => ({
+        name: c.name,
+        description: c.description,
+        ...(c.hint ? { hint: c.hint } : {}),
+        project: true,
+        kind: "prompt" as const,
+        promptTemplate: c.promptTemplate,
+        source: c.source,
+      }));
+    return [...agentCmds, ...extras];
+  }, [convView.meta?.availableCommands, projectCommands]);
   const modes = useMemo(() => {
     const raw = convView.meta?.modes;
     if (!raw || typeof raw !== "object") return null;
@@ -272,17 +312,6 @@ export function useStudioSessionView(s: StudioShallow) {
         : undefined,
     };
   }, [convView.meta?.modes, convView.meta?.modeId]);
-
-  const headerSessionTitle = convView.meta?.title || undefined;
-  const sessionCwd = convView.meta?.cwd || null;
-  const isWsl = Boolean(typeof localStorage !== "undefined" && localStorage.getItem("acp_wsl_native_distro"));
-  const rawEffective = s.currentWorkspace || sessionCwd;
-  const effectiveCwd =
-    isWsl && rawEffective && /^\/mnt\/[a-zA-Z](\/|$)/i.test(rawEffective)
-      ? s.currentWorkspace && !/^\/mnt\//i.test(s.currentWorkspace)
-        ? s.currentWorkspace
-        : null
-      : rawEffective;
 
   const runtimeCaps = activeAgent?.capabilities ?? null;
   const runtimeControls = activeAgent?.controls ?? null;

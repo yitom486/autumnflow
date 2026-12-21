@@ -893,6 +893,14 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
                         <span className="font-mono font-semibold text-foreground">/{c.name}</span>
                         {c.hint && <span className="font-mono text-muted-foreground/70 shrink-0">&lt;{c.hint}&gt;</span>}
                         <span className="truncate flex-1 min-w-0">{c.description || ""}</span>
+                        {c.project && (
+                          <span
+                            title={`项目命令 (${c.source ?? ".agents/commands"})`}
+                            className="shrink-0 rounded border border-primary/40 bg-primary/10 px-1 py-px text-[10px] text-primary"
+                          >
+                            项目
+                          </span>
+                        )}
                         {c.local && (
                           <span
                             title={

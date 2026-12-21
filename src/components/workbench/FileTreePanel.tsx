@@ -322,7 +322,11 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
     void refreshGit();
     let gitTimer: ReturnType<typeof setTimeout> | null = null;
     const stop = fsWatch(cwd, (events) => {
-      const dirs = new Set(events.map((e) => (e.path.includes("/") ? e.path.slice(0, e.path.lastIndexOf("/")) : "")));
+      const dirs = new Set(
+        events
+          .filter((e) => e.type !== "change")
+          .map((e) => (e.path.includes("/") ? e.path.slice(0, e.path.lastIndexOf("/")) : "")),
+      );
       for (const d of dirs) {
         const n = d === "" ? null : findNode(dataRef.current, d);
         if (d === "" || n?.loaded) void loadDir(d);

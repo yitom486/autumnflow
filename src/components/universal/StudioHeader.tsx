@@ -119,6 +119,7 @@ export const AgentStatusChip: React.FC<{
   onNewSession?: () => void;
   codeModeOn?: boolean;
   onToggleCodeMode?: (enabled: boolean) => void;
+  currentWorkspace?: string | null;
 }> = ({
   agents,
   activeAgentId,
@@ -133,6 +134,7 @@ export const AgentStatusChip: React.FC<{
   onNewSession,
   codeModeOn = false,
   onToggleCodeMode,
+  currentWorkspace = null,
 }) => {
   const [open, setOpen] = useState(false);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
@@ -413,6 +415,7 @@ export const AgentStatusChip: React.FC<{
             isOpen={capabilityOpen}
             onClose={() => setCapabilityOpen(false)}
             agentId={activeAgentId}
+            cwd={currentWorkspace}
           />
         </Suspense>
       )}
@@ -511,6 +514,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           onNewSession={() => onNewSession()}
           codeModeOn={codeModeOn}
           onToggleCodeMode={onToggleCodeMode}
+          currentWorkspace={currentWorkspace}
         />
         <GatewayDot />
         <div className="min-w-0 hidden @lg:block">

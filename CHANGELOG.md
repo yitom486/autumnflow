@@ -14,10 +14,14 @@
   - 新增本机回环只读挂载（`POST /fs/mount` + `GET /fs/preview/:token/*`，支持完整 HTTP `206 Partial Content` Range 流式输出）与 HTML 分段切片引擎（`GET /fs/preview-slice/:token/*`）：超过 `8MB` 的超大 HTML（如 100MB 聊天导出记录）默认按 `256KB` 块级标签对齐分段渲染，保留原始 `<head>` 样式与相对图片/头像/音视频资源，毫秒首屏且 60fps 流畅滚动，并支持一键切回「完整原生」「2GB 分块源码」「内置浏览器」或「系统打开」。
   - 新增懒加载大文件查看器 `LargeFileViewer`（`GET /fs/chunk` UTF-8/换行对齐分块 + `GET /fs/search-file` 2GB 磁盘流式全文检索）：支持 JSONL/NDJSON 结构化记录卡片、Markdown 分段阅读、CSV/TSV 分段表格、JSON/TXT/日志/代码分块浏览与字节进度条瞬间定位。
   - 新增流式 `<video>` / `<audio>` 播放器与超大 PDF/图片 Range 挂载预览。
+- **项目级 `.agents/` & `.agent/`（及 `.mcp.json`）原生扩展体系（MCP 原生注入 / Skills / 插件 / 斜杠命令 / 规则）**：
+  - **项目级 MCP 原生注入与 SHA-256 信任门禁**：自动发现 `.agents/mcp.json`、`.agent/mcp.json`、`.mcp.json` 以及插件内 `mcp.json`，同时兼容主流对象映射与 ACP 数组两种配置格式（自动展开 `${workspaceFolder}` / `${pluginDir}` / `${env:VAR}`、转换为严格 ACP `McpServer` 结构、保护 `studio-ui` 不被覆盖，并在 UI 快照中脱敏 `env`/`headers` 密钥值）；默认拒绝执行未信任仓库的项目 MCP，用户在「MCP、技能与项目级扩展」面板确认信任后（按配置 SHA-256 指纹绑定，配置变更自动失效重审），会原生注入所有 ACP 智能体会话并自动让空闲会话在下一轮透明重连生效；同时补齐会话级 `mcpServers` 的原生透传。
+  - **项目级技能 / 插件 / 斜杠命令 / 规则**：自动发现 `.agents/skills/*/SKILL.md`、`.agents/plugins/<name>/`（支持 `plugin.json` + 打包 MCP / 技能 / 命令 / 规则一键启停）、`.agents/commands/*.md`（自动并入输入框 `/` 补全菜单并支持 `$ARGUMENTS` / `{{args}}` 展开）与 `.agents/rules/*.md`（首次对话自动注入），并同步聚合进内置 `studio-ui` 的 `list_studio_skills` / `get_studio_skill` 工具。
 ### Changed
 - **全面升级 Hono v5（`5.0.4`）与 MCP SDK `2.6.0`**：升级 `hono` 至 `5.0.4`、`@hono/node-server` 至 `2.1.13`、`@modelcontextprotocol/server` & `client` 至 `2.6.0`；通过内联轻量 Node 适配层（`mcp-node-adapter.ts`）移除冗余依赖 `@modelcontextprotocol/node`，消除 Hono v4/v5 双版本共存并规范通配代理路由写法。
 ### Fixed
 - **修复打开文件/切换面板时聊天框明显向下滑动的问题**：在 `useStickToBottom` 中区分「布局宽度/视口尺寸重排」与「流式新文本增高」——当打开编辑器标签页、侧栏或拖拽分栏导致聊天列变窄、文本重新折行增高时，贴底状态直接同步瞬时落位（含 250ms 重排防抖窗口），不再触发流式弹簧向下缓动动画。
+- **修复文件树监听吞掉新建隐藏/缓存目录事件的问题**：调整 `/api/universal/fs/watch` 的忽略边界，对 `.ruff_cache`、`.venv`、`.cache`、`dist`、`node_modules` 等缓存/构建目录及 `.gitignore` 目录仅跳过**内部后代递归监听**，不再吞掉目录/条目本身的创建与删除事件，Agent 新建的隐藏目录或忽略目录可实时出现在文件树中；同时 `FileTreePanel` 仅在结构变更事件时刷新目录列表，减少普通保存时的多余目录重读。
 
 ## [0.3.7] - 2026-12-21
 

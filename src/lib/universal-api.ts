@@ -1048,6 +1048,132 @@ export async function getMcpInfo(): Promise<McpServerInfoView | null> {
   }
 }
 
+export interface ProjectMcpServerView {
+  name: string;
+  transport: "stdio" | "http" | "sse";
+  command: string | null;
+  args: string[];
+  envKeys: string[];
+  url: string | null;
+  headerKeys: string[];
+  source: string;
+  pluginName: string | null;
+  enabled: boolean;
+  active: boolean;
+}
+
+export interface ProjectSkillView {
+  name: string;
+  title: string;
+  description: string;
+  source: string;
+  pluginName: string | null;
+  enabled: boolean;
+}
+
+export interface ProjectPluginView {
+  name: string;
+  title: string;
+  version: string | null;
+  description: string;
+  source: string;
+  enabled: boolean;
+  skillCount: number;
+  mcpCount: number;
+  commandCount: number;
+  ruleCount: number;
+}
+
+export interface ProjectCommandView {
+  name: string;
+  description: string;
+  hint: string | null;
+  source: string;
+  pluginName: string | null;
+  promptTemplate: string;
+}
+
+export interface ProjectRuleView {
+  name: string;
+  title: string;
+  source: string;
+  pluginName: string | null;
+  bytes: number;
+}
+
+export interface ProjectExtensionsSnapshotView {
+  cwd: string;
+  sourcesFound: string[];
+  trustStatus: "none" | "untrusted" | "changed" | "trusted";
+  mcpTrusted: boolean;
+  mcpFingerprint: string | null;
+  trustedAt: number | null;
+  mcpServers: ProjectMcpServerView[];
+  skills: ProjectSkillView[];
+  plugins: ProjectPluginView[];
+  commands: ProjectCommandView[];
+  rules: ProjectRuleView[];
+  warnings: string[];
+}
+
+export async function getProjectCapabilities(cwd: string): Promise<ProjectExtensionsSnapshotView | null> {
+  if (!cwd.trim()) return null;
+  try {
+    const res = await apiFetch(
+      `/api/universal/capabilities/project?${new URLSearchParams({ cwd })}`,
+    );
+    const data = (await res.json()) as { ok?: boolean; project?: ProjectExtensionsSnapshotView };
+    return res.ok && data.ok && data.project ? data.project : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function setProjectMcpTrustApi(
+  cwd: string,
+  trusted: boolean,
+  fingerprint?: string,
+): Promise<{ project: ProjectExtensionsSnapshotView; detachedSessions: number }> {
+  const res = await apiFetch("/api/universal/capabilities/project/trust", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd, trusted, ...(fingerprint ? { fingerprint } : {}) }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    error?: string;
+    project?: ProjectExtensionsSnapshotView;
+    detachedSessions?: number;
+  };
+  if (!res.ok || !data.ok || !data.project) {
+    throw new Error(data.error || "更新项目 MCP 信任状态失败");
+  }
+  return { project: data.project, detachedSessions: data.detachedSessions ?? 0 };
+}
+
+export async function setProjectExtensionEnabledApi(
+  cwd: string,
+  kind: "server" | "skill" | "plugin",
+  name: string,
+  enabled: boolean,
+): Promise<{ project: ProjectExtensionsSnapshotView; detachedSessions: number }> {
+  const res = await apiFetch("/api/universal/capabilities/project/toggle", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ cwd, kind, name, enabled }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    error?: string;
+    project?: ProjectExtensionsSnapshotView;
+    detachedSessions?: number;
+  };
+  if (!res.ok || !data.ok || !data.project) {
+    throw new Error(data.error || "更新项目扩展开关失败");
+  }
+  return { project: data.project, detachedSessions: data.detachedSessions ?? 0 };
+}
+
 /** UNSTABLE providers/* (list | set | disable) routed through Chord AgentRuntime.requestAgent. */
 export async function providersRpc(
   agentId: string,
