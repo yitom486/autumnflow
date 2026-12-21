@@ -491,6 +491,90 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
       vi.unstubAllGlobals();
     }
   });
+
+  it("smoothly eases single-line wraps (24px) by default instead of stepping abruptly", async () => {
+    let observeResize = () => {};
+    let rafQueue: Array<(ts: number) => void> = [];
+    let now = 8000;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {
+      rafQueue = [];
+    });
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(cb: ResizeObserverCallback) {
+        observeResize = () =>
+          cb(
+            [{ target: viewport.firstElementChild!, contentRect: { width: 400, height: scrollHeight } } as ResizeObserverEntry],
+            this as unknown as ResizeObserver,
+          );
+      }
+      observe() {}
+      disconnect() {}
+    });
+
+    let scrollHeight = 1000;
+    let scrollTop = 600;
+    let viewport!: HTMLDivElement;
+    let scroll!: ReturnType<typeof useStickToBottom>;
+
+    function Harness() {
+      scroll = useStickToBottom();
+      return (
+        <div ref={scroll.viewportRef as React.RefObject<HTMLDivElement>}>
+          <div ref={scroll.contentRef} data-message-id="m1" />
+        </div>
+      );
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => root.render(<Harness />));
+      viewport = scroll.viewportRef.current as HTMLDivElement;
+      Object.defineProperties(viewport, {
+        clientHeight: { value: 400 },
+        scrollHeight: { get: () => scrollHeight },
+        scrollTop: {
+          get: () => scrollTop,
+          set: (v: number) => {
+            scrollTop = Math.min(v, scrollHeight - 400);
+          },
+        },
+      });
+      scroll.restoreTo(null);
+      expect(scrollTop).toBe(600);
+
+      // Single wrapped line (+24px) must ease smoothly across multiple frames instead of jumping in 1 frame
+      scrollHeight = 1024;
+      observeResize();
+      expect(scrollTop).toBe(600);
+      expect(rafQueue.length).toBeGreaterThan(0);
+
+      now += 16;
+      rafQueue.shift()!(now);
+      expect(scrollTop).toBeGreaterThan(600);
+      expect(scrollTop).toBeLessThan(624);
+
+      let frames = 1;
+      while (rafQueue.length > 0 && frames < 20) {
+        now += 16;
+        rafQueue.shift()!(now);
+        frames++;
+      }
+      expect(scrollTop).toBe(624);
+      expect(frames).toBeGreaterThanOrEqual(4);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
 });
 
 describe("snapshot-vs-delta streaming, projection ref stability, and tool card windowing", () => {

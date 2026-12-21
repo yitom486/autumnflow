@@ -14,16 +14,19 @@ import { resolveRuntimeConfig } from "../shared/runtime-config";
 import { resolveAvailablePort } from "../server/port-availability";
 import { waitForServer } from "./server-readiness";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 
 const isWin = process.platform === "win32";
 const runtime = resolveRuntimeConfig(process.env, process.argv, "development");
 const VITE_PORT = runtime.vitePort;
 const GATEWAY_PORT = runtime.gatewayPort;
-// 端口被占用时会换成实际用的端口（见 main()），子进程都用这份环境。
+const devAppHome = process.env.AUTUMNFLOW_HOME?.trim() || path.join(os.homedir(), ".autumnflow-dev");
+// 端口与数据目录都与正式版隔离（正式版用 25005 + ~/.autumnflow），避免双开并发写 SQLite 触发 pi-durable 熔断。
 let devEnv: NodeJS.ProcessEnv = {
   ...process.env,
   ACP_RUNTIME_MODE: "development",
+  AUTUMNFLOW_HOME: devAppHome,
   PORT: String(GATEWAY_PORT),
   HOST: "127.0.0.1",
   MCP_PORT: String(runtime.mcpPort),

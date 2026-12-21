@@ -2,13 +2,13 @@
  * Refresh-rate-independent scroll-follow math and prepend anchor delta helpers.
  */
 
-export const FOLLOW_TIME_CONSTANT_MS = 34;
+export const FOLLOW_TIME_CONSTANT_MS = 48;
 export const FOLLOW_SNAP_PX = 0.75;
 
 /**
- * Approach `maxScrollTop` exponentially (`1 - exp(-dt / 34ms)`) so 60Hz, 120Hz,
- * and 240Hz monitors glide smoothly at identical physical velocity when a large
- * code block, table, or diagram expands during streaming.
+ * Approach `maxScrollTop` exponentially (`1 - exp(-dt / 48ms)`) so 60Hz, 120Hz,
+ * and 240Hz monitors glide smoothly at identical physical velocity on every
+ * line wrap, paragraph, code block, table, or diagram expansion during streaming.
  */
 export function getNextFollowScrollTop(
   scrollTop: number,

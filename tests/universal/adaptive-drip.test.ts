@@ -139,16 +139,56 @@ describe("AdaptiveDripEngine state machine", () => {
     expect(lastWake).toBeNull();
   });
 
+  it("preserves a genuine multi-frame smoothing buffer on CJK prose instead of popping chunks in 1–2 frames", () => {
+    const engine = new AdaptiveDripEngine("前文：", 1000, true);
+    const chunk = "这是一段二十个字左右的中文流式回复内容。";
+    const text = `前文：${chunk}`;
+    let now = 1000;
+
+    // Arrival via ingest does not instantly snap the whole Chinese chunk
+    const ing = engine.ingest({ text, live: true, nowMs: now });
+    expect(ing.shown).toBe(3);
+
+    // After 2 frames (32ms), we must still be smoothly gliding (well short of full length)
+    now += 16;
+    const f1 = engine.step({ text, live: true, nowMs: now });
+    now += 16;
+    const f2 = engine.step({ text, live: true, nowMs: now });
+    expect(f1.shown).toBeGreaterThan(3);
+    expect(f2.shown).toBeGreaterThan(f1.shown);
+    expect(f2.shown).toBeLessThan(text.length - 5);
+
+    // Eventually catches up cleanly and disarms
+    let guard = 0;
+    let shown = f2.shown;
+    let wake = f2.nextWakeMs;
+    while (wake !== null && guard < 60) {
+      now += 16;
+      const r = engine.step({ text, live: true, nowMs: now });
+      expect(r.shown).toBeGreaterThanOrEqual(shown);
+      shown = r.shown;
+      wake = r.nextWakeMs;
+      guard++;
+    }
+    expect(shown).toBe(text.length);
+    expect(wake).toBeNull();
+    // Should take at least ~6 frames (~96ms) for a 20-char CJK chunk to feel genuinely cushioned
+    expect(guard).toBeGreaterThanOrEqual(4);
+  });
+
   it("holds incomplete trailing table row in holding-table phase and releases after 180ms quiet timeout", () => {
     const initial = "Intro.\n";
     const engine = new AdaptiveDripEngine(initial, 1000, true);
     const withPartialRow = `${initial}| col1 | col2`;
 
-    // Advance enough time for cursor to reach end of string, but still < TABLE_HOLD_MAX_MS
+    // Step in realistic 16ms frames until cursor reaches end of partial row (< TABLE_HOLD_MAX_MS)
     let now = 1000;
-    engine.step({ text: withPartialRow, live: true, nowMs: now });
-    now += 100;
-    const mid = engine.step({ text: withPartialRow, live: true, nowMs: now });
+    engine.ingest({ text: withPartialRow, live: true, nowMs: now });
+    let mid = engine.step({ text: withPartialRow, live: true, nowMs: now });
+    for (let i = 0; i < 10 && mid.phase !== "holding-table"; i++) {
+      now += 16;
+      mid = engine.step({ text: withPartialRow, live: true, nowMs: now });
+    }
     expect(mid.phase).toBe("holding-table");
     // Strict monotonicity: preserves already-shown `"Intro.\n"` without ever regressing
     expect(withPartialRow.slice(0, mid.shown)).toBe("Intro.\n");

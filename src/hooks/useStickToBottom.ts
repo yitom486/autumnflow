@@ -7,8 +7,8 @@ export const STICK_THRESHOLD_PX = 80;
 /** 小数 DPI（125%/150%）下贴底 `scrollHeight - scrollTop - clientHeight` 可能有 ~1.5px 误差。 */
 const AT_BOTTOM_TOLERANCE_PX = 2;
 
-/** 小幅逐行增高在此像素内同步贴底（零帧滞后）；大块突增走 34ms 指数阻尼缓动。 */
-export const DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX = 120;
+/** 仅对极小亚像素/边框抖动（≤ 4px）同步贴底；所有逐行增高（~22px+）与大块展开统一走 48ms 指数阻尼平滑上移。 */
+export const DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX = 4;
 
 export interface UseStickToBottomOptions {
   /** Enable refresh-rate-independent exponential easing for large block expansions (default: true). */
@@ -57,6 +57,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const readingAnchor = useRef<ReadingAnchor | undefined>(undefined);
   const followRaf = useRef<number | null>(null);
   const followLastTs = useRef<number>(0);
+  const followEasedTop = useRef<number>(0);
 
   const syncScrollMetrics = useCallback((el: HTMLElement) => {
     lastTop.current = el.scrollTop;
@@ -106,7 +107,8 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     if (followRaf.current !== null) return;
 
     followLastTs.current = performance.now();
-    const tick = (now: number) => {
+    followEasedTop.current = el.scrollTop;
+    const tick = () => {
       const node = viewportRef.current;
       if (!node || !pinned.current) {
         followRaf.current = null;
@@ -121,18 +123,17 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         return;
       }
       const targetMax = Math.max(0, node.scrollHeight - node.clientHeight);
-      const dt = Math.max(0, now - followLastTs.current);
+      const now = performance.now();
+      const dt = Math.min(100, Math.max(0, now - followLastTs.current));
       followLastTs.current = now;
-      const prevTop = node.scrollTop;
-      const nextTop = getNextFollowScrollTop(prevTop, targetMax, dt);
-      const wantedMove = dt > 0 && Math.abs(nextTop - prevTop) >= 0.01;
+      const baseTop = Math.max(node.scrollTop, followEasedTop.current);
+      const nextTop = getNextFollowScrollTop(baseTop, targetMax, dt);
+      followEasedTop.current = nextTop;
       node.scrollTop = nextTop;
 
-      // On 1x DPI displays Chromium integer-floors scrollTop; if an ease step gets
-      // clamped back to prevTop (zero progress), snap cleanly instead of spinning at 60fps.
-      const subpixelStall = wantedMove && Math.abs(node.scrollTop - prevTop) < 0.01;
-      if (subpixelStall || Math.abs(targetMax - node.scrollTop) <= 1.5) {
+      if (Math.abs(targetMax - nextTop) <= 1.5) {
         node.scrollTop = targetMax;
+        followEasedTop.current = targetMax;
         syncScrollMetrics(node);
         followRaf.current = null;
         return;

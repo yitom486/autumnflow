@@ -4,6 +4,7 @@ import {
   DRIP_FRAME_STEP_MS,
   DRIP_SNAPSHOT_SNAP_THRESHOLD_CHARS,
   snapToSafeCodepointEnd,
+  type DripPhase,
 } from "@/lib/adaptive-drip";
 
 export const SMOOTHING_TIME_CONSTANT_MS = 60;
@@ -38,25 +39,28 @@ export interface UseSmoothStreamTextOptions {
   forceEnable?: boolean;
 }
 
-const TIMER_WAKE_THRESHOLD_MS = 24;
-
 function isDocumentHidden(): boolean {
   return typeof document !== "undefined" && document.hidden === true;
 }
 
+function clockNow(): number {
+  return typeof performance !== "undefined" ? performance.now() : Date.now();
+}
+
 /**
- * Causal Adaptive Drip streaming reveal hook (inspired by OpenCode's Rust `line_reveal`):
+ * Causal Adaptive Drip streaming reveal hook (inspired by OpenCode's Rust `line_reveal`,
+ * calibrated in visual-weight units for CJK + Latin):
  * - Initializes to `text.length` on mount so switching conversations or
  *   reconnecting mid-turn NEVER replays already-visible text from character 0.
  * - Tracks incoming delta arrival rate (`arrRate`) and batch cadence (`emaBatchDt`)
- *   with a continuous leaky-bucket controller so 30–100 ms server batches glide at
- *   steady velocity instead of pulsing fast-then-stalling.
+ *   in visual-weight units (`CJK = 2.5`, `ASCII = 1.0`) with an adaptive ~80–200 ms
+ *   smoothing buffer so 30–120 ms server batches glide continuously without pulsing.
  * - Snaps cleanly to word boundaries (while letting CJK & long URLs flow fluidly),
  *   strips dangling bare Markdown block prefixes (`###`, `-`, `` ``` ``, `| --- |`),
  *   and holds incomplete trailing GFM table rows up to 180 ms until `\n` lands.
- * - Uses boundary-aligned wake scheduling: runs on native `requestAnimationFrame`
- *   during active flow and sleeps via `setTimeout` across sub-word / table-hold
- *   gaps, disarming completely (0% CPU) once caught up.
+ * - Runs on native vsync-locked `requestAnimationFrame` during active flow, sleeps via
+ *   `setTimeout` only across coarse `holding-table` waits, and disarms completely
+ *   (0% CPU) once caught up.
  * - Immediately returns full `text` synchronously when `isStreaming` becomes
  *   false, when `prefers-reduced-motion` is set, on snapshot jumps (>= 800 chars),
  *   or on text contraction.
@@ -69,8 +73,7 @@ export function useSmoothStreamText(
   const [displayedLen, setDisplayedLen] = useState<number>(() => text.length);
   const engineRef = useRef<AdaptiveDripEngine | null>(null);
   if (engineRef.current === null) {
-    const initNow = typeof performance !== "undefined" ? performance.now() : Date.now();
-    engineRef.current = new AdaptiveDripEngine(text, initNow, isStreaming);
+    engineRef.current = new AdaptiveDripEngine(text, clockNow(), isStreaming);
   }
   const latestRef = useRef({ text, isStreaming });
   const rafRef = useRef<number | null>(null);
@@ -98,7 +101,7 @@ export function useSmoothStreamText(
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const nowMs = clockNow();
 
     if (
       bypassInTest ||
@@ -113,11 +116,13 @@ export function useSmoothStreamText(
       return;
     }
 
-    const scheduleNext = (nextWakeMs: number | null) => {
+    const scheduleNext = (phase: DripPhase, nextWakeMs: number | null) => {
       if (nextWakeMs === null) {
         return;
       }
-      if (nextWakeMs > TIMER_WAKE_THRESHOLD_MS) {
+      // Only sleep on coarse setTimeout while holding an incomplete trailing GFM table row;
+      // keep active prose strictly vsync-locked on native requestAnimationFrame.
+      if (phase === "holding-table" && nextWakeMs > 24) {
         if (timerRef.current !== null || rafRef.current !== null) return;
         timerRef.current = window.setTimeout(() => {
           timerRef.current = null;
@@ -134,43 +139,44 @@ export function useSmoothStreamText(
       rafRef.current = window.requestAnimationFrame(tick);
     };
 
-    const tick = (frameNow: number) => {
+    const tick = () => {
       rafRef.current = null;
       const { text: currentText, isStreaming: currentLive } = latestRef.current;
       const result = engine.step({
         text: currentText,
         live: currentLive,
-        nowMs: frameNow,
+        // Use a single consistent monotonic clock (performance.now) across ingest() & tick()
+        // so Chromium vsync vs performance.now skew never distorts dt.
+        nowMs: clockNow(),
         coalesce: isDocumentHidden(),
         stepMs: DRIP_FRAME_STEP_MS,
       });
       if (result.shownChanged) {
         setDisplayedLen(result.shown);
       }
-      scheduleNext(result.nextWakeMs);
+      scheduleNext(result.phase, result.nextWakeMs);
     };
 
-    // Cancel any coarse boundary sleep timer when fresh text arrives so new deltas
-    // never wait behind a stale table-hold or quiet-gap sleep.
+    // Cancel any table-hold sleep timer immediately when fresh text arrives.
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
 
-    const immediate = engine.step({
+    const ingested = engine.ingest({
       text,
       live: true,
       nowMs,
       coalesce: isDocumentHidden(),
       stepMs: DRIP_FRAME_STEP_MS,
     });
-    if (immediate.shownChanged) {
-      setDisplayedLen(immediate.shown);
+    if (ingested.shownChanged) {
+      setDisplayedLen(ingested.shown);
     }
-    if (immediate.nextWakeMs === null) {
+    if (ingested.nextWakeMs === null) {
       cancelScheduled();
     } else {
-      scheduleNext(immediate.nextWakeMs);
+      scheduleNext(ingested.phase, ingested.nextWakeMs);
     }
   }, [text, isStreaming, bypassInTest]);
 

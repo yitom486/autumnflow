@@ -2,14 +2,17 @@
  * Causal Adaptive Drip engine for streaming assistant text & reasoning.
  *
  * Adapted from OpenCode's Rust `line_reveal/{drip.rs, snap.rs}` architecture
- * and tailored for UTF-16 JavaScript, CJK prose, and Streamdown rendering:
+ * and calibrated in visual-weight units (CJK = 2.5, ASCII = 1.0) for UTF-16
+ * JavaScript so BOTH Chinese/Japanese/Korean and English prose glide with a
+ * silky ~80–180 ms shock-absorber cushion instead of popping raw chunks in 1–2 frames.
  *
- * 1. Continuous leaky-bucket rate control:
- *    - Estimates real incoming arrival rate (`arrRate`) and batch cadence (`emaBatchDt`)
- *      from server delta bursts so 30ms–100ms transport batches smooth into steady,
- *      jerk-free visual motion instead of sawtooth burst-and-stall spikes.
- *    - Maintains a small adaptive shock-absorber buffer (`cDes`) and asymmetric
- *      second-order velocity smoothing (`65ms` accel / `140ms` decel).
+ * Core properties:
+ * 1. Visual-weight leaky-bucket rate control:
+ *    - Estimates arrival velocity (`arrWeightRate`, visual units/s) and batch
+ *      cadence (`emaBatchDtSec`) from real server delta bursts.
+ *    - Holds an adaptive safety cushion (`cDes = arrWeightRate * clamp(emaBatchDt * 1.15, 0.08..0.22)`)
+ *      so bursty 30–120 ms transport batches smooth into steady, jerk-free flow.
+ *    - Asymmetric second-order velocity smoothing (`85ms` accel / `180ms` decel).
  * 2. Markdown-safe & word-boundary snapping:
  *    - Never splits UTF-16 surrogate pairs (emoji / supplementary CJK).
  *    - Snaps normal Latin words (<= 16 chars) cleanly to word boundaries while
@@ -22,9 +25,7 @@
  *    - Initializes at `initialText.length` on mount (switching back to a live session
  *      never replays already-visible text).
  *    - Snaps immediately on snapshot jumps (>= 800 chars), contractions, or `!live`.
- *    - Computes exact next reveal wake delay via 10-step monotonic bisection so
- *      sub-word or table-hold frames sleep directly to the next boundary instead of
- *      burning idle rAF ticks.
+ *    - Disarms completely (`nextWakeMs === null`, 0% CPU) once caught up.
  */
 
 export const DRIP_DRAIN_MS = 90;
@@ -40,6 +41,12 @@ export const DRIP_SNAPSHOT_SNAP_THRESHOLD_CHARS = 800;
 
 const WAKE_MARGIN_MS = 1.5;
 const WORD_SNAP_LIMIT = 16;
+/** Visual weight of a CJK / fullwidth character relative to ASCII (mirrors UTF-8 byte scale). */
+const CJK_VISUAL_WEIGHT = 2.5;
+const MIN_WEIGHT_RATE = 24;
+const MAX_WEIGHT_RATE = 1200;
+const INIT_MIN_WEIGHT_RATE = 48;
+const INIT_MAX_WEIGHT_RATE = 320;
 
 export type DripPhase = "streaming" | "holding-table" | "draining" | "done";
 
@@ -100,6 +107,33 @@ function isCjkCode(code: number): boolean {
     (code >= 0x3000 && code <= 0x303f) || // CJK Symbols & Punctuation
     (code >= 0xff00 && code <= 0xffef) // Fullwidth forms
   );
+}
+
+function charVisualWeight(code: number): number {
+  return isCjkCode(code) ? CJK_VISUAL_WEIGHT : 1;
+}
+
+/** Average visual weight per UTF-16 unit over `text[start..end]` (bounded O(min(len, 96)) sample). */
+export function measureVisualWeight(text: string, start: number, end: number): number {
+  const s = Math.max(0, Math.min(start, text.length));
+  const e = Math.max(s, Math.min(end, text.length));
+  const span = e - s;
+  if (span === 0) return 0;
+  if (span <= 96) {
+    let w = 0;
+    for (let i = s; i < e; i++) {
+      w += charVisualWeight(text.charCodeAt(i));
+    }
+    return w;
+  }
+  // Fast uniform stride sample for very long spans
+  const samples = 64;
+  let w = 0;
+  for (let k = 0; k < samples; k++) {
+    const idx = s + Math.floor((k * span) / samples);
+    w += charVisualWeight(text.charCodeAt(idx));
+  }
+  return (w / samples) * span;
 }
 
 function isWordSepCode(code: number): boolean {
@@ -178,7 +212,10 @@ export function initialStreamSeed(text: string): number {
 function isPrevLineTableRow(trimmedPrefix: string, lineStart: number): boolean {
   if (lineStart <= 0) return false;
   let prevEnd = lineStart - 1;
-  while (prevEnd > 0 && (trimmedPrefix.charCodeAt(prevEnd - 1) === 32 || trimmedPrefix.charCodeAt(prevEnd - 1) === 9)) {
+  while (
+    prevEnd > 0 &&
+    (trimmedPrefix.charCodeAt(prevEnd - 1) === 32 || trimmedPrefix.charCodeAt(prevEnd - 1) === 9)
+  ) {
     prevEnd--;
   }
   const prevNl = trimmedPrefix.lastIndexOf("\n", prevEnd - 1);
@@ -213,9 +250,6 @@ export function snapStreamSlice(
         w--;
       }
       if (w > 0 && n - w < WORD_SNAP_LIMIT) {
-        // Only snap back when the full token itself fits within WORD_SNAP_LIMIT;
-        // if the token ahead is already longer than WORD_SNAP_LIMIT (e.g. a URL
-        // or long hash), don't freeze for 16 chars before advancing.
         let tokenEnd = n;
         const limitEnd = Math.min(len, w + WORD_SNAP_LIMIT + 1);
         while (tokenEnd < limitEnd && !isWordSepCode(text.charCodeAt(tokenEnd))) {
@@ -343,8 +377,11 @@ export function nextRevealOffset(
 
 export class AdaptiveDripEngine {
   phase: DripPhase;
+  /** Fractional character cursor (`shown <= cursor <= lastLen`). */
   cursor: number;
+  /** Smoothed reveal speed in visual-weight units/sec (CJK=2.5, ASCII=1.0). */
   rate: number;
+  /** EMA arrival speed in visual-weight units/sec. */
   arrRate: number;
   lastLen: number;
   lastArrivalMs: number;
@@ -359,7 +396,8 @@ export class AdaptiveDripEngine {
 
   constructor(initialText: string, nowMs: number, live = true) {
     const len = initialText.length;
-    const initRate = Math.min(420, Math.max(90, len / 0.08));
+    const initWeight = measureVisualWeight(initialText, 0, len);
+    const initRate = Math.min(INIT_MAX_WEIGHT_RATE, Math.max(INIT_MIN_WEIGHT_RATE, initWeight / 0.14));
     this.phase = live ? "streaming" : "done";
     this.cursor = len;
     this.shown = len;
@@ -368,7 +406,7 @@ export class AdaptiveDripEngine {
     this.rate = initRate;
     this.arrRate = initRate;
     this.lastArrivalMs = nowMs;
-    this.emaBatchDtSec = 0.065;
+    this.emaBatchDtSec = 0.08;
     this.lastTickMs = nowMs;
     this.hasObservedArrival = false;
   }
@@ -382,6 +420,90 @@ export class AdaptiveDripEngine {
     this.lastArrivalMs = nowMs;
     this.lastTickMs = nowMs;
     this.phase = live ? "streaming" : "done";
+  }
+
+  /**
+   * Records a newly arrived `text` snapshot from React state without double-integrating
+   * an unaligned mid-frame `dt`, keeping frame progression owned cleanly by `step()`.
+   */
+  ingest(input: DripStepInput): DripStepResult {
+    const {
+      text,
+      live,
+      nowMs,
+      instant = false,
+      coalesce = false,
+      stepMs = DRIP_FRAME_STEP_MS,
+    } = input;
+    const len = text.length;
+    const isAppend = text.startsWith(this.lastText);
+    const jumpSize = len - this.shown;
+    const isSnapshotJump = jumpSize >= DRIP_SNAPSHOT_SNAP_THRESHOLD_CHARS;
+
+    if (instant || !live || !isAppend || len < this.lastLen || isSnapshotJump) {
+      const shownChanged = this.shown !== len;
+      this.snapToEnd(text, nowMs, live);
+      return { shown: this.shown, shownChanged, phase: this.phase, nextWakeMs: null };
+    }
+
+    if (coalesce) {
+      return this.stepCoalesced(text, live, nowMs);
+    }
+
+    // Fresh turn starting from empty: seed first clean displayable word immediately
+    // so frame 0 never mounts as a 0-char empty box, then drip the rest smoothly.
+    if (this.lastLen === 0 && this.shown === 0 && len > 0 && len <= DRIP_INITIAL_SEED_MAX_CHARS) {
+      const seed = initialStreamSeed(text);
+      const addedWeight = measureVisualWeight(text, 0, len);
+      const initRate = Math.min(
+        INIT_MAX_WEIGHT_RATE,
+        Math.max(INIT_MIN_WEIGHT_RATE, addedWeight / 0.14),
+      );
+      this.cursor = seed;
+      this.shown = seed;
+      this.lastLen = len;
+      this.lastText = text;
+      this.rate = initRate;
+      this.arrRate = initRate;
+      this.lastArrivalMs = nowMs;
+      this.lastTickMs = nowMs;
+      this.hasObservedArrival = true;
+      this.phase = "streaming";
+      const nextWakeMs =
+        this.cursor < len
+          ? this.wakeMsToBoundary(text, len, nowMs, nextRevealOffset(text, seed, seed, false), stepMs)
+          : null;
+      return { shown: this.shown, shownChanged: seed > 0, phase: this.phase, nextWakeMs };
+    }
+
+    const wasCaughtUp = this.cursor >= this.lastLen && this.phase !== "holding-table";
+    if (len > this.lastLen) {
+      this.recordArrival(text, nowMs);
+      if (wasCaughtUp) {
+        this.lastTickMs = nowMs;
+      }
+      if (this.phase === "holding-table") {
+        this.phase = "streaming";
+      }
+    }
+
+    if (this.cursor < len) {
+      return {
+        shown: this.shown,
+        shownChanged: false,
+        phase: this.phase,
+        nextWakeMs: stepMs,
+      };
+    }
+    if (this.phase === "holding-table") {
+      return {
+        shown: this.shown,
+        shownChanged: false,
+        phase: this.phase,
+        nextWakeMs: Math.max(1, this.tableReleaseAtMs - nowMs + WAKE_MARGIN_MS),
+      };
+    }
+    return { shown: this.shown, shownChanged: false, phase: this.phase, nextWakeMs: null };
   }
 
   step(input: DripStepInput): DripStepResult {
@@ -413,47 +535,13 @@ export class AdaptiveDripEngine {
       (this.phase === "draining" && this.shown < this.lastLen);
     const stalled = wasBehind && nowMs - this.lastTickMs > DRIP_STALL_SNAP_MS;
 
-    // Fresh turn starting from empty: seed first clean displayable word immediately
-    // so frame 0 never mounts as a 0-char empty box, then drip the rest smoothly.
+    // Fresh turn starting from empty
     if (this.lastLen === 0 && this.shown === 0 && len > 0 && len <= DRIP_INITIAL_SEED_MAX_CHARS) {
-      const seed = initialStreamSeed(text);
-      const initRate = Math.min(600, Math.max(120, len / 0.08));
-      this.cursor = seed;
-      this.shown = seed;
-      this.lastLen = len;
-      this.lastText = text;
-      this.rate = initRate;
-      this.arrRate = initRate;
-      this.lastArrivalMs = nowMs;
-      this.lastTickMs = nowMs;
-      this.hasObservedArrival = true;
-      this.phase = "streaming";
-      const nextWakeMs =
-        this.cursor < len
-          ? this.wakeMsToBoundary(text, len, nowMs, nextRevealOffset(text, seed, seed, false), stepMs)
-          : null;
-      return { shown: this.shown, shownChanged: seed > 0, phase: this.phase, nextWakeMs };
+      return this.ingest(input);
     }
 
     if (len > this.lastLen) {
-      const added = len - this.lastLen;
-      if (!this.hasObservedArrival) {
-        // First real delta after a non-empty mount: calibrate directly to the live burst
-        // instead of dragging along a stale pre-mount cold rate.
-        const burstRate = Math.min(600, Math.max(120, added / 0.08));
-        this.rate = Math.max(this.rate, burstRate);
-        this.arrRate = Math.max(this.arrRate, burstRate);
-        this.hasObservedArrival = true;
-      } else {
-        const gapSec = Math.min(0.35, Math.max(0.016, (nowMs - this.lastArrivalMs) / 1000));
-        const instRate = Math.min(2400, Math.max(24, added / gapSec));
-        const weight = 1 - Math.exp(-gapSec / 0.28);
-        this.arrRate += (instRate - this.arrRate) * weight;
-        this.emaBatchDtSec = this.emaBatchDtSec * 0.65 + gapSec * 0.35;
-      }
-      this.lastArrivalMs = nowMs;
-      this.lastLen = len;
-      this.lastText = text;
+      this.recordArrival(text, nowMs);
     }
 
     if (stalled && this.shown < len) {
@@ -484,7 +572,7 @@ export class AdaptiveDripEngine {
       }
     } else {
       if (this.cursor < len && dtMs > 0) {
-        const next = this.advanceStreaming(len, nowMs, dtMs / 1000);
+        const next = this.advanceStreaming(text, len, nowMs, dtMs / 1000);
         this.arrRate = next.arrRate;
         this.rate = next.rate;
         this.cursor = next.cursor;
@@ -532,7 +620,8 @@ export class AdaptiveDripEngine {
         nextWakeMs = Math.max(stepMs, rem + WAKE_MARGIN_MS);
       } else {
         const frac = (nextK - this.drainFrom) / (len - this.drainFrom);
-        const toNext = Math.max(0, this.drainStartedAtMs + frac * DRIP_DRAIN_MS - nowMs) + WAKE_MARGIN_MS;
+        const toNext =
+          Math.max(0, this.drainStartedAtMs + frac * DRIP_DRAIN_MS - nowMs) + WAKE_MARGIN_MS;
         nextWakeMs = Math.min(rem + WAKE_MARGIN_MS, Math.max(stepMs, toNext));
       }
     }
@@ -545,12 +634,36 @@ export class AdaptiveDripEngine {
     };
   }
 
+  private recordArrival(text: string, nowMs: number): void {
+    const len = text.length;
+    const addedWeight = measureVisualWeight(text, this.lastLen, len);
+    if (!this.hasObservedArrival) {
+      const burstRate = Math.min(
+        INIT_MAX_WEIGHT_RATE,
+        Math.max(INIT_MIN_WEIGHT_RATE, addedWeight / 0.14),
+      );
+      this.rate = burstRate;
+      this.arrRate = burstRate;
+      this.hasObservedArrival = true;
+    } else {
+      const gapSec = Math.min(0.4, Math.max(0.025, (nowMs - this.lastArrivalMs) / 1000));
+      const instRate = Math.min(MAX_WEIGHT_RATE, Math.max(MIN_WEIGHT_RATE, addedWeight / gapSec));
+      const weight = 1 - Math.exp(-gapSec / 0.32);
+      this.arrRate += (instRate - this.arrRate) * weight;
+      this.emaBatchDtSec = this.emaBatchDtSec * 0.65 + gapSec * 0.35;
+    }
+    this.lastArrivalMs = nowMs;
+    this.lastLen = len;
+    this.lastText = text;
+  }
+
   /**
-   * Continuous leaky-bucket integration for `dtSec` seconds at `atMs`.
-   * Shared by `step()` and `wakeMsToBoundary()` so boundary wakes match the
-   * exact cursor trajectory.
+   * Continuous leaky-bucket integration in visual-weight space (`CJK = 2.5`, `ASCII = 1.0`).
+   * Preserves an adaptive ~80–200 ms visual buffer so batched chunks glide seamlessly
+   * across arrivals instead of snapping in 1–2 frames.
    */
   private advanceStreaming(
+    text: string,
     len: number,
     atMs: number,
     dtSec: number,
@@ -560,21 +673,30 @@ export class AdaptiveDripEngine {
     const dtPost = Math.min(Math.max(dtSec, 0), Math.max(0, sinceArrivalSec - quietThresholdSec));
     const arrRate =
       dtPost > 0
-        ? Math.max(24, this.arrRate * Math.exp(-dtPost / 0.45))
+        ? Math.max(MIN_WEIGHT_RATE, this.arrRate * Math.exp(-dtPost / 0.5))
         : this.arrRate;
 
-    const backlog = len - this.cursor;
-    const tau = Math.min(0.26, Math.max(0.075, this.emaBatchDtSec * 1.45));
-    const cDes = arrRate * Math.min(0.14, Math.max(0.025, this.emaBatchDtSec * 0.65));
-    const vTarget =
-      backlog >= cDes
-        ? arrRate + (backlog - cDes) / tau
-        : Math.max(arrRate * (backlog / Math.max(cDes, 8)), backlog / tau, 18);
+    const remainingChars = len - this.cursor;
+    const floorIdx = Math.min(len, Math.floor(this.cursor));
+    const avgWeight =
+      remainingChars > 0
+        ? Math.max(1, measureVisualWeight(text, floorIdx, len) / Math.max(1, len - floorIdx))
+        : 1;
+    const backlogWeight = remainingChars * avgWeight;
 
-    const smoothTau = vTarget > this.rate ? 0.065 : 0.14;
+    // Adaptive smoothing cushion (80–220ms) and catch-up tau (120–300ms)
+    const tau = Math.min(0.3, Math.max(0.12, this.emaBatchDtSec * 2.0));
+    const cDes = arrRate * Math.min(0.22, Math.max(0.08, this.emaBatchDtSec * 1.15));
+    const vTarget =
+      backlogWeight >= cDes
+        ? arrRate + (backlogWeight - cDes) / tau
+        : Math.max(arrRate * (backlogWeight / Math.max(cDes, 12)), backlogWeight / tau, 18);
+
+    const smoothTau = vTarget > this.rate ? 0.085 : 0.18;
     const alpha = dtSec > 0 ? 1 - Math.exp(-dtSec / smoothTau) : 0;
     const rate = this.rate + (vTarget - this.rate) * alpha;
-    const cursor = dtSec > 0 ? Math.min(len, this.cursor + rate * dtSec) : this.cursor;
+    const charDelta = dtSec > 0 ? (rate * dtSec) / avgWeight : 0;
+    const cursor = dtSec > 0 ? Math.min(len, this.cursor + charDelta) : this.cursor;
     return { arrRate, rate, cursor };
   }
 
@@ -583,7 +705,7 @@ export class AdaptiveDripEngine {
    * where `cursor` crosses `nextK`, avoiding empty sub-word wakes.
    */
   private wakeMsToBoundary(
-    _text: string,
+    text: string,
     len: number,
     nowMs: number,
     nextK: number,
@@ -592,7 +714,7 @@ export class AdaptiveDripEngine {
     const maxWait = Math.max(DRIP_MAX_BOUNDARY_WAIT_MS, stepMs);
     const goal = Math.min(nextK, len);
     const reaches = (dtMs: number) =>
-      this.advanceStreaming(len, nowMs + dtMs, dtMs / 1000).cursor >= goal;
+      this.advanceStreaming(text, len, nowMs + dtMs, dtMs / 1000).cursor >= goal;
 
     const minProbe = Math.max(0, stepMs - WAKE_MARGIN_MS);
     if (reaches(minProbe)) return stepMs;
