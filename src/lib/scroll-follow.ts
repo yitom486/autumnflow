@@ -4,11 +4,14 @@
 
 export const FOLLOW_TIME_CONSTANT_MS = 48;
 export const FOLLOW_SNAP_PX = 0.75;
+/** Minimum physical glide speed (px/s) on the asymptotic tail to prevent multi-hundred-ms 1px Zeno crawls. */
+const FOLLOW_MIN_SPEED_PX_PER_SEC = 180;
 
 /**
- * Approach `maxScrollTop` exponentially (`1 - exp(-dt / 48ms)`) so 60Hz, 120Hz,
- * and 240Hz monitors glide smoothly at identical physical velocity on every
- * line wrap, paragraph, code block, table, or diagram expansion during streaming.
+ * Approach `maxScrollTop` exponentially (`1 - exp(-dt / 48ms)`) with a
+ * refresh-rate-independent minimum tail glide speed so 60Hz, 120Hz, and 240Hz
+ * monitors glide smoothly on every line wrap and block expansion without
+ * lingering in a 1px/frame Zeno crawl.
  */
 export function getNextFollowScrollTop(
   scrollTop: number,
@@ -17,8 +20,11 @@ export function getNextFollowScrollTop(
 ): number {
   const remaining = maxScrollTop - scrollTop;
   if (Math.abs(remaining) <= FOLLOW_SNAP_PX) return maxScrollTop;
-  const step = 1 - Math.exp(-Math.max(0, elapsedMs) / FOLLOW_TIME_CONSTANT_MS);
-  const next = scrollTop + remaining * step;
+  const dtMs = Math.max(0, elapsedMs);
+  const expDelta = remaining * (1 - Math.exp(-dtMs / FOLLOW_TIME_CONSTANT_MS));
+  const minDelta = Math.sign(remaining) * Math.min(Math.abs(remaining), (dtMs / 1000) * FOLLOW_MIN_SPEED_PX_PER_SEC);
+  const delta = Math.abs(expDelta) >= Math.abs(minDelta) ? expDelta : minDelta;
+  const next = scrollTop + delta;
   return Math.abs(maxScrollTop - next) <= FOLLOW_SNAP_PX ? maxScrollTop : next;
 }
 

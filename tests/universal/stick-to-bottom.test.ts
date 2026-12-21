@@ -33,7 +33,7 @@ describe("stick to bottom", () => {
     let viewport: HTMLDivElement;
     let scroll!: ReturnType<typeof useStickToBottom>;
     function Harness() {
-      scroll = useStickToBottom();
+      scroll = useStickToBottom({ smoothFollow: false });
       return createElement("div", { ref: scroll.viewportRef },
         createElement("div", { ref: scroll.contentRef, "data-message-id": "m1" },
           createElement("button", { "aria-expanded": "false" }, "展开工具"),

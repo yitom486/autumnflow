@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { resolveDeclaredCapabilities, sessionControls } from "@yitom/acp-client";
-import { hostApprovalModeToAcpPermissionMode } from "../../server/runtime/agent-runtime";
+import { isAcpPermissionMode, resolveDeclaredCapabilities, sessionControls } from "@yitom/acp-client";
 import { resolveRuntimePlugin, BUILTIN_AGENT_PROFILES } from "../../server/runtime/catalog";
 import { StatelessMcpHealth } from "../../server/runtime/mcp-health";
 import { ConversationSessionOps, type ConversationSessionOpsHost } from "../../server/runtime/session-ops";
@@ -8,12 +7,11 @@ import type { ManagedAgentRuntime } from "../../server/runtime/agent-runtime";
 import type { AutumnFlowDurableKernel } from "../../server/durable";
 
 describe("@yitom/acp-client 0.4.11 compatibility", () => {
-  it("maps HostApprovalMode cleanly to revocable AcpPermissionMode", () => {
-    expect(hostApprovalModeToAcpPermissionMode("auto_all")).toBe("auto");
-    expect(hostApprovalModeToAcpPermissionMode("auto_readonly")).toBe("manual");
-    expect(hostApprovalModeToAcpPermissionMode("ask")).toBe("manual");
-    expect(hostApprovalModeToAcpPermissionMode(null)).toBe("manual");
-    expect(hostApprovalModeToAcpPermissionMode(undefined)).toBe("manual");
+  it("recognizes valid 0.4.10 revocable AcpPermissionMode values", () => {
+    expect(isAcpPermissionMode("manual")).toBe(true);
+    expect(isAcpPermissionMode("session")).toBe(true);
+    expect(isAcpPermissionMode("auto")).toBe(true);
+    expect(isAcpPermissionMode("auto_all")).toBe(false);
   });
 
   it("distinguishes Codex conversation rewind from Claude workspace-file rewind via sessionControls", () => {
@@ -51,14 +49,9 @@ describe("@yitom/acp-client 0.4.11 compatibility", () => {
     expect(health.needsRecovery(beforeDisconnect)).toBe(false);
   });
 
-  it("pushes live permission mode updates to connected runtime and records accurate rewind semantics", async () => {
-    const setSessionPermissionMode = vi.fn(() => ({ ok: true as const, value: undefined }));
+  it("records accurate conversation-only vs workspace-file rewind semantics from sessionControls", async () => {
     const rewindSession = vi.fn(async () => ({ ok: true as const, value: { rolledBack: true } }));
     const appendRewind = vi.fn(async () => {});
-    const updateMeta = vi.fn(async (_id: number, fn: (draft: { approvalMode: string }) => void) => {
-      const draft = { approvalMode: "ask" };
-      fn(draft);
-    });
 
     const codexRuntime = {
       connected: true,
@@ -71,7 +64,6 @@ describe("@yitom/acp-client 0.4.11 compatibility", () => {
         rewind: "conversation",
         approval: "host",
       },
-      setSessionPermissionMode,
       rewindSession,
     } as unknown as ManagedAgentRuntime;
 
@@ -82,7 +74,7 @@ describe("@yitom/acp-client 0.4.11 compatibility", () => {
           externalSessionId: "ext-1",
           approvalMode: "ask",
         })),
-        updateMeta,
+        updateMeta: vi.fn(async () => {}),
         appendRewind,
       } as unknown as AutumnFlowDurableKernel,
       getRuntime: () => codexRuntime,
@@ -94,9 +86,6 @@ describe("@yitom/acp-client 0.4.11 compatibility", () => {
     };
 
     const ops = new ConversationSessionOps(host);
-
-    await ops.setConversationApprovalMode(42, "auto_all");
-    expect(setSessionPermissionMode).toHaveBeenCalledWith("ext-1", "auto_all");
 
     await ops.rewindConversation(42, { numTurns: 2, targetEntryId: 10 });
     expect(appendRewind).toHaveBeenCalledWith(

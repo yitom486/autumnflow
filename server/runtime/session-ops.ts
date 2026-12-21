@@ -208,14 +208,6 @@ export class ConversationSessionOps {
     await this.host.kernel.updateMeta(conversationId, (draft) => {
       draft.approvalMode = approvalMode;
     });
-
-    const extSessionId = this.host.getOpenedSessionId(conversationId);
-    if (extSessionId && this.host.hasRuntime(meta.agentId)) {
-      const rt = this.host.getRuntime(meta.agentId);
-      if (rt.connected) {
-        rt.setSessionPermissionMode(extSessionId, approvalMode);
-      }
-    }
   }
 
   async dismissConversationPlanProposed(conversationId: number): Promise<void> {

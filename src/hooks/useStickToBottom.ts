@@ -114,9 +114,10 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         followRaf.current = null;
         return;
       }
-      // If the user or browser scrollIntoView moved upward before onScroll fired,
-      // yield immediately instead of pulling scrollTop back down toward the bottom.
-      if (node.scrollTop < lastTop.current - 1) {
+      // If the user or browser scrollIntoView moved upward before onScroll fired
+      // (or onScroll synced lastTop during a simultaneous resize), yield immediately
+      // instead of pulling scrollTop back down toward the bottom.
+      if (node.scrollTop < Math.min(lastTop.current, followEasedTop.current) - 1.5) {
         followRaf.current = null;
         pinned.current = false;
         syncScrollMetrics(node);
@@ -126,7 +127,12 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       const now = performance.now();
       const dt = Math.min(100, Math.max(0, now - followLastTs.current));
       followLastTs.current = now;
-      const baseTop = Math.max(node.scrollTop, followEasedTop.current);
+      // Preserve only sub-pixel fractional remainder (< 1.5px) on 1x DPI displays;
+      // never overwrite a real scrollTop jump with a stale easedTop.
+      const baseTop =
+        followEasedTop.current > node.scrollTop && followEasedTop.current - node.scrollTop <= 1.5
+          ? followEasedTop.current
+          : node.scrollTop;
       const nextTop = getNextFollowScrollTop(baseTop, targetMax, dt);
       followEasedTop.current = nextTop;
       node.scrollTop = nextTop;
@@ -221,9 +227,25 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       else if (delta > 0 && remaining <= AT_BOTTOM_TOLERANCE_PX) pinned.current = true;
     };
     const onPointerDown = (e: PointerEvent) => {
-      if (e.target !== el) return;
+      if (e.target !== el) {
+        // Freeze active scroll easing when user clicks an interactive control inside the chat
+        // so the target never slides out from under the cursor between pointerdown and click.
+        if (followRaf.current !== null) cancelFollowEase();
+        return;
+      }
       scrollbarPointerActive.current = true;
       if (readingAnchor.current) pauseFollowing();
+    };
+    const onWindowBlur = () => {
+      // Sandboxed preview iframes swallow pointerdown; stop any in-flight scroll ease the
+      // moment focus enters an iframe inside the viewport so clicks land cleanly.
+      if (
+        followRaf.current !== null &&
+        document.activeElement instanceof HTMLIFrameElement &&
+        el.contains(document.activeElement)
+      ) {
+        cancelFollowEase();
+      }
     };
     const onPointerUp = () => {
       scrollbarPointerActive.current = false;
@@ -258,6 +280,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
     el.addEventListener("scroll", onScroll, { passive: true });
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
+    window.addEventListener("blur", onWindowBlur);
     window.addEventListener("pointerup", onPointerUp, { passive: true });
     window.addEventListener("pointercancel", onPointerUp, { passive: true });
     el.addEventListener("wheel", onWheel, { passive: true });
@@ -288,6 +311,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       scrollbarPointerActive.current = false;
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("pointerup", onPointerUp);
       window.removeEventListener("pointercancel", onPointerUp);
       el.removeEventListener("wheel", onWheel);

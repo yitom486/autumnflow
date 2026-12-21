@@ -58,7 +58,6 @@ import { whichCommand } from "../universal/platform/spawn";
 import {
   toStrictJson,
   type DurablePromptBlock,
-  type HostApprovalMode,
   type JsonValue,
   type TrustedMcpRule,
 } from "../../shared/durable-types";
@@ -158,25 +157,13 @@ export interface OpenRuntimeSessionOptions {
   additionalDirectories?: string[];
   resumeSessionId?: string | null;
   restorePolicy?: AcpCreateSessionOptions["restorePolicy"];
-  approvalMode?: HostApprovalMode;
+  /** Optional SDK-level permission mode override (defaults to `"manual"` so `InteractionBroker` enforces all safety redlines). */
+  permissionMode?: AcpPermissionMode;
   codeMode?: boolean;
   trustedMcpTools?: TrustedMcpRule[];
   mcpServers?: unknown[];
   suppressReplayUpdates?: boolean;
   nativeOptions?: Record<string, unknown>;
-}
-
-/**
- * Maps AutumnFlow's host approval mode to `@yitom/acp-client@0.4.10`'s native
- * revocable `AcpPermissionMode`:
- * - `"auto_all"` -> `"auto"` (SDK auto-approves eligible non-sensitive requests)
- * - `"ask"` / `"auto_readonly"` -> `"manual"` (delegates to `InteractionBroker`
- *   so read-only vs mutating tool classification stays enforced by host policy)
- */
-export function hostApprovalModeToAcpPermissionMode(
-  mode?: HostApprovalMode | null,
-): AcpPermissionMode {
-  return mode === "auto_all" ? "auto" : "manual";
 }
 
 /** Convert Durable `TrustedMcpRule[]` into `@yitom/acp-client`'s `AcpTrustedMcpRule[]`. */
@@ -656,7 +643,9 @@ export class ManagedAgentRuntime {
     const createOpts: AcpCreateSessionOptions = {
       resumeSessionId: options.resumeSessionId ?? null,
       restorePolicy: options.restorePolicy,
-      permissionMode: hostApprovalModeToAcpPermissionMode(options.approvalMode),
+      // Default to `"manual"` so every permission request flows through AutumnFlow's
+      // InteractionBroker (enforcing structured question, security-warning, and high-risk op redlines).
+      permissionMode: options.permissionMode ?? "manual",
       mcpServers,
       mcpHealth: mcpServers.length > 0 ? studioMcpHealth : undefined,
       ...(trustedMcpTools.length > 0 ? { trustedMcpTools } : {}),
@@ -776,7 +765,7 @@ export class ManagedAgentRuntime {
 
   setSessionPermissionMode(
     sessionId: string,
-    approvalMode: HostApprovalMode,
+    mode: AcpPermissionMode,
   ): Result<void, AppError> {
     if (!this.engine?.isConnected) {
       return {
@@ -784,10 +773,7 @@ export class ManagedAgentRuntime {
         error: { code: "ACP_NOT_CONNECTED", message: "Agent is not connected", stage: "configure" },
       };
     }
-    return this.engine.setSessionPermissionMode(
-      sessionId,
-      hostApprovalModeToAcpPermissionMode(approvalMode),
-    );
+    return this.engine.setSessionPermissionMode(sessionId, mode);
   }
 
   setSessionTrustedMcpTools(
