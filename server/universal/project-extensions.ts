@@ -302,13 +302,19 @@ function readUtf8Safe(
 }
 
 function expandTemplate(raw: string, root: string, pluginDir?: string): string {
-  return raw
+  const hasPathVar = /\$\{(?:workspaceFolder|cwd|workspaceRoot|pluginDir)\}/.test(raw);
+  const expanded = raw
     .replace(/\$\{(workspaceFolder|cwd|workspaceRoot)\}/g, root)
     .replace(/\$\{pluginDir\}/g, pluginDir ?? root)
     .replace(/\$\{env:([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, key: string) => process.env[key] ?? "")
     .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (match, key: string) =>
       Object.prototype.hasOwnProperty.call(process.env, key) ? (process.env[key] ?? "") : match,
     );
+  // Normalize mixed separators when a template expands a workspace/plugin filesystem path (e.g. Windows).
+  if (hasPathVar && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(expanded)) {
+    return path.normalize(expanded);
+  }
+  return expanded;
 }
 
 function normalizeNameValuePairs(

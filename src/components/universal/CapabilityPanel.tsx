@@ -193,7 +193,7 @@ const CapabilityPanelDialog: React.FC<{
       <DialogContent className="max-w-[min(880px,calc(100vw-32px))] max-h-[88vh] overflow-y-auto border-border bg-card p-5">
         <DialogHeader className="text-left">
           <DialogTitle className="flex items-center gap-2 text-base">
-            <PlugZap className="w-5 h-5 text-primary" /> MCP、技能与项目级扩展
+            <PlugZap className="w-5 h-5 text-primary" /> MCP 与技能
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
             管理内置 studio-ui MCP 工具、全局技能，以及当前工作区 .agents / .agent 目录下的项目级 MCP、技能、插件与命令。
@@ -545,7 +545,7 @@ const CapabilityPanelDialog: React.FC<{
         <section className="rounded-lg border border-border/60">
           <header className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
             <span className="flex items-center gap-2">
-              <Plug className="w-3.5 h-3.5 text-muted-foreground" /> 内置工具
+              <Plug className="w-3.5 h-3.5 text-muted-foreground" /> 工具
             </span>
             <span className="text-muted-foreground">
               {tools.filter((tool) => tool.enabled).length}/{tools.length} 已启用
@@ -575,7 +575,7 @@ const CapabilityPanelDialog: React.FC<{
         <section className="rounded-lg border border-border/60">
           <header className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
             <span className="flex items-center gap-2">
-              <Wrench className="w-3.5 h-3.5 text-muted-foreground" /> 内置技能
+              <Wrench className="w-3.5 h-3.5 text-muted-foreground" /> 技能
             </span>
             <span className="text-muted-foreground">
               {skills.filter((skill) => skill.enabled).length}/{skills.length} 已启用
