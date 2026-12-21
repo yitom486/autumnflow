@@ -258,7 +258,13 @@ export function paceComplexMarkdown(
  * rest of the assistant message is still streaming.
  */
 export function extractOpenMermaidTail(markdown: string): string | null {
-  if (!markdown || !/mermaid/i.test(markdown)) return null;
+  if (
+    !markdown ||
+    (!markdown.includes("```") && !markdown.includes("~~~")) ||
+    !/mermaid/i.test(markdown)
+  ) {
+    return null;
+  }
   const lines = splitLineSlices(markdown);
   let open: { markerChar: string; markerLen: number; isMermaid: boolean; bodyStart: number } | null = null;
 

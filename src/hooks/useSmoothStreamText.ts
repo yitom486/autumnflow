@@ -1,9 +1,10 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import {
-  createIncrementalComplexMarkdownScanner,
-  paceComplexMarkdown,
-  type MarkdownBlockRange,
-} from "@/lib/streaming-markdown";
+  AdaptiveDripEngine,
+  DRIP_FRAME_STEP_MS,
+  DRIP_SNAPSHOT_SNAP_THRESHOLD_CHARS,
+  snapToSafeCodepointEnd,
+} from "@/lib/adaptive-drip";
 
 export const SMOOTHING_TIME_CONSTANT_MS = 60;
 /**
@@ -11,9 +12,9 @@ export const SMOOTHING_TIME_CONSTANT_MS = 60;
  * update is a hydrated snapshot / reconnect catch-up (存量), NOT an incremental
  * LLM token delta (增量). Snap immediately instead of replaying old text.
  */
-export const SNAPSHOT_SNAP_THRESHOLD_CHARS = 800;
+export const SNAPSHOT_SNAP_THRESHOLD_CHARS = DRIP_SNAPSHOT_SNAP_THRESHOLD_CHARS;
 
-const EMPTY_COMPLEX_RANGES: readonly MarkdownBlockRange[] = [];
+export { snapToSafeCodepointEnd };
 
 /**
  * Exponential catch-up stream position (`1 - exp(-dt / 60ms)`):
@@ -32,34 +33,33 @@ export function computeNextStreamPosition(
   return currentLen - remaining * Math.expm1(-Math.max(dtMs, 0) / SMOOTHING_TIME_CONSTANT_MS);
 }
 
-/**
- * Never slice a UTF-16 surrogate pair (e.g. emoji or supplementary CJK) in half.
- */
-export function snapToSafeCodepointEnd(text: string, idx: number): number {
-  if (idx <= 0 || idx >= text.length) return Math.max(0, Math.min(idx, text.length));
-  const prevCode = text.charCodeAt(idx - 1);
-  if (prevCode >= 0xd800 && prevCode <= 0xdbff) {
-    return Math.min(text.length, idx + 1);
-  }
-  return idx;
-}
-
 export interface UseSmoothStreamTextOptions {
   /** Override test-env short-circuit when unit-testing the rAF smoother directly. */
   forceEnable?: boolean;
 }
 
+const TIMER_WAKE_THRESHOLD_MS = 24;
+
+function isDocumentHidden(): boolean {
+  return typeof document !== "undefined" && document.hidden === true;
+}
+
 /**
- * Monotonic, non-replaying, refresh-rate-independent smooth stream hook:
+ * Causal Adaptive Drip streaming reveal hook (inspired by OpenCode's Rust `line_reveal`):
  * - Initializes to `text.length` on mount so switching conversations or
  *   reconnecting mid-turn NEVER replays already-visible text from character 0.
- * - Smoothly eases newly appended prose via native `requestAnimationFrame`
- *   (`τ = 60ms`), committing at the display's full dynamic frame rate (60Hz /
- *   120Hz / 144Hz / 240Hz) with zero hardcoded interval caps.
- * - Releases complex Markdown blocks (fenced code, GFM tables, display math)
- *   cleanly per frame via `paceComplexMarkdown` without fixed 32ms sleeps.
+ * - Tracks incoming delta arrival rate (`arrRate`) and batch cadence (`emaBatchDt`)
+ *   with a continuous leaky-bucket controller so 30–100 ms server batches glide at
+ *   steady velocity instead of pulsing fast-then-stalling.
+ * - Snaps cleanly to word boundaries (while letting CJK & long URLs flow fluidly),
+ *   strips dangling bare Markdown block prefixes (`###`, `-`, `` ``` ``, `| --- |`),
+ *   and holds incomplete trailing GFM table rows up to 180 ms until `\n` lands.
+ * - Uses boundary-aligned wake scheduling: runs on native `requestAnimationFrame`
+ *   during active flow and sleeps via `setTimeout` across sub-word / table-hold
+ *   gaps, disarming completely (0% CPU) once caught up.
  * - Immediately returns full `text` synchronously when `isStreaming` becomes
- *   false or when the string contracts (e.g. turn completion partitioning).
+ *   false, when `prefers-reduced-motion` is set, on snapshot jumps (>= 800 chars),
+ *   or on text contraction.
  */
 export function useSmoothStreamText(
   text: string,
@@ -67,104 +67,122 @@ export function useSmoothStreamText(
   options?: UseSmoothStreamTextOptions,
 ): string {
   const [displayedLen, setDisplayedLen] = useState<number>(() => text.length);
-  const displayedLenRef = useRef(displayedLen);
-  const positionRef = useRef(displayedLen);
-  const scanComplexRangesRef = useRef<((markdown: string) => MarkdownBlockRange[]) | null>(null);
-  if (scanComplexRangesRef.current === null) {
-    scanComplexRangesRef.current = createIncrementalComplexMarkdownScanner();
+  const engineRef = useRef<AdaptiveDripEngine | null>(null);
+  if (engineRef.current === null) {
+    const initNow = typeof performance !== "undefined" ? performance.now() : Date.now();
+    engineRef.current = new AdaptiveDripEngine(text, initNow, isStreaming);
   }
-  const complexRanges = useMemo(
-    () => (isStreaming ? scanComplexRangesRef.current!(text) : EMPTY_COMPLEX_RANGES),
-    [text, isStreaming],
-  );
-  const targetRef = useRef({ text, complexRanges });
+  const latestRef = useRef({ text, isStreaming });
   const rafRef = useRef<number | null>(null);
-  const lastFrameTimeRef = useRef<number>(0);
-  const lastPaintTimeRef = useRef<number>(-Infinity);
+  const timerRef = useRef<number | null>(null);
 
   const bypassInTest = !options?.forceEnable && process.env.NODE_ENV === "test";
 
   useEffect(() => {
-    const prevText = targetRef.current.text;
-    const isAppend = text.startsWith(prevText);
-    const jumpSize = text.length - displayedLenRef.current;
-    const isSnapshotJump = jumpSize >= SNAPSHOT_SNAP_THRESHOLD_CHARS;
-    targetRef.current = { text, complexRanges };
+    latestRef.current = { text, isStreaming };
+    const engine = engineRef.current!;
+
+    const cancelScheduled = () => {
+      if (rafRef.current !== null && typeof window !== "undefined") {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+      }
+      if (timerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
 
     const reducedMotion =
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
+    const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+
     if (
       bypassInTest ||
       !isStreaming ||
-      !isAppend ||
-      isSnapshotJump ||
       typeof window === "undefined" ||
       typeof window.requestAnimationFrame !== "function" ||
       reducedMotion
     ) {
-      if (rafRef.current !== null) {
-        window.cancelAnimationFrame(rafRef.current);
-        rafRef.current = null;
-      }
-      displayedLenRef.current = text.length;
-      positionRef.current = text.length;
-      lastPaintTimeRef.current = -Infinity;
+      cancelScheduled();
+      engine.snapToEnd(text, nowMs, isStreaming);
       setDisplayedLen(text.length);
       return;
     }
 
-    if (displayedLenRef.current >= text.length) {
-      return;
-    }
-
-    if (rafRef.current !== null) {
-      return;
-    }
-
-    lastFrameTimeRef.current = performance.now();
-    const tick = (now: number) => {
-      const { text: target, complexRanges: ranges } = targetRef.current;
-      const cur = displayedLenRef.current;
-      if (cur >= target.length) {
-        rafRef.current = null;
+    const scheduleNext = (nextWakeMs: number | null) => {
+      if (nextWakeMs === null) {
         return;
       }
-      const dt = Math.max(0, now - lastFrameTimeRef.current);
-      lastFrameTimeRef.current = now;
-      const nextPosition = computeNextStreamPosition(positionRef.current, target.length, dt);
-      const elapsedSincePaint = now - lastPaintTimeRef.current;
-      const pacedPosition = paceComplexMarkdown(
-        ranges,
-        cur,
-        nextPosition,
-        elapsedSincePaint,
-      );
-      const safeNext = snapToSafeCodepointEnd(target, Math.floor(pacedPosition));
-      positionRef.current = Math.max(pacedPosition, safeNext);
-      if (safeNext > cur) {
-        displayedLenRef.current = safeNext;
-        lastPaintTimeRef.current = now;
-        setDisplayedLen(safeNext);
+      if (nextWakeMs > TIMER_WAKE_THRESHOLD_MS) {
+        if (timerRef.current !== null || rafRef.current !== null) return;
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null;
+          if (rafRef.current !== null) return;
+          rafRef.current = window.requestAnimationFrame(tick);
+        }, Math.ceil(nextWakeMs));
+        return;
       }
-
-      if (displayedLenRef.current < target.length) {
-        rafRef.current = window.requestAnimationFrame(tick);
-      } else {
-        rafRef.current = null;
+      if (rafRef.current !== null) return;
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
+      rafRef.current = window.requestAnimationFrame(tick);
     };
 
-    rafRef.current = window.requestAnimationFrame(tick);
-  }, [text, complexRanges, isStreaming, bypassInTest]);
+    const tick = (frameNow: number) => {
+      rafRef.current = null;
+      const { text: currentText, isStreaming: currentLive } = latestRef.current;
+      const result = engine.step({
+        text: currentText,
+        live: currentLive,
+        nowMs: frameNow,
+        coalesce: isDocumentHidden(),
+        stepMs: DRIP_FRAME_STEP_MS,
+      });
+      if (result.shownChanged) {
+        setDisplayedLen(result.shown);
+      }
+      scheduleNext(result.nextWakeMs);
+    };
+
+    // Cancel any coarse boundary sleep timer when fresh text arrives so new deltas
+    // never wait behind a stale table-hold or quiet-gap sleep.
+    if (timerRef.current !== null) {
+      window.clearTimeout(timerRef.current);
+      timerRef.current = null;
+    }
+
+    const immediate = engine.step({
+      text,
+      live: true,
+      nowMs,
+      coalesce: isDocumentHidden(),
+      stepMs: DRIP_FRAME_STEP_MS,
+    });
+    if (immediate.shownChanged) {
+      setDisplayedLen(immediate.shown);
+    }
+    if (immediate.nextWakeMs === null) {
+      cancelScheduled();
+    } else {
+      scheduleNext(immediate.nextWakeMs);
+    }
+  }, [text, isStreaming, bypassInTest]);
 
   useEffect(() => {
     return () => {
-      if (rafRef.current !== null) {
+      if (rafRef.current !== null && typeof window !== "undefined") {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
+      }
+      if (timerRef.current !== null && typeof window !== "undefined") {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
       }
     };
   }, []);

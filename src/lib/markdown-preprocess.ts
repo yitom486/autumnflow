@@ -157,6 +157,7 @@ function findSafeCommitOffset(text: string): number {
   let openFenceChar: string | null = null;
   let openFenceLen = 0;
   let inDisplayMath = false;
+  let inBracketMath = false;
   let lastSafeOffset = 0;
   let lineStart = 0;
 
@@ -181,11 +182,15 @@ function findSafeCommitOffset(text: string): number {
         openFenceLen = 0;
       }
     } else if (!openFenceChar) {
-      // Track `$$` display math parity outside fenced code
+      // Track `$$` display math parity and `\[` / `\]` display math outside fenced code
       const ddMatches = line.match(/\$\$/g);
       if (ddMatches && ddMatches.length % 2 === 1) {
         inDisplayMath = !inDisplayMath;
       }
+      const openBrackets = (line.match(/\\\[/g) ?? []).length;
+      const closeBrackets = (line.match(/\\\]/g) ?? []).length;
+      if (openBrackets > closeBrackets) inBracketMath = true;
+      else if (closeBrackets >= openBrackets && closeBrackets > 0) inBracketMath = false;
     }
 
     // Blank line outside open fence & display math -> safe block boundary after this newline
@@ -193,6 +198,7 @@ function findSafeCommitOffset(text: string): number {
       nl !== -1 &&
       !openFenceChar &&
       !inDisplayMath &&
+      !inBracketMath &&
       line.trim().length === 0 &&
       lineStart > 0
     ) {
@@ -208,25 +214,26 @@ function findSafeCommitOffset(text: string): number {
 }
 
 /**
- * 增量块缓存预处理器（流式期间均摊 O(1)）：
- * 已闭合的前序顶层块仅预处理一次并缓存；后续 token 到达时仅对末尾活跃块运行正则。
- * 若发生非前缀变化（如轮次结束收缩正文），自动重置缓存。
+ * 通用增量块缓存变换器：已闭合的前序顶层块仅变换一次并缓存，后续流式追加
+ * 仅对末尾活跃块执行 `transform`（均摊 O(tail) 而非每帧全文 O(N) 正则扫描）。
  */
-export function createIncrementalMarkdownPreprocessor(
-  extraTransform?: (chunk: string) => string,
+export function createIncrementalBlockTransform(
+  transform: (chunk: string) => string,
 ): (text: string) => string {
   let committedSource = "";
   let committedOutput = "";
-
-  const runChunk = (chunk: string) =>
-    extraTransform ? preprocessMarkdown(extraTransform(chunk)) : preprocessMarkdown(chunk);
+  let lastInput = "";
+  let lastResult = "";
 
   return (text: string): string => {
     if (!text) {
       committedSource = "";
       committedOutput = "";
+      lastInput = "";
+      lastResult = "";
       return text;
     }
+    if (text === lastInput) return lastResult;
 
     if (committedSource && !text.startsWith(committedSource)) {
       committedSource = "";
@@ -238,10 +245,26 @@ export function createIncrementalMarkdownPreprocessor(
     if (safeRel > 0) {
       const newlyCommitted = activeSlice.slice(0, safeRel);
       committedSource += newlyCommitted;
-      committedOutput += runChunk(newlyCommitted);
+      committedOutput += transform(newlyCommitted);
     }
 
     const tail = text.slice(committedSource.length);
-    return committedOutput + (tail ? runChunk(tail) : "");
+    const result = committedOutput + (tail ? transform(tail) : "");
+    lastInput = text;
+    lastResult = result;
+    return result;
   };
+}
+
+/**
+ * 增量块缓存预处理器（流式期间均摊 O(1)）：
+ * 已闭合的前序顶层块仅预处理一次并缓存；后续 token 到达时仅对末尾活跃块运行正则。
+ * 若发生非前缀变化（如轮次结束收缩正文），自动重置缓存。
+ */
+export function createIncrementalMarkdownPreprocessor(
+  extraTransform?: (chunk: string) => string,
+): (text: string) => string {
+  const runChunk = (chunk: string) =>
+    extraTransform ? preprocessMarkdown(extraTransform(chunk)) : preprocessMarkdown(chunk);
+  return createIncrementalBlockTransform(runChunk);
 }

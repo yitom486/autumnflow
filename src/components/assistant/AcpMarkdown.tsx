@@ -10,6 +10,7 @@ import {
 import { Check, Copy, CornerDownLeft, Info, Lightbulb, AlertCircle, AlertTriangle, Loader2, ShieldAlert } from "lucide-react";
 import { useMessagePartText, type TextMessagePartComponent } from "@assistant-ui/react";
 import {
+  createIncrementalBlockTransform,
   hasMath,
   normalizeDisplayMath,
   normalizeLooseEmphasis,
@@ -878,15 +879,24 @@ const AcpMarkdownContent = memo(() => {
   const isRunning = part.status.type === "running";
   /**
    * 单一权威流式渲染管线：
-   * - `useSmoothStreamText` 是唯一揭示引擎：挂载时直接以全量存量起步（零重播），
-   *   仅对后续新增增量做 τ=60ms 刷新率无关动态帧率平滑推进（原生 rAF，无固定 16/32ms 上限）；
+   * - `useSmoothStreamText` 是唯一揭示引擎（Causal Adaptive Drip）：挂载时以全量存量起步（零重播），
+   *   动态跟踪到达速率与批间隔，按词边界与 Markdown 安全边界平滑滴流，空闲时自动休眠零空转；
+   * - 增量块级规范化器（`createIncrementalBlockTransform`）缓存已闭合前序顶层块，
+   *   每帧仅对末尾活跃块运行 LaTeX / 强调规范化（均摊 O(tail)）；
    * - `Streamdown` 负责块级冻结缓存（前序闭合块零重解析）+ 原生 `parseIncompleteMarkdown`
    *   + `@streamdown/cjk` 中文标点零抖动；关闭其内置词级 `animated`（`opacity: 0` 延迟队列），
    *   杜绝重切会话时的整段隐形重播，并保证尾部光标与最后一个可见字符严格同帧贴合；
    * - 代码高亮（`@streamdown/code`）与公式（`@streamdown/math`）按需懒加载，不阻塞首屏。
    */
   const smoothText = useSmoothStreamText(part.text, isRunning);
-  const normalized = useMemo(() => normalizeForStreamdown(smoothText), [smoothText]);
+  const incrementalNormalizeRef = useRef<((md: string) => string) | null>(null);
+  if (incrementalNormalizeRef.current === null) {
+    incrementalNormalizeRef.current = createIncrementalBlockTransform(normalizeForStreamdown);
+  }
+  const normalized = useMemo(
+    () => incrementalNormalizeRef.current!(smoothText),
+    [smoothText],
+  );
   const activePlugins = useStreamdownPlugins(normalized);
 
   const openMermaidTail = useMemo(
