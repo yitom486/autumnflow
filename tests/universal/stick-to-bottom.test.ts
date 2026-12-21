@@ -186,4 +186,81 @@ describe("stick to bottom", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("snaps synchronously without downward spring animation when opening an editor pane narrows viewport width", async () => {
+    let roCallback: ResizeObserverCallback | null = null;
+    const observed: Element[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          roCallback = cb;
+        }
+        observe(target: Element) {
+          observed.push(target);
+        }
+        disconnect() {}
+      },
+    );
+    const rafSpy = vi.fn(() => 1);
+    vi.stubGlobal("requestAnimationFrame", rafSpy);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let scroll!: ReturnType<typeof useStickToBottom>;
+    function Harness() {
+      scroll = useStickToBottom({ smoothFollow: true });
+      return createElement(
+        "div",
+        { ref: scroll.viewportRef },
+        createElement("div", { ref: scroll.contentRef }, "content"),
+      );
+    }
+
+    try {
+      await act(async () => root.render(createElement(Harness)));
+      const viewport = scroll.viewportRef.current as HTMLDivElement;
+      const content = scroll.contentRef.current as HTMLDivElement;
+      let scrollHeight = 2000;
+      let scrollTop = 1600;
+      Object.defineProperties(viewport, {
+        clientHeight: { configurable: true, value: 400 },
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+        scrollTop: {
+          configurable: true,
+          get: () => scrollTop,
+          set: (top: number) => {
+            scrollTop = Math.min(Math.max(0, top), Math.max(0, scrollHeight - 400));
+          },
+        },
+      });
+
+      const emitResize = (vpW: number, vpH: number, contentW: number, contentH: number) => {
+        roCallback?.(
+          [
+            { target: viewport, contentRect: { width: vpW, height: vpH } } as unknown as ResizeObserverEntry,
+            { target: content, contentRect: { width: contentW, height: contentH } } as unknown as ResizeObserverEntry,
+          ],
+          {} as ResizeObserver,
+        );
+      };
+
+      // Initial measurement at wide layout (no editor pane open)
+      emitResize(1100, 400, 1100, 2000);
+      rafSpy.mockClear();
+
+      // Opening a file narrows the chat column to 500px -> paragraphs re-wrap -> scrollHeight jumps +1500px
+      scrollHeight = 3500;
+      emitResize(500, 400, 500, 3500);
+
+      // Must snap synchronously to bottom without launching a rAF spring animation
+      expect(scrollTop).toBe(3100);
+      expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      vi.unstubAllGlobals();
+    }
+  });
 });

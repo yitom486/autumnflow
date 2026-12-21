@@ -78,6 +78,8 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const followVelocity = useRef<number>(0);
   /** 恢复到贴底会话后的瞬时落位窗口（ms 时间戳），窗口内历史内容水合直接同步贴底不从顶往下滚。 */
   const restoreSettleUntilMs = useRef<number>(0);
+  /** 面板显隐/拖拽导致视口宽度或高度变化时的瞬时重排窗口（ms），避免打开文件/终端时聊天框出现向下滑动动画。 */
+  const layoutSettleUntilMs = useRef<number>(0);
 
   const syncScrollMetrics = useCallback((el: HTMLElement) => {
     lastTop.current = el.scrollTop;
@@ -128,6 +130,14 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
     const delta = maxTop - el.scrollTop;
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const inLayoutSettle = layoutSettleUntilMs.current > 0 && nowMs <= layoutSettleUntilMs.current;
+    if (layoutSettleUntilMs.current > 0 && nowMs > layoutSettleUntilMs.current) {
+      layoutSettleUntilMs.current = 0;
+    }
+    if (inLayoutSettle) {
+      snapToBottom();
+      return;
+    }
     const inRestoreSettle = restoreSettleUntilMs.current > 0 && nowMs <= restoreSettleUntilMs.current;
     if (restoreSettleUntilMs.current > 0 && nowMs > restoreSettleUntilMs.current) {
       restoreSettleUntilMs.current = 0;
@@ -357,19 +367,35 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     el.addEventListener("click", onDisclosure, true);
     // Dedupe on whole-pixel sizes: sub-pixel / no-op notifications (composer
     // growing, scrollbars, DPI rounding) must not trigger a scroll each time.
-    const lastSize = new WeakMap<Element, string>();
+    // When viewport dimensions or content width change (e.g. opening a file tab,
+    // toggling sidebar/filetree/terminal, or dragging a split handle), snap
+    // synchronously instead of running the streaming spring ease so the chat
+    // never visibly slides downward on layout reflow.
+    const lastSize = new WeakMap<Element, { w: number; h: number }>();
     const ro = new ResizeObserver((entries) => {
       let changed = false;
+      let layoutReflow = false;
       for (const e of entries) {
-        const k = `${Math.round(e.contentRect.width)}x${Math.round(e.contentRect.height)}`;
-        if (lastSize.get(e.target) !== k) {
-          lastSize.set(e.target, k);
+        const w = Math.round(e.contentRect.width);
+        const h = Math.round(e.contentRect.height);
+        const prev = lastSize.get(e.target);
+        if (!prev || prev.w !== w || prev.h !== h) {
+          if (prev) {
+            if (e.target === el && (prev.w !== w || prev.h !== h)) layoutReflow = true;
+            else if (e.target === content && prev.w !== w) layoutReflow = true;
+          }
+          lastSize.set(e.target, { w, h });
           changed = true;
         }
       }
       if (changed) {
+        if (layoutReflow) {
+          const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+          layoutSettleUntilMs.current = nowMs + 250;
+        }
         applyPending();
-        follow();
+        if (layoutReflow && pinned.current) snapToBottom();
+        else follow();
       }
     });
     ro.observe(content);

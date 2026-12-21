@@ -16,6 +16,8 @@
   - 新增流式 `<video>` / `<audio>` 播放器与超大 PDF/图片 Range 挂载预览。
 ### Changed
 - **全面升级 Hono v5（`5.0.4`）与 MCP SDK `2.6.0`**：升级 `hono` 至 `5.0.4`、`@hono/node-server` 至 `2.1.13`、`@modelcontextprotocol/server` & `client` 至 `2.6.0`；通过内联轻量 Node 适配层（`mcp-node-adapter.ts`）移除冗余依赖 `@modelcontextprotocol/node`，消除 Hono v4/v5 双版本共存并规范通配代理路由写法。
+### Fixed
+- **修复打开文件/切换面板时聊天框明显向下滑动的问题**：在 `useStickToBottom` 中区分「布局宽度/视口尺寸重排」与「流式新文本增高」——当打开编辑器标签页、侧栏或拖拽分栏导致聊天列变窄、文本重新折行增高时，贴底状态直接同步瞬时落位（含 250ms 重排防抖窗口），不再触发流式弹簧向下缓动动画。
 
 ## [0.3.7] - 2026-12-21
 
