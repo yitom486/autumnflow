@@ -204,6 +204,7 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         pendingPermissions={view.permissions}
         pendingElicitations={view.elicitations}
         capabilities={view.runtimeCaps}
+        sessionControls={view.runtimeControls}
         goal={view.goalText}
         planProposed={view.convView.meta?.planProposed}
         onApprovePlanProposed={() => void actions.handleApprovePlanProposed()}

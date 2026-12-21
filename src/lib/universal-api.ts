@@ -10,6 +10,7 @@ import {
   AgentRuntime,
   StudioCatalog,
   type AgentCapabilitiesView,
+  type AgentSessionControlsView,
   type McpHealthView,
 } from "../../shared/contracts";
 import { toStrictJson } from "../../shared/durable-types";
@@ -202,6 +203,7 @@ export interface AgentSummary {
   authHint?: string;
   installHint?: string;
   capabilities?: AgentCapabilitiesView;
+  controls?: AgentSessionControlsView;
   mcpHealth?: McpHealthView;
   supportsModelVariantFamilies?: boolean;
   status: {

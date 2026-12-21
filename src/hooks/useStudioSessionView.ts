@@ -285,6 +285,7 @@ export function useStudioSessionView(s: StudioShallow) {
       : rawEffective;
 
   const runtimeCaps = activeAgent?.capabilities ?? null;
+  const runtimeControls = activeAgent?.controls ?? null;
   const rawAgentCaps = (activeAgent?.status?.agentCapabilities || {}) as Record<string, unknown>;
   const rawSessionCaps = (rawAgentCaps.sessionCapabilities || {}) as Record<string, unknown>;
 
@@ -314,6 +315,7 @@ export function useStudioSessionView(s: StudioShallow) {
     headerSessionTitle,
     effectiveCwd,
     runtimeCaps,
+    runtimeControls,
     supportsList: Boolean(runtimeCaps?.listSessions || "list" in rawSessionCaps),
     supportsFork: Boolean(runtimeCaps?.fork || "fork" in rawSessionCaps),
     supportsCompaction: Boolean(runtimeCaps?.compaction),

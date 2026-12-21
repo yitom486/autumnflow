@@ -94,7 +94,7 @@ import {
 import type { Message } from "@/lib/message-types";
 import type { DurableRetryNotice } from "../../../shared/durable-types";
 import type { AgentSummary, PendingElicitation, PendingPermission } from "@/lib/universal-api";
-import type { AgentCapabilitiesView } from "../../../shared/contracts";
+import type { AgentCapabilitiesView, AgentSessionControlsView } from "../../../shared/contracts";
 import { partitionTurnContent } from "@/lib/threads";
 import type { UsageState } from "@/stores/useStudioStore";
 import { activeKey, sessionOf, useStudioStore } from "@/stores/useStudioStore";
@@ -119,6 +119,8 @@ export interface AssistantChatViewProps {
   pendingElicitations?: PendingElicitation[];
   /** Active runtime capabilities (drives checkpoint fork / rewind controls). */
   capabilities?: AgentCapabilitiesView | null;
+  /** Semantic session controls from `@yitom/acp-client@0.4.11` (`rewind: conversation | files | provider`). */
+  sessionControls?: AgentSessionControlsView | null;
   /** Optional session goal (`session_info_update._meta.goal`). */
   goal?: string | null;
   /** Optional proposed plan markdown (`plan_proposed`). */
@@ -251,6 +253,7 @@ interface ChatViewContextValue {
   agentName: string;
   cwd?: string | null;
   capabilities: AgentCapabilitiesView | null;
+  sessionControls: AgentSessionControlsView | null;
   onNewSession?: () => void;
   onGenerativeAction?: (action: GenerativeCardAction) => void | Promise<void>;
   onForkAtEntry?: (entryId: number) => void | Promise<void>;
@@ -264,6 +267,7 @@ const EMPTY_CHAT_VIEW_CONTEXT: ChatViewContextValue = {
   store: EMPTY_CHAT_MESSAGE_STORE,
   agentName: "Agent",
   capabilities: null,
+  sessionControls: null,
 };
 
 const ChatViewContext = React.createContext<ChatViewContextValue>(EMPTY_CHAT_VIEW_CONTEXT);
@@ -975,6 +979,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
     cwd,
     onNewSession,
     capabilities,
+    sessionControls,
     onForkAtEntry,
     onRewindToEntry,
     onResumeInterrupted,
@@ -1481,7 +1486,13 @@ const AssistantMessageView: React.FC = React.memo(() => {
                 strength={0.2}
                 onClick={() => void onRewindToEntry(acp.entryId!, false)}
                 className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
-                title="回滚对话与文件至此检查点"
+                title={
+                  sessionControls?.rewind === "conversation"
+                    ? "回溯对话至此检查点（不修改工作区文件）"
+                    : sessionControls?.rewind === "files"
+                      ? "回滚工作区文件至此检查点"
+                      : "回溯至此检查点"
+                }
               >
                 <RotateCcw className="w-3.5 h-3.5" />
               </MagneticButton>
@@ -1643,6 +1654,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   pendingPermissions = [],
   pendingElicitations = [],
   capabilities = null,
+  sessionControls = null,
   goal,
   planProposed,
   onApprovePlanProposed,
@@ -1704,6 +1716,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
       agentName,
       cwd,
       capabilities,
+      sessionControls,
       onNewSession: hasNewSession ? () => callbacksRef.current.onNewSession?.() : undefined,
       onGenerativeAction: hasGenerativeAction
         ? (action) => callbacksRef.current.onGenerativeAction?.(action)
@@ -1723,6 +1736,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
       agentName,
       cwd,
       capabilities,
+      sessionControls,
       hasNewSession,
       hasGenerativeAction,
       hasForkAtEntry,

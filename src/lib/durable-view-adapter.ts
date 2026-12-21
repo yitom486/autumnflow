@@ -598,6 +598,7 @@ export function runtimeDtoToAgentSummary(dto: AgentRuntimeStatusDto): AgentSumma
     authHint: dto.authHint || undefined,
     installHint: dto.installHint || undefined,
     capabilities: dto.capabilities,
+    controls: dto.controls,
     mcpHealth: dto.mcpHealth,
     supportsModelVariantFamilies: dto.supportsModelVariantFamilies,
     status: {

@@ -125,14 +125,23 @@ export class ConversationSessionOps {
 
     const strictResult = toStrictJson(res.value ?? null);
     if (!options.dryRun) {
+      const rewindKind = runtime.controls.rewind;
+      const filesRewound = rewindKind === "files" || rewindKind === "provider";
+      const note =
+        rewindKind === "conversation"
+          ? options.numTurns !== undefined
+            ? `已回溯对话（共 ${options.numTurns} 轮，未修改工作区文件）`
+            : "已回溯对话到指定检查点（未修改工作区文件）"
+          : rewindKind === "files"
+            ? "已回滚工作区文件到指定检查点"
+            : options.numTurns !== undefined
+              ? `已回滚 ${options.numTurns} 轮`
+              : "已回滚到指定检查点";
       await this.host.kernel.appendRewind(conversationId, {
         targetEntryId: options.targetEntryId ?? 0,
         externalMessageId: options.userMessageId ?? options.checkpointId ?? options.beforeTurnId ?? null,
-        filesRewound: true,
-        note:
-          options.numTurns !== undefined
-            ? `已回滚 ${options.numTurns} 轮`
-            : "已回滚到指定检查点",
+        filesRewound,
+        note,
       });
     }
 
@@ -199,6 +208,14 @@ export class ConversationSessionOps {
     await this.host.kernel.updateMeta(conversationId, (draft) => {
       draft.approvalMode = approvalMode;
     });
+
+    const extSessionId = this.host.getOpenedSessionId(conversationId);
+    if (extSessionId && this.host.hasRuntime(meta.agentId)) {
+      const rt = this.host.getRuntime(meta.agentId);
+      if (rt.connected) {
+        rt.setSessionPermissionMode(extSessionId, approvalMode);
+      }
+    }
   }
 
   async dismissConversationPlanProposed(conversationId: number): Promise<void> {

@@ -68,6 +68,15 @@ export type AgentCapabilitiesView = {
   approvalEnforcement: "provider" | "host";
 };
 
+export type AgentSessionControlsView = {
+  steering: "inject" | "queue";
+  fork: "checkpoint" | "tip" | false;
+  checkpoint: "turn" | "message" | null;
+  compact: "instructions" | "plain" | false;
+  rewind: "conversation" | "files" | "provider" | false;
+  approval: "provider" | "host";
+};
+
 export type McpHealthView = {
   discoveries: number;
   disconnects: number;
@@ -99,6 +108,7 @@ export type AgentRuntimeStatusDto = {
   agentInfo: JsonValue;
   agentCapabilities: JsonValue;
   capabilities: AgentCapabilitiesView;
+  controls: AgentSessionControlsView;
   authMethods: JsonValue[];
   authStatus: JsonValue;
   meta: JsonValue;
@@ -178,6 +188,15 @@ const AgentCapabilitiesSchema = obj({
   approvalEnforcement: oneOf("provider", "host"),
 }) as Schema<AgentCapabilitiesView>;
 
+const AgentSessionControlsSchema = obj({
+  steering: oneOf("inject", "queue"),
+  fork: union([lit("checkpoint"), lit("tip"), lit(false)]),
+  checkpoint: union([lit("turn"), lit("message"), nul()]),
+  compact: union([lit("instructions"), lit("plain"), lit(false)]),
+  rewind: union([lit("conversation"), lit("files"), lit("provider"), lit(false)]),
+  approval: oneOf("provider", "host"),
+}) as Schema<AgentSessionControlsView>;
+
 const AgentRuntimeStatusSchema = obj({
   id: str(),
   runtimeId: str(),
@@ -197,6 +216,7 @@ const AgentRuntimeStatusSchema = obj({
   agentInfo: jsonSchema,
   agentCapabilities: jsonSchema,
   capabilities: AgentCapabilitiesSchema,
+  controls: AgentSessionControlsSchema,
   authMethods: arr(jsonSchema),
   authStatus: jsonSchema,
   meta: jsonSchema,

@@ -580,6 +580,7 @@ export class RuntimeManager {
       additionalDirectories: meta.additionalDirectories,
       resumeSessionId: meta.externalSessionId,
       restorePolicy: options?.restorePolicy ?? "restore-or-create",
+      approvalMode: meta.approvalMode,
       codeMode: meta.codeMode,
       trustedMcpTools: meta.trustedMcpTools,
       suppressReplayUpdates: options?.suppressReplayUpdates ?? true,
