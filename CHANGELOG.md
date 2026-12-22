@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.9] - 2026-12-22
+
+### Changed
+- **大幅优化文件树稳定性、Git 状态扫描与大仓文件监听性能**：
+  - 将 `FileTreePanel` 的行渲染器抽离为稳定顶层组件 `FileTreeRow`（通过 `FileTreeRowContext` 读取 `git` 与 `activeId`），彻底根治 Git 状态更新或切换标签页导致整棵文件树卸载重挂与树枝动画闪烁的问题；同时为目录列表刷新（`replaceChildren` / `mergeLoaded`）和 Git 状态映射补充结构相等短路，无变化时零重渲染。
+  - `/api/universal/git/status` 新增 `--no-optional-locks` 与同仓库 single-flight 并发合并；文件树徽标改用轻量 `mode=tree`（`-unormal` + `800 ms` 缓存，Git 写操作自动失效），跳过已标记 `M` 文件的重复变更刷新并在页面不可见时暂停轮询，显著降低大型 monorepo 的扫描开销。
+  - `/api/universal/fs/watch` 屏蔽高频瞬态/数据库噪音文件（`*.db-wal` / `*.sqlite-wal` / `*.shm` / `*.swp` / `*.tmp` 等）及 `.opencode` / `.zig-cache` / `.bun` / `.svelte-kit` 等构建缓存目录，并新增带缓存的嵌套子目录 `.gitignore` 过滤。
+- **全面消除长会话滚动回流、`@` 文件补全阻塞与前后端空转轮询**：
+  - 优化 `MessageScroller`：移除滑过消息时的反复监听解绑，右侧预览轨高亮改为 `120 ms` 节流 + 缓存消息列表 + `O(log N)` 二分查找，并按脏节点增量缓存预览摘要（已达 120 字上限的流式助手回复跳过重复全量读取 `textContent`），大幅降低长会话流式滚动的主线程回流。
+  - `/api/universal/workspace/files`（`@` 文件补全）改为异步 `fs.promises.readdir` 索引 + `15 s` 内存缓存与并发合并，仅对最终命中条目并行 `stat`，不再同步扫盘阻塞单进程网关。
+  - 将 `ThinkingStateCapsule` 的计时数字隔离为独立叶子组件 `ElapsedCapsuleTimer`，避免带动外层 shimmer 与 `Loader` 每秒 10 次重渲染；`Sidebar` 包裹 `React.memo` 并解耦常规切会话与项目树全量重建；`BrowserPane` Console 轮询增加页面隐藏暂停与内容相等短路；Chord `mcpHealth` 改为 `StatelessMcpHealth` 纯事件驱动推送，移除常驻 3 秒定时轮询。
+
 ## [0.3.8] - 2026-12-22
 
 ### Added
