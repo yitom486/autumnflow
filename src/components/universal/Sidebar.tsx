@@ -124,7 +124,7 @@ AgentRow.displayName = "AgentRow";
 
 
 
-export const Sidebar: React.FC<SidebarProps> = (p) => {
+export const Sidebar: React.FC<SidebarProps> = React.memo((p) => {
   const [searchQuery, setSearchQuery] = useState("");
   const [showSearch, setShowSearch] = useState(false);
   const [collapsedProjects, setCollapsedProjects] = useState<Record<string, boolean>>({});
@@ -361,15 +361,36 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
     setCollapsedProjects(nextCollapsed);
   };
 
+  // Only rebuild the truncated project resource tree when the active session
+  // actually needs promotion from beyond MAX_VISIBLE_SESSIONS (switching among
+  // already-visible sessions leaves `sidebarResources` reference-identical).
+  const promotedActiveSessionId = useMemo(() => {
+    if (!p.activeSessionId) return null;
+    for (const grp of projectGroups) {
+      const gid = grp.id || grp.name;
+      if (grp.items.length > MAX_VISIBLE_SESSIONS && !expandedProjects[gid]) {
+        const idx = grp.items.findIndex((s) => s.sessionId === p.activeSessionId);
+        if (idx >= MAX_VISIBLE_SESSIONS) return p.activeSessionId;
+      }
+    }
+    return null;
+  }, [projectGroups, expandedProjects, p.activeSessionId]);
+
+  const onSelectWorkspaceRef = React.useRef(p.onSelectWorkspace);
+  onSelectWorkspaceRef.current = p.onSelectWorkspace;
+  const onNewSessionRef = React.useRef(p.onNewSession);
+  onNewSessionRef.current = p.onNewSession;
+
   const sidebarResources: SidebarResource[] = useMemo(() => {
     return projectGroups.map((grp) => {
-      const isExpanded = !collapsedProjects[grp.id || grp.name];
       const total = grp.items.length;
       const needsTruncation = total > MAX_VISIBLE_SESSIONS && !expandedProjects[grp.id || grp.name];
 
       let visibleItems = grp.items;
       if (needsTruncation) {
-        const activeIdx = grp.items.findIndex((s) => s.sessionId === p.activeSessionId);
+        const activeIdx = promotedActiveSessionId
+          ? grp.items.findIndex((s) => s.sessionId === promotedActiveSessionId)
+          : -1;
         if (activeIdx >= MAX_VISIBLE_SESSIONS) {
           visibleItems = [
             ...grp.items.slice(0, MAX_VISIBLE_SESSIONS - 1),
@@ -492,10 +513,10 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
               aria-label={`在 ${grp.name} 中新建会话`}
               onClick={(e) => {
                 e.stopPropagation();
-                if (grp.path && p.onSelectWorkspace) {
-                  p.onSelectWorkspace(grp.path, grp.name);
+                if (grp.path && onSelectWorkspaceRef.current) {
+                  onSelectWorkspaceRef.current(grp.path, grp.name);
                 }
-                p.onNewSession(grp.path);
+                onNewSessionRef.current(grp.path);
               }}
               className="opacity-0 group-hover/resource:opacity-100 p-0.5 rounded hover:bg-accent text-muted-foreground hover:text-foreground transition-all shrink-0 cursor-pointer"
             >
@@ -506,7 +527,7 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
         children: sessionChildren,
       };
     });
-  }, [projectGroups, collapsedProjects, expandedProjects, p.activeSessionId, p.currentWorkspace, p.onSelectWorkspace, p.onNewSession]);
+  }, [projectGroups, expandedProjects, promotedActiveSessionId]);
 
   return (
     <aside
@@ -934,4 +955,4 @@ export const Sidebar: React.FC<SidebarProps> = (p) => {
       )}
     </aside>
   );
-};
+});

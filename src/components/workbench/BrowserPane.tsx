@@ -98,10 +98,33 @@ export const BrowserPane: React.FC = () => {
 
   const refreshConsole = useCallback(async () => {
     if (!api || !activeTab) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     try {
       const res = await api.getConsole(activeTab.tabId);
-      setConsoleEntries(res.consoleEntries);
-      setNetworkErrors(res.networkErrors);
+      setConsoleEntries((prev) => {
+        const next = res.consoleEntries;
+        if (
+          prev.length === next.length &&
+          (prev.length === 0 ||
+            (prev[prev.length - 1]?.timestamp === next[next.length - 1]?.timestamp &&
+              prev[prev.length - 1]?.text === next[next.length - 1]?.text))
+        ) {
+          return prev;
+        }
+        return next;
+      });
+      setNetworkErrors((prev) => {
+        const next = res.networkErrors;
+        if (
+          prev.length === next.length &&
+          (prev.length === 0 ||
+            (prev[prev.length - 1]?.timestamp === next[next.length - 1]?.timestamp &&
+              prev[prev.length - 1]?.url === next[next.length - 1]?.url))
+        ) {
+          return prev;
+        }
+        return next;
+      });
     } catch {
       // ignore if tab closed
     }

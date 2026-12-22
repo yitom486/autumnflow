@@ -208,6 +208,61 @@ describe("Stage 1: beUI Motion & MessageScroller & PreviewRail", () => {
     } finally { await act(async () => root.unmount()); el.remove(); }
   });
 
+  it("uses throttled binary-search scroll tracking without per-scroll-event O(N) layout reads", async () => {
+    const onActiveChange = vi.fn();
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+
+    try {
+      const children = Array.from({ length: 40 }, (_, i) =>
+        h("div", {
+          key: `u-${i}`,
+          "data-slot": "message",
+          "data-from": "user",
+          "data-message-id": `u-${i}`,
+          "data-preview-text": `Question ${i}`,
+        }, `Question ${i}`),
+      );
+      await act(async () => {
+        root.render(
+          h(
+            MessageScroller,
+            { autoScroll: false, showScrollToBottom: false, onActiveChange },
+            ...children,
+          ),
+        );
+      });
+
+      const vp = el.querySelector('[data-slot="message-scroller-viewport"]') as HTMLElement;
+      vi.spyOn(vp, "getBoundingClientRect").mockReturnValue({
+        top: 0, bottom: 600, left: 0, right: 800, width: 800, height: 600, x: 0, y: 0, toJSON: () => ({}),
+      });
+      const msgEls = Array.from(vp.querySelectorAll<HTMLElement>('[data-slot="message"]'));
+      let rectReads = 0;
+      msgEls.forEach((node, idx) => {
+        vi.spyOn(node, "getBoundingClientRect").mockImplementation(() => {
+          rectReads += 1;
+          const top = (idx - 15) * 100;
+          return { top, bottom: top + 80, left: 0, right: 800, width: 800, height: 80, x: 0, y: top, toJSON: () => ({}) };
+        });
+      });
+
+      // Fire 10 rapid scroll events within a single burst; binary search + 120ms throttle
+      // must read far fewer than 40 * 10 = 400 rects and pick message u-15 accurately.
+      await act(async () => {
+        for (let i = 0; i < 10; i++) {
+          vp.dispatchEvent(new Event("scroll"));
+        }
+      });
+      expect(onActiveChange).toHaveBeenCalledWith("u-15");
+      expect(rectReads).toBeLessThan(20);
+    } finally {
+      await act(async () => root.unmount());
+      el.remove();
+    }
+  });
+
   it("renders MessageScroller with items and preview navigation rail", async () => {
     const items: PreviewRailItem[] = [
       { id: "msg-1", label: "提问 #1", description: "这是第一个提问" },

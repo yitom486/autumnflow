@@ -422,60 +422,130 @@ workspaceRouter.get("/directories", async (c) => {
 const WS_FILE_IGNORES = new Set([
   "node_modules", ".git", "dist", "release", "release-local", "release-node",
   "electron-dist", ".next", "out", "build", "target", "coverage", ".venv",
-  "venv", "__pycache__", ".turbo", ".cache",
+  "venv", "__pycache__", ".turbo", ".cache", ".opencode", ".zig-cache",
+  ".bun", ".svelte-kit", ".output", ".astro", ".tmp",
 ]);
 const WS_FILES_LIMIT = 200;
+const WS_INDEX_CAP = 5000;
+const WS_INDEX_TTL_MS = 15_000;
 const WS_WALK_DEPTH = 6;
 const WS_READ_MAX = 65536;
 
-function walkWorkspaceFiles(root: string, q: string, limit: number): { files: Array<{ path: string; size: number; mtimeMs: number }>; truncated: boolean } {
-  const out: Array<{ path: string; size: number; mtimeMs: number }> = [];
-  const needle = q.trim().toLowerCase();
-  let truncated = false;
-  const visit = (dir: string, depth: number): void => {
-    if (out.length >= limit) {
-      truncated = true;
-      return;
-    }
-    let entries: fs.Dirent[];
-    try {
-      entries = fs.readdirSync(dir, { withFileTypes: true });
-    } catch {
-      // unreadable subdirectory (permissions): skip it, the rest of the tree is still listable
-      return;
-    }
-    entries.sort((a, b) =>
-      a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1
-    );
-    for (const e of entries) {
-      if (out.length >= limit) {
-        truncated = true;
-        return;
-      }
-      if (WS_FILE_IGNORES.has(e.name)) continue;
-      const abs = path.join(dir, e.name);
-      if (e.isDirectory()) {
-        if (depth < WS_WALK_DEPTH) visit(abs, depth + 1);
-      } else if (e.isFile()) {
-        const rel = path.relative(root, abs).split(path.sep).join("/");
-        if (!needle || rel.toLowerCase().includes(needle)) {
-          let size = 0;
-          let mtimeMs = 0;
-          try {
-            const st = fs.statSync(abs);
-            size = st.size;
-            mtimeMs = Math.round(st.mtimeMs);
-          } catch {
-            // unreadable stat: still listable, size unknown
-          }
-          out.push({ path: rel, size, mtimeMs });
+interface WorkspaceFileIndexCache {
+  readonly expiresAt: number;
+  readonly paths: string[];
+  readonly truncated: boolean;
+}
+const wsFileIndexCache = new Map<string, WorkspaceFileIndexCache>();
+const wsFileIndexInFlight = new Map<string, Promise<{ paths: string[]; truncated: boolean }>>();
+
+export function invalidateWorkspaceFileIndex(cwd?: string): void {
+  if (!cwd) {
+    wsFileIndexCache.clear();
+    return;
+  }
+  wsFileIndexCache.delete(path.resolve(cwd));
+}
+
+async function indexWorkspaceFilePathsAsync(root: string): Promise<{ paths: string[]; truncated: boolean }> {
+  const now = Date.now();
+  const cached = wsFileIndexCache.get(root);
+  if (cached && now < cached.expiresAt) {
+    return { paths: cached.paths, truncated: cached.truncated };
+  }
+
+  let pending = wsFileIndexInFlight.get(root);
+  if (!pending) {
+    pending = (async () => {
+      const paths: string[] = [];
+      let truncated = false;
+
+      const visit = async (dir: string, depth: number): Promise<void> => {
+        if (paths.length >= WS_INDEX_CAP) {
+          truncated = true;
+          return;
         }
+        let entries: fs.Dirent[];
+        try {
+          entries = await fs.promises.readdir(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        entries.sort((a, b) =>
+          a.isDirectory() === b.isDirectory() ? a.name.localeCompare(b.name) : a.isDirectory() ? -1 : 1,
+        );
+        for (const e of entries) {
+          if (paths.length >= WS_INDEX_CAP) {
+            truncated = true;
+            return;
+          }
+          if (WS_FILE_IGNORES.has(e.name)) continue;
+          const abs = path.join(dir, e.name);
+          if (e.isDirectory()) {
+            if (depth < WS_WALK_DEPTH) await visit(abs, depth + 1);
+          } else if (e.isFile()) {
+            paths.push(path.relative(root, abs).split(path.sep).join("/"));
+          }
+        }
+      };
+
+      await visit(root, 0);
+      if (wsFileIndexCache.size >= 32) {
+        wsFileIndexCache.clear();
       }
-      // symlinks and others are skipped (no escape via link)
+      wsFileIndexCache.set(root, {
+        expiresAt: Date.now() + WS_INDEX_TTL_MS,
+        paths,
+        truncated,
+      });
+      return { paths, truncated };
+    })();
+    wsFileIndexInFlight.set(root, pending);
+    pending.finally(() => {
+      if (wsFileIndexInFlight.get(root) === pending) {
+        wsFileIndexInFlight.delete(root);
+      }
+    });
+  }
+  return pending;
+}
+
+async function walkWorkspaceFilesAsync(
+  root: string,
+  q: string,
+  limit: number,
+): Promise<{ files: Array<{ path: string; size: number; mtimeMs: number }>; truncated: boolean }> {
+  const index = await indexWorkspaceFilePathsAsync(root);
+  const needle = q.trim().toLowerCase();
+  const matched: string[] = [];
+  let truncated = index.truncated;
+
+  for (const rel of index.paths) {
+    if (!needle || rel.toLowerCase().includes(needle)) {
+      if (matched.length >= limit) {
+        truncated = true;
+        break;
+      }
+      matched.push(rel);
     }
-  };
-  visit(root, 0);
-  return { files: out, truncated };
+  }
+
+  const files = await Promise.all(
+    matched.map(async (rel) => {
+      let size = 0;
+      let mtimeMs = 0;
+      try {
+        const st = await fs.promises.stat(path.join(root, rel));
+        size = st.size;
+        mtimeMs = Math.round(st.mtimeMs);
+      } catch {
+        // unreadable stat: still listable
+      }
+      return { path: rel, size, mtimeMs };
+    }),
+  );
+
+  return { files, truncated };
 }
 
 function workspaceTextMime(rel: string): string {
@@ -499,12 +569,12 @@ function workspaceCwd(c: Context): string | Response {
   return cwd;
 }
 
-workspaceRouter.get("/files", (c) => {
+workspaceRouter.get("/files", async (c) => {
   const cwd = workspaceCwd(c);
   if (cwd instanceof Response) return cwd;
   const q = (c.req.query("q") || "").slice(0, 200);
   const limit = Math.min(Math.max(parseInt(c.req.query("limit") || "", 10) || 50, 1), WS_FILES_LIMIT);
-  const { files, truncated } = walkWorkspaceFiles(cwd, q, limit);
+  const { files, truncated } = await walkWorkspaceFilesAsync(cwd, q, limit);
   return json({ ok: true, repo: cwd, files, truncated });
 });
 

@@ -52,7 +52,7 @@ import {
   type TranscriptWindowDto,
 } from "../../shared/contracts";
 import { AutumnFlowDurableKernel, toTranscriptEntryView } from "../durable";
-import { getStudioMcpHealthSnapshot, RuntimeManager } from "../runtime";
+import { getStudioMcpHealthSnapshot, studioMcpHealth, RuntimeManager } from "../runtime";
 import {
   appendLiveEntries,
   buildInitialTranscriptWindow,
@@ -147,12 +147,11 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           self,
           () => getStudioMcpHealthSnapshot(),
           (push) => {
-            const unsub = runtimeManager.onRuntimeStatus(() => push(getStudioMcpHealthSnapshot()));
-            const timer = setInterval(() => push(getStudioMcpHealthSnapshot()), 3000);
-            timer.unref?.();
+            const unsubRuntime = runtimeManager.onRuntimeStatus(() => push(getStudioMcpHealthSnapshot()));
+            const unsubHealth = studioMcpHealth.subscribe(() => push(getStudioMcpHealthSnapshot()));
             return () => {
-              unsub();
-              clearInterval(timer);
+              unsubRuntime();
+              unsubHealth();
             };
           },
         );

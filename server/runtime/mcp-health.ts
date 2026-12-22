@@ -37,6 +37,24 @@ export class StatelessMcpHealth implements AcpMcpHealthMonitor {
   private failureCount = 0;
   private activeRequestCount = 0;
   private lastRequestAtValue: string | null = null;
+  private readonly listeners = new Set<() => void>();
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private notify(): void {
+    for (const listener of this.listeners) {
+      try {
+        listener();
+      } catch {
+        // isolate subscriber errors from MCP traffic
+      }
+    }
+  }
 
   get discoveries(): number {
     return this.discoveriesMonitor.discoveries;
@@ -76,24 +94,29 @@ export class StatelessMcpHealth implements AcpMcpHealthMonitor {
 
   discovered(): void {
     this.discoveriesMonitor.discovered(this.discoveryMarker);
+    this.notify();
   }
 
   closed(): void {
     this.discoveriesMonitor.closed(this.discoveryMarker);
+    this.notify();
   }
 
   requestStarted(): void {
     this.requestCount += 1;
     this.activeRequestCount += 1;
     this.lastRequestAtValue = new Date().toISOString();
+    this.notify();
   }
 
   requestFailed(): void {
     this.failureCount += 1;
+    this.notify();
   }
 
   requestFinished(): void {
     this.activeRequestCount = Math.max(0, this.activeRequestCount - 1);
+    this.notify();
   }
 
   needsRecovery(since: number): boolean {

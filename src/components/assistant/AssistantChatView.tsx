@@ -377,25 +377,35 @@ const seenMessageIds = new Set<string>();
 // ---------- part renderers (Text 由 AcpMarkdownText 直供 primitive) ----------
 
 /** 智能体首 Token 到达前的思考/等待指示器 (beUI ReasoningText 驱动，平滑字符级梯级渐变与状态推进) */
-const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }> = React.memo(({ startedAt, statusHint }) => {
+const ElapsedCapsuleTimer: React.FC<{ startedAt?: number; paused: boolean }> = React.memo(({ startedAt, paused }) => {
   const [elapsed, setElapsed] = React.useState(() =>
-    startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 100) / 10) : 0
+    startedAt ? Math.max(0, Math.floor((Date.now() - startedAt) / 100) / 10) : 0,
   );
+
+  React.useEffect(() => {
+    if (paused) return;
+    const start = startedAt || Date.now();
+    const update = () => {
+      const next = Math.max(0, Math.floor((Date.now() - start) / 100) / 10);
+      setElapsed((prev) => (prev === next ? prev : next));
+    };
+    update();
+    const timer = setInterval(update, 250);
+    return () => clearInterval(timer);
+  }, [startedAt, paused]);
+
+  return (
+    <span className="tabular-nums font-mono text-[10px] text-muted-foreground ml-auto pl-1">
+      ({elapsed.toFixed(1)}s)
+    </span>
+  );
+});
+
+const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }> = React.memo(({ startedAt, statusHint }) => {
   const pendingPermissions = useActivePendingPermissions(true);
   const pendingElicitations = useActivePendingElicitations(true);
   const hasPendingPermission = pendingPermissions.length > 0;
   const hasPendingElicitation = pendingElicitations.length > 0;
-
-  React.useEffect(() => {
-    if (hasPendingPermission || hasPendingElicitation) return;
-    const start = startedAt || Date.now();
-    const timer = setInterval(() => {
-      setElapsed(Math.max(0, Math.floor((Date.now() - start) / 100) / 10));
-    }, 100);
-    return () => clearInterval(timer);
-  }, [startedAt, hasPendingPermission, hasPendingElicitation]);
-
-  const timeStr = `(${elapsed.toFixed(1)}s)`;
 
   /**
    * 只显示后端真实事件给出的状态（onStateUpdate / onToolCall / onNotice / onActivity
@@ -431,9 +441,7 @@ const ThinkingStateCapsule: React.FC<{ startedAt?: number; statusHint?: string }
           }
         />
       )}
-      <span className="tabular-nums font-mono text-[10px] text-muted-foreground ml-auto pl-1">
-        {timeStr}
-      </span>
+      <ElapsedCapsuleTimer startedAt={startedAt} paused={hasPendingPermission || hasPendingElicitation} />
     </div>
   );
 });

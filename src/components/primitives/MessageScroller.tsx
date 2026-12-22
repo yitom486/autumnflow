@@ -121,7 +121,15 @@ export const MessageScroller = forwardRef<MessageScrollerHandle, MessageScroller
     const [isAtBottom, setIsAtBottom] = useState(true);
 
     const activeId = propActiveId !== undefined ? propActiveId : internalActiveId;
+    const activeIdRef = useRef(activeId);
+    activeIdRef.current = activeId;
+    const onActiveChangeRef = useRef(onActiveChange);
+    onActiveChangeRef.current = onActiveChange;
     const railItems = controlledItems ?? scannedItems;
+    const trackedMessagesRef = useRef<HTMLElement[]>([]);
+    const snippetCacheRef = useRef<WeakMap<HTMLElement, { previewAttr: string | null; text: string; saturated: boolean }>>(
+      new WeakMap(),
+    );
 
     // Scroll helpers
     const scrollToBottom = useCallback(
@@ -181,15 +189,56 @@ export const MessageScroller = forwardRef<MessageScrollerHandle, MessageScroller
       const vp = getViewport();
       if (!vp) return;
 
+      const dirtyMessages = new Set<HTMLElement>();
+      let needsFullScan = true;
+
+      const refreshTrackedTargets = (allMessages: HTMLElement[]) => {
+        trackedMessagesRef.current =
+          targetRole === "user"
+            ? allMessages.filter((el) => el.dataset.from === "user")
+            : allMessages;
+      };
+
+      const readCachedSnippet = (el: HTMLElement, forceRecompute: boolean): string => {
+        const previewAttr = el.getAttribute("data-preview-text");
+        const cached = snippetCacheRef.current.get(el);
+        if (cached && !forceRecompute && cached.previewAttr === previewAttr) {
+          return cached.text;
+        }
+        // Once a streaming assistant reply without an explicit data-preview-text already
+        // fills the preview description cap, later tokens at the end cannot change the
+        // leading snippet — skip re-reading multi-kilobyte textContent on every chunk.
+        if (
+          cached &&
+          cached.saturated &&
+          cached.previewAttr === previewAttr &&
+          el.dataset.from === "assistant" &&
+          previewAttr === null
+        ) {
+          return cached.text;
+        }
+        const text = extractTextSnippet(el, PREVIEW_DESCRIPTION_MAX);
+        snippetCacheRef.current.set(el, {
+          previewAttr,
+          text,
+          saturated: text.length >= PREVIEW_DESCRIPTION_MAX,
+        });
+        return text;
+      };
+
       const scan = () => {
         const allMessages = Array.from(vp.querySelectorAll<HTMLElement>('[data-slot="message"]'));
-        // Read every body exactly once; the pure builder reuses those texts
-        // for the labels and the answers.
+        refreshTrackedTargets(allMessages);
+        const full = needsFullScan;
+        needsFullScan = false;
+
         const messages = allMessages.map((el, index) => ({
           id: el.dataset.messageId || el.id || `msg-${index}`,
           from: el.dataset.from || "unknown",
-          text: extractTextSnippet(el, PREVIEW_DESCRIPTION_MAX),
+          text: readCachedSnippet(el, full || dirtyMessages.has(el)),
         }));
+        dirtyMessages.clear();
+
         const found = buildPreviewRailItems(messages, targetRole).map((item) => {
           // Labels stay short: the rail renders one truncated line, and a full
           // transcript makes a screen-reader label unreadable.
@@ -228,8 +277,6 @@ export const MessageScroller = forwardRef<MessageScrollerHandle, MessageScroller
         const now = Date.now();
         const targetDue = now + delay;
         if (timer !== null) {
-          // Keep the existing timer if it will already fire sooner than the new request;
-          // only shorten it when a higher-priority structural mutation arrives.
           if (dueAt > 0 && dueAt <= targetDue) return;
           window.clearTimeout(timer);
           timer = null;
@@ -243,75 +290,175 @@ export const MessageScroller = forwardRef<MessageScrollerHandle, MessageScroller
       };
 
       const observer = new MutationObserver((records) => {
-        const structural = records.some((record) => record.type === "childList" || record.type === "attributes");
-        scheduleScan(structural ? STRUCTURAL_DELAY : TEXT_DELAY);
+        let structural = false;
+        let hasRelevantMutation = false;
+
+        for (const record of records) {
+          const targetEl =
+            record.target instanceof Element
+              ? record.target
+              : record.target.parentElement;
+          const msgEl = targetEl?.closest<HTMLElement>('[data-slot="message"]') ?? null;
+
+          if (record.type === "attributes") {
+            structural = true;
+            hasRelevantMutation = true;
+            if (msgEl) dirtyMessages.add(msgEl);
+            else needsFullScan = true;
+            continue;
+          }
+
+          if (record.type === "childList") {
+            if (!msgEl) {
+              // Message added/removed at list level
+              structural = true;
+              hasRelevantMutation = true;
+              needsFullScan = true;
+            } else {
+              const cached = snippetCacheRef.current.get(msgEl);
+              if (
+                cached &&
+                cached.saturated &&
+                msgEl.dataset.from === "assistant" &&
+                msgEl.getAttribute("data-preview-text") === null
+              ) {
+                continue;
+              }
+              dirtyMessages.add(msgEl);
+              hasRelevantMutation = true;
+            }
+            continue;
+          }
+
+          // characterData mutation inside a message
+          if (msgEl) {
+            const cached = snippetCacheRef.current.get(msgEl);
+            if (
+              cached &&
+              cached.saturated &&
+              msgEl.dataset.from === "assistant" &&
+              msgEl.getAttribute("data-preview-text") === null
+            ) {
+              continue;
+            }
+            dirtyMessages.add(msgEl);
+            hasRelevantMutation = true;
+          }
+        }
+
+        if (hasRelevantMutation) {
+          scheduleScan(structural ? STRUCTURAL_DELAY : TEXT_DELAY);
+        }
       });
 
-      observer.observe(vp, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-preview-text"] });
+      observer.observe(vp, {
+        childList: true,
+        subtree: true,
+        characterData: true,
+        attributes: true,
+        attributeFilter: ["data-preview-text"],
+      });
       return () => {
         observer.disconnect();
         if (timer !== null) window.clearTimeout(timer);
       };
     }, [controlledItems, getViewport, targetRole]);
 
-    // Active message tracking and stick-to-bottom detection on scroll
+    // Active message tracking and stick-to-bottom detection on scroll:
+    // - Never tears down/re-attaches scroll listener when activeId changes (uses refs)
+    // - Throttles active-rail tracking (120ms) and binary-searches cached message nodes
+    //   instead of calling O(N) getBoundingClientRect() on every 60-240fps scroll frame.
     useEffect(() => {
       const vp = getViewport();
       if (!vp) return;
 
+      const needAtBottomTracking = autoScroll || showScrollToBottom;
       let rafId: number | null = null;
+      let activeTimer: number | null = null;
+      let lastActiveMeasureAt = 0;
+      const ACTIVE_TRACK_INTERVAL_MS = 120;
 
-      const handleScroll = () => {
-        if (rafId !== null) return;
-        rafId = requestAnimationFrame(() => {
-          rafId = null;
-
-          // Check if at bottom
-          const distance = Math.max(
-            0,
-            vp.scrollHeight - vp.scrollTop - vp.clientHeight,
-          );
-          const atBottom = distance <= followThreshold;
-          setIsAtBottom(atBottom);
-
-          // Find message closest to top of viewport
+      const updateActiveMessage = () => {
+        lastActiveMeasureAt = performance.now();
+        let messageEls = trackedMessagesRef.current;
+        if (messageEls.length === 0 || !messageEls[0]?.isConnected) {
           const selector =
             targetRole === "user"
               ? '[data-slot="message"][data-from="user"]'
               : '[data-slot="message"]';
+          messageEls = Array.from(vp.querySelectorAll<HTMLElement>(selector));
+          trackedMessagesRef.current = messageEls;
+        }
+        const n = messageEls.length;
+        if (n === 0) return;
 
-          const messageEls = Array.from(
-            vp.querySelectorAll<HTMLElement>(selector),
-          );
-          if (messageEls.length === 0) return;
-
-          const vpRect = vp.getBoundingClientRect();
-          let closestId = "";
-          let minDiff = Infinity;
-
-          for (const el of messageEls) {
-            const elRect = el.getBoundingClientRect();
-            // Message top relative to viewport top
-            const diff = Math.abs(elRect.top - vpRect.top);
-            if (diff < minDiff) {
-              minDiff = diff;
-              closestId = el.dataset.messageId || el.id || "";
-            }
+        const vpTop = vp.getBoundingClientRect().top;
+        // Binary search for the first message whose top >= vpTop (O(log N) layout reads)
+        let lo = 0;
+        let hi = n - 1;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (messageEls[mid].getBoundingClientRect().top < vpTop) {
+            lo = mid + 1;
+          } else {
+            hi = mid;
           }
+        }
 
-          if (closestId && closestId !== activeId) {
-            setInternalActiveId(closestId);
-            onActiveChange?.(closestId);
+        let closestEl = messageEls[lo];
+        let minDiff = Math.abs(closestEl.getBoundingClientRect().top - vpTop);
+        if (lo > 0) {
+          const prevEl = messageEls[lo - 1];
+          const prevDiff = Math.abs(prevEl.getBoundingClientRect().top - vpTop);
+          if (prevDiff < minDiff) {
+            minDiff = prevDiff;
+            closestEl = prevEl;
           }
-        });
+        }
+
+        const closestId = closestEl.dataset.messageId || closestEl.id || "";
+        if (closestId && closestId !== activeIdRef.current) {
+          setInternalActiveId(closestId);
+          onActiveChangeRef.current?.(closestId);
+        }
+      };
+
+      const handleScroll = () => {
+        if (needAtBottomTracking && rafId === null) {
+          rafId = requestAnimationFrame(() => {
+            rafId = null;
+            const distance = Math.max(
+              0,
+              vp.scrollHeight - vp.scrollTop - vp.clientHeight,
+            );
+            const atBottom = distance <= followThreshold;
+            setIsAtBottom((prev) => (prev === atBottom ? prev : atBottom));
+          });
+        }
+
+        if (navigation === "none") return;
+        const elapsed = performance.now() - lastActiveMeasureAt;
+        if (elapsed >= ACTIVE_TRACK_INTERVAL_MS) {
+          if (activeTimer !== null) {
+            window.clearTimeout(activeTimer);
+            activeTimer = null;
+          }
+          updateActiveMessage();
+        } else if (activeTimer === null) {
+          activeTimer = window.setTimeout(() => {
+            activeTimer = null;
+            updateActiveMessage();
+          }, ACTIVE_TRACK_INTERVAL_MS - elapsed);
+        }
       };
 
       vp.addEventListener("scroll", handleScroll, { passive: true });
       return () => {
         vp.removeEventListener("scroll", handleScroll);
         if (rafId !== null) cancelAnimationFrame(rafId);
+        if (activeTimer !== null) window.clearTimeout(activeTimer);
       };
-    }, [getViewport, followThreshold, activeId, onActiveChange, targetRole]);
+    }, [getViewport, followThreshold, autoScroll, showScrollToBottom, navigation, targetRole]);
 
     // Stick-to-bottom on resize if autoScroll is enabled
     useEffect(() => {

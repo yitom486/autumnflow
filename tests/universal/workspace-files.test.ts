@@ -1,8 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { handleUniversal } from "../../server/universal/routes";
+import { invalidateWorkspaceFileIndex } from "../../server/universal/http/workspace";
 import { authedRequest } from "../helpers/gateway-auth";
 
 function makeTree(): string {
@@ -46,6 +47,38 @@ describe("workspace files/read routes (@-mentions)", () => {
       expect(limited.data.files).toHaveLength(1);
       expect(limited.data.truncated).toBe(true);
     } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("walks workspace files asynchronously via fs.promises and reuses the cached index across queries", async () => {
+    const tmp = makeTree();
+    const readdirSpy = vi.spyOn(fs.promises, "readdir");
+    try {
+      const first = await getJson(
+        `http://localhost/api/universal/workspace/files?cwd=${encodeURIComponent(tmp)}&q=a`
+      );
+      expect(first.data.ok).toBe(true);
+      const callsAfterFirst = readdirSpy.mock.calls.length;
+      expect(callsAfterFirst).toBeGreaterThan(0);
+
+      // Second query within TTL hits the in-memory index without re-walking disk
+      const second = await getJson(
+        `http://localhost/api/universal/workspace/files?cwd=${encodeURIComponent(tmp)}&q=b`
+      );
+      expect(second.data.ok).toBe(true);
+      expect(second.data.files.map((f: { path: string }) => f.path)).toEqual(["sub/b.md"]);
+      expect(readdirSpy.mock.calls.length).toBe(callsAfterFirst);
+
+      // Explicit invalidation triggers a fresh async scan
+      invalidateWorkspaceFileIndex(tmp);
+      await getJson(
+        `http://localhost/api/universal/workspace/files?cwd=${encodeURIComponent(tmp)}&q=a`
+      );
+      expect(readdirSpy.mock.calls.length).toBeGreaterThan(callsAfterFirst);
+    } finally {
+      readdirSpy.mockRestore();
+      invalidateWorkspaceFileIndex(tmp);
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
