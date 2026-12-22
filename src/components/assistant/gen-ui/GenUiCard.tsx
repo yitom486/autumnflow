@@ -7,8 +7,8 @@
  * - ErrorBoundary isolation so malformed specs never break the chat thread
  * - Wide-canvas expansion dialog for dense dashboards / comparison tables
  */
-import React, { Component, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
-import { LayoutGrid, Maximize2, RotateCcw } from "lucide-react";
+import React, { Component, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { ChevronDown, ChevronRight, LayoutGrid, Maximize2, RotateCcw } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import {
@@ -38,25 +38,36 @@ import {
   type PresentGenUi,
 } from "@/lib/present-result";
 import { renderGenUiElement, type GenUiRenderRuntime } from "./gen-ui-catalog";
-import { useGenUiHost, useSharedGenUiScope } from "./gen-ui-scope";
+import { useGenUiHost, useGenUiSuperseded, useSharedGenUiScope } from "./gen-ui-scope";
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function resolvePropsDeep(value: unknown, scope: Record<string, unknown>, depth = 0): unknown {
+function resolvePropsDeep(
+  value: unknown,
+  scope: Record<string, unknown>,
+  depth = 0,
+  xmlEscapeKeys?: ReadonlySet<string>,
+): unknown {
   if (depth > 8) return value;
   if (typeof value === "string") return resolveGenUiValue(value, scope);
   if (Array.isArray(value)) return value.map((item) => resolvePropsDeep(item, scope, depth + 1));
   if (isPlainRecord(value)) {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value)) {
-      out[k] = resolvePropsDeep(v, scope, depth + 1);
+      if (depth === 0 && typeof v === "string" && xmlEscapeKeys?.has(k)) {
+        out[k] = resolveGenUiValue(v, scope, { escapeXml: true });
+      } else {
+        out[k] = resolvePropsDeep(v, scope, depth + 1);
+      }
     }
     return out;
   }
   return value;
 }
+
+const SVG_XML_ESCAPE_KEYS = new Set(["svg", "content"]);
 
 function collectInitialState(spec: GenUiSpec): Record<string, unknown> {
   const initial: Record<string, unknown> = { ...(spec.state ?? {}) };
@@ -176,6 +187,10 @@ export interface GenUiCardProps {
   onAction?: (action: GenerativeCardAction) => void | Promise<void>;
   /** Hide expand-to-canvas button when already rendered inside the wide canvas dialog. */
   inCanvas?: boolean;
+  /** Optional ID of an earlier GenUI card superseded by this `patch_gen_ui` card. */
+  patchedFromId?: string;
+  /** Internal scope key forwarded when expanding a card into the wide canvas dialog. */
+  scopeOverride?: string;
   streaming?: boolean;
   className?: string;
 }
@@ -184,27 +199,53 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
   result,
   onAction,
   inCanvas = false,
+  patchedFromId,
+  scopeOverride,
   streaming = false,
   className,
 }) => {
   const host = useGenUiHost();
+  const instanceId = useId();
   const effectiveOnAction = onAction ?? host.onGenerativeAction;
   const initial = useMemo(() => collectInitialState(result.spec), [result.spec]);
   const fieldLabels = useMemo(() => collectFieldLabels(result.spec), [result.spec]);
 
-  const { sharedState, seedShared, patchShared } = useSharedGenUiScope(result.spec.sharedScope);
+  // Register patch_gen_ui cards so earlier snapshots of the same card collapse automatically.
+  useEffect(() => {
+    if (inCanvas || !patchedFromId) return;
+    return host.scopeStore.registerPatchInstance(patchedFromId, instanceId);
+  }, [host.scopeStore, inCanvas, patchedFromId, instanceId]);
+
+  const isSuperseded = useGenUiSuperseded(result.id, instanceId, inCanvas);
+  const [showSuperseded, setShowSuperseded] = useState(false);
+
+  const initialKey = useMemo(() => {
+    try {
+      return `${result.id}::${JSON.stringify(initial)}`;
+    } catch {
+      return result.id;
+    }
+  }, [result.id, initial]);
+
+  // Use an implicit per-card scope key when `sharedScope` is omitted so the inline card
+  // and its Wide Canvas dialog synchronize state bidirectionally in 0ms without colliding
+  // across distinct `patch_gen_ui` state revisions.
+  const effectiveScope = scopeOverride ?? result.spec.sharedScope ?? `__card__:${initialKey}`;
+  const { sharedState, seedShared, patchShared } = useSharedGenUiScope(effectiveScope);
   const [localState, setLocalState] = useState<Record<string, unknown>>(initial);
+  const appliedInitialKeyRef = useRef<string>(initialKey);
 
   useEffect(() => {
-    setLocalState(initial);
-    if (result.spec.sharedScope) {
-      seedShared(initial);
+    if (appliedInitialKeyRef.current !== initialKey) {
+      appliedInitialKeyRef.current = initialKey;
+      setLocalState(initial);
     }
-  }, [initial, result.spec.sharedScope, seedShared]);
+    seedShared(initial);
+  }, [initialKey, initial, seedShared]);
 
   const mergedState = useMemo(
-    () => (result.spec.sharedScope ? { ...localState, ...sharedState } : localState),
-    [localState, sharedState, result.spec.sharedScope],
+    () => ({ ...localState, ...sharedState }),
+    [localState, sharedState],
   );
 
   const scope = useMemo(
@@ -215,19 +256,15 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
   const setStateValue = useCallback(
     (key: string, value: unknown) => {
       setLocalState((prev) => ({ ...prev, [key]: value }));
-      if (result.spec.sharedScope) {
-        patchShared({ [key]: value });
-      }
+      patchShared({ [key]: value });
     },
-    [result.spec.sharedScope, patchShared],
+    [patchShared],
   );
 
   const resetState = useCallback(() => {
     setLocalState(initial);
-    if (result.spec.sharedScope) {
-      patchShared(initial);
-    }
-  }, [initial, result.spec.sharedScope, patchShared]);
+    patchShared(initial);
+  }, [initial, patchShared]);
 
   const submit = useCallback(
     (extraPayload?: Record<string, unknown>, buttonLabel?: string) => {
@@ -246,7 +283,12 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
       if (!evaluateGenUiCondition(el.visibleWhen, scope)) return null;
 
       const resolvedProps = el.props
-        ? (resolvePropsDeep(el.props, scope) as Record<string, unknown>)
+        ? (resolvePropsDeep(
+            el.props,
+            scope,
+            0,
+            el.type === "SvgVisual" ? SVG_XML_ESCAPE_KEYS : undefined,
+          ) as Record<string, unknown>)
         : {};
       const runtime: GenUiRenderRuntime = {
         state: mergedState,
@@ -292,6 +334,32 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
     </GenUiErrorBoundary>
   );
 
+  if (isSuperseded && !showSuperseded) {
+    return (
+      <div
+        data-gen-ui-superseded={result.id}
+        className={cn(
+          "my-1.5 flex items-center justify-between gap-2 rounded-lg border border-border/50 bg-muted/25 px-3 py-1.5 text-xs text-muted-foreground",
+          className,
+        )}
+      >
+        <span className="flex min-w-0 items-center gap-1.5 truncate">
+          <LayoutGrid className="size-3 shrink-0 text-muted-foreground/80" />
+          <span className="truncate font-medium text-foreground/80">{result.title}</span>
+          <span className="shrink-0 text-[11px]">· 已由下方增量更新替换</span>
+        </span>
+        <button
+          type="button"
+          onClick={() => setShowSuperseded(true)}
+          className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+        >
+          <ChevronRight className="size-3" />
+          <span>查看旧版</span>
+        </button>
+      </div>
+    );
+  }
+
   if (chrome === "bare") {
     return (
       <div data-gen-ui-card={result.id} className={cn("my-2 min-w-0", className)}>
@@ -323,6 +391,16 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1">
+          {isSuperseded && (
+            <button
+              type="button"
+              onClick={() => setShowSuperseded(false)}
+              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+            >
+              <ChevronDown className="size-3" />
+              <span>收起旧版</span>
+            </button>
+          )}
           {streaming && (
             <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] text-primary">
               生成中…
@@ -341,7 +419,13 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
           {canExpand && (
             <button
               type="button"
-              onClick={() => host.openCanvas({ card: result, onAction: effectiveOnAction })}
+              onClick={() =>
+                host.openCanvas({
+                  card: result,
+                  scopeOverride: effectiveScope,
+                  onAction: effectiveOnAction,
+                })
+              }
               title="在宽画布中展开"
               className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
             >
@@ -429,7 +513,19 @@ export const GenUiToolCard: React.FC<{
     spec: normalized.value,
   };
 
-  return <GenUiCard result={envelope} streaming={isPending} onAction={onAction} />;
+  const patchedFromId =
+    typeof rawCandidate.patchedFromId === "string" && rawCandidate.patchedFromId.trim()
+      ? rawCandidate.patchedFromId.trim()
+      : undefined;
+
+  return (
+    <GenUiCard
+      result={envelope}
+      patchedFromId={patchedFromId}
+      streaming={isPending}
+      onAction={onAction}
+    />
+  );
 };
 
 /** Renders a fenced ```gen-ui block progressively as JSONL or complete JSON arrives. */
@@ -507,6 +603,7 @@ export const GenUiCanvasDialog: React.FC = () => {
           {activeCanvas && (
             <GenUiCard
               result={{ ...activeCanvas.card, chrome: "bare" }}
+              scopeOverride={activeCanvas.scopeOverride}
               onAction={activeCanvas.onAction}
               inCanvas
               className="my-0"

@@ -469,7 +469,7 @@ export function createMcpUiServer(
 
       const warningsNote =
         normalized.warnings && normalized.warnings.length > 0
-          ? `（已自动修正 ${normalized.warnings.length} 处细节）`
+          ? `（注意：${normalized.warnings.slice(0, 3).map((w) => w.message).join("；")}）`
           : "";
 
       return {

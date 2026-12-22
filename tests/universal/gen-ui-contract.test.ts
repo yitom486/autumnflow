@@ -2,6 +2,7 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  GEN_UI_MAX_SVG_BYTES,
   applyGenUiPatch,
   normalizeGenUiSpec,
   type PresentGenUiSpecEnvelope,
@@ -85,6 +86,47 @@ describe("GenUI contract & forgiving parser", () => {
     expect(patched.value.spec.state).toEqual({ count: 5 });
     expect(patched.value.spec.computed).toEqual({ doubled: "count * 2" });
     expect(Object.keys(patched.value.spec.elements)).toEqual(["r", "m1", "m2"]);
+  });
+
+  it("preserves SvgVisual (>8000 chars) and CodeBlock without silent mid-tag truncation, and warns over SVG byte cap", () => {
+    const cells = Array.from({ length: 120 }, (_, i) => {
+      const x = (i % 12) * 40;
+      const y = Math.floor(i / 12) * 40;
+      return `<rect x="${x}" y="${y}" width="36" height="36" fill="#df8619" opacity="{{clamp(k/16,0,1)}}" rx="4"/><text x="${x + 18}" y="${y + 22}">${i}</text>`;
+    }).join("");
+    const largeSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 400">${cells}</svg>`;
+    expect(largeSvg.length).toBeGreaterThan(11_000);
+
+    const longCode = "const line = 'autumnflow';\n".repeat(450); // ~12,150 chars
+    expect(longCode.length).toBeGreaterThan(10_000);
+
+    const res = normalizeGenUiSpec({
+      root: "main",
+      state: { k: 4 },
+      elements: {
+        main: { type: "Stack", children: ["plot", "snippet"] },
+        plot: { type: "SvgVisual", props: { title: "4x4 DCT", svg: largeSvg } },
+        snippet: { type: "CodeBlock", props: { language: "ts", code: longCode } },
+      },
+    });
+    expect(res.ok).toBe(true);
+    if (!res.ok) return;
+    expect(res.value.elements.plot?.props?.svg).toBe(largeSvg);
+    expect(res.value.elements.snippet?.props?.code).toBe(longCode);
+    expect(res.warnings).toBeUndefined();
+
+    // Over GEN_UI_MAX_SVG_BYTES emits explicit warning instead of silently cutting XML
+    const oversizedSvg = `<svg viewBox="0 0 100 100"><text>${"x".repeat(GEN_UI_MAX_SVG_BYTES + 256)}</text></svg>`;
+    const oversized = normalizeGenUiSpec({
+      root: "plot",
+      elements: {
+        plot: { type: "SvgVisual", props: { svg: oversizedSvg } },
+      },
+    });
+    expect(oversized.ok).toBe(true);
+    if (!oversized.ok) return;
+    expect(oversized.value.elements.plot?.props?.svg).toBe(oversizedSvg);
+    expect(oversized.warnings?.some((w) => w.message.includes("SvgVisual 体积超过"))).toBe(true);
   });
 });
 
@@ -219,6 +261,43 @@ describe("GenUI safe expression evaluator", () => {
     expect(ext.hasAv1).toBe(true);
     expect(ext.mathEscape).toBeUndefined();
     expect(ext.strEscape).toBeUndefined();
+  });
+
+  it("handles deep ternary lookup chains (40 branches) and XML-escaped interpolation for SvgVisual", () => {
+    const chain =
+      Array.from({ length: 40 }, (_, i) => `k == ${i} ? ${i * 10}`).join(" : ") + " : -1";
+    const scope = evaluateGenUiComputed({ k: 39, label: 'A & B < "10"' }, { val: chain });
+    expect(scope.val).toBe(390);
+    expect(
+      resolveGenUiValue('<svg><text>{{label}}</text></svg>', scope, { escapeXml: true }),
+    ).toBe("<svg><text>A &amp; B &lt; &quot;10&quot;</text></svg>");
+
+    // Concise array/index lookup helpers (at / pick)
+    const lookup = evaluateGenUiComputed(
+      { k: 2, errs: [6.25, 5.86, 4.09, 0] },
+      {
+        viaAt: "at(errs, k)",
+        viaNegAt: "at(errs, -1)",
+        viaPick: "pick(k, 'dc', 'low', 'mid', 'full')",
+        viaClampPick: "pick(99, 'a', 'b')",
+      },
+    );
+    expect(lookup.viaAt).toBe(4.09);
+    expect(lookup.viaNegAt).toBe(0);
+    expect(lookup.viaPick).toBe("mid");
+    expect(lookup.viaClampPick).toBe("b");
+
+    // Heatmap alias canonicalization
+    const hm = normalizeGenUiSpec({
+      root: "h",
+      elements: {
+        h: { type: "matrix_grid", props: { values: [[1, -2], [3, 0]] } },
+      },
+    });
+    expect(hm.ok).toBe(true);
+    if (hm.ok) {
+      expect(hm.value.elements.h?.type).toBe("Heatmap");
+    }
   });
 });
 

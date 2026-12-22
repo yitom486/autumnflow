@@ -10,13 +10,15 @@
  * 3. Supports incremental patching (`GenUiPatch`) for `patch_gen_ui` live updates.
  */
 
-export const GEN_UI_MAX_BYTES = 64 * 1024;
+export const GEN_UI_MAX_BYTES = 96 * 1024;
 export const GEN_UI_MAX_ELEMENTS = 250;
 export const GEN_UI_MAX_DEPTH = 14;
 export const GEN_UI_MAX_ID_CHARS = 80;
 export const GEN_UI_MAX_TEXT_CHARS = 8000;
+export const GEN_UI_MAX_CODE_CHARS = 24 * 1024;
+export const GEN_UI_MAX_SVG_BYTES = 48 * 1024;
 export const GEN_UI_MAX_SUBMIT_BYTES = 8 * 1024;
-export const GEN_UI_MAX_COMPUTED = 32;
+export const GEN_UI_MAX_COMPUTED = 64;
 export const GEN_UI_MAX_EXPR_CHARS = 1200;
 
 export const GEN_UI_BUILTIN_TYPES = [
@@ -53,6 +55,7 @@ export const GEN_UI_BUILTIN_TYPES = [
   "Button",
   "ActionChips",
   "SvgVisual",
+  "Heatmap",
 ] as const;
 
 export type GenUiBuiltinType = (typeof GEN_UI_BUILTIN_TYPES)[number];
@@ -154,6 +157,10 @@ const TYPE_ALIASES: Record<string, GenUiBuiltinType> = {
   chips: "ActionChips",
   svg_visual: "SvgVisual",
   svg: "SvgVisual",
+  heatmap: "Heatmap",
+  heat_map: "Heatmap",
+  matrix_grid: "Heatmap",
+  grid_heatmap: "Heatmap",
   toggle: "Switch",
   range: "Slider",
   bar_chart: "Chart",
@@ -191,18 +198,22 @@ export function canonicalizeGenUiType(rawType: string): string {
 }
 
 /** Recursively sanitize plain JSON values, removing prototype-pollution keys and capping depth. */
-export function sanitizeGenUiValue(value: unknown, depth = 0): unknown {
+export function sanitizeGenUiValue(
+  value: unknown,
+  depth = 0,
+  maxTextChars = GEN_UI_MAX_TEXT_CHARS,
+): unknown {
   if (depth > 16) return null;
   if (value === null || value === undefined) return undefined;
   if (typeof value === "boolean") return value;
   if (typeof value === "number") return Number.isFinite(value) ? value : 0;
   if (typeof value === "string") {
-    return value.length > GEN_UI_MAX_TEXT_CHARS ? value.slice(0, GEN_UI_MAX_TEXT_CHARS) : value;
+    return value.length > maxTextChars ? value.slice(0, maxTextChars) : value;
   }
   if (Array.isArray(value)) {
     const out: unknown[] = [];
     for (let i = 0; i < Math.min(value.length, 400); i += 1) {
-      const item = sanitizeGenUiValue(value[i], depth + 1);
+      const item = sanitizeGenUiValue(value[i], depth + 1, maxTextChars);
       if (item !== undefined) out.push(item);
     }
     return out;
@@ -216,19 +227,29 @@ export function sanitizeGenUiValue(value: unknown, depth = 0): unknown {
 export function sanitizeGenUiRecord(
   input: Record<string, unknown>,
   depth = 0,
+  keyMaxTextChars?: Readonly<Record<string, number>>,
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (depth > 16) return out;
   for (const [key, val] of Object.entries(input)) {
     if (!key || FORBIDDEN_GEN_UI_KEYS.has(key)) continue;
-    const clean = sanitizeGenUiValue(val, depth + 1);
+    const limit = depth === 0 ? (keyMaxTextChars?.[key] ?? GEN_UI_MAX_TEXT_CHARS) : GEN_UI_MAX_TEXT_CHARS;
+    const clean = sanitizeGenUiValue(val, depth + 1, limit);
     if (clean !== undefined) out[key] = clean;
   }
   return out;
 }
 
+const ELEMENT_PROP_TEXT_LIMITS: Readonly<Record<string, Readonly<Record<string, number>>>> = {
+  // Preserve full SvgVisual markup up to overall spec cap so sanitizer reports exact byte-limit errors
+  // instead of silently slicing mid-tag into invalid XML.
+  SvgVisual: { svg: GEN_UI_MAX_BYTES, content: GEN_UI_MAX_BYTES },
+  CodeBlock: { code: GEN_UI_MAX_CODE_CHARS, content: GEN_UI_MAX_CODE_CHARS },
+  Diagram: { code: GEN_UI_MAX_CODE_CHARS, mermaid: GEN_UI_MAX_CODE_CHARS, content: GEN_UI_MAX_CODE_CHARS },
+};
+
 function normalizeElementProps(type: string, rawProps: Record<string, unknown>, rawNode: Record<string, unknown>): Record<string, unknown> {
-  const props = sanitizeGenUiRecord(rawProps);
+  const props = sanitizeGenUiRecord(rawProps, 0, ELEMENT_PROP_TEXT_LIMITS[type]);
   const rawTypeLower = typeof rawNode.type === "string" ? rawNode.type.trim().toLowerCase() : "";
   if (type === "Stack" && props.direction === undefined) {
     if (rawTypeLower === "hstack" || rawTypeLower === "row") props.direction = "horizontal";
@@ -566,6 +587,23 @@ export function normalizeGenUiSpec(raw: unknown): GenUiNormalizeResult {
       error: diagnostics[0]?.message ?? "GenUI 树结构校验失败",
       diagnostics,
     };
+  }
+
+  for (const [elId, el] of Object.entries(elements)) {
+    if (el.type !== "SvgVisual" || !el.props) continue;
+    const svgRaw =
+      typeof el.props.svg === "string"
+        ? el.props.svg
+        : typeof el.props.content === "string"
+          ? el.props.content
+          : "";
+    if (svgRaw && utf8Bytes(svgRaw.trim()) > GEN_UI_MAX_SVG_BYTES) {
+      warnings.push({
+        path: `elements.${elId}.props.svg`,
+        message: `SvgVisual 体积超过 ${Math.round(GEN_UI_MAX_SVG_BYTES / 1024)} KiB 上限，前端将拦截渲染`,
+        hint: "请精简 SVG 节点数量或合并重复属性。",
+      });
+    }
   }
 
   const rawState = source.state ?? source.initialState ?? raw.state ?? raw.initialState;

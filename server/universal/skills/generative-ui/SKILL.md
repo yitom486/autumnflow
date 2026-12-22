@@ -21,15 +21,15 @@ description: 指导智能体使用声明式 GenUI（present_gen_ui / patch_gen_u
 - `root`: 根元素 ID（指向 `elements` 中的键）
 - `elements`: 元素字典 `{ [id]: { type, props?, children?, visibleWhen? } }`
 - `state`: 控件初始值字典（如 `{ concurrency: 4, cache: true }`）
-- `computed`: 本地 **0ms** 衍生公式（如 `{ totalQps: "concurrency * (cache ? 120 : 40)" }`），支持算术/比较/三元及 `sum`/`avg`/`min`/`max`/`round`/`clamp`/`pct`/`count`/`has`/`if`
+- `computed`: 本地 **0ms** 衍生公式（如 `{ totalQps: "concurrency * (cache ? 120 : 40)" }`），支持算术/比较/三元/数组下标 `[v0, v1, ...][k]`、`Math.*` 及 `sum`/`avg`/`min`/`max`/`round`/`clamp`/`pct`/`count`/`has`/`if`/`at`/`pick`（查表优先用数组下标或 `pick(k, v0, v1, ...)`，不要手写几十层嵌套三元）
 - `visibleWhen`: 本地条件显隐表达式（如 `"cache == true"`）
 - 属性值支持 `{{expr}}` 插值（单独 `"{{totalQps}}"` 保留数值/数组原类型；混合文案 `"估算 {{round(totalQps, 1)}} req/s"` 拼接为字符串）
 - `sharedScope`: 同条消息内声明相同 `sharedScope` 的多个 ```` ```gen-ui ```` 块自动共享实时状态
 
-### 2. 支持的 33 种内置组件
+### 2. 支持的 34 种内置组件
 - **布局**：`Stack`（`direction: "vertical"|"horizontal"`, `gap`）、`Grid`（`columns: 1..4`）、`Card`（`title`, `description`）、`Tabs`（`items: [{ id, label, content? }]` 或 `children`）、`Accordion`（`items: [{ title, content }]`）、`Stepper`（`steps: [{ title, description?, status? }]`）、`Separator`
-- **展示**：`Text`（`content`, `variant: "title"|"subtitle"|"body"|"muted"|"code"`）、`Badge`（`text`, `tone: "default"|"success"|"warning"|"destructive"|"outline"`）、`Callout`（`title`, `content`, `tone: "info"|"success"|"warning"|"destructive"`）、`Progress`（`label`, `value`, `max?`）、`Metric`（`label`, `value`, `delta?`, `hint?`, `tone?`）、`KeyValue`（`items: [{ key, value }]`）、`FlipCard`（`front`, `back`）、`Math`（`formula`）
-- **数据与可视化**：`Compare`（`items: [{ title, subtitle?, badge?, pros?, cons?, metrics? }]`）、`Matrix`（`columns`, `rows`）、`Table`（`columns`, `rows`）、`Chart`（`chartType: "bar"|"stackedBar"|"horizontalBar"|"donut"|"pie"|"line"|"area"`, `categories`, `series` 或 `data: [{ label, value }]`）、`Diagram`（`code` Mermaid）、`Timeline`（`items: [{ time?, title, description?, status? }]`）、`Tree`（`nodes: [{ label, detail?, children? }]`）、`CodeBlock`（`code`, `language?`）、`SvgVisual`（`svg`, `title?`, `caption?` — 仅白名单安全矢量标签，支持 `{{expr}}` 和 `hsl(var(--primary))` 语义色）
+- **展示**：`Text`（`content`, `variant: "title"|"subtitle"|"body"|"muted"|"code"`）、`Badge`（`text`, `tone: "default"|"success"|"warning"|"destructive"|"outline"`）、`Callout`（`title`, `content`, `tone: "info"|"success"|"warning"|"destructive"`）、`Progress`（`label`, `value`, `max?`）、`Metric`（`label`, `value`, `delta?`, `hint?`, `tone?`）、`KeyValue`（`items: [{ key, value }]`）、`FlipCard`（`front`, `back`）、`Math`（`formula`，自动 KaTeX 渲染）
+- **数据与可视化**：`Compare`（`items: [{ title, subtitle?, badge?, pros?, cons?, metrics? }]`）、`Matrix`（`columns`, `rows`）、`Table`（`columns`, `rows`）、`Heatmap`（`title?`, `values` 2D 数组或一维数组+`columns`, `rowLabels?`, `colLabels?`, `scale?: "diverging"|"sequential"`, `min?`, `max?`, `precision?`, `caption?` — 数值矩阵/热力图首选，自动适配深浅主题）、`Chart`（`chartType: "bar"|"stackedBar"|"horizontalBar"|"donut"|"pie"|"line"|"area"`, `categories`, `series` 或 `data: [{ label, value }]`）、`Diagram`（`code` Mermaid）、`Timeline`（`items: [{ time?, title, description?, status? }]`）、`Tree`（`nodes: [{ label, detail?, children? }]`）、`CodeBlock`（`code`, `language?`）、`SvgVisual`（`svg`, `title?`, `caption?` — 仅白名单安全矢量标签，支持 `{{expr}}`，务必使用 `hsl(var(--card))` / `hsl(var(--foreground))` / `hsl(var(--primary))` 语义色而非硬编码浅色背景）
 - **交互控件**：`Select`、`Segmented`、`Switch`、`Slider`（`id`, `label`, `min`, `max`, `step`）、`Input`、`Checklist`、`Quiz`（`question`, `options`, `answer`, `explanation?`）、`Button`（`label`, `action: "submit"|"reset"|"set"`, `payload?`）、`ActionChips`（`items: [{ label, prompt }]` 一键追问）
 
 ### 3. 调用示例（参数模拟器）

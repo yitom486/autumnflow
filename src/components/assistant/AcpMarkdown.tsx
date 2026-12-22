@@ -393,6 +393,27 @@ export function memoizeStableMarkdownComponents<T extends Record<string, React.E
   return Object.fromEntries(entries) as unknown as T;
 }
 
+function scrollElementWithinViewport(target: HTMLElement, block: "start" | "center" = "start"): void {
+  let parent = target.parentElement;
+  while (parent) {
+    const style = window.getComputedStyle(parent);
+    if (
+      (style.overflowY === "auto" || style.overflowY === "scroll") &&
+      parent.scrollHeight > parent.clientHeight
+    ) {
+      const vpRect = parent.getBoundingClientRect();
+      const targetRect = target.getBoundingClientRect();
+      const offset =
+        block === "center"
+          ? targetRect.top - vpRect.top - (vpRect.height - targetRect.height) / 2
+          : targetRect.top - vpRect.top - 12;
+      parent.scrollTo({ top: Math.max(0, parent.scrollTop + offset), behavior: "smooth" });
+      return;
+    }
+    parent = parent.parentElement;
+  }
+}
+
 function scrollToHeadingAnchor(anchorEl: HTMLElement, rawId: string): void {
   let decoded = rawId;
   try {
@@ -406,7 +427,7 @@ function scrollToHeadingAnchor(anchorEl: HTMLElement, rawId: string): void {
   const withIds = container.querySelectorAll<HTMLElement>("[id]");
   for (const el of withIds) {
     if (el.id === targetId || el.id === rawId) {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      scrollElementWithinViewport(el, "start");
       return;
     }
   }
@@ -421,7 +442,7 @@ function scrollToHeadingAnchor(anchorEl: HTMLElement, rawId: string): void {
   for (const h of headings) {
     const text = h.textContent || "";
     if (text.trim().toLowerCase() === targetId.toLowerCase() || (wantedSlug && slug(text) === wantedSlug)) {
-      h.scrollIntoView({ behavior: "smooth", block: "start" });
+      scrollElementWithinViewport(h, "start");
       return;
     }
   }

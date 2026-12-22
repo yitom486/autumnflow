@@ -165,7 +165,12 @@ export const MessageScroller = forwardRef<MessageScrollerHandle, MessageScroller
         ) as HTMLElement | null;
 
         if (target) {
-          target.scrollIntoView({ behavior, block: "start" });
+          // Scroll ONLY the message viewport; Element.scrollIntoView() can also scroll
+          // outer overflow-hidden layout shells and clip top headers out of view.
+          const vpRect = vp.getBoundingClientRect();
+          const targetRect = target.getBoundingClientRect();
+          const nextTop = Math.max(0, vp.scrollTop + (targetRect.top - vpRect.top) - 12);
+          vp.scrollTo({ top: nextTop, behavior });
         }
       },
       [getViewport, scrollBehavior],

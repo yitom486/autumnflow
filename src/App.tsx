@@ -359,14 +359,14 @@ export default function App() {
     (activeConversationId != null ? String(activeConversationId) : null);
 
   return (
-    <div className="relative flex flex-col h-screen w-screen bg-background text-foreground overflow-hidden select-text">
+    <div className="relative flex flex-col h-screen w-screen bg-background text-foreground overflow-clip select-text">
       <WallpaperLayer scope="window" />
       <TitleBar />
 
       <ResizablePanelGroup
         id="acp-workbench"
         orientation="horizontal"
-        className="relative z-10 flex-1 min-h-0 overflow-hidden"
+        className="relative z-10 flex-1 min-h-0 overflow-clip"
         defaultLayout={savedLayout.defaultLayout}
         onLayoutChanged={savedLayout.onLayoutChanged}
       >
@@ -379,7 +379,7 @@ export default function App() {
           defaultSize="240px"
           maxSize="420px"
           onResize={onSidebarResize}
-          className="overflow-hidden [&>aside]:w-full [&>aside]:h-full"
+          className="overflow-clip [&>aside]:w-full [&>aside]:h-full"
         >
           <Sidebar
             onImportHistory={view.supportsList ? () => setImportHistoryOpen(true) : undefined}
@@ -416,7 +416,7 @@ export default function App() {
           id="chat"
           minSize="360px"
           defaultSize={hasTabs ? "480px" : undefined}
-          className="overflow-hidden"
+          className="overflow-clip"
         >
           <SessionWorkspace cwd={terminalCwd} tasks={backgroundTasks}>
             <StudioHeader
@@ -570,7 +570,7 @@ export default function App() {
         {hasTabs && (
           <>
             <ResizableHandle />
-            <ResizablePanel id="editor" minSize="280px" defaultSize="50%" className="overflow-hidden">
+            <ResizablePanel id="editor" minSize="280px" defaultSize="50%" className="overflow-clip">
               <section className="h-full min-w-0 border-l border-border" aria-label="编辑器">
                 <Suspense fallback={<div className="p-3"><Skeleton className="h-4 w-48" /></div>}>
                   <EditorPane cwd={view.effectiveCwd} />
@@ -590,7 +590,7 @@ export default function App() {
           defaultSize="256px"
           maxSize="480px"
           onResize={onTreeResize}
-          className="overflow-hidden"
+          className="overflow-clip"
         >
           <aside
             data-slot="af-filetree-aside"

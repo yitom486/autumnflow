@@ -21,6 +21,7 @@ import type { GenerativeCardAction, PresentGenUi } from "@/lib/present-result";
 
 export interface GenUiCanvasEntry {
   card: PresentGenUi;
+  scopeOverride?: string;
   onAction?: (action: GenerativeCardAction) => void | Promise<void>;
 }
 
@@ -31,6 +32,8 @@ interface ScopeBucket {
 
 export class MessageGenUiScopeStore {
   private readonly buckets = new Map<string, ScopeBucket>();
+  private readonly patchHistory = new Map<string, string[]>();
+  private readonly patchListeners = new Map<string, Set<() => void>>();
 
   private ensureBucket(scope: string): ScopeBucket {
     let bucket = this.buckets.get(scope);
@@ -73,6 +76,53 @@ export class MessageGenUiScopeStore {
     return () => {
       bucket.listeners.delete(listener);
     };
+  }
+
+  /** Register a `patch_gen_ui` card instance as superseding earlier cards with `targetId`. */
+  registerPatchInstance(targetId: string, instanceId: string): () => void {
+    let stack = this.patchHistory.get(targetId);
+    if (!stack) {
+      stack = [];
+      this.patchHistory.set(targetId, stack);
+    }
+    if (!stack.includes(instanceId)) {
+      stack.push(instanceId);
+      this.notifyPatchListeners(targetId);
+    }
+    return () => {
+      const current = this.patchHistory.get(targetId);
+      if (!current) return;
+      const idx = current.indexOf(instanceId);
+      if (idx >= 0) {
+        current.splice(idx, 1);
+        if (current.length === 0) this.patchHistory.delete(targetId);
+        this.notifyPatchListeners(targetId);
+      }
+    };
+  }
+
+  getLatestPatchInstance(targetId: string): string | null {
+    const stack = this.patchHistory.get(targetId);
+    return stack && stack.length > 0 ? stack[stack.length - 1]! : null;
+  }
+
+  subscribePatch(targetId: string, listener: () => void): () => void {
+    let set = this.patchListeners.get(targetId);
+    if (!set) {
+      set = new Set();
+      this.patchListeners.set(targetId, set);
+    }
+    set.add(listener);
+    return () => {
+      set?.delete(listener);
+      if (set && set.size === 0) this.patchListeners.delete(targetId);
+    };
+  }
+
+  private notifyPatchListeners(targetId: string): void {
+    const set = this.patchListeners.get(targetId);
+    if (!set) return;
+    for (const listener of set) listener();
   }
 }
 
@@ -172,4 +222,28 @@ export function useSharedGenUiScope(scopeName: string | undefined): {
   );
 
   return { sharedState, seedShared, patchShared };
+}
+
+export function useGenUiSuperseded(
+  targetId: string | undefined,
+  instanceId: string,
+  disabled = false,
+): boolean {
+  const { scopeStore } = useGenUiHost();
+
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      if (disabled || !targetId) return NOOP_SUBSCRIBE();
+      return scopeStore.subscribePatch(targetId, listener);
+    },
+    [scopeStore, targetId, disabled],
+  );
+
+  const getSnapshot = useCallback(() => {
+    if (disabled || !targetId) return null;
+    return scopeStore.getLatestPatchInstance(targetId);
+  }, [scopeStore, targetId, disabled]);
+
+  const latestPatchInstance = useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
+  return latestPatchInstance !== null && latestPatchInstance !== instanceId;
 }

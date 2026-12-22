@@ -2,7 +2,12 @@
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { GenUiCard, GenUiInlineCard, GenUiCanvasDialog } from "../../src/components/assistant/gen-ui/GenUiCard";
+import {
+  GenUiCard,
+  GenUiInlineCard,
+  GenUiCanvasDialog,
+  GenUiToolCard,
+} from "../../src/components/assistant/gen-ui/GenUiCard";
 import { GenUiHostProvider } from "../../src/components/assistant/gen-ui/gen-ui-scope";
 import { sanitizeInlineSvg } from "../../src/components/assistant/gen-ui/gen-ui-svg-sanitize";
 import { AcpGenerativeToolCard } from "../../src/components/assistant/toolkit";
@@ -251,6 +256,225 @@ describe("Declarative GenUI rendering & interactions", () => {
     expect(host.textContent).toContain("MCP 工具卡片");
     expect(host.textContent).toContain("耗时对比");
     expect(host.querySelector('[data-slot="bar-chart"]')).not.toBeNull();
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("renders >11KB SvgVisual with XML-special interpolated text and bare ampersands without truncation", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const cells = Array.from({ length: 110 }, (_, i) => {
+      const x = (i % 11) * 45;
+      const y = Math.floor(i / 11) * 28;
+      return `<rect x="${x}" y="${y}" width="40" height="24" fill="#df8619" opacity="{{clamp(k/10,0,1)}}" rx="3"/><text x="${x + 20}" y="${y + 16}" text-anchor="middle">{{label}}</text>`;
+    }).join("");
+    const largeSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 300"><text x="10" y="14">R & D</text>${cells}</svg>`;
+    expect(largeSvg.length).toBeGreaterThan(11_000);
+
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-svg">
+          <GenUiToolCard
+            rawCandidate={{
+              title: "从余弦图案拼回 16 个残差值",
+              spec: {
+                root: "main",
+                state: { k: 2, label: "x < 10 & y > 0" },
+                elements: {
+                  main: { type: "Stack", props: { gap: 10 }, children: ["plot"] },
+                  plot: { type: "SvgVisual", props: { title: "4 × 4 残差重建", svg: largeSvg } },
+                },
+              },
+            }}
+            fallbackTitle="矢量图"
+            isPending={false}
+          />
+        </GenUiHostProvider>,
+      );
+    });
+
+    expect(host.textContent).not.toContain("矢量图已拦截");
+    const svgEl = host.querySelector('[data-slot="gen-ui-svg-canvas"] svg');
+    expect(svgEl).not.toBeNull();
+    expect(svgEl!.querySelectorAll("rect").length).toBe(110);
+    expect(svgEl!.textContent).toContain("R & D");
+    expect(svgEl!.textContent).toContain("x < 10 & y > 0");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("preserves user interaction state across parent re-renders with identical initial spec and renders Compare metrics", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const makeCard = (): PresentGenUi => ({
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      id: "present-gen-ui-stable",
+      kind: "gen-ui",
+      title: "稳定性验证",
+      spec: {
+        root: "main",
+        state: { cache: false },
+        computed: { status: "cache ? '已开启' : '未开启'" },
+        elements: {
+          main: { type: "Stack", children: ["sw", "m", "cmp"] },
+          sw: { type: "Switch", props: { id: "cache", label: "缓存开关" } },
+          m: { type: "Metric", props: { label: "状态", value: "{{status}}" } },
+          cmp: {
+            type: "Compare",
+            props: {
+              items: [
+                {
+                  title: "方案 A",
+                  recommended: true,
+                  metrics: [
+                    { label: "P99", value: "12ms" },
+                    { label: "内存", value: "48MB" },
+                  ],
+                  pros: ["低延迟"],
+                },
+                {
+                  title: "方案 B",
+                  metrics: { P99: "45ms", 内存: "120MB" },
+                },
+              ],
+            },
+          },
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-stable">
+          <GenUiCard result={makeCard()} />
+        </GenUiHostProvider>,
+      );
+    });
+
+    expect(host.textContent).toContain("未开启");
+    expect(host.textContent).toContain("12ms");
+    expect(host.textContent).toContain("48MB");
+    expect(host.textContent).toContain("45ms");
+
+    const switchBtn = host.querySelector('button[role="switch"]') as HTMLButtonElement | null;
+    expect(switchBtn).not.toBeNull();
+    await act(async () => {
+      switchBtn!.click();
+    });
+    expect(host.textContent).toContain("已开启");
+
+    // Re-render parent with a brand-new `result` object having the same id + initial state
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-stable">
+          <GenUiCard result={makeCard()} />
+        </GenUiHostProvider>,
+      );
+    });
+    expect(host.textContent).toContain("已开启");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("renders Heatmap, BeUI InlineSlider, SvgVisual export actions, bidirectional canvas sync, and patch_gen_ui collapse", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const card: PresentGenUi = {
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      id: "present-gen-ui-upgraded",
+      kind: "gen-ui",
+      title: "DCT 残差热力图",
+      spec: {
+        root: "main",
+        state: { k: 2, active: false },
+        computed: { label: "active ? '实时开启' : '实时关闭'" },
+        elements: {
+          main: { type: "Stack", children: ["sl", "sw", "m", "hm", "svg"] },
+          sl: { type: "Slider", props: { id: "k", label: "保留系数", min: 0, max: 15, step: 1 } },
+          sw: { type: "Switch", props: { id: "active", label: "联动开关" } },
+          m: { type: "Metric", props: { label: "状态", value: "{{label}}" } },
+          hm: {
+            type: "Heatmap",
+            props: {
+              title: "4×4 残差",
+              values: [
+                [1, 2, 3, 12],
+                [2, 1, 0, 23],
+                [3, 0, -5, -18],
+                [3, 0, -7, -20],
+              ],
+            },
+          },
+          svg: {
+            type: "SvgVisual",
+            props: {
+              title: "矢量示意",
+              svg: '<svg viewBox="0 0 100 40"><rect width="100" height="40" fill="hsl(var(--primary))" /></svg>',
+            },
+          },
+        },
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-upgraded">
+          <GenUiCard result={card} />
+          <GenUiCanvasDialog />
+        </GenUiHostProvider>,
+      );
+    });
+
+    // Heatmap + InlineSlider + SvgVisual copy/export buttons
+    expect(host.querySelector('[data-slot="gen-ui-heatmap"]')).not.toBeNull();
+    expect(host.textContent).toContain("-20");
+    expect(host.textContent).toContain("23");
+    expect(host.querySelector('[role="slider"]')).not.toBeNull();
+    expect(host.querySelector('button[title="复制 SVG 源码"]')).not.toBeNull();
+    expect(host.querySelector('button[title="导出 SVG 文件"]')).not.toBeNull();
+
+    // Open Wide Canvas Dialog -> toggle switch inside dialog -> inline card updates in 0ms
+    const expandBtn = host.querySelector('button[title="在宽画布中展开"]') as HTMLButtonElement | null;
+    expect(expandBtn).not.toBeNull();
+    await act(async () => {
+      expandBtn!.click();
+    });
+    const dialog = document.body.querySelector('[data-slot="dialog-content"]');
+    expect(dialog).not.toBeNull();
+    const dialogSwitch = dialog!.querySelector('button[role="switch"]') as HTMLButtonElement | null;
+    expect(dialogSwitch).not.toBeNull();
+    await act(async () => {
+      dialogSwitch!.click();
+    });
+    expect(host.textContent).toContain("实时开启");
+
+    // Mount a patch_gen_ui card targeting the same id -> earlier card auto-collapses
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-patch">
+          <GenUiCard result={card} />
+          <GenUiCard
+            result={{ ...card, title: "DCT 残差热力图（已更新）" }}
+            patchedFromId={card.id}
+          />
+        </GenUiHostProvider>,
+      );
+    });
+    expect(host.querySelector(`[data-gen-ui-superseded="${card.id}"]`)).not.toBeNull();
+    expect(host.textContent).toContain("已由下方增量更新替换");
+    expect(host.textContent).toContain("DCT 残差热力图（已更新）");
 
     await act(async () => {
       root.unmount();

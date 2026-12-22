@@ -3,8 +3,8 @@
  * Powers 0ms local `computed` formulas, `visibleWhen` conditions, and `{{expr}}` bindings.
  */
 
-const MAX_TOKENS = 512;
-const MAX_DEPTH = 32;
+const MAX_TOKENS = 1024;
+const MAX_DEPTH = 64;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 type Token =
@@ -333,6 +333,27 @@ const BUILTINS: Record<string, (args: unknown[]) => unknown> = {
     if (v === null || v === undefined) return "";
     if (Array.isArray(v)) return v.join("、");
     return String(v);
+  },
+  at(args) {
+    const target = args[0];
+    const rawIdx = Math.trunc(toNum(args[1]));
+    const fallback = args[2];
+    if (Array.isArray(target)) {
+      const idx = rawIdx < 0 ? target.length + rawIdx : rawIdx;
+      return idx >= 0 && idx < target.length ? target[idx] : fallback;
+    }
+    if (typeof target === "string") {
+      const idx = rawIdx < 0 ? target.length + rawIdx : rawIdx;
+      return idx >= 0 && idx < target.length ? target[idx] : fallback;
+    }
+    return fallback;
+  },
+  pick(args) {
+    if (args.length <= 1) return undefined;
+    const idx = Math.trunc(toNum(args[0]));
+    if (idx < 0) return args[1];
+    if (idx >= args.length - 1) return args[args.length - 1];
+    return args[idx + 1];
   },
 };
 
@@ -770,22 +791,41 @@ export function evaluateGenUiComputed(
 const EXACT_BINDING_RE = /^\{\{([^{}]+)\}\}$/;
 const INLINE_BINDING_RE = /\{\{([^{}]+)\}\}/g;
 
+export interface ResolveGenUiValueOptions {
+  /** Escape XML special characters (`&`, `<`, `>`, `"`, `'`) in interpolated text (for SvgVisual). */
+  escapeXml?: boolean;
+}
+
+function escapeXmlInterpolated(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 /**
  * Resolve `{{expr}}` inside string values:
  * - A standalone `"{{total}}"` returns the native evaluated value (number/boolean/array).
  * - A mixed template `"合计 {{round(total, 2)}} 元"` interpolates each placeholder as text.
  */
-export function resolveGenUiValue(value: string, scope: Record<string, unknown>): unknown {
+export function resolveGenUiValue(
+  value: string,
+  scope: Record<string, unknown>,
+  options?: ResolveGenUiValueOptions,
+): unknown {
   if (!value.includes("{{")) return value;
   const exact = EXACT_BINDING_RE.exec(value.trim());
   if (exact) {
     const evaluated = evaluateGenUiExpr(exact[1]!, scope);
     return evaluated !== undefined ? evaluated : value;
   }
-  return value.replace(INLINE_BINDING_RE, (full, expr: string) => {
+  const escapeXml = options?.escapeXml === true;
+  return value.replace(INLINE_BINDING_RE, (_full, expr: string) => {
     const evaluated = evaluateGenUiExpr(expr, scope);
     if (evaluated === undefined || evaluated === null) return "";
-    if (Array.isArray(evaluated)) return evaluated.join("、");
-    return String(evaluated);
+    const text = Array.isArray(evaluated) ? evaluated.join("、") : String(evaluated);
+    return escapeXml ? escapeXmlInterpolated(text) : text;
   });
 }

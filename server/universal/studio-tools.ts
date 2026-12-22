@@ -34,9 +34,9 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
     name: "present_gen_ui",
     title: "声明式 GenUI 视图",
-    summary: "33 种组件 + 0ms 本地计算 + 图表/对比/测验/滑块交互视图",
+    summary: "34 种组件 + 0ms 本地计算 + 图表/热力图/对比/测验/滑块交互视图",
     description:
-      "【声明式 GenUI】用于交互式参数模拟器（0ms 本地 computed）、图表分析面板、多维对比矩阵或测验（普通文本/简单列表请直接用 Markdown）。spec 传扁平 `{ root, elements, state?, computed?, sharedScope? }`，常用组件：Stack/Grid/Card/Tabs/Metric/Compare/Table/Chart/Timeline/Tree/Slider/Switch/Select/Checklist/Quiz/ActionChips/SvgVisual；也可直接在正文输出 ```gen-ui JSONL 代码块边流边画。",
+      "【声明式 GenUI】用于交互式参数模拟器（0ms 本地 computed，查表优先用数组下标或 pick()）、图表/热力图分析面板、多维对比矩阵或测验（普通文本/简单列表请直接用 Markdown）。spec 传扁平 `{ root, elements, state?, computed?, sharedScope? }`，常用组件：Stack/Grid/Card/Tabs/Metric/Compare/Table/Heatmap/Chart/Timeline/Tree/Slider/Switch/Select/Checklist/Quiz/ActionChips/SvgVisual；也可直接在正文输出 ```gen-ui JSONL 代码块边流边画。",
   },
   {
     name: "patch_gen_ui",

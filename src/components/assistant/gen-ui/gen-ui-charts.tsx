@@ -3,7 +3,7 @@
  * Uses installed beUI `@beui/bar-chart` and `@beui/donut-chart` for bar/stacked/horizontal/pie/donut,
  * plus a crisp semantic SVG polyline/area chart for `line` and `area`.
  */
-import React, { useMemo } from "react";
+import React, { useMemo, useState } from "react";
 import {
   BarChart,
   BarChartLegend,
@@ -154,6 +154,7 @@ const SemanticLineChart: React.FC<{
   area?: boolean;
   title?: string;
 }> = ({ categories, series, area, title }) => {
+  const [hoverIdx, setHoverIdx] = useState<number | null>(null);
   const width = 560;
   const height = 180;
   const pad = { top: 16, right: 16, bottom: 26, left: 42 };
@@ -173,13 +174,27 @@ const SemanticLineChart: React.FC<{
   const ticks = [minVal, minVal + range / 2, maxVal];
   const labelStep = Math.max(1, Math.ceil(categories.length / 6));
 
+  const handleMouseMove = (e: React.MouseEvent<SVGSVGElement>) => {
+    if (count === 0) return;
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!rect.width) return;
+    const svgX = ((e.clientX - rect.left) / rect.width) * width;
+    const ratio = count === 1 ? 0 : (svgX - pad.left) / plotW;
+    const idx = Math.max(0, Math.min(count - 1, Math.round(ratio * (count - 1))));
+    setHoverIdx(idx);
+  };
+
+  const activeX = hoverIdx !== null ? xAt(hoverIdx) : null;
+
   return (
-    <div className="space-y-2">
+    <div className="relative space-y-2">
       <svg
         viewBox={`0 0 ${width} ${height}`}
         role="img"
         aria-label={title ?? "趋势图"}
         className="w-full overflow-visible"
+        onMouseMove={handleMouseMove}
+        onMouseLeave={() => setHoverIdx(null)}
       >
         {ticks.map((t, idx) => {
           const y = yAt(t);
@@ -206,10 +221,22 @@ const SemanticLineChart: React.FC<{
           );
         })}
 
+        {activeX !== null && (
+          <line
+            x1={activeX}
+            x2={activeX}
+            y1={pad.top}
+            y2={pad.top + plotH}
+            stroke="hsl(var(--primary) / 0.45)"
+            strokeWidth={1}
+            strokeDasharray="2 2"
+          />
+        )}
+
         {series.map((s) => {
           const pts = s.values
-            .map((v, i) => (typeof v === "number" ? { x: xAt(i), y: yAt(v), v } : null))
-            .filter((p): p is { x: number; y: number; v: number } => p !== null);
+            .map((v, i) => (typeof v === "number" ? { x: xAt(i), y: yAt(v), v, i } : null))
+            .filter((p): p is { x: number; y: number; v: number; i: number } => p !== null);
           if (pts.length === 0) return null;
           const linePath = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
           const areaPath =
@@ -221,11 +248,22 @@ const SemanticLineChart: React.FC<{
             <g key={s.id}>
               {areaPath && <path d={areaPath} fill={s.color} fillOpacity={0.14} />}
               <path d={linePath} fill="none" stroke={s.color} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" />
-              {pts.map((p, i) => (
-                <circle key={i} cx={p.x} cy={p.y} r={3} fill={s.color}>
-                  <title>{`${s.name} · ${categories[i] ?? ""}: ${formatCompact(p.v)}`}</title>
-                </circle>
-              ))}
+              {pts.map((p) => {
+                const isActive = hoverIdx === p.i;
+                return (
+                  <circle
+                    key={p.i}
+                    cx={p.x}
+                    cy={p.y}
+                    r={isActive ? 4.5 : 2.8}
+                    fill={s.color}
+                    stroke={isActive ? "hsl(var(--background))" : undefined}
+                    strokeWidth={isActive ? 1.5 : 0}
+                  >
+                    <title>{`${s.name} · ${categories[p.i] ?? ""}: ${formatCompact(p.v)}`}</title>
+                  </circle>
+                );
+              })}
             </g>
           );
         })}
@@ -239,13 +277,38 @@ const SemanticLineChart: React.FC<{
               y={height - 6}
               textAnchor="middle"
               fontSize={10}
-              fill="hsl(var(--muted-foreground))"
+              fill={hoverIdx === i ? "hsl(var(--foreground))" : "hsl(var(--muted-foreground))"}
+              fontWeight={hoverIdx === i ? 600 : 400}
             >
               {cat.length > 12 ? `${cat.slice(0, 11)}…` : cat}
             </text>
           );
         })}
       </svg>
+
+      {hoverIdx !== null && (
+        <div
+          data-slot="line-chart-tooltip"
+          className="pointer-events-none absolute right-2 top-1 z-10 rounded-lg border border-border/80 bg-popover/95 px-2.5 py-1.5 text-[11px] text-popover-foreground shadow-sm backdrop-blur-xs"
+        >
+          <p className="mb-1 font-medium text-foreground">{categories[hoverIdx] ?? `#${hoverIdx + 1}`}</p>
+          <div className="space-y-0.5">
+            {series.map((s) => {
+              const v = s.values[hoverIdx];
+              if (typeof v !== "number") return null;
+              return (
+                <div key={s.id} className="flex items-center justify-between gap-3 font-mono tabular-nums">
+                  <span className="inline-flex items-center gap-1.5 text-muted-foreground">
+                    <span className="size-1.5 rounded-full" style={{ backgroundColor: s.color }} />
+                    {s.name}
+                  </span>
+                  <span className="font-medium text-foreground">{formatCompact(v)}</span>
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      )}
 
       {series.length > 1 && (
         <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">

@@ -93,7 +93,28 @@ export const SteerReceipts = memo(function SteerReceipts({ receipts, history, tu
                       size="xs"
                       variant="ghost"
                       aria-label="查看原消息"
-                      onClick={() => document.getElementById(message.id)?.scrollIntoView({ block: "center" })}
+                      onClick={() => {
+                        const target = document.getElementById(message.id);
+                        if (!target) return;
+                        let parent = target.parentElement;
+                        while (parent) {
+                          const style = window.getComputedStyle(parent);
+                          if (
+                            (style.overflowY === "auto" || style.overflowY === "scroll") &&
+                            parent.scrollHeight > parent.clientHeight
+                          ) {
+                            const vpRect = parent.getBoundingClientRect();
+                            const tRect = target.getBoundingClientRect();
+                            const nextTop =
+                              parent.scrollTop +
+                              (tRect.top - vpRect.top) -
+                              (vpRect.height - tRect.height) / 2;
+                            parent.scrollTo({ top: Math.max(0, nextTop), behavior: "smooth" });
+                            return;
+                          }
+                          parent = parent.parentElement;
+                        }
+                      }}
                     >
                       <ArrowUp /> 查看
                     </Button>

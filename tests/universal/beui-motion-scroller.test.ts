@@ -303,6 +303,27 @@ describe("Stage 1: beUI Motion & MessageScroller & PreviewRail", () => {
     const rail = el.querySelector('[data-slot="preview-rail"]');
     expect(rail).toBeTruthy();
 
+    // Clicking a rail item must scroll ONLY the viewport via scrollTo and never invoke scrollIntoView
+    // (which can scroll outer overflow-hidden workbench shells and push top headers off-screen).
+    const vpEl = viewport as HTMLElement;
+    const msg2 = el.querySelector('[data-message-id="msg-2"]') as HTMLElement;
+    vpEl.scrollTop = 100;
+    vi.spyOn(vpEl, "getBoundingClientRect").mockReturnValue({
+      top: 40, bottom: 640, left: 0, right: 800, width: 800, height: 600, x: 0, y: 40, toJSON: () => ({}),
+    });
+    vi.spyOn(msg2, "getBoundingClientRect").mockReturnValue({
+      top: 340, bottom: 420, left: 0, right: 800, width: 800, height: 80, x: 0, y: 340, toJSON: () => ({}),
+    });
+    const scrollToSpy = vi.spyOn(vpEl, "scrollTo").mockImplementation(() => {});
+    const scrollIntoViewSpy = vi.spyOn(msg2, "scrollIntoView").mockImplementation(() => {});
+
+    const railButtons = el.querySelectorAll<HTMLButtonElement>('[data-slot="preview-rail-item"]');
+    await act(async () => {
+      railButtons[1]?.click();
+    });
+    expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+    expect(scrollToSpy).toHaveBeenCalledWith({ top: 388, behavior: "smooth" });
+
     await act(async () => {
       root.unmount();
     });

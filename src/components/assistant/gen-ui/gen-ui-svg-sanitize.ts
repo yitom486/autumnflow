@@ -8,8 +8,10 @@
  * - Namespaces internal `#id` references with `idPrefix` to avoid collisions across cards.
  */
 
-export const SVG_VISUAL_MAX_BYTES = 32 * 1024;
-export const SVG_VISUAL_MAX_NODES = 400;
+import { GEN_UI_MAX_SVG_BYTES } from "../../../../shared/gen-ui";
+
+export const SVG_VISUAL_MAX_BYTES = GEN_UI_MAX_SVG_BYTES;
+export const SVG_VISUAL_MAX_NODES = 800;
 export const SVG_VISUAL_DEFAULT_VIEWBOX = "0 0 600 240";
 
 const ALLOWED_SVG_TAG_CANONICAL: Record<string, string> = {
@@ -268,7 +270,12 @@ export function sanitizeInlineSvg(
   }
 
   const idPrefix = options.idPrefix ? `${options.idPrefix.replace(/[^a-zA-Z0-9_-]/g, "")}_` : "";
-  const doc = new DOMParser().parseFromString(trimmed, "image/svg+xml");
+  // Recover bare `&` (e.g. "R & D") that aren't valid XML entities so DOMParser doesn't fail needlessly.
+  const xmlNormalized = trimmed.replace(
+    /&(?!(?:#[0-9]+|#x[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]+);)/g,
+    "&amp;",
+  );
+  const doc = new DOMParser().parseFromString(xmlNormalized, "image/svg+xml");
   const parseError = doc.querySelector("parsererror");
   if (parseError) {
     return { ok: false, reason: "SVG XML 语法解析失败" };
