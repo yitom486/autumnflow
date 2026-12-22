@@ -33,13 +33,35 @@ describe("git inspection routes", () => {
     if (repo) fs.rmSync(repo, { recursive: true, force: true });
   });
 
-  it("status lists modified + untracked files with branch", async () => {
+  it("status lists modified + untracked files with branch, and mode=tree summarizes untracked directories", async () => {
+    fs.mkdirSync(path.join(repo, "untracked-dir", "nested"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "untracked-dir", "nested", "x.txt"), "x\n");
+    fs.writeFileSync(path.join(repo, "untracked-dir", "y.txt"), "y\n");
+
     const res = (await handleUniversal(req(`/api/universal/git/status?cwd=${encodeURIComponent(repo)}`)))!;
     expect(res.status).toBe(200);
     const data = await res.json();
     expect(data.ok).toBe(true);
-    expect((data.files as Array<{ path: string }>).map((f) => f.path).sort()).toEqual(["a.txt", "new.txt"]);
+    expect((data.files as Array<{ path: string }>).map((f) => f.path).sort()).toEqual([
+      "a.txt",
+      "new.txt",
+      "untracked-dir/nested/x.txt",
+      "untracked-dir/y.txt",
+    ]);
     expect(data.branch).toBe("main");
+
+    // Tree mode uses `-unormal` so untracked subdirectories collapse into a single directory entry
+    const treeRes = (await handleUniversal(
+      req(`/api/universal/git/status?cwd=${encodeURIComponent(repo)}&mode=tree`),
+    ))!;
+    expect(treeRes.status).toBe(200);
+    const treeData = await treeRes.json();
+    expect(treeData.ok).toBe(true);
+    expect((treeData.files as Array<{ path: string }>).map((f) => f.path).sort()).toEqual([
+      "a.txt",
+      "new.txt",
+      "untracked-dir/",
+    ]);
   });
 
   it("file returns before/after plus unified diff", async () => {

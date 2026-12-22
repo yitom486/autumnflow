@@ -51,16 +51,54 @@ const WATCH_IGNORED_DIRS = [
   "node_modules", ".git", ".cache", ".local", ".tools", ".next", ".nuxt", ".turbo",
   ".gradle", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
   ".ruff_cache", ".tox", ".parcel-cache", ".sass-cache", ".terraform",
+  ".opencode", ".zig-cache", ".bun", ".svelte-kit", ".output", ".astro",
+  ".docusaurus", "storybook-static", ".storybook-static", ".tmp",
   "dist", "build", "out", "target", "vendor", "coverage", ".nyc_output",
 ];
 const WATCH_IGNORED_SET = new Set(WATCH_IGNORED_DIRS);
+/** Ephemeral temp / WAL / editor swap / OS metadata files that should never churn the file tree or git status. */
+const WATCH_NOISY_FILE_RE =
+  /(?:\.acp-\d+-\d+\.tmp|\.(?:db|sqlite|sqlite3)-(?:wal|shm|journal)|\.sw[px]|~|\.tmp|\.part)$|^(?:\.DS_Store|Thumbs\.db)$/i;
+
+type NestedIgnoreEntry = { checkedAt: number; mtimeMs: number; ig: ReturnType<typeof ignore> | null };
+const nestedIgnoreCache = new Map<string, NestedIgnoreEntry>();
+const NESTED_IGNORE_NEG_TTL_MS = 15_000;
+const NESTED_IGNORE_CACHE_MAX = 512;
+
+function loadNestedIgnoreSync(dirAbs: string): ReturnType<typeof ignore> | null {
+  const now = Date.now();
+  const cached = nestedIgnoreCache.get(dirAbs);
+  if (cached && cached.ig === null && now - cached.checkedAt < NESTED_IGNORE_NEG_TTL_MS) {
+    return null;
+  }
+  const file = path.join(dirAbs, ".gitignore");
+  try {
+    const st = fs.statSync(file);
+    if (cached && cached.ig !== null && cached.mtimeMs === st.mtimeMs) {
+      return cached.ig;
+    }
+    const ig = ignore().add(fs.readFileSync(file, "utf8"));
+    if (nestedIgnoreCache.size >= NESTED_IGNORE_CACHE_MAX) {
+      nestedIgnoreCache.clear();
+    }
+    nestedIgnoreCache.set(dirAbs, { checkedAt: now, mtimeMs: st.mtimeMs, ig });
+    return ig;
+  } catch {
+    if (nestedIgnoreCache.size >= NESTED_IGNORE_CACHE_MAX) {
+      nestedIgnoreCache.clear();
+    }
+    nestedIgnoreCache.set(dirAbs, { checkedAt: now, mtimeMs: -1, ig: null });
+    return null;
+  }
+}
 
 /**
  * 判断 chokidar 是否应跳过监听某个路径。
  *
  * - `.git` 及其全部后代彻底跳过（文件树默认隐藏 `.git`，且 git 内部对象高频变动）；
- * - 缓存/构建目录（`.ruff_cache`、`.cache`、`.venv`、`dist`、`node_modules` 等）与
- *   `.gitignore` 命中的目录：**只跳过其内部后代路径的递归监听**，不吞掉目录/条目
+ * - WAL/SHM/临时交换文件直接忽略，避免数据库与编译器高频写入抖动文件树和 git status；
+ * - 缓存/构建目录（`.ruff_cache`、`.cache`、`.venv`、`dist`、`node_modules`、`target`、`.opencode` 等）
+ *   以及根/嵌套 `.gitignore` 命中的目录：**只跳过其内部后代路径的递归监听**，不吞掉目录/条目
  *   自身的创建与删除（`addDir`/`unlinkDir`/`add`/`unlink`），从而既避免十万级缓存
  *   文件拖慢网关，又能让 Agent 新建的隐藏/缓存/忽略目录立刻出现在文件树中。
  */
@@ -69,7 +107,8 @@ export function shouldIgnoreWatchPath(
   targetPath: string,
   ignoreMatcher: ReturnType<typeof ignore>,
 ): boolean {
-  if (/\.acp-\d+-\d+\.tmp$/.test(targetPath)) return true;
+  const baseName = path.basename(targetPath);
+  if (WATCH_NOISY_FILE_RE.test(baseName)) return true;
   const rel = path.relative(root, targetPath).split(path.sep).join("/");
   if (!rel || rel === "." || rel.startsWith("..")) return false;
   const segments = rel.split("/").filter(Boolean);
@@ -78,12 +117,35 @@ export function shouldIgnoreWatchPath(
   // `.git` itself and everything beneath it are always ignored.
   if (segments.includes(".git")) return true;
 
-  // Skip descending inside heavy cache / build directories, while still allowing
-  // top-level addDir/unlinkDir events for the directory entry itself.
+  // Skip descending inside heavy cache / build / gitignored directories (including nested .gitignore),
+  // while still allowing top-level addDir/unlinkDir events for the directory entry itself.
   for (let i = 0; i < segments.length - 1; i += 1) {
     if (WATCH_IGNORED_SET.has(segments[i])) return true;
     const ancestorRel = segments.slice(0, i + 1).join("/");
     if (matchesIgnore(ignoreMatcher, ancestorRel)) return true;
+
+    const ancestorAbs = path.join(root, ...segments.slice(0, i + 1));
+    const nestedIg = loadNestedIgnoreSync(ancestorAbs);
+    if (nestedIg) {
+      const subSegments = segments.slice(i + 1);
+      // Skip interiors of directories ignored by this nested .gitignore, as well as ignored files inside it.
+      for (let j = 0; j < subSegments.length - 1; j += 1) {
+        if (matchesIgnore(nestedIg, subSegments.slice(0, j + 1).join("/"))) return true;
+      }
+      if (subSegments.length > 0 && matchesIgnore(nestedIg, subSegments.join("/"))) {
+        let isDir = false;
+        try {
+          isDir = fs.statSync(targetPath).isDirectory();
+        } catch {
+          isDir = false;
+        }
+        // Only swallow file-level noise or deeper interiors under nested .gitignore rules,
+        // keeping direct child directory creation visible in the tree.
+        if (subSegments.length > 1 || !isDir) {
+          return true;
+        }
+      }
+    }
   }
 
   return false;

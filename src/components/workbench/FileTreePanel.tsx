@@ -2,18 +2,18 @@
  * 工作区文件树：react-arborist（虚拟滚动 + 完整键盘导航 + 拖拽移动 + 行内重命名），
  * 目录懒加载（/fs/list），文件监听（/fs/watch）自动刷新，git 状态徽标（/git/status）。
  */
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { Tree, type NodeApi, type NodeRendererProps, type TreeApi } from "react-arborist";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import {
   ChevronRight, File, FileCode2, FileJson, FileText, Folder, FolderOpen, FilePlus2, FolderPlus, RefreshCw, ChevronsDownUp, Image as ImageIcon, Link2, Search, Eye,
 } from "lucide-react";
-import { fsCreate, fsDelete, fsList, fsRename, fsWatch, type FsEntry } from "@/lib/fs-api";
+import { fsCreate, fsDelete, fsList, fsRename, fsWatch, type FsEntry, type FsWatchEvent } from "@/lib/fs-api";
 import { gitStatus, searchWorkspace, type SearchMatch } from "@/lib/universal-api";
 import { openDiff, openFile, applyWatchEvents } from "@/lib/workbench-actions";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { cn } from "@/lib/utils";
-import { BRANCH_DRAW, SPRING_SWAP } from "@/lib/ease";
+import { SPRING_SWAP } from "@/lib/ease";
 import { ACP_PATH_MIME, encodeDragRefs, setActiveDragRefs } from "@/lib/composer-drop";
 import { reportError } from "@/lib/error-bus";
 
@@ -37,21 +37,65 @@ const toNode = (e: FsEntry): TreeNode => ({
   loaded: false,
 });
 
-function replaceChildren(nodes: TreeNode[], dir: string, children: TreeNode[]): TreeNode[] {
+export function areNodeListsEqual(a: readonly TreeNode[], b: readonly TreeNode[]): boolean {
+  if (a === b) return true;
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    const x = a[i];
+    const y = b[i];
+    if (
+      x.id !== y.id ||
+      x.name !== y.name ||
+      x.type !== y.type ||
+      Boolean(x.symlink) !== Boolean(y.symlink) ||
+      Boolean(x.ignored) !== Boolean(y.ignored) ||
+      Boolean(x.loaded) !== Boolean(y.loaded) ||
+      x.children !== y.children
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** 刷新一层时保留已展开子目录的子树；条目与元数据无变化时返回原数组引用避免整树重算。 */
+export function mergeLoaded(old: TreeNode[], fresh: TreeNode[]): TreeNode[] {
+  const byId = new Map(old.map((n) => [n.id, n]));
+  const merged = fresh.map((n) => {
+    const prev = byId.get(n.id);
+    if (!prev) return n;
+    const sameMeta =
+      prev.name === n.name &&
+      prev.type === n.type &&
+      Boolean(prev.symlink) === Boolean(n.symlink) &&
+      Boolean(prev.ignored) === Boolean(n.ignored);
+    if (prev.type === "dir" && n.type === "dir" && prev.loaded) {
+      return sameMeta ? prev : { ...n, children: prev.children, loaded: true };
+    }
+    return sameMeta && !prev.loaded ? prev : n;
+  });
+  return areNodeListsEqual(old, merged) ? old : merged;
+}
+
+export function replaceChildren(nodes: TreeNode[], dir: string, children: TreeNode[]): TreeNode[] {
   if (dir === "") return mergeLoaded(nodes, children);
-  return nodes.map((n) => {
-    if (n.id === dir) return { ...n, children: mergeLoaded(n.children || [], children), loaded: true };
-    if (n.children && dir.startsWith(n.id + "/")) return { ...n, children: replaceChildren(n.children, dir, children) };
+  let changed = false;
+  const next = nodes.map((n) => {
+    if (n.id === dir) {
+      const merged = mergeLoaded(n.children || [], children);
+      if (merged === n.children && n.loaded) return n;
+      changed = true;
+      return { ...n, children: merged, loaded: true };
+    }
+    if (n.children && dir.startsWith(n.id + "/")) {
+      const sub = replaceChildren(n.children, dir, children);
+      if (sub === n.children) return n;
+      changed = true;
+      return { ...n, children: sub };
+    }
     return n;
   });
-}
-/** 刷新一层时保留已展开子目录的子树 */
-function mergeLoaded(old: TreeNode[], fresh: TreeNode[]): TreeNode[] {
-  const byId = new Map(old.map((n) => [n.id, n]));
-  return fresh.map((n) => {
-    const prev = byId.get(n.id);
-    return prev && prev.type === "dir" && n.type === "dir" && prev.loaded ? { ...n, children: prev.children, loaded: true } : n;
-  });
+  return changed ? next : nodes;
 }
 function findNode(nodes: TreeNode[], id: string): TreeNode | undefined {
   for (const n of nodes) {
@@ -98,23 +142,59 @@ export function statusClass(s: string): string {
   return "text-warning";
 }
 
+export interface GitMaps {
+  readonly fileMap: Map<string, string>;
+  readonly dirSet: Set<string>;
+}
+
 /** 文件状态 → 所在目录汇总（目录显示一个圆点） */
-export function buildGitMaps(files: Array<{ path: string; status: string }>, prefix = "") {
+export function buildGitMaps(files: Array<{ path: string; status: string }>, prefix = ""): GitMaps {
   const fileMap = new Map<string, string>();
   const dirSet = new Set<string>();
   for (const f of files) {
     let p = f.path;
+    const isDirEntry = p.endsWith("/");
     if (prefix) {
       if (!p.startsWith(prefix)) continue;
       p = p.slice(prefix.length);
     }
     p = p.replace(/\/$/, "");
+    if (!p) continue;
     fileMap.set(p, f.status);
+    if (isDirEntry) dirSet.add(p);
     const parts = p.split("/");
     for (let i = 1; i < parts.length; i++) dirSet.add(parts.slice(0, i).join("/"));
   }
   return { fileMap, dirSet };
 }
+
+export function areGitMapsEqual(a: GitMaps, b: GitMaps): boolean {
+  if (a === b) return true;
+  if (a.fileMap.size !== b.fileMap.size || a.dirSet.size !== b.dirSet.size) return false;
+  for (const [k, v] of a.fileMap) {
+    if (b.fileMap.get(k) !== v) return false;
+  }
+  for (const d of a.dirSet) {
+    if (!b.dirSet.has(d)) return false;
+  }
+  return true;
+}
+
+/** 仅当批次中出现结构增删或尚未标记为 M 的文件变动时才需重新拉取 git status。 */
+export function shouldRefreshGitForEvents(
+  events: ReadonlyArray<Pick<FsWatchEvent, "type" | "path">>,
+  fileMap: ReadonlyMap<string, string>,
+): boolean {
+  if (events.length === 0) return false;
+  for (const e of events) {
+    if (e.type !== "change") return true;
+    const st = fileMap.get(e.path);
+    if (st !== "M") return true;
+  }
+  return false;
+}
+
+const GIT_WATCH_DEBOUNCE_MS = 900;
 
 function fileIcon(name: string) {
   const ext = name.split(".").pop()?.toLowerCase() || "";
@@ -172,6 +252,147 @@ const joinAbs = (cwd: string, rel: string) => {
 };
 
 interface MenuState { x: number; y: number; node: TreeNode | null }
+
+interface FileTreeRowContextValue {
+  git: GitMaps;
+  activeId: string | undefined;
+  reduce: boolean;
+  cwdRef: React.RefObject<string | null>;
+  schedulePrefetch: (node: TreeNode) => void;
+  cancelPrefetch: () => void;
+  setMenu: React.Dispatch<React.SetStateAction<MenuState | null>>;
+}
+
+const FileTreeRowContext = createContext<FileTreeRowContextValue | null>(null);
+
+/**
+ * 稳定身份的树行渲染器：通过 Context 读取 git / activeId，
+ * 避免 git 状态或激活标签变化时重建组件函数导致 react-arborist 整棵树卸载重挂与跳动。
+ */
+const FileTreeRow = React.memo(function FileTreeRow({
+  node,
+  style,
+  dragHandle,
+}: NodeRendererProps<TreeNode>) {
+  const ctx = useContext(FileTreeRowContext);
+  if (!ctx) return null;
+  const { git, activeId, reduce, cwdRef, schedulePrefetch, cancelPrefetch, setMenu } = ctx;
+  const d = node.data;
+  const isDir = d.type === "dir";
+  const st = isDir ? null : git.fileMap.get(d.id);
+  const dirChanged = isDir && git.dirSet.has(d.id);
+  const Icon = d.type === "other" ? Link2 : fileIcon(d.name);
+
+  return (
+    <div
+      ref={dragHandle}
+      style={style}
+      className={cn(
+        "group relative flex h-full items-center gap-1.5 pr-2 text-xs cursor-pointer select-none rounded-md transition-colors",
+        node.isSelected ? "bg-accent/85 font-medium text-foreground ring-1 ring-border/50" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
+        node.isFocused && !node.isSelected && "bg-accent/35",
+        d.id === activeId && !node.isSelected && "text-foreground font-medium",
+        d.ignored && !node.isSelected && "opacity-55",
+      )}
+      draggable={true}
+      onDragStart={(e) => {
+        if (d.type === "other") return;
+        const refs = [{ path: d.id, kind: isDir ? ("dir" as const) : ("file" as const) }];
+        setActiveDragRefs(refs);
+        e.dataTransfer.setData(ACP_PATH_MIME, encodeDragRefs(refs));
+        e.dataTransfer.setData("text/plain", `@${d.id}${isDir ? "/" : ""}`);
+        e.dataTransfer.effectAllowed = "copyMove";
+      }}
+      onDragEnd={() => {
+        setActiveDragRefs(null);
+      }}
+      onClick={() => {
+        if (isDir) node.toggle();
+        else if (cwdRef.current && d.type === "file") void openFile(cwdRef.current, d.id, { pin: false });
+      }}
+      onMouseEnter={() => {
+        if (isDir) schedulePrefetch(d);
+      }}
+      onMouseLeave={cancelPrefetch}
+      onDoubleClick={() => {
+        if (!isDir && cwdRef.current && d.type === "file") void openFile(cwdRef.current, d.id, { pin: true });
+      }}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        node.select();
+        setMenu({ x: e.clientX, y: e.clientY, node: d });
+      }}
+      title={
+        st
+          ? `${d.id} · ${STATUS_LABEL[st] || st}`
+          : d.ignored
+            ? `${d.id} · 已被 .gitignore 忽略`
+            : d.id
+      }
+    >
+      {/* 静态层级引导线：随滚动与局部状态刷新保持零重播、零抖动 */}
+      {node.level > 0 &&
+        Array.from({ length: node.level }).map((_, i) => (
+          <span
+            key={i}
+            aria-hidden="true"
+            className="pointer-events-none absolute top-0 bottom-0 w-px bg-border/60"
+            style={{ left: `${8 + i * 16}px` }}
+          />
+        ))}
+
+      <span className="w-3.5 shrink-0 flex justify-center z-10">
+        {isDir && (
+          <motion.span
+            initial={false}
+            animate={{ rotate: node.isOpen ? 90 : 0 }}
+            transition={reduce ? { duration: 0 } : SPRING_SWAP}
+            className="grid place-items-center"
+          >
+            <ChevronRight
+              className={cn(
+                "h-3.5 w-3.5",
+                node.isOpen ? "text-foreground" : "text-muted-foreground/80",
+              )}
+            />
+          </motion.span>
+        )}
+      </span>
+      {isDir ? (
+        <span className="relative z-10 grid h-3.5 w-3.5 shrink-0 place-items-center">
+          <FolderSwap open={node.isOpen} reduce={!!reduce} />
+        </span>
+      ) : (
+        <Icon
+          className={cn(
+            "h-3.5 w-3.5 shrink-0 z-10 transition-colors",
+            d.type === "other" ? "" : fileColor(d.name),
+          )}
+        />
+      )}
+      {node.isEditing ? (
+        <input
+          autoFocus
+          defaultValue={d.name}
+          className="h-5 flex-1 min-w-0 rounded-sm border border-ring bg-background px-1 text-xs text-foreground outline-none z-10"
+          onFocus={(e) => e.currentTarget.select()}
+          onBlur={() => node.reset()}
+          onKeyDown={(e) => {
+            if (e.key === "Escape") node.reset();
+            if (e.key === "Enter") node.submit(e.currentTarget.value);
+          }}
+        />
+      ) : (
+        <span className={cn("flex-1 truncate z-10 text-xs", st && statusClass(st), st === "D" && "line-through")}>
+          {d.name}
+        </span>
+      )}
+      {st && <span className={cn("ml-1 w-3 text-right font-mono text-[10px] font-semibold z-10", statusClass(st))}>{st === "?" ? "U" : st}</span>}
+      {dirChanged && <span className="ml-1 h-1.5 w-1.5 rounded-full bg-warning/80 z-10" aria-label="包含改动" />}
+    </div>
+  );
+});
 
 export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
   // 用户在系统里开了"减少动态效果"时，展开/收起的动画就不播。
@@ -274,6 +495,8 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
     }
   }, [cwd]);
 
+  const gitRef = useRef(git);
+  gitRef.current = git;
   const gitCoal = useRef(new RefreshCoalescer());
   const refreshGit = useCallback(async () => {
     // 进行中再调只排队，跑完补一次（watch 风暴 + 远端 RTT 下不叠请求）。
@@ -283,13 +506,16 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
         const c = cwdRef.current;
         if (!c) return;
         try {
-          const r = await gitStatus(c);
+          // 文件树徽标走轻量的 mode=tree（-unormal + --no-optional-locks），不递归展开海量未跟踪子目录。
+          const r = await gitStatus(c, { mode: "tree" });
           const repo = (r.repo || "").replace(/\\/g, "/");
           const here = c.replace(/\\/g, "/");
           const prefix = here.startsWith(repo + "/") ? here.slice(repo.length + 1) + "/" : "";
-          setGit(buildGitMaps(r.files, prefix));
+          const next = buildGitMaps(r.files, prefix);
+          setGit((prev) => (areGitMapsEqual(prev, next) ? prev : next));
         } catch {
-          setGit(buildGitMaps([])); // 不是 git 仓库
+          const empty = buildGitMaps([]);
+          setGit((prev) => (areGitMapsEqual(prev, empty) ? prev : empty)); // 不是 git 仓库
         }
       } while (gitCoal.current.finish());
     } finally {
@@ -317,10 +543,35 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
 
   useEffect(() => {
     setData([]);
+    setGit((prev) => {
+      const empty = buildGitMaps([]);
+      return areGitMapsEqual(prev, empty) ? prev : empty;
+    });
     if (!cwd) return;
     void loadDir("");
     void refreshGit();
     let gitTimer: ReturnType<typeof setTimeout> | null = null;
+    let gitStaleWhileHidden = false;
+    const scheduleGitRefresh = () => {
+      if (typeof document !== "undefined" && document.hidden) {
+        gitStaleWhileHidden = true;
+        return;
+      }
+      if (gitTimer) clearTimeout(gitTimer);
+      gitTimer = setTimeout(() => {
+        gitTimer = null;
+        void refreshGit();
+      }, GIT_WATCH_DEBOUNCE_MS);
+    };
+    const onVisibility = () => {
+      if (!document.hidden && gitStaleWhileHidden) {
+        gitStaleWhileHidden = false;
+        void refreshGit();
+      }
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", onVisibility);
+    }
     const stop = fsWatch(cwd, (events) => {
       const dirs = new Set(
         events
@@ -332,13 +583,17 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
         if (d === "" || n?.loaded) void loadDir(d);
       }
       void applyWatchEvents(cwd, events);
-      if (gitTimer) clearTimeout(gitTimer);
-      gitTimer = setTimeout(() => void refreshGit(), 300);
+      if (shouldRefreshGitForEvents(events, gitRef.current.fileMap)) {
+        scheduleGitRefresh();
+      }
     });
     return () => {
       stop();
       cancelPrefetch();
       if (gitTimer) clearTimeout(gitTimer);
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", onVisibility);
+      }
     };
   }, [cwd, loadDir, refreshGit, cancelPrefetch]);
 
@@ -407,128 +662,18 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
     return items;
   };
 
-  const Node = useMemo(() => {
-    const Comp = ({ node, style, dragHandle }: NodeRendererProps<TreeNode>) => {
-      const d = node.data;
-      const isDir = d.type === "dir";
-      const st = isDir ? null : git.fileMap.get(d.id);
-      const dirChanged = isDir && git.dirSet.has(d.id);
-      const Icon = d.type === "other" ? Link2 : fileIcon(d.name);
-      return (
-        <div
-          ref={dragHandle}
-          style={style}
-          className={cn(
-            "group relative flex h-full items-center gap-1.5 pr-2 text-xs cursor-pointer select-none rounded-md transition-colors",
-            node.isSelected ? "bg-accent/85 font-medium text-foreground ring-1 ring-border/50" : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
-            node.isFocused && !node.isSelected && "bg-accent/35",
-            d.id === activeId && !node.isSelected && "text-foreground font-medium",
-            d.ignored && !node.isSelected && "opacity-55",
-          )}
-          draggable={true}
-          onDragStart={(e) => {
-            // 拖到聊天输入框 = @ 引用（文件树内部移动仍由 react-dnd 处理）
-            if (d.type === "other") return;
-            const refs = [{ path: d.id, kind: isDir ? ("dir" as const) : ("file" as const) }];
-            setActiveDragRefs(refs);
-            e.dataTransfer.setData(ACP_PATH_MIME, encodeDragRefs(refs));
-            e.dataTransfer.setData("text/plain", `@${d.id}${isDir ? "/" : ""}`);
-            e.dataTransfer.effectAllowed = "copyMove";
-          }}
-          onDragEnd={() => {
-            setActiveDragRefs(null);
-          }}
-          onClick={() => {
-            if (isDir) node.toggle();
-            else if (cwdRef.current && d.type === "file") void openFile(cwdRef.current, d.id, { pin: false });
-          }}
-          onMouseEnter={() => {
-            if (isDir) schedulePrefetch(d);
-          }}
-          onMouseLeave={cancelPrefetch}
-          onDoubleClick={() => {
-            if (!isDir && cwdRef.current && d.type === "file") void openFile(cwdRef.current, d.id, { pin: true });
-          }}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            node.select();
-            setMenu({ x: e.clientX, y: e.clientY, node: d });
-          }}
-          title={
-            st
-              ? `${d.id} · ${STATUS_LABEL[st] || st}`
-              : d.ignored
-                ? `${d.id} · 已被 .gitignore 忽略`
-                : d.id
-          }
-        >
-          {/* 树枝连接线：展开时向下生长（与 beUI file-tree 同款动效） */}
-          {node.level > 0 &&
-            Array.from({ length: node.level }).map((_, i) => (
-              <motion.span
-                key={i}
-                aria-hidden="true"
-                initial={reduce ? false : { opacity: 0, scaleY: 0 }}
-                animate={{ opacity: 1, scaleY: 1 }}
-                transition={reduce ? { duration: 0 } : BRANCH_DRAW}
-                className="pointer-events-none absolute top-0 bottom-0 w-px origin-top bg-border/60"
-                style={{ left: `${8 + i * 16}px` }}
-              />
-            ))}
-
-          <span className="w-3.5 shrink-0 flex justify-center z-10">
-            {isDir && (
-              <motion.span
-                animate={{ rotate: node.isOpen ? 90 : 0 }}
-                transition={reduce ? { duration: 0 } : SPRING_SWAP}
-                className="grid place-items-center"
-              >
-                <ChevronRight
-                  className={cn(
-                    "h-3.5 w-3.5",
-                    node.isOpen ? "text-foreground" : "text-muted-foreground/80"
-                  )}
-                />
-              </motion.span>
-            )}
-          </span>
-          {isDir ? (
-            <span className="relative z-10 grid h-3.5 w-3.5 shrink-0 place-items-center">
-              <FolderSwap open={node.isOpen} reduce={!!reduce} />
-            </span>
-          ) : (
-            <Icon
-              className={cn(
-                "h-3.5 w-3.5 shrink-0 z-10 transition-colors",
-                d.type === "other" ? "" : fileColor(d.name)
-              )}
-            />
-          )}
-          {node.isEditing ? (
-            <input
-              autoFocus
-              defaultValue={d.name}
-              className="h-5 flex-1 min-w-0 rounded-sm border border-ring bg-background px-1 text-xs text-foreground outline-none z-10"
-              onFocus={(e) => e.currentTarget.select()}
-              onBlur={() => node.reset()}
-              onKeyDown={(e) => {
-                if (e.key === "Escape") node.reset();
-                if (e.key === "Enter") node.submit(e.currentTarget.value);
-              }}
-            />
-          ) : (
-            <span className={cn("flex-1 truncate z-10 text-xs", st && statusClass(st), st === "D" && "line-through")}>
-              {d.name}
-            </span>
-          )}
-          {st && <span className={cn("ml-1 w-3 text-right font-mono text-[10px] font-semibold z-10", statusClass(st))}>{st === "?" ? "U" : st}</span>}
-          {dirChanged && <span className="ml-1 h-1.5 w-1.5 rounded-full bg-warning/80 z-10" aria-label="包含改动" />}
-        </div>
-      );
-    };
-    return Comp;
-  }, [git, activeId, schedulePrefetch, cancelPrefetch, reduce]);
+  const rowContextValue = useMemo<FileTreeRowContextValue>(
+    () => ({
+      git,
+      activeId,
+      reduce,
+      cwdRef,
+      schedulePrefetch,
+      cancelPrefetch,
+      setMenu,
+    }),
+    [git, activeId, reduce, schedulePrefetch, cancelPrefetch],
+  );
 
   if (!cwd) {
     return <div className="p-4 text-xs text-muted-foreground">先在左侧选择一个工作区，或用“文件 → 打开文件夹”。</div>;
@@ -620,44 +765,46 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
         {error ? (
           <div className="p-3 text-xs text-destructive">{error}</div>
         ) : (
-          <Tree<TreeNode>
-            ref={treeRef}
-            data={data}
-            width={size.w}
-            height={size.h}
-            rowHeight={26}
-            indent={16}
-            overscanCount={8}
-            openByDefault={false}
-            disableMultiSelection
-            aria-label="工作区文件"
-            className="acp-tree"
-            rowClassName="outline-none focus:outline-none focus-visible:outline-none"
-            onToggle={onToggle}
-            disableDrop={({ parentNode }) => !!parentNode && parentNode.data?.type !== "dir" && !parentNode.isRoot}
-            onActivate={(n: NodeApi<TreeNode>) => {
-              if (n.data.type === "file") void openFile(cwd, n.id, { pin: false });
-            }}
-            onRename={({ id, name }) => guard(async () => {
-              if (!name || name.includes("/") || name.includes("\\")) throw new Error("名称无效");
-              const to = parentOf(id) ? `${parentOf(id)}/${name}` : name;
-              if (to === id) return;
-              await fsRename(cwd, id, to);
-              await loadDir(parentOf(id));
-            }, "重命名")}
-            onMove={({ dragIds, parentId }) => guard(async () => {
-              const dest = parentId || "";
-              for (const id of dragIds) {
-                const name = id.split("/").pop()!;
-                const to = dest ? `${dest}/${name}` : name;
-                if (to !== id && !dest.startsWith(id + "/")) await fsRename(cwd, id, to);
+          <FileTreeRowContext.Provider value={rowContextValue}>
+            <Tree<TreeNode>
+              ref={treeRef}
+              data={data}
+              width={size.w}
+              height={size.h}
+              rowHeight={26}
+              indent={16}
+              overscanCount={8}
+              openByDefault={false}
+              disableMultiSelection
+              aria-label="工作区文件"
+              className="acp-tree"
+              rowClassName="outline-none focus:outline-none focus-visible:outline-none"
+              onToggle={onToggle}
+              disableDrop={({ parentNode }) => !!parentNode && parentNode.data?.type !== "dir" && !parentNode.isRoot}
+              onActivate={(n: NodeApi<TreeNode>) => {
+                if (n.data.type === "file") void openFile(cwd, n.id, { pin: false });
+              }}
+              onRename={({ id, name }) => guard(async () => {
+                if (!name || name.includes("/") || name.includes("\\")) throw new Error("名称无效");
+                const to = parentOf(id) ? `${parentOf(id)}/${name}` : name;
+                if (to === id) return;
+                await fsRename(cwd, id, to);
                 await loadDir(parentOf(id));
-              }
-              await loadDir(dest);
-            }, "移动")}
-          >
-            {Node}
-          </Tree>
+              }, "重命名")}
+              onMove={({ dragIds, parentId }) => guard(async () => {
+                const dest = parentId || "";
+                for (const id of dragIds) {
+                  const name = id.split("/").pop()!;
+                  const to = dest ? `${dest}/${name}` : name;
+                  if (to !== id && !dest.startsWith(id + "/")) await fsRename(cwd, id, to);
+                  await loadDir(parentOf(id));
+                }
+                await loadDir(dest);
+              }, "移动")}
+            >
+              {FileTreeRow}
+            </Tree>
+          </FileTreeRowContext.Provider>
         )}
       </div>
       {menu && (

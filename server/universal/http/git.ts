@@ -25,6 +25,30 @@ export const gitRouter = new Hono();
 // and network operations on one worktree mutually exclusive across those windows.
 type Worktree = { Variables: { body: { cwd?: string | null }; repo: string } };
 const gitJobs = new Set<string>();
+
+type GitStatusMode = "all" | "tree";
+interface CachedGitStatus {
+  readonly expiresAt: number;
+  readonly payload: {
+    ok: true;
+    repo: string;
+    branch: string;
+    files: ReturnType<typeof parsePorcelain>;
+    truncated: boolean;
+  };
+}
+const TREE_STATUS_CACHE_TTL_MS = 800;
+const gitStatusInFlight = new Map<string, Promise<CachedGitStatus["payload"] | { ok: false; error: string }>>();
+const gitTreeStatusCache = new Map<string, CachedGitStatus>();
+
+export function invalidateGitStatusCache(repo?: string): void {
+  if (!repo) {
+    gitTreeStatusCache.clear();
+    return;
+  }
+  gitTreeStatusCache.delete(`${repo}::tree`);
+}
+
 const reserveWorktree = createMiddleware<Worktree>(async (c, next) => {
   const { repo, error } = await resolveRepo(c.get("body").cwd ?? "");
   if (!repo) return json({ ok: false, error }, 400);
@@ -34,6 +58,7 @@ const reserveWorktree = createMiddleware<Worktree>(async (c, next) => {
   try {
     await next();
   } finally {
+    invalidateGitStatusCache(repo);
     gitJobs.delete(repo);
   }
 });
@@ -74,17 +99,53 @@ gitRouter.get("/status", async (c) => {
   const resolved = await resolveRepo(c.req.query("cwd") || "");
   if (!resolved.repo) return json({ ok: false, error: resolved.error }, 400);
   const repo = resolved.repo;
-  const branch = await runGit(repo, ["symbolic-ref", "--quiet", "HEAD"]);
-  const porcelain = await runGit(repo, ["status", "--porcelain=v1", "-z", "-uall"]);
-  if (!porcelain.ok) return json({ ok: false, error: porcelain.out.slice(0, 300) || "git status 失败" }, 500);
-  const files = parsePorcelain(porcelain.out);
-  return json({
-    ok: true,
-    repo,
-    branch: branch.ok ? branch.out.trim().replace(/^refs\/heads\//, "") : "HEAD",
-    files: files.slice(0, 500),
-    truncated: !!porcelain.truncated || files.length > 500,
-  });
+  const mode: GitStatusMode = c.req.query("mode") === "tree" ? "tree" : "all";
+  const key = `${repo}::${mode}`;
+
+  if (mode === "tree") {
+    const cached = gitTreeStatusCache.get(key);
+    if (cached && Date.now() < cached.expiresAt) {
+      return json(cached.payload);
+    }
+  }
+
+  let pending = gitStatusInFlight.get(key);
+  if (!pending) {
+    const untrackedFlag = mode === "tree" ? "-unormal" : "-uall";
+    pending = (async () => {
+      const [branch, porcelain] = await Promise.all([
+        runGit(repo, ["--no-optional-locks", "symbolic-ref", "--quiet", "HEAD"]),
+        runGit(repo, ["--no-optional-locks", "status", "--porcelain=v1", "-z", untrackedFlag]),
+      ]);
+      if (!porcelain.ok) {
+        return { ok: false as const, error: porcelain.out.slice(0, 300) || "git status 失败" };
+      }
+      const files = parsePorcelain(porcelain.out);
+      const payload = {
+        ok: true as const,
+        repo,
+        branch: branch.ok ? branch.out.trim().replace(/^refs\/heads\//, "") : "HEAD",
+        files: files.slice(0, 500),
+        truncated: !!porcelain.truncated || files.length > 500,
+      };
+      if (mode === "tree") {
+        gitTreeStatusCache.set(key, {
+          expiresAt: Date.now() + TREE_STATUS_CACHE_TTL_MS,
+          payload,
+        });
+      }
+      return payload;
+    })();
+    gitStatusInFlight.set(key, pending);
+    pending.finally(() => {
+      if (gitStatusInFlight.get(key) === pending) {
+        gitStatusInFlight.delete(key);
+      }
+    });
+  }
+
+  const result = await pending;
+  return result.ok ? json(result) : json(result, 500);
 });
 
 gitRouter.post("/unstage", jsonBody(fileOpBody), reserveWorktree, async (c) => {

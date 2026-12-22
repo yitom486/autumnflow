@@ -361,5 +361,21 @@ describe("fs routes", () => {
     expect(shouldIgnoreWatchPath(root, path.join(root, ".plan", "notes.md"), ig)).toBe(true);
     // Normal workspace files are watched
     expect(shouldIgnoreWatchPath(root, path.join(root, "src", "a.ts"), ig)).toBe(false);
+    // Ephemeral WAL/SHM/swap files and heavy tool interiors (.opencode) are ignored
+    expect(shouldIgnoreWatchPath(root, path.join(root, "state.sqlite-wal"), ig)).toBe(true);
+    expect(shouldIgnoreWatchPath(root, path.join(root, "state.db-shm"), ig)).toBe(true);
+    expect(shouldIgnoreWatchPath(root, path.join(root, ".opencode", "cache", "tmp.json"), ig)).toBe(true);
+
+    // Nested .gitignore rules inside monorepo subpackages also suppress generated interiors
+    const pkgDir = path.join(root, "packages", "demo");
+    fs.mkdirSync(path.join(pkgDir, "gen-out"), { recursive: true });
+    fs.writeFileSync(path.join(pkgDir, ".gitignore"), "gen-out/\n*.log\n");
+    try {
+      expect(shouldIgnoreWatchPath(root, path.join(pkgDir, "gen-out", "artifact.js"), ig)).toBe(true);
+      expect(shouldIgnoreWatchPath(root, path.join(pkgDir, "debug.log"), ig)).toBe(true);
+      expect(shouldIgnoreWatchPath(root, path.join(pkgDir, "index.ts"), ig)).toBe(false);
+    } finally {
+      fs.rmSync(path.join(root, "packages"), { recursive: true, force: true });
+    }
   });
 });

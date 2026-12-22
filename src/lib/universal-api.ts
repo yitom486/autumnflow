@@ -479,8 +479,12 @@ export interface GitFileResult {
   unified: string | null;
 }
 
-export async function gitStatus(cwd: string): Promise<GitStatusResult> {
-  const res = await apiFetch(`/api/universal/git/status?cwd=${encodeURIComponent(cwd)}`);
+export async function gitStatus(
+  cwd: string,
+  options?: { mode?: "all" | "tree" },
+): Promise<GitStatusResult> {
+  const modeParam = options?.mode === "tree" ? "&mode=tree" : "";
+  const res = await apiFetch(`/api/universal/git/status?cwd=${encodeURIComponent(cwd)}${modeParam}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || "git status 失败");
   return data;

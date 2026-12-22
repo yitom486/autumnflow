@@ -6,7 +6,11 @@ import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
   HOVER_PREFETCH_MS,
   RefreshCoalescer,
+  areGitMapsEqual,
+  buildGitMaps,
+  replaceChildren,
   shouldPrefetchDir,
+  shouldRefreshGitForEvents,
 } from "@/components/workbench/FileTreePanel";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { saveTab } from "@/lib/workbench-actions";
@@ -49,6 +53,59 @@ describe("RefreshCoalescer", () => {
     expect(c.begin()).toBe(true);
     expect(c.finish()).toBe(false);
     expect(c.begin()).toBe(true);
+  });
+});
+
+describe("file tree structural stability & smart git refresh", () => {
+  it("preserves exact array references when replaceChildren receives unchanged entries", () => {
+    const initial = [
+      {
+        id: "src",
+        name: "src",
+        type: "dir" as const,
+        children: [{ id: "src/a.ts", name: "a.ts", type: "file" as const, children: null, loaded: false }],
+        loaded: true,
+      },
+      { id: "README.md", name: "README.md", type: "file" as const, children: null, loaded: false },
+    ];
+    const sameRoot = replaceChildren(initial, "", [
+      { id: "src", name: "src", type: "dir", children: [], loaded: false },
+      { id: "README.md", name: "README.md", type: "file", children: null, loaded: false },
+    ]);
+    expect(sameRoot).toBe(initial);
+
+    const sameSub = replaceChildren(initial, "src", [
+      { id: "src/a.ts", name: "a.ts", type: "file", children: null, loaded: false },
+    ]);
+    expect(sameSub).toBe(initial);
+
+    const withNewFile = replaceChildren(initial, "src", [
+      { id: "src/a.ts", name: "a.ts", type: "file", children: null, loaded: false },
+      { id: "src/b.ts", name: "b.ts", type: "file", children: null, loaded: false },
+    ]);
+    expect(withNewFile).not.toBe(initial);
+    expect(withNewFile[0].children).toHaveLength(2);
+  });
+
+  it("compares git maps structurally, handles -unormal directory entries, and skips redundant M-only changes", () => {
+    const a = buildGitMaps([
+      { path: "src/app.ts", status: "M" },
+      { path: "packages/new-dir/", status: "?" },
+    ]);
+    const b = buildGitMaps([
+      { path: "src/app.ts", status: "M" },
+      { path: "packages/new-dir/", status: "?" },
+    ]);
+    expect(areGitMapsEqual(a, b)).toBe(true);
+    expect(a.fileMap.get("packages/new-dir")).toBe("?");
+    expect(a.dirSet.has("packages/new-dir")).toBe(true);
+    expect(a.dirSet.has("packages")).toBe(true);
+
+    // Editing an already-modified file does not need another full git status scan
+    expect(shouldRefreshGitForEvents([{ type: "change", path: "src/app.ts" }], a.fileMap)).toBe(false);
+    // Editing a clean file or adding/removing any path still triggers git status
+    expect(shouldRefreshGitForEvents([{ type: "change", path: "src/clean.ts" }], a.fileMap)).toBe(true);
+    expect(shouldRefreshGitForEvents([{ type: "add", path: "src/new.ts" }], a.fileMap)).toBe(true);
   });
 });
 
