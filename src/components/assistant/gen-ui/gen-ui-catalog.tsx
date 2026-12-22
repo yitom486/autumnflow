@@ -1284,7 +1284,26 @@ export function renderGenUiElement(args: GenUiElementRenderArgs): React.ReactNod
       const step = Math.max(1e-4, asNum(props.step, 1));
       const unit = asStr(props.unit);
       const current = asNum(runtime.state[fieldId] ?? props.defaultValue, min);
-      return (
+      const longLabel = label.length > 10;
+      return longLabel ? (
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2 text-xs">
+            <span className="font-medium text-foreground">{label}</span>
+          </div>
+          <InlineSlider
+            label=""
+            aria-label={label}
+            min={min}
+            max={max}
+            step={step}
+            value={current}
+            onValueChange={(next) => runtime.setStateValue(fieldId, next)}
+            format={(v) => `${v}${unit}`}
+            showTicks
+            className="w-full"
+          />
+        </div>
+      ) : (
         <InlineSlider
           label={label}
           min={min}

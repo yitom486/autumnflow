@@ -711,12 +711,36 @@ export const AcpGenerativeToolCard: React.FC<{
   }
 
   if (normName === "present_gen_ui" || normName === "patch_gen_ui") {
-    const rawOut = asRecord(tool.rawOutput);
-    const structured = asRecord(rawOut?.structuredContent) ?? rawOut;
-    const candidate =
-      structured && (structured.spec !== undefined || structured.elements !== undefined)
-        ? structured
-        : args;
+    const rawOutEnvelope = safeEvalObject(tool.rawOutput);
+    const rawOut = safeEvalObject(rawOutEnvelope?.result) ?? rawOutEnvelope;
+    const structured = safeEvalObject(rawOut?.structuredContent ?? rawOut?.structured_content) ?? rawOut;
+    const rawInParsed = safeEvalObject(tool.rawInput);
+    const rawInputArgs = rawInParsed ? unwrapInput(rawInParsed) : null;
+
+    const hasStructuredSpec =
+      Boolean(structured && (structured.spec !== undefined || structured.elements !== undefined));
+    const hasRawInputSpec =
+      Boolean(rawInputArgs && (rawInputArgs.spec !== undefined || rawInputArgs.elements !== undefined));
+
+    // Historical v0.3.9 persisted `present_gen_ui` tool outputs had SvgVisual/CodeBlock props
+    // silently truncated at 8,000 chars in `rawOutput.structuredContent`, while `rawInput`
+    // preserved the full original spec. Recover from `rawInputArgs` whenever it is richer.
+    let candidate: Record<string, unknown> = hasStructuredSpec ? structured! : args;
+    if (normName === "present_gen_ui" && hasStructuredSpec && hasRawInputSpec) {
+      const outSpecRaw = structured!.spec !== undefined ? structured!.spec : structured!;
+      const inSpecRaw = rawInputArgs!.spec !== undefined ? rawInputArgs!.spec : rawInputArgs!;
+      const outLen =
+        typeof outSpecRaw === "string" ? outSpecRaw.length : JSON.stringify(outSpecRaw).length;
+      const inLen =
+        typeof inSpecRaw === "string" ? inSpecRaw.length : JSON.stringify(inSpecRaw).length;
+      if (inLen > outLen) {
+        candidate = {
+          ...structured!,
+          spec: inSpecRaw,
+        };
+      }
+    }
+
     const title = readFirstText(candidate.title, args.title) ?? "交互视图";
 
     return (

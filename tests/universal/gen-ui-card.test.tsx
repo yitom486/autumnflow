@@ -480,4 +480,74 @@ describe("Declarative GenUI rendering & interactions", () => {
       root.unmount();
     });
   });
+
+  it("recovers historical v0.3.9 truncated present_gen_ui rawOutput SVG from intact rawInput", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const cells = Array.from({ length: 110 }, (_, i) => {
+      const x = (i % 11) * 45;
+      const y = Math.floor(i / 11) * 28;
+      return `<rect x="${x}" y="${y}" width="40" height="24" fill="#df8619" rx="3"/><text x="${x + 20}" y="${y + 16}">${i}</text>`;
+    }).join("");
+    const fullSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 300">${cells}</svg>`;
+    const truncatedSvg = fullSvg.slice(0, 8000);
+    expect(fullSvg.length).toBeGreaterThan(10_000);
+
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-legacy">
+          <AcpGenerativeToolCard
+            tool={{
+              id: "call-legacy-svg",
+              name: "mcp__studio-ui__present_gen_ui",
+              status: "completed",
+              rawInput: {
+                type: "mcpToolCall",
+                server: "studio-ui",
+                tool: "present_gen_ui",
+                arguments: {
+                  title: "从余弦图案拼回 16 个残差值",
+                  spec: {
+                    root: "plot",
+                    elements: {
+                      plot: { type: "SvgVisual", props: { title: "4 × 4 残差重建", svg: fullSvg } },
+                    },
+                  },
+                },
+              },
+              rawOutput: {
+                structuredContent: {
+                  schemaVersion: 1,
+                  id: "present-gen-ui-legacy",
+                  kind: "gen-ui",
+                  title: "从余弦图案拼回 16 个残差值",
+                  spec: {
+                    root: "plot",
+                    elements: {
+                      plot: {
+                        type: "SvgVisual",
+                        props: { title: "4 × 4 残差重建", svg: truncatedSvg },
+                      },
+                    },
+                  },
+                },
+              },
+            }}
+          />
+        </GenUiHostProvider>,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    });
+
+    expect(host.textContent).not.toContain("矢量图已拦截");
+    const svgEl = host.querySelector('[data-slot="gen-ui-svg-canvas"] svg');
+    expect(svgEl).not.toBeNull();
+    expect(svgEl!.querySelectorAll("rect").length).toBe(110);
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });
