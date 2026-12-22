@@ -12,6 +12,19 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.10] - 2026-12-22
+
+### Added
+- **声明式 GenUI 升级至 34 种内置组件与原生桌面交互质感**：
+  - 新增原生 **`Heatmap`** 矩阵热力图组件：支持二维矩阵或一维数组+列数、正负双色发散（`diverging`）与单色渐变（`sequential`）色阶、全语义主题色自适应及单元格悬浮坐标/数值即时读数，大幅降低科学/算法矩阵可视化 Token 消耗并适配明暗双主题。
+  - 表达式引擎新增 `at(arr, idx)` 与 `pick(idx, ...)` 查表函数，放宽表达式嵌套深度至 64、Token 上限至 1024；同步更新 `generative-ui` 技能与 `present_gen_ui` 工具引导（推荐 `Heatmap`、数组/函数查表与 SVG 语义色）。
+  - `Slider` 升级为 BeUI `InlineSlider`、`Select` 升级为 BeUI `Select`（彻底消除暗色模式下系统原生白底下拉框）、`Chart` 折线/面积图新增悬浮十字线与语义 Tooltip、`Math` 升级为按需懒加载 KaTeX 渲染、`Compare` 补齐 `metrics` 展示、`Stack`/`Grid` 兼容数字 `gap`。
+  - `SvgVisual` 新增一键**复制 SVG** 与**导出 `.svg`** 按钮；宽画布展开与正文内联卡片实现 **0ms 双向状态同步**；`patch_gen_ui` 增量更新后自动将旧快照折叠为单行「已由下方增量更新替换」（可点击展开查看旧版）。
+
+### Fixed
+- **彻底修复 `SvgVisual` 大图被静默截断导致的「SVG XML 语法解析失败」**：解除 `shared/gen-ui.ts` 对 `SvgVisual`（放行至统一 48 KiB 上限，节点上限提至 800）与 `CodeBlock`/`Diagram`（24 KiB）的 8000 字符通用文本硬截断，补充 SVG 表达式插值 XML 自动转义与裸 `&` 规范化，并在父组件重渲染时稳定保活用户交互状态。
+- **修复点击右侧消息目录条（或锚点/插话跳转）时顶部工具栏被滚出可视区的问题**：将 `MessageScroller`、`AcpMarkdown` 与 `SteerReceipts` 的跳转逻辑由会穿透祖先容器的 `scrollIntoView()` 改为严格限定在消息视口内的 `scrollTo()`，并将 `App.tsx` 外层工作台容器切换为禁止程序滚动的 `overflow-clip`。
+
 ## [0.3.9] - 2026-12-22
 
 ### Changed
