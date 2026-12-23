@@ -199,7 +199,7 @@ export const DeepSeekCredentialsDialog: React.FC<DeepSeekCredentialsDialogProps>
         </div>
 
         {(msg || error) && (
-          <div className={`rounded-lg px-3 py-2 text-xs ${error ? "bg-destructive/10 text-destructive" : "bg-emerald-500/10 text-emerald-500"}`}>
+          <div className={`rounded-lg px-3 py-2 text-xs ${error ? "bg-destructive/10 text-destructive" : "bg-success/10 text-success"}`}>
             {error || msg}
           </div>
         )}

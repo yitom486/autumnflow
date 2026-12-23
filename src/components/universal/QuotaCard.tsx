@@ -201,17 +201,17 @@ export const QuotaCard: React.FC<QuotaCardProps> = ({
     const used = window.usedPercent !== undefined ? Math.max(0, Math.min(100, Math.round(window.usedPercent))) : (100 - left);
     const colorClass =
       left > 40
-        ? "bg-emerald-500"
+        ? "bg-success"
         : left > 15
-        ? "bg-amber-500"
-        : "bg-rose-500";
+        ? "bg-warning"
+        : "bg-destructive";
 
     const badgeColor =
       left > 40
-        ? "text-emerald-500 bg-emerald-500/10"
+        ? "text-success bg-success/10"
         : left > 15
-        ? "text-amber-500 bg-amber-500/10"
-        : "text-rose-500 bg-rose-500/10";
+        ? "text-warning bg-warning/10"
+        : "text-destructive bg-destructive/10";
 
     const resetText = window.resetsAt
       ? String(window.resetsAt)
@@ -255,22 +255,22 @@ export const QuotaCard: React.FC<QuotaCardProps> = ({
               {cleanTitle}
             </span>
             {cleanPlan && (
-              <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-emerald-500/10 text-emerald-500 border border-emerald-500/20">
+              <span className="px-1.5 py-0.2 rounded text-[10px] font-medium bg-success/10 text-success border border-success/20">
                 {cleanPlan}
               </span>
             )}
             {status === "ok" && (
-              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[9px] bg-emerald-500/10 text-emerald-500">
+              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[9px] bg-success/10 text-success">
                 <CheckCircle2 className="w-2.5 h-2.5" /> 正常
               </span>
             )}
             {status === "warning" && (
-              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[9px] bg-amber-500/10 text-amber-500">
+              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[9px] bg-warning/10 text-warning">
                 <AlertTriangle className="w-2.5 h-2.5" /> 临界
               </span>
             )}
             {status === "exhausted" && (
-              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[9px] bg-rose-500/10 text-rose-500">
+              <span className="inline-flex items-center gap-0.5 px-1 py-0.2 rounded text-[9px] bg-destructive/10 text-destructive">
                 已耗尽
               </span>
             )}
@@ -311,7 +311,7 @@ export const QuotaCard: React.FC<QuotaCardProps> = ({
 
       {/* 警告消息 */}
       {message && (
-        <div className="px-2 py-1.5 rounded bg-amber-500/10 border border-amber-500/20 text-[10px] text-amber-500 flex items-center gap-1.5">
+        <div className="px-2 py-1.5 rounded bg-warning/10 border border-warning/20 text-[10px] text-warning flex items-center gap-1.5">
           <AlertTriangle className="w-3 h-3 shrink-0" />
           <span>{message}</span>
         </div>
@@ -328,7 +328,7 @@ export const QuotaCard: React.FC<QuotaCardProps> = ({
               {groupName && (
                 <div className="flex items-center justify-between text-[11px] font-medium text-foreground/85 pb-0.5 border-b border-border/40">
                   <span className="flex items-center gap-1.5 font-semibold">
-                    <Sparkles className={cn("w-3 h-3", isGemini ? "text-emerald-500" : "text-sky-500")} />
+                    <Sparkles className={cn("w-3 h-3", isGemini ? "text-success" : "text-primary")} />
                     {groupName}
                   </span>
                   <span className="text-[10px] text-muted-foreground">
@@ -364,7 +364,7 @@ export const QuotaCard: React.FC<QuotaCardProps> = ({
           </span>
           <span className="font-mono font-medium text-foreground flex items-center gap-1.5">
             {credits.unlimited || credits.balance === "unlimited" ? (
-              <span className="text-emerald-500 flex items-center gap-0.5">
+              <span className="text-success flex items-center gap-0.5">
                 <Sparkles className="w-3 h-3" />
                 无限制 (Unlimited)
               </span>

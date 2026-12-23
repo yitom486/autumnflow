@@ -73,7 +73,7 @@ function DitherMark({
   reduce: boolean;
 }) {
   if (status === "complete") {
-    return <Check aria-hidden="true" className="size-3.5 text-emerald-500" />;
+    return <Check aria-hidden="true" className="size-3.5 text-success" />;
   }
 
   if (status === "error") {
@@ -137,7 +137,7 @@ function DitherField({
       canvas.width = Math.round(width * dpr);
       canvas.height = Math.round(height * dpr);
       context.setTransform(dpr, 0, 0, dpr, 0, 0);
-      dotColor = window.getComputedStyle(canvas).color || "#888888";
+      dotColor = window.getComputedStyle(canvas).color || "rgb(136, 136, 136)";
       pointer.x = width / 2;
       pointer.y = height / 2;
       pointer.targetX = pointer.x;

@@ -20,7 +20,6 @@ import {
   type CommitObserver,
   type ConversationId,
   type Cursor,
-  type EntryId,
   type Observation,
   type Observer,
   type Session,
@@ -40,12 +39,8 @@ import {
   type ConversationCatalogRow,
   type ConversationCatalogState,
   type ConversationMetaState,
-  type ConversationOrigin,
   type CustomAgentRecord,
   type CustomAgentsState,
-  type DurableImage,
-  type DurablePromptBlock,
-  type HostApprovalMode,
   type InboxItemState,
   type InboxState,
   type LiveTurnState,
@@ -57,7 +52,6 @@ import {
   type SystemEntryData,
   type TranscriptEntryView,
   type TurnEntryData,
-  type TurnTerminalStatus,
   type UserEntryData,
   type WorkspacesState,
 } from "../../shared/durable-types";
@@ -79,210 +73,71 @@ import {
   AfSystemEntry,
   AfTurnEntry,
   AfUserEntry,
-  toTranscriptEntryView,
 } from "./entries";
 import { ToolOutputSpool } from "./output-spool";
+import {
+  asConversationId,
+  asEntryId,
+  asSubmissionId,
+  catalogRowFromMeta,
+  dedupUserImages,
+  deriveTitleFromText,
+  finalizeSettledToolCalls,
+  type BeginTurnInput,
+  type CreateConversationInput,
+  type EnqueueSubmissionInput,
+  type OpenDurableKernelOptions,
+  type OrphanConversationRepairReport,
+  type PromptAdmission,
+  type RestartRecoveryReport,
+  type SettleTurnInput,
+  type StartedQueuedTurn,
+  type StartedTurn,
+  type TurnUsageSample,
+} from "./kernel-helpers";
+import {
+  recoverKernelAfterRestart,
+  repairOrphanKernelConversations,
+} from "./kernel-recovery";
+import {
+  readKernelEntriesWindow,
+  readKernelTurnUsageSamples,
+} from "./kernel-analytics";
+import {
+  addPendingElicitation,
+  addPendingPermission,
+  clearPendingInteractions,
+  removePendingElicitation,
+  removePendingPermission,
+  updatePendingElicitationStatus,
+} from "./kernel-interactions";
+import {
+  claimSteerOp,
+  clearInboxOp,
+  enqueueSubmissionOp,
+  finishSteerOp,
+  popNextInboxItemOp,
+  prioritizeSubmissionOp,
+  queuePromptTx,
+  updateQueueOp,
+  withdrawSubmissionOp,
+  type QueueUpdateChange,
+} from "./kernel-queue";
 
-export interface OpenDurableKernelOptions {
-  /** SQLite file path or `":memory:"` for tests. Defaults to `<appHome>/autumnflow.sqlite`. */
-  dbPath?: string;
-  /** Directory for spilled tool outputs. Defaults to `<appHome>/tool-outputs`. */
-  toolOutputsDir?: string;
-  /** Wall clock injection for deterministic tests. */
-  now?: () => number;
-  /** Deferred commit persistence window for streaming progress (default 250ms). */
-  persistWithinMs?: number;
-  context?: Context;
-}
-
-export interface CreateConversationInput {
-  agentId: string;
-  externalSessionId?: string | null;
-  cwd?: string | null;
-  additionalDirectories?: string[];
-  title?: string | null;
-  origin?: ConversationOrigin;
-  parentConversationId?: number | null;
-  parentExternalSessionId?: string | null;
-  codeMode?: boolean;
-  approvalMode?: HostApprovalMode;
-  mcpServers?: unknown[];
-}
-
-export interface EnqueueSubmissionInput {
-  interrupt?: boolean;
-  requestId?: string;
-  text: string;
-  displayText?: string;
-  blocks: DurablePromptBlock[];
-  images?: DurableImage[];
-}
-
-export interface BeginTurnInput extends EnqueueSubmissionInput {
-  turnId?: string;
-  statusHint?: string | null;
-  /** Skip appending a user prompt entry (used for delegated subagent turns). */
-  omitUserEntry?: boolean;
-}
-
-interface StartedTurn {
-  turnId: string;
-  userEntryId: number;
-  submissionId: number;
-  duplicate: boolean;
-}
-
-type PromptAdmission =
-  | ({ outcome: "started" } & StartedTurn)
-  | { outcome: "queued"; submissionId: number; duplicate: boolean; interruptFor?: string };
-
-interface StartedQueuedTurn {
-  turn: StartedTurn;
-  prompt: InboxItemState;
-}
-
-export interface SettleTurnInput {
-  turnId: string;
-  status: TurnTerminalStatus;
-  stopReason?: string | null;
-  errorMessage?: string | null;
-  errorKind?: string | null;
-  errorNextAction?: string | null;
-  externalTurnId?: string | null;
-  finalUsage?: Partial<NonNullable<TurnEntryData["usage"]>> | null;
-  shouldStartNext?: () => boolean;
-}
-
-export interface RestartRecoveryReport {
-  recoveredConversations: number[];
-  preservedInboxItems: number;
-  recoveredBackgroundTaskConversations: number[];
-}
-
-export interface OrphanConversationRepairReport {
-  adoptedConversations: Array<{ conversationId: number; cwd: string }>;
-  prunedConversations: number[];
-}
-
-/** Empty unfiled placeholders older than this are safe to remove at boot. */
-const EMPTY_ORPHAN_GRACE_MS = 60 * 60 * 1000;
-
-/** Read the workspace recorded on a tool call, when the agent provided one. */
-function toolCallCwd(rawInput: TurnEntryData["toolCalls"][number]["rawInput"]): string | null {
-  if (rawInput === null || typeof rawInput !== "object" || Array.isArray(rawInput)) return null;
-  const cwd = rawInput["cwd"];
-  if (typeof cwd !== "string") return null;
-  const trimmed = cwd.trim();
-  if (!/^(?:\/|[A-Za-z]:[\\/]|\\\\)/.test(trimmed)) return null;
-  return trimmed;
-}
-
-function dedupUserImages(
-  blocks: readonly DurablePromptBlock[],
-  images: readonly DurableImage[] | undefined,
-): DurableImage[] {
-  if (!images || images.length === 0) return [];
-  const blockSrcs = new Set<string>();
-  for (const b of blocks) {
-    if (b.type === "image") {
-      blockSrcs.add(b.data.startsWith("data:") ? b.data : `data:${b.mimeType};base64,${b.data}`);
-    }
-  }
-  if (blockSrcs.size > 0 && images.every((img) => blockSrcs.has(img.src))) {
-    return [];
-  }
-  return [...images];
-}
-
-export function asConversationId(id: number): ConversationId {
-  return id as ConversationId;
-}
-
-export function asEntryId(id: number): EntryId {
-  return id as EntryId;
-}
-
-export function asSubmissionId(id: number): SubmissionId {
-  return id as SubmissionId;
-}
-
-function deriveTitleFromText(raw: string): string | null {
-  const cleaned = raw
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/`([^`]*)`/g, "$1")
-    .replace(/!\[[^\]]*\]\([^)]*\)/g, " ")
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/[*_]{1,3}/g, "")
-    .replace(/^[ \t]*#{1,6}[ \t]+/gm, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  if (!cleaned) return null;
-  const chars = Array.from(cleaned);
-  return chars.slice(0, 48).join("") + (chars.length > 48 ? "…" : "");
-}
-
-function finalizeSettledToolCalls(
-  toolCalls: readonly LiveTurnState["toolCalls"][number][],
-  status: TurnTerminalStatus,
-  ts: number,
-): LiveTurnState["toolCalls"] {
-  let fallbackStatus: "completed" | "failed" | "cancelled";
-  switch (status) {
-    case "done":
-      fallbackStatus = "completed";
-      break;
-    case "error":
-      fallbackStatus = "failed";
-      break;
-    case "cancelled":
-    case "interrupted":
-      fallbackStatus = "cancelled";
-      break;
-    default: {
-      const _exhaustive: never = status;
-      fallbackStatus = _exhaustive;
-    }
-  }
-
-  return toolCalls.map((tc) => ({
-    ...tc,
-    status:
-      tc.status === "pending" || tc.status === "in_progress" || tc.status === "running"
-        ? fallbackStatus
-        : tc.status,
-    completedAt: tc.completedAt ?? ts,
-  }));
-}
-
-function catalogRowFromMeta(
-  conversationId: number,
-  meta: Readonly<ConversationMetaState>,
-  flags: {
-    running: boolean;
-    awaitingInteraction: boolean;
-    queuedCount: number;
-    lastTurnStatus?: TurnTerminalStatus | null;
-    hasMessages?: boolean;
-  },
-): ConversationCatalogRow {
-  return {
-    conversationId,
-    agentId: meta.agentId,
-    externalSessionId: meta.externalSessionId,
-    cwd: meta.cwd,
-    title: meta.title,
-    origin: meta.origin,
-    parentConversationId: meta.parentConversationId,
-    running: flags.running,
-    awaitingInteraction: flags.awaitingInteraction,
-    queuedCount: flags.queuedCount,
-    lastTurnStatus: flags.lastTurnStatus ?? null,
-    createdAt: meta.createdAt,
-    updatedAt: meta.updatedAt,
-    lastMessageAt: meta.lastMessageAt ?? null,
-    ...(flags.hasMessages !== undefined ? { hasMessages: flags.hasMessages } : {}),
-  };
-}
+export {
+  asConversationId,
+  asEntryId,
+  asSubmissionId,
+  type BeginTurnInput,
+  type CreateConversationInput,
+  type EnqueueSubmissionInput,
+  type OpenDurableKernelOptions,
+  type OrphanConversationRepairReport,
+  type QueueUpdateChange,
+  type RestartRecoveryReport,
+  type SettleTurnInput,
+  type TurnUsageSample,
+};
 
 export class AutumnFlowDurableKernel {
   readonly db: NodeSqliteDatabase;
@@ -361,141 +216,8 @@ export class AutumnFlowDurableKernel {
    * `af.turn (status: "interrupted")` entry, stale interaction requests cleared,
    * and queued prompts in `InboxDoc` preserved.
    */
-  async recoverAfterRestart(ctx: Context = BACKGROUND_CONTEXT): Promise<RestartRecoveryReport> {
-    const recoveredConversations: number[] = [];
-    const recoveredBackgroundTaskConversations: number[] = [];
-    let preservedInboxItems = 0;
-
-    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
-    if (!catalog) {
-      return { recoveredConversations, preservedInboxItems, recoveredBackgroundTaskConversations };
-    }
-
-    for (const row of Object.values(catalog.byId)) {
-      const convId = asConversationId(row.conversationId);
-      const live = await this.session.snapshot(LiveTurnDoc, convId, ctx);
-      const inbox = await this.session.snapshot(InboxDoc, convId, ctx);
-      const interactions = await this.session.snapshot(PendingInteractionsDoc, convId, ctx);
-      const bgTasks = await this.session.snapshot(BackgroundTasksDoc, convId, ctx);
-      preservedInboxItems += inbox?.items.length ?? 0;
-
-      const needsLiveRecovery = Boolean(live?.active);
-      const needsInteractionClear =
-        (interactions?.permissions.length ?? 0) > 0 || (interactions?.elicitations.length ?? 0) > 0;
-      const needsBgRecovery = Boolean(
-        bgTasks?.items.some((item) => item.status === "running"),
-      );
-      const needsCatalogFix = row.running || row.awaitingInteraction;
-
-      if (!needsLiveRecovery && !needsInteractionClear && !needsBgRecovery && !needsCatalogFix) {
-        continue;
-      }
-
-      await this.session.commit(async (tx) => {
-        const ts = this.now();
-        const liveDraft = await tx.doc(LiveTurnDoc, convId);
-        const interDraft = await tx.doc(PendingInteractionsDoc, convId);
-        const bgDraft = await tx.doc(BackgroundTasksDoc, convId);
-        const metaDraft = await tx.doc(ConversationMetaDoc, convId);
-        const inboxDraft = await tx.doc(InboxDoc, convId);
-        const catDraft = await tx.doc(ConversationCatalogDoc);
-
-        delete inboxDraft.interruptFor;
-        if (liveDraft.active && liveDraft.turnId) {
-          const turnData: TurnEntryData = {
-            turnId: liveDraft.turnId,
-            externalTurnId: liveDraft.externalTurnId,
-            userEntryId: liveDraft.userEntryId,
-            status: "interrupted",
-            stopReason: "interrupted",
-            errorMessage: "宿主进程在本轮完成前异常退出；已保留中断前的全部进度，重启后将自动接续或可手动「继续执行」。",
-            errorKind: "interrupted",
-            errorNextAction: "retry",
-            text: liveDraft.text,
-            progressText: liveDraft.progressText || null,
-            thought: liveDraft.thought || null,
-            thoughtTiming: liveDraft.thoughtTiming
-              ? {
-                  startedAt: liveDraft.thoughtTiming.startedAt,
-                  completedAt: liveDraft.thoughtTiming.completedAt ?? ts,
-                }
-              : null,
-            toolCalls: finalizeSettledToolCalls(liveDraft.toolCalls, "interrupted", ts),
-            plan: [...liveDraft.plan],
-            contentBlocks: [...liveDraft.contentBlocks],
-            artifacts: [...liveDraft.artifacts],
-            images: [...liveDraft.images],
-            usage: liveDraft.usage,
-            model: liveDraft.model,
-            mode: liveDraft.mode,
-            startedAt: liveDraft.startedAt ?? ts,
-            completedAt: ts,
-          };
-          await tx.appendEntry(AfTurnEntry, convId, { data: turnData });
-          if (liveDraft.submissionId !== null) {
-            tx.settleSubmission(asSubmissionId(liveDraft.submissionId), {
-              status: "unanswered",
-              reason: "host_restarted",
-            });
-          }
-          if (liveDraft.usage) {
-            metaDraft.usage = mergeDurableUsage(metaDraft.usage, liveDraft.usage);
-          }
-          metaDraft.updatedAt = ts;
-          Object.assign(liveDraft, emptyLiveTurnState());
-          recoveredConversations.push(row.conversationId);
-        }
-
-        if (needsBgRecovery) {
-          const interruptedTitles: string[] = [];
-          bgDraft.items = bgDraft.items.map((item) => {
-            if (item.status !== "running") return item;
-            interruptedTitles.push(item.title);
-            return {
-              ...item,
-              status: "interrupted",
-              updatedAt: ts,
-              completedAt: ts,
-              canStop: false,
-              summary: item.summary
-                ? `${item.summary}（因进程重启或关机中断）`
-                : "因宿主进程重启或关机中断",
-            };
-          });
-          if (interruptedTitles.length > 0) {
-            recoveredBackgroundTaskConversations.push(row.conversationId);
-            await tx.appendEntry(AfSystemEntry, convId, {
-              data: {
-                kind: "background_task",
-                text: `以下后台任务因进程重启或关机中断：${interruptedTitles.join("、")}。重启后将自动接续或可手动「继续执行」。`,
-                createdAt: ts,
-              },
-            });
-            metaDraft.updatedAt = ts;
-          }
-        }
-
-        interDraft.permissions = [];
-        interDraft.elicitations = [];
-
-        const key = String(row.conversationId);
-        if (catDraft.byId[key]) {
-          catDraft.byId[key].running = false;
-          catDraft.byId[key].awaitingInteraction = false;
-          catDraft.byId[key].queuedCount = inboxDraft.items.length;
-          if (needsLiveRecovery) {
-            catDraft.byId[key].lastTurnStatus = "interrupted";
-          }
-          catDraft.byId[key].updatedAt = metaDraft.updatedAt || ts;
-        }
-      }, ctx);
-    }
-
-    return {
-      recoveredConversations,
-      preservedInboxItems,
-      recoveredBackgroundTaskConversations,
-    };
+  recoverAfterRestart(ctx: Context = BACKGROUND_CONTEXT): Promise<RestartRecoveryReport> {
+    return recoverKernelAfterRestart(this.session, this.now, ctx);
   }
 
   /**
@@ -506,77 +228,22 @@ export class AutumnFlowDurableKernel {
    * Adopt a workspace when the transcript names exactly one, and prune empty
    * untitled placeholders that never received a message.
    */
-  async repairOrphanConversations(
+  repairOrphanConversations(
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<OrphanConversationRepairReport> {
-    const report: OrphanConversationRepairReport = {
-      adoptedConversations: [],
-      prunedConversations: [],
-    };
-    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
-    if (!catalog) return report;
-    const now = this.now();
-
-    for (const row of Object.values(catalog.byId)) {
-      if (
-        row.origin === "subagent" ||
-        row.parentConversationId !== null ||
-        row.running ||
-        row.awaitingInteraction ||
-        row.queuedCount > 0
-      ) {
-        continue;
-      }
-
-      if (row.cwd) {
-        // Also prune abandoned empty untitled created conversations on startup
-        // (e.g. opened to load models or settings and left without sending a message).
-        if (row.origin === "created" && !row.title && row.hasMessages !== true && now - row.updatedAt >= 30_000) {
-          const { entries } = await this.readEntriesWindow(row.conversationId, { limit: 1 }, ctx);
-          if (entries.length === 0) {
-            await this.deleteConversation(row.conversationId, ctx);
-            report.prunedConversations.push(row.conversationId);
-          }
-        }
-        continue;
-      }
-
-      const { entries } = await this.readEntriesWindow(
-        row.conversationId,
-        { limit: 500 },
-        ctx,
-      );
-
-      if (entries.length === 0) {
-        if (!row.title && now - row.updatedAt >= EMPTY_ORPHAN_GRACE_MS) {
-          await this.deleteConversation(row.conversationId, ctx);
-          report.prunedConversations.push(row.conversationId);
-        }
-        continue;
-      }
-
-      const observedCwds = new Set<string>();
-      for (const entry of entries) {
-        if (entry.kind !== "af.turn") continue;
-        for (const call of entry.data.toolCalls) {
-          const cwd = toolCallCwd(call.rawInput);
-          if (cwd) observedCwds.add(cwd);
-        }
-      }
-
-      if (observedCwds.size !== 1) continue;
-      const [cwd] = observedCwds;
-      await this.updateMeta(
-        row.conversationId,
-        (draft) => {
-          draft.cwd = cwd;
-        },
-        ctx,
-      );
-      report.adoptedConversations.push({ conversationId: row.conversationId, cwd });
-    }
-
-    return report;
+    return repairOrphanKernelConversations(
+      {
+        session: this.session,
+        now: this.now,
+        readEntriesWindow: (conversationId, options, readCtx) =>
+          this.readEntriesWindow(conversationId, options, readCtx),
+        updateMeta: (conversationId, updater, updateCtx) =>
+          this.updateMeta(conversationId, updater, updateCtx),
+        deleteConversation: (conversationId, deleteCtx) =>
+          this.deleteConversation(conversationId, deleteCtx),
+      },
+      ctx,
+    );
   }
 
   // ── Conversations & Catalog ──
@@ -772,225 +439,52 @@ export class AutumnFlowDurableKernel {
 
   // ── Durable Submissions & Inbox Queue ──
 
-  async enqueueSubmission(
+  enqueueSubmission(
     conversationId: number,
     input: EnqueueSubmissionInput,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<{ duplicate: boolean; submission: SubmissionRecord; item: InboxItemState }> {
-    const convId = asConversationId(conversationId);
-    const requestId = input.requestId?.trim() || `req-${randomUUID()}`;
-    return this.session.commit(async (tx) => {
-      const existing = await tx.submissionByRequest(convId, requestId);
-      const inboxDraft = await tx.doc(InboxDoc, convId);
-      if (existing) {
-        const found = inboxDraft.items.find((i) => i.submissionId === Number(existing.id));
-        return {
-          duplicate: true,
-          submission: existing,
-          item:
-            found ?? {
-              submissionId: Number(existing.id),
-              requestId,
-              text: input.text,
-              displayText: input.displayText ?? input.text,
-              blocks: input.blocks,
-              images: dedupUserImages(input.blocks, input.images),
-              createdAt: this.now(),
-            },
-        };
-      }
-
-      const queued = await this.queuePrompt(tx, convId, { ...input, requestId });
-      return { duplicate: false, ...queued };
-    }, ctx);
+    return enqueueSubmissionOp(this.session, this.now, conversationId, input, ctx);
   }
 
-  private async queuePrompt(
-    tx: Tx,
-    conversationId: ConversationId,
-    input: EnqueueSubmissionInput & { requestId: string },
-  ) {
-    const submission = await tx.createSubmission({
-      type: "input",
-      status: "queued",
-      conversationId,
-      requestId: input.requestId,
-    });
-    const createdAt = this.now();
-    const item: InboxItemState = {
-      submissionId: Number(submission.id),
-      requestId: input.requestId,
-      text: input.text,
-      displayText: input.displayText ?? input.text,
-      blocks: input.blocks,
-      images: dedupUserImages(input.blocks, input.images),
-      createdAt,
-    };
-    const inbox = await tx.doc(InboxDoc, conversationId);
-    inbox.items.push(item);
-    const catalog = await tx.doc(ConversationCatalogDoc);
-    const row = catalog.byId[String(conversationId)];
-    if (row) {
-      row.queuedCount = inbox.items.length;
-      row.updatedAt = createdAt;
-    }
-    return { submission, item };
-  }
-
-  async withdrawSubmission(
+  withdrawSubmission(
     conversationId: number,
     submissionId: number,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<boolean> {
-    const convId = asConversationId(conversationId);
-    return this.session.commit(async (tx) => {
-      const inboxDraft = await tx.doc(InboxDoc, convId);
-      const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
-      if (idx < 0 || inboxDraft.steeringId === submissionId) return false;
-      if (idx === 0) delete inboxDraft.interruptFor;
-      inboxDraft.items.splice(idx, 1);
-      tx.settleSubmission(asSubmissionId(submissionId), {
-        status: "unanswered",
-        reason: "withdrawn",
-      });
-      const catDraft = await tx.doc(ConversationCatalogDoc);
-      const catRow = catDraft.byId[String(conversationId)];
-      if (catRow) catRow.queuedCount = inboxDraft.items.length;
-      return true;
-    }, ctx);
+    return withdrawSubmissionOp(this.session, conversationId, submissionId, ctx);
   }
 
   /** Move a queued inbox item to the front of the FIFO queue (index 0). */
-  async prioritizeSubmission(
+  prioritizeSubmission(
     conversationId: number,
     submissionId: number,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<boolean> {
-    const convId = asConversationId(conversationId);
-    return this.session.commit(async (tx) => {
-      const inboxDraft = await tx.doc(InboxDoc, convId);
-      const idx = inboxDraft.items.findIndex((item) => item.submissionId === submissionId);
-      if (idx <= 0 || inboxDraft.steeringId || inboxDraft.interruptFor) return false;
-      const [item] = inboxDraft.items.splice(idx, 1);
-      inboxDraft.items.unshift(item);
-      return true;
-    }, ctx);
+    return prioritizeSubmissionOp(this.session, conversationId, submissionId, ctx);
   }
 
-  async updateQueue(
-    conversationId: number,
-    change: {
-      action: "pause" | "resume" | "move" | "edit" | "interrupt";
-      submissionId?: number;
-      position?: number;
-      text?: string;
-      previous?: string;
-    },
-  ) {
-    const id = asConversationId(conversationId);
-    return this.session.commit(async (tx) => {
-      const inbox = await tx.doc(InboxDoc, id);
-      const live = await tx.doc(LiveTurnDoc, id);
-      if (inbox.steeringId || inbox.interruptFor) return null;
-      if (change.action === "pause" || change.action === "resume") {
-        inbox.paused = change.action === "pause";
-        return { interruptFor: null };
-      }
-      const idx = inbox.items.findIndex((i) => i.submissionId === change.submissionId);
-      if (idx < 0) return null;
-      const item = inbox.items[idx];
-      if (change.action === "edit") {
-        const text = change.text?.trim();
-        if (!text || (change.previous !== undefined && item.text !== change.previous)) return null;
-        const first = item.blocks[0];
-        if (first?.type === "text" && first.text === item.text) first.text = text;
-        else item.blocks.unshift({ type: "text", text });
-        item.text = text;
-        item.displayText = text;
-      } else {
-        const position = change.action === "interrupt" ? 0 : change.position;
-        if (position === undefined || !Number.isInteger(position) || position < 0 || position >= inbox.items.length)
-          return null;
-        const [moved] = inbox.items.splice(idx, 1);
-        inbox.items.splice(position, 0, moved);
-        if (change.action === "interrupt") {
-          if (live.active && live.turnId) {
-            inbox.interruptFor = live.turnId;
-            return { interruptFor: live.turnId };
-          }
-          inbox.paused = false;
-        }
-      }
-      return { interruptFor: null };
-    }, BACKGROUND_CONTEXT);
+  updateQueue(conversationId: number, change: QueueUpdateChange) {
+    return updateQueueOp(this.session, conversationId, change);
   }
 
-  // Claim before calling the remote runtime. The normal drain and other windows
-  // must never dispatch or withdraw this item while its acknowledgement is pending.
-  async claimSteer(conversationId: number, submissionId: number, turnId: string) {
-    const id = asConversationId(conversationId);
-    return this.session.commit(async (tx) => {
-      const live = await tx.doc(LiveTurnDoc, id);
-      const inbox = await tx.doc(InboxDoc, id);
-      const item = inbox.items.find((i) => i.submissionId === submissionId);
-      if (!item || !live.active || live.turnId !== turnId || inbox.steeringId || inbox.interruptFor) return null;
-      inbox.steeringId = submissionId;
-      return copyJson(item) as InboxItemState;
-    }, BACKGROUND_CONTEXT);
+  claimSteer(conversationId: number, submissionId: number, turnId: string) {
+    return claimSteerOp(this.session, conversationId, submissionId, turnId);
   }
 
-  async finishSteer(conversationId: number, submissionId: number, sent: boolean) {
-    const id = asConversationId(conversationId);
-    return this.session.commit(async (tx) => {
-      const inbox = await tx.doc(InboxDoc, id);
-      if (inbox.steeringId !== submissionId) return false;
-      delete inbox.steeringId;
-      const row = (await tx.doc(ConversationCatalogDoc)).byId[String(id)];
-      if (sent) {
-        inbox.items = inbox.items.filter((item) => item.submissionId !== submissionId);
-        tx.settleSubmission(asSubmissionId(submissionId), { status: "unanswered", reason: "steered" });
-        if (row) row.queuedCount = inbox.items.length;
-      } else inbox.paused = true;
-      return sent && !row?.running && row?.lastTurnStatus === "done";
-    }, BACKGROUND_CONTEXT);
+  finishSteer(conversationId: number, submissionId: number, sent: boolean) {
+    return finishSteerOp(this.session, conversationId, submissionId, sent);
   }
 
-  async popNextInboxItem(
+  popNextInboxItem(
     conversationId: number,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<InboxItemState | null> {
-    const convId = asConversationId(conversationId);
-    return this.session.commit(async (tx) => {
-      const inboxDraft = await tx.doc(InboxDoc, convId);
-      if (inboxDraft.steeringId || inboxDraft.paused || inboxDraft.interruptFor) return null;
-      const next = inboxDraft.items.shift() ?? null;
-      const catDraft = await tx.doc(ConversationCatalogDoc);
-      const catRow = catDraft.byId[String(conversationId)];
-      if (catRow) catRow.queuedCount = inboxDraft.items.length;
-      return next ? (copyJson(next) as InboxItemState) : null;
-    }, ctx);
+    return popNextInboxItemOp(this.session, conversationId, ctx);
   }
 
-  async clearInbox(conversationId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
-    const convId = asConversationId(conversationId);
-    return this.session.commit(async (tx) => {
-      const inboxDraft = await tx.doc(InboxDoc, convId);
-      if (inboxDraft.steeringId) throw new Error("插话正在提交，请稍后重试");
-      delete inboxDraft.interruptFor;
-      // Clearing messages does not change the user’s pause preference.
-      const removed = inboxDraft.items.length;
-      for (const item of inboxDraft.items) {
-        tx.settleSubmission(asSubmissionId(item.submissionId), {
-          status: "unanswered",
-          reason: "cleared",
-        });
-      }
-      inboxDraft.items = [];
-      const catDraft = await tx.doc(ConversationCatalogDoc);
-      const catRow = catDraft.byId[String(conversationId)];
-      if (catRow) catRow.queuedCount = 0;
-      return removed;
-    }, ctx);
+  clearInbox(conversationId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<number> {
+    return clearInboxOp(this.session, conversationId, ctx);
   }
 
   // ── Turn Lifecycle (Commit-before-Emit) ──
@@ -1022,7 +516,7 @@ export class AutumnFlowDurableKernel {
       const inbox = await tx.doc(InboxDoc, convId);
       if (input.interrupt && (inbox.steeringId || inbox.interruptFor)) throw new Error("正在处理优先消息，请稍后重试");
       if (live.active || shouldQueue() || (!input.interrupt && (inbox.paused || inbox.steeringId))) {
-        const { submission } = await this.queuePrompt(tx, convId, { ...input, requestId });
+        const { submission } = await queuePromptTx(tx, convId, { ...input, requestId }, this.now);
         if (input.interrupt && live.active && live.turnId) {
           inbox.items.unshift(inbox.items.pop()!);
           inbox.interruptFor = live.turnId;
@@ -1431,116 +925,49 @@ export class AutumnFlowDurableKernel {
 
   // ── Durable Pending Interactions (Permissions & Elicitations) ──
 
-  async addPermission(
+  addPermission(
     conversationId: number,
     permission: PendingPermissionState,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
-    const convId = asConversationId(conversationId);
-    await this.session.commit(async (tx) => {
-      const inter = await tx.doc(PendingInteractionsDoc, convId);
-      if (!inter.permissions.some((p) => p.permissionId === permission.permissionId)) {
-        inter.permissions.push(permission);
-      }
-      const live = await tx.doc(LiveTurnDoc, convId);
-      if (live.active) {
-        live.status = "awaiting_interaction";
-        live.statusHint = permission.kind === "question" ? "等待用户回答问题…" : "等待用户确认授权…";
-      }
-      const cat = await tx.doc(ConversationCatalogDoc);
-      const row = cat.byId[String(conversationId)];
-      if (row) row.awaitingInteraction = true;
-    }, ctx);
+    return addPendingPermission(this.session, conversationId, permission, ctx);
   }
 
-  async removePermission(
+  removePermission(
     conversationId: number,
     permissionId: string,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
-    const convId = asConversationId(conversationId);
-    await this.session.commit(async (tx) => {
-      const inter = await tx.doc(PendingInteractionsDoc, convId);
-      inter.permissions = inter.permissions.filter((p) => p.permissionId !== permissionId);
-      const hasAny = inter.permissions.length > 0 || inter.elicitations.length > 0;
-      const live = await tx.doc(LiveTurnDoc, convId);
-      if (live.active && !hasAny && live.status === "awaiting_interaction") {
-        live.status = "running";
-        live.statusHint = null;
-      }
-      const cat = await tx.doc(ConversationCatalogDoc);
-      const row = cat.byId[String(conversationId)];
-      if (row) row.awaitingInteraction = hasAny;
-    }, ctx);
+    return removePendingPermission(this.session, conversationId, permissionId, ctx);
   }
 
-  async addElicitation(
+  addElicitation(
     conversationId: number,
     elicitation: PendingElicitationState,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
-    const convId = asConversationId(conversationId);
-    await this.session.commit(async (tx) => {
-      const inter = await tx.doc(PendingInteractionsDoc, convId);
-      if (!inter.elicitations.some((e) => e.elicitationId === elicitation.elicitationId)) {
-        inter.elicitations.push(elicitation);
-      }
-      const live = await tx.doc(LiveTurnDoc, convId);
-      if (live.active) {
-        live.status = "awaiting_interaction";
-        live.statusHint = "等待用户回应提问…";
-      }
-      const cat = await tx.doc(ConversationCatalogDoc);
-      const row = cat.byId[String(conversationId)];
-      if (row) row.awaitingInteraction = true;
-    }, ctx);
+    return addPendingElicitation(this.session, conversationId, elicitation, ctx);
   }
 
-  async updateElicitationStatus(
+  updateElicitationStatus(
     conversationId: number,
     elicitationId: string,
     status: "pending" | "accepted",
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
-    const convId = asConversationId(conversationId);
-    await this.session.commit(async (tx) => {
-      const inter = await tx.doc(PendingInteractionsDoc, convId);
-      const target = inter.elicitations.find((e) => e.elicitationId === elicitationId);
-      if (target) target.status = status;
-    }, ctx);
+    return updatePendingElicitationStatus(this.session, conversationId, elicitationId, status, ctx);
   }
 
-  async removeElicitation(
+  removeElicitation(
     conversationId: number,
     elicitationId: string,
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
-    const convId = asConversationId(conversationId);
-    await this.session.commit(async (tx) => {
-      const inter = await tx.doc(PendingInteractionsDoc, convId);
-      inter.elicitations = inter.elicitations.filter((e) => e.elicitationId !== elicitationId);
-      const hasAny = inter.permissions.length > 0 || inter.elicitations.length > 0;
-      const live = await tx.doc(LiveTurnDoc, convId);
-      if (live.active && !hasAny && live.status === "awaiting_interaction") {
-        live.status = "running";
-        live.statusHint = null;
-      }
-      const cat = await tx.doc(ConversationCatalogDoc);
-      const row = cat.byId[String(conversationId)];
-      if (row) row.awaitingInteraction = hasAny;
-    }, ctx);
+    return removePendingElicitation(this.session, conversationId, elicitationId, ctx);
   }
 
-  async clearInteractions(conversationId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
-    const convId = asConversationId(conversationId);
-    await this.session.commit(async (tx) => {
-      const inter = await tx.doc(PendingInteractionsDoc, convId);
-      inter.permissions = [];
-      inter.elicitations = [];
-      const cat = await tx.doc(ConversationCatalogDoc);
-      const row = cat.byId[String(conversationId)];
-      if (row) row.awaitingInteraction = false;
-    }, ctx);
+  clearInteractions(conversationId: number, ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
+    return clearPendingInteractions(this.session, conversationId, ctx);
   }
 
   // ── Session-Scoped Config Docs (Capabilities, Workspaces, Custom Agents) ──
@@ -1608,7 +1035,7 @@ export class AutumnFlowDurableKernel {
    * Read an ordered ascending window of committed transcript entries for
    * `conversationId`, automatically inheriting ancestor entries across forks.
    */
-  async readEntriesWindow(
+  readEntriesWindow(
     conversationId: number,
     options: { limit?: number; beforeEntryId?: number } = {},
     ctx: Context = BACKGROUND_CONTEXT,
@@ -1617,33 +1044,7 @@ export class AutumnFlowDurableKernel {
     hasEarlier: boolean;
     oldestEntryId: number | null;
   }> {
-    const convId = asConversationId(conversationId);
-    const limit = Math.max(1, Math.min(options.limit ?? 60, 500));
-
-    return this.session.commit(async (tx) => {
-      const page = await tx.scanEntries(
-        {
-          conversationId: convId,
-          order: "descending",
-          ...(options.beforeEntryId !== undefined
-            ? { maxEntryId: asEntryId(options.beforeEntryId - 1) }
-            : {}),
-        },
-        limit + 1,
-      );
-      const hasEarlier = page.items.length > limit;
-      const slice = page.items.slice(0, limit).reverse();
-      const entries: TranscriptEntryView[] = [];
-      for (const rec of slice) {
-        const view = toTranscriptEntryView(rec);
-        if (view) entries.push(view);
-      }
-      return {
-        entries,
-        hasEarlier,
-        oldestEntryId: entries.length > 0 ? entries[0].id : null,
-      };
-    }, ctx);
+    return readKernelEntriesWindow(this.session, conversationId, options, ctx);
   }
 
   /**
@@ -1651,125 +1052,12 @@ export class AutumnFlowDurableKernel {
    * Never extracts prompt text, assistant text, tool outputs, or file paths.
    * Deduplicates by monotonic entry ID so forked conversations never double-count ancestry.
    */
-  async readTurnUsageSamples(
+  readTurnUsageSamples(
     windowStartMs: number,
     options: { maxConversations?: number; maxEntriesPerConversation?: number } = {},
     ctx: Context = BACKGROUND_CONTEXT,
-  ): Promise<
-    Array<{
-      entryId: number;
-      conversationId: number;
-      agentId: string;
-      timestampMs: number;
-      usage: TurnEntryData["usage"];
-      toolCalls: Array<{
-        name: string;
-        kind: string;
-        status: string;
-        outputChars: number;
-      }>;
-    }>
-  > {
-    const catalog = await this.session.snapshot(ConversationCatalogDoc, ctx);
-    if (!catalog) return [];
-
-    const maxConversations = Math.max(1, Math.min(options.maxConversations ?? 200, 500));
-    const maxEntriesPerConversation = Math.max(
-      10,
-      Math.min(options.maxEntriesPerConversation ?? 400, 1000),
-    );
-    const pageSize = 100;
-
-    const candidates = Object.values(catalog.byId)
-      .filter((row) => row.updatedAt >= windowStartMs)
-      .sort((left, right) => right.updatedAt - left.updatedAt)
-      .slice(0, maxConversations);
-
-    if (candidates.length === 0) return [];
-
-    const seenEntryIds = new Set<number>();
-    const samples: Array<{
-      entryId: number;
-      conversationId: number;
-      agentId: string;
-      timestampMs: number;
-      usage: TurnEntryData["usage"];
-      toolCalls: Array<{
-        name: string;
-        kind: string;
-        status: string;
-        outputChars: number;
-      }>;
-    }> = [];
-
-    await this.session.commit(async (tx) => {
-      for (const row of candidates) {
-        const convId = asConversationId(row.conversationId);
-        let maxEntryId: EntryId | undefined;
-        let scanned = 0;
-
-        while (scanned < maxEntriesPerConversation) {
-          const remaining = maxEntriesPerConversation - scanned;
-          const limit = Math.min(pageSize, remaining);
-          const page = await tx.scanEntries(
-            {
-              conversationId: convId,
-              order: "descending",
-              ...(maxEntryId !== undefined ? { maxEntryId } : {}),
-            },
-            limit,
-          );
-          if (page.items.length === 0) break;
-          scanned += page.items.length;
-
-          let reachedBeforeWindow = false;
-          for (const rec of page.items) {
-            const entryId = Number(rec.id);
-            if (AfTurnEntry.is(rec)) {
-              const turnTs = rec.data.completedAt || rec.data.startedAt;
-              if (turnTs < windowStartMs && rec.data.startedAt < windowStartMs) {
-                reachedBeforeWindow = true;
-                break;
-              }
-              const rawCalls = Array.isArray(rec.data.toolCalls) ? rec.data.toolCalls : [];
-              if ((rec.data.usage || rawCalls.length > 0) && !seenEntryIds.has(entryId)) {
-                seenEntryIds.add(entryId);
-                // Privacy boundary: keep only tool name/kind/status and numeric output length.
-                const toolCalls = rawCalls.map((call) => {
-                  const outputChars =
-                    typeof call.rawOutput === "string"
-                      ? call.rawOutput.length
-                      : call.rawOutput != null
-                        ? JSON.stringify(call.rawOutput).length
-                        : 0;
-                  return {
-                    name: call.name || call.kind || "tool",
-                    kind: call.kind || "other",
-                    status: call.status || "completed",
-                    outputChars,
-                  };
-                });
-                samples.push({
-                  entryId,
-                  conversationId: row.conversationId,
-                  agentId: row.agentId,
-                  timestampMs: turnTs,
-                  usage: rec.data.usage,
-                  toolCalls,
-                });
-              }
-            }
-          }
-
-          if (reachedBeforeWindow || page.items.length < limit) break;
-          const lastId = Number(page.items[page.items.length - 1].id);
-          if (lastId <= 1) break;
-          maxEntryId = asEntryId(lastId - 1);
-        }
-      }
-    }, ctx);
-
-    return samples;
+  ): Promise<TurnUsageSample[]> {
+    return readKernelTurnUsageSamples(this.session, windowStartMs, options, ctx);
   }
 
   // ── Snapshots & Live Observers (Bridge into Chord Host Facets) ──

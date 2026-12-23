@@ -1,17 +1,15 @@
 import { readTerminalStream } from "@/lib/terminal-stream";
-import { resultSummary, TerminalResultView } from "./TerminalResultView";
+import { resultSummary } from "./TerminalResultView";
 import type { ShellStatus, TerminalResult } from "../../../shared/terminal-context";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Terminal, type ITheme } from "@xterm/xterm";
+import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import { SerializeAddon } from "@xterm/addon-serialize";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import "@xterm/xterm/css/xterm.css";
-import { Terminal as TerminalIcon, X, Maximize2, Minimize2, Trash2, Folder, Square, Search, ChevronUp, ChevronDown, Download, RefreshCw, Power, Plus } from "lucide-react";
-import { Textarea } from "@/components/ui/textarea";
 import { openFile } from "@/lib/workbench-actions";
 import { Button } from "@/components/ui/button";
 import { useQueryClient } from "@tanstack/react-query";
@@ -20,238 +18,58 @@ import { stageTerminalContext } from "@/lib/terminal-attachments";
 import { ptyStatus, ptyResize, ptyWsCandidateBases, buildPtyWsUrl } from "@/lib/universal-api";
 import { apiFetch, getGatewayBase, withTokenQuery } from "@/lib/gateway-auth";
 import { parseWslDistro } from "@/lib/wsl-distro";
+import {
+  TERMINAL_GEOM_KEY,
+  TERMINAL_MIN_H,
+  TERMINAL_MIN_W,
+  TERMINAL_OUTPUT_CAP,
+  applyTerminalCap,
+  buildTerminalExportFilename,
+  buildXtermTheme,
+  clampTerminalGeom,
+  defaultTerminalGeom,
+  errorMessage,
+  isLightTerminalTheme,
+  loadTerminalGeom,
+  moveTerminalGeom,
+  newPtyId,
+  readTerminalCssVars,
+  resizeTerminalGeom,
+  type TerminalCssVars,
+  type TerminalDrawerProps,
+  type TerminalGeom,
+  type TerminalMode,
+  type TerminalReport,
+  type TerminalResizeDir,
+} from "./terminal-drawer-utils";
+import {
+  TerminalPreviewBar,
+  TerminalSearchBar,
+  TerminalTitleBar,
+} from "./TerminalDrawerChrome";
 
-function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-export { parseWslDistro };
-
-/** 抽屉传输模式：pty=真交互 shell；oneshot=单次执行（PTY 不可用时回落）。 */
-export type TerminalMode = "probing" | "pty" | "oneshot";
-
-/** 终端输出写屏上限：超长保留开头和退出信息，避免巨量输出卡死 xterm。 */
-export const TERMINAL_OUTPUT_CAP = 131072;
-
-/**
- * 输出截断（纯函数，可测）：决定本块写多少、是否已触顶。
- * 达到上限后继续读到结束，取消读取会停止正在执行的命令。
- */
-export function applyTerminalCap(
-  written: number,
-  chunk: string,
-  cap: number = TERMINAL_OUTPUT_CAP
-): { write: string; capped: boolean } {
-  if (written >= cap) return { write: "", capped: true };
-  if (written + chunk.length > cap) return { write: chunk.slice(0, cap - written), capped: true };
-  return { write: chunk, capped: false };
-}
-
-/** xterm 配色所需的主题通道（读自 :root 计算样式，随 data-theme 切换）。 */
-export interface TerminalCssVars {
-  background: string;
-  card: string;
-  cardForeground: string;
-  primary: string;
-}
-
-/** 读主题变量；非浏览器/DOM 缺省时回退深色默认（happy-dom 单测走此分支）。 */
-export function readTerminalCssVars(): TerminalCssVars {
-  const fallback: TerminalCssVars = {
-    background: "#121212",
-    card: "#181818",
-    cardForeground: "#f5f5f5",
-    primary: "#f5f5f5",
-  };
-  try {
-    const cs = getComputedStyle(document.documentElement);
-    const pick = (name: string, fb: string) => {
-      const v = cs.getPropertyValue(name).trim();
-      return v ? `hsl(${v})` : fb;
-    };
-    return {
-      background: pick("--background", fallback.background),
-      card: pick("--card", fallback.card),
-      cardForeground: pick("--card-foreground", fallback.cardForeground),
-      primary: pick("--primary", fallback.primary),
-    };
-  } catch {
-    return fallback;
-  }
-}
-
-/** 只有 light 主题是浅色（见 useThemeStore.THEMES），其余 dark/oled/dim 皆深色。 */
-export function isLightTerminalTheme(): boolean {
-  try {
-    return document.documentElement.getAttribute("data-theme") === "light";
-  } catch {
-    return false;
-  }
-}
-
-/**
- * 主题感知 xterm 配色（纯函数，可测）：底/字/光标跟随主题卡片，
- * ANSI 语义色在浅色下压暗保对比（尤其 black/white 必须对调，否则白底看不见）。
- */
-export function buildXtermTheme(vars: TerminalCssVars, light: boolean): ITheme {
-  return {
-    background: vars.card,
-    foreground: vars.cardForeground,
-    cursor: vars.primary,
-    cursorAccent: vars.card,
-    selectionBackground: light ? "rgba(163, 87, 0, 0.2)" : "rgba(255, 166, 4, 0.26)",
-    // xterm 6 默认滑块是不透明浅灰，在深色底上很刺眼；改成跟随明暗的半透明中性色
-    scrollbarSliderBackground: light ? "rgba(0, 0, 0, 0.14)" : "rgba(255, 255, 255, 0.12)",
-    scrollbarSliderHoverBackground: light ? "rgba(0, 0, 0, 0.24)" : "rgba(255, 255, 255, 0.2)",
-    scrollbarSliderActiveBackground: light ? "rgba(0, 0, 0, 0.32)" : "rgba(255, 255, 255, 0.28)",
-    black: light ? "#737373" : "#404040",
-    red: light ? "#dc2626" : "#f87171",
-    green: light ? "#16a34a" : "#4ade80",
-    yellow: light ? "#a16207" : "#facc15",
-    blue: light ? "#2563eb" : "#60a5fa",
-    magenta: light ? "#9333ea" : "#c084fc",
-    cyan: light ? "#0891b2" : "#38bdf8",
-    white: light ? "#262626" : "#fafafa",
-  };
-}
-
-export interface TerminalReport {
-  state: string;
-  shell: string;
-  cwd?: string;
-  restricted: boolean;
-  shareable: boolean;
-  busy: boolean;
-  summary?: string;
-  resultShared: boolean;
-}
-
-export interface TerminalDrawerProps {
-  isOpen: boolean;
-  onClose: () => void;
-  cwd: string | null;
-  shareWith?: number;
-  onReport: (id: string, report: TerminalReport) => void;
-  onStatus?: () => void;
-  /** Stable id for this terminal window (per-window geometry + labels). */
-  windowId: string;
-  docked?: boolean;
-  onDock?: () => void;
-  onOpenGit?: () => void;
-  toolbar?: HTMLElement | null;
-  prefill?: string;
-  onReturn?: () => void;
-  canSend?: boolean;
-  owner: number;
-  /** Short visible label (#1, #2) so multiple windows are distinguishable. */
-  label?: string;
-  /** Stacking order when multiple terminal windows are open. */
-  zIndex?: number;
-  /** Cascade position for a newly opened window (no stored geometry yet). */
-  initialGeom?: TerminalGeom | null;
-  /** Open another independent terminal window. */
-  onNewWindow?: () => void;
-  /** Bring this window to front. */
-  onActivate?: () => void;
-  /** Only the active window consumes card prefills / card cwd. */
-  active?: boolean;
-}
-
-/**
- * 导出文件名（纯函数，可测）：terminal-<目录短名>-<时间戳>.log。
- */
-export function buildTerminalExportFilename(cwd: string, now: number = Date.now()): string {
-  const short = (cwd.split(/[/\\]/).filter(Boolean).pop() || "terminal").replace(/[^\w\-一-鿿]+/g, "_");
-  return `terminal-${short}-${now}.log`;
-}
-
-/** 新 PTY 会话 id（纯函数，可测）：时间戳 + 随机尾。 */
-export function newPtyId(now: number = Date.now(), rand: number = Math.random()): string {
-  return `pty-${now}-${rand.toString(36).slice(2, 8)}`;
-}
-
-/**
- * 工作区是否在 WSL 里：是则返回 distro 名，否则 null（纯函数，可测）。
- * 实现在 `@/lib/wsl-distro`（零依赖，状态栏也用它）；头部已 import 并 re-export。
- */
-
-/** 浮动终端几何（纯函数，可测；组件只负责指针事件接线）。 */
-export interface TerminalGeom {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-}
-
-export const TERMINAL_MIN_W = 380;
-export const TERMINAL_MIN_H = 200;
-const TERMINAL_GEOM_KEY = "acp_terminal_geom";
-
-export function defaultTerminalGeom(vw: number, vh: number): TerminalGeom {
-  const w = Math.min(720, Math.max(TERMINAL_MIN_W, vw - 32));
-  const h = Math.min(340, Math.max(TERMINAL_MIN_H, vh - 200));
-  return { w, h, x: Math.max(8, vw - w - 16), y: Math.max(8, vh - h - 16) };
-}
-
-export function clampTerminalGeom(g: TerminalGeom, vw: number, vh: number): TerminalGeom {
-  const w = Math.min(Math.max(Math.round(g.w), TERMINAL_MIN_W), Math.max(1, vw - 16));
-  const h = Math.min(Math.max(Math.round(g.h), TERMINAL_MIN_H), Math.max(1, vh - 16));
-  return {
-    w,
-    h,
-    x: Math.min(Math.max(Math.round(g.x), 8), Math.max(8, vw - w - 8)),
-    y: Math.min(Math.max(Math.round(g.y), 8), Math.max(8, vh - h - 8)),
-  };
-}
-
-export function moveTerminalGeom(g: TerminalGeom, dx: number, dy: number, vw: number, vh: number): TerminalGeom {
-  return clampTerminalGeom({ ...g, x: g.x + dx, y: g.y + dy }, vw, vh);
-}
-
-export type TerminalResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
-
-export function resizeTerminalGeom(
-  g: TerminalGeom,
-  dir: TerminalResizeDir,
-  dx: number,
-  dy: number,
-  vw: number,
-  vh: number
-): TerminalGeom {
-  let { x, y, w, h } = g;
-  if (dir.includes("e")) w += dx;
-  if (dir.includes("s")) h += dy;
-  if (dir.includes("w")) {
-    x += dx;
-    w -= dx;
-  }
-  if (dir.includes("n")) {
-    y += dy;
-    h -= dy;
-  }
-  // 西/北边触最小尺寸时固定对侧边（x/y 回退多余位移）。
-  if (w < TERMINAL_MIN_W && dir.includes("w")) x -= TERMINAL_MIN_W - w;
-  if (h < TERMINAL_MIN_H && dir.includes("n")) y -= TERMINAL_MIN_H - h;
-  return clampTerminalGeom({ x, y, w, h }, vw, vh);
-}
-
-function loadTerminalGeom(key: string = TERMINAL_GEOM_KEY): TerminalGeom | null {
-  try {
-    const raw = localStorage.getItem(key);
-    if (!raw) return null;
-    const g = JSON.parse(raw) as Partial<TerminalGeom>;
-    if (
-      typeof g.x !== "number" ||
-      typeof g.y !== "number" ||
-      typeof g.w !== "number" ||
-      typeof g.h !== "number"
-    ) {
-      return null;
-    }
-    return { x: g.x, y: g.y, w: g.w, h: g.h };
-  } catch {
-    return null;
-  }
-}
+export {
+  TERMINAL_MIN_H,
+  TERMINAL_MIN_W,
+  TERMINAL_OUTPUT_CAP,
+  applyTerminalCap,
+  buildTerminalExportFilename,
+  buildXtermTheme,
+  clampTerminalGeom,
+  defaultTerminalGeom,
+  isLightTerminalTheme,
+  moveTerminalGeom,
+  newPtyId,
+  parseWslDistro,
+  readTerminalCssVars,
+  resizeTerminalGeom,
+  type TerminalCssVars,
+  type TerminalDrawerProps,
+  type TerminalGeom,
+  type TerminalMode,
+  type TerminalReport,
+  type TerminalResizeDir,
+};
 
 export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
   isOpen,
@@ -1184,186 +1002,60 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
   const compact = !maximized && toolbar;
   const titleBar = (
-    <div
-        className={`${compact ? "h-7 w-full px-1" : "h-8 px-2 border-b border-border"} gap-1 overflow-x-auto flex items-center justify-between text-xs bg-card select-none shrink-0 ${maximized || docked ? "" : dragging ? "cursor-grabbing touch-none" : "cursor-move touch-none"}`}
-        onPointerDown={(e) => {
-          if ((e.target as HTMLElement).closest("button")) return;
-          if (!docked) beginDrag(e, "move");
-        }}
-      >
-        <div className="flex min-w-10 flex-1 items-center gap-1.5 whitespace-nowrap font-medium text-foreground">
-          {!compact && <TerminalIcon className="size-3.5 shrink-0 text-muted-foreground" />}
-          {!compact && <span className="max-w-24 truncate">终端{label ? ` ${label}` : ""}</span>}
-          {shellLabel && !wslDistro ? (
-            <span
-              className="hidden font-mono text-[10px] px-1.5 py-0.5 rounded border text-muted-foreground border-border bg-transparent max-w-[130px] truncate @[560px]:block"
-              title={`实际 shell：${shellLabel}`}
-            >
-              {shellLabel}
-            </span>
-          ) : null}
-          {/* 传输模式徽标：诚实展示当前是真 shell 还是回落 */}
-          <span
-            className={`font-mono text-[10px] px-1.5 py-0.5 rounded border ${
-              mode === "pty"
-                ? "text-muted-foreground border-border bg-transparent"
-                : mode === "oneshot"
-                  ? "text-warning border-warning/40 bg-warning/10"
-                  : "text-muted-foreground border-border/60 bg-muted/40"
-            }`}
-            title={mode === "pty" ? "真 PTY 交互 shell" : mode === "oneshot" ? "单次执行回落（真 PTY 不可用）" : "正在探测真 PTY…"}
-          >
-            {mode === "pty" ? "PTY" : mode === "oneshot" ? "单次" : "…"}
-          </span>
-          {restricted && (
-            <span className="text-xs text-warning" title="当前进程继承了 NoNewPrivs 限制，sudo 无法提权。需要管理员权限时请使用系统终端。">
-              提权受限
-            </span>
-          )}
-          {wslDistro ? (
-            <span
-              className="font-mono text-[10px] px-1.5 py-0.5 rounded border text-muted-foreground border-border bg-transparent"
-              title={`WSL 发行版 ${wslDistro}：终端/git 经 wsl.exe 执行，文件直读 \\\\wsl$`}
-            >
-              WSL · {wslDistro}
-            </span>
-          ) : null}
-          <div className="hidden @[520px]:flex min-w-16 items-center gap-1 text-[11px] text-muted-foreground font-mono px-1 max-w-[300px] truncate">
-            <Folder className="w-3 h-3 shrink-0" />
-            <span className="truncate" title={hasCwd ? (shellCwd ? "当前目录 · " + shellCwd + "\n启动目录 · " : "启动目录 · ") + activeCwd : "未选择工作目录，按 Ctrl+O 选择"}>
-              {shellCwd || (hasCwd ? "启动目录 · " + activeCwd : "未选择工作目录（Ctrl+O 选择）")}
-            </span>
-          </div>
-        </div>
-
-        <div className="ml-auto flex shrink-0 items-center gap-0.5 text-muted-foreground">
-          {result && isOpen && (
-            <TerminalResultView
-              key={result.id}
-              result={result}
-              label={label || "终端"}
-              shell={mode === "oneshot" ? "单次执行" : shellLabel}
-              owner={owner}
-              shared={resultShared}
-              onShare={shareable && shareWith ? (enabled) => setApproved(enabled ? result.id : undefined) : undefined}
-              onAttach={() => setMaximized(false)}
-            />
-          )}
-          {onStatus && <Button size="xs" variant="ghost" onClick={onStatus}>终端状态</Button>}
-          {onOpenGit && <Button size="xs" variant="ghost" onClick={onOpenGit} aria-label="查看终端目录的 Git 变更">Git</Button>}
-          {onReturn && <Button size="xs" variant="outline" onClick={onReturn}>返回当前项目</Button>}
-          {!docked && onDock && <Button size="xs" variant="ghost" onClick={onDock}>停靠</Button>}
-          {ptyDead && mode === "pty" && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => connectPty()}
-              className="h-6 px-1.5 text-[11px] gap-1 text-primary hover:text-primary"
-              title="重连：3 分钟内续接原会话（含 shell 状态），超期或已退出则新建"
-            >
-              <RefreshCw className="w-3 h-3" />
-              <span className="hidden @[780px]:inline">重连</span>
-            </Button>
-          )}
-          {(running || (mode === "pty" && !ptyDead)) && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() => {
-                // PTY 下停止 = 发 SIGINT（\x03），与终端里按 Ctrl+C 等价
-                if (modeRef.current === "pty") {
-                  const ws = wsRef.current;
-                  if (ws && ws.readyState === WebSocket.OPEN) ws.send("\x03");
-                } else {
-                  handleCancel();
-                }
-              }}
-              className="h-6 px-1.5 text-[11px] gap-1 text-destructive hover:text-destructive"
-              title={mode === "pty" ? "发送 Ctrl+C 中断前台程序" : "取消当前命令 (Ctrl+C)"}
-            >
-              <Square className="w-3 h-3 fill-current" />
-              <span className="hidden @[780px]:inline">停止</span>
-            </Button>
-          )}
-          {mode === "pty" && !ptyDead && (
-            <Button
-              size="sm"
-              variant="ghost"
-              disabled={ending}
-              onClick={handleKillPty}
-              className="h-6 w-6 p-0 hover:text-destructive"
-              title="结束 PTY 会话（立即杀 shell；只关窗口由右上 X 负责）"
-            >
-              <Power className="w-3.5 h-3.5" />
-            </Button>
-          )}
-          {onNewWindow && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={onNewWindow}
-              className="h-6 w-6 p-0 hover:text-foreground"
-              title="新建终端窗口（独立 shell，可同时开多个）"
-            >
-              <Plus className="w-3.5 h-3.5" />
-            </Button>
-          )}
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setSearchOpen((v) => !v)}
-            className={`h-6 w-6 p-0 ${searchOpen ? "text-foreground bg-muted" : "hover:text-foreground"}`}
-            title="搜索回滚 (Ctrl+F)"
-          >
-            <Search className="w-3.5 h-3.5" />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={handleExport}
-            className="h-6 w-6 p-0 hover:text-foreground"
-            title="导出回滚为 .log"
-          >
-            <Download className="w-3.5 h-3.5" />
-          </Button>
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={handleClear}
-            className="h-6 px-1.5 text-[11px] gap-1 hover:text-foreground"
-            title="清屏 (Ctrl+L / clear)"
-          >
-            <Trash2 className="w-3 h-3" />
-            <span className="hidden @[780px]:inline">清屏</span>
-          </Button>
-
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => setMaximized(!maximized)}
-            className="h-6 w-6 p-0 hover:text-foreground"
-            title={maximized ? "还原高度" : "最大化"}
-          >
-            {maximized ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          </Button>
-
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              if (runningRef.current && !confirm("关闭终端将取消正在执行的命令，继续？")) return;
-              if (runningRef.current) handleCancel();
-              sessionStorage.removeItem(ptyKey);
-              localStorage.removeItem(geomKey);
-              onClose();
-            }}
-            className="h-6 w-6 p-0 hover:text-destructive"
-            title="关闭此终端窗口（其他终端窗口保留；Ctrl+` 隐藏全部）"
-          >
-            <X className="w-3.5 h-3.5" />
-          </Button>
-        </div>
-      </div>
+    <TerminalTitleBar
+      compact={Boolean(compact)}
+      maximized={maximized}
+      docked={docked}
+      dragging={dragging}
+      label={label}
+      shellLabel={shellLabel}
+      wslDistro={wslDistro}
+      mode={mode}
+      restricted={restricted}
+      hasCwd={hasCwd}
+      shellCwd={shellCwd}
+      activeCwd={activeCwd}
+      isOpen={isOpen}
+      result={result}
+      owner={owner}
+      resultShared={resultShared}
+      shareable={shareable}
+      shareWith={shareWith}
+      ptyDead={ptyDead}
+      running={running}
+      ending={ending}
+      searchOpen={searchOpen}
+      onStartMove={(e) => beginDrag(e, "move")}
+      onShareResult={(enabled) => setApproved(enabled && result ? result.id : undefined)}
+      onAttachResult={() => setMaximized(false)}
+      onStatus={onStatus}
+      onOpenGit={onOpenGit}
+      onReturn={onReturn}
+      onDock={onDock}
+      onReconnect={() => connectPty()}
+      onStop={() => {
+        // PTY 下停止 = 发 SIGINT（\x03），与终端里按 Ctrl+C 等价
+        if (modeRef.current === "pty") {
+          const ws = wsRef.current;
+          if (ws && ws.readyState === WebSocket.OPEN) ws.send("\x03");
+        } else {
+          handleCancel();
+        }
+      }}
+      onKillPty={handleKillPty}
+      onNewWindow={onNewWindow}
+      onToggleSearch={() => setSearchOpen((v) => !v)}
+      onExport={handleExport}
+      onClear={handleClear}
+      onToggleMaximize={() => setMaximized((prev) => !prev)}
+      onClose={() => {
+        if (runningRef.current && !confirm("关闭终端将取消正在执行的命令，继续？")) return;
+        if (runningRef.current) handleCancel();
+        sessionStorage.removeItem(ptyKey);
+        localStorage.removeItem(geomKey);
+        onClose();
+      }}
+    />
   );
 
   return (
@@ -1377,98 +1069,32 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
 
       {/* 搜索条 */}
       {searchOpen && (
-        <div className="flex items-center gap-1.5 px-3 py-1.5 border-b border-border/70 bg-muted/40 text-xs shrink-0">
-          <Search className="w-3.5 h-3.5 text-muted-foreground shrink-0" />
-          <input
-            autoFocus
-            value={searchText}
-            onChange={(e) => setSearchText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === "Enter") {
-                e.preventDefault();
-                if (e.shiftKey) searchAddonRef.current?.findPrevious(searchText);
-                else searchAddonRef.current?.findNext(searchText);
-              } else if (e.key === "Escape") {
-                setSearchOpen(false);
-                setSearchText("");
-              }
-            }}
-            placeholder="搜索回滚… Enter 下一个 · Shift+Enter 上一个 · Esc 关闭"
-            className="flex-1 min-w-0 bg-transparent outline-none placeholder:text-muted-foreground/60 text-foreground"
-          />
-          {searchText && (
-            <span className="font-mono text-[10px] text-muted-foreground tabular-nums shrink-0">
-              {searchCount > 0 ? `${searchCount} 命中` : "无命中"}
-            </span>
-          )}
-          <button
-            type="button"
-            onClick={() => searchAddonRef.current?.findPrevious(searchText)}
-            className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-            title="上一个 (Shift+Enter)"
-          >
-            <ChevronUp className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => searchAddonRef.current?.findNext(searchText)}
-            className="p-1 rounded text-muted-foreground hover:text-foreground hover:bg-muted transition-colors"
-            title="下一个 (Enter)"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setSearchOpen(false);
-              setSearchText("");
-            }}
-            className="p-1 rounded text-muted-foreground hover:text-destructive hover:bg-muted transition-colors"
-            title="关闭 (Esc)"
-          >
-            <X className="w-3.5 h-3.5" />
-          </button>
-        </div>
+        <TerminalSearchBar
+          searchText={searchText}
+          searchCount={searchCount}
+          onSearchTextChange={setSearchText}
+          onFindPrevious={() => searchAddonRef.current?.findPrevious(searchText)}
+          onFindNext={() => searchAddonRef.current?.findNext(searchText)}
+          onClose={() => {
+            setSearchOpen(false);
+            setSearchText("");
+          }}
+        />
       )}
 
       {(preview || ports.length > 0 || lastCommand) && (
-        <div className="flex shrink-0 items-center gap-2 overflow-x-auto border-b border-border px-2 py-1 text-xs">
-          {preview ? (
-            <>
-              <Textarea
-                aria-label="待执行命令"
-                className="min-h-10 max-h-24 flex-1 font-mono text-xs"
-                value={preview}
-                onChange={(e) => setPreview(e.target.value)}
-              />
-              <Button size="xs" disabled={busy || mode === "probing" || ptyDead} onClick={runPreview}>
-                {busy ? "终端忙碌" : "执行"}
-              </Button>
-              <Button variant="ghost" size="xs" onClick={() => setPreview("")}>
-                取消
-              </Button>
-            </>
-          ) : (
-            <>
-              {lastCommand && (
-                <Button size="xs" variant="ghost" disabled={running} onClick={() => setPreview(lastCommand)}>
-                  再次运行…
-                </Button>
-              )}
-              {ports.map((url) => (
-                <a
-                  key={url}
-                  className="shrink-0 text-primary hover:underline"
-                  href={url}
-                  target="_blank"
-                  rel="noreferrer"
-                >
-                  {url} ↗
-                </a>
-              ))}
-            </>
-          )}
-        </div>
+        <TerminalPreviewBar
+          preview={preview}
+          ports={ports}
+          lastCommand={lastCommand}
+          busy={busy}
+          mode={mode}
+          ptyDead={ptyDead}
+          running={running}
+          onPreviewChange={setPreview}
+          onRunPreview={runPreview}
+          onClearPreview={() => setPreview("")}
+        />
       )}
       {/* Terminal Body（底色跟主题卡片走，xterm 画布同色无接缝） */}
       <div className="relative min-h-0 flex-1">

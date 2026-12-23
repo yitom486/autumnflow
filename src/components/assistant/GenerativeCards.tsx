@@ -305,7 +305,7 @@ export const MetricsCard: React.FC<{
               )}
             </div>
             {m.change && (
-              <div className="text-[10px] font-mono text-emerald-400">
+              <div className="text-[10px] font-mono text-success">
                 {m.change}
               </div>
             )}

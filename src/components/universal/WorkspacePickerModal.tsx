@@ -296,7 +296,7 @@ export const WorkspacePickerModal: React.FC = () => {
                 WSL: {targetDistro}
               </span>
             ) : isWslNative ? (
-              <span className="flex items-center gap-1 rounded-sm bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-500 font-semibold border border-emerald-500/30">
+              <span className="flex items-center gap-1 rounded-sm bg-success/15 px-1.5 py-0.5 font-mono text-[10px] text-success font-semibold border border-success/30">
                 <Terminal className="h-3 w-3" />
                 WSL: {wslNativeDistro || "Ubuntu"} (真环境)
               </span>
@@ -557,7 +557,7 @@ export const WorkspacePickerModal: React.FC = () => {
                   )}
                 >
                   {item.isGit ? (
-                    <FolderGit2 className={cn("h-4 w-4 shrink-0", isSelected ? "text-primary" : "text-amber-500")} />
+                    <FolderGit2 className={cn("h-4 w-4 shrink-0", isSelected ? "text-primary" : "text-warning")} />
                   ) : (
                     <Folder className={cn("h-4 w-4 shrink-0", isSelected ? "text-primary" : "text-muted-foreground")} />
                   )}
@@ -565,7 +565,7 @@ export const WorkspacePickerModal: React.FC = () => {
                   <span className="flex-1 truncate font-mono text-[11.5px]">{item.name}</span>
 
                   {item.isGit && (
-                    <span className="rounded-sm bg-amber-500/10 px-1 py-0.2 text-[9.5px] font-mono text-amber-500">
+                    <span className="rounded-sm bg-warning/10 px-1 py-0.2 text-[9.5px] font-mono text-warning">
                       git
                     </span>
                   )}

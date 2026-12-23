@@ -44,13 +44,10 @@ import {
   queuedSteerRequestId,
   syncMetaModeId,
   toStrictJson,
-  type BackgroundTaskItem,
   type BackgroundTasksState,
-  type BackgroundTaskStatus,
   type CapabilitiesState,
   type CustomAgentRecord,
   type DurablePromptBlock,
-  type DurableToolCall,
   type HostApprovalMode,
   type JsonValue,
   type TrustedMcpRule,
@@ -59,8 +56,6 @@ import {
 import {
   AutumnFlowDurableKernel,
   TurnEventProjector,
-  extractTextFromContent,
-  type BeginTurnInput,
 } from "../durable";
 import {
   BUILTIN_AGENT_PROFILES,
@@ -76,19 +71,9 @@ import {
   toAcpPromptBlocks,
   type AgentRuntimeStatusView,
 } from "./agent-runtime";
-import {
-  BackgroundTaskRegistry,
-  buildBackgroundWakeupPrompt,
-  buildInterruptedBackgroundResumePrompt,
-  formatTerminalTitle,
-  truncateTaskPreview,
-  type BackgroundTasksListener,
-} from "./background-tasks";
-import type { HostTerminalEvent } from "./host-fs";
+import type { BackgroundTasksListener } from "./background-tasks";
 import { InteractionBroker } from "./interaction-broker";
 import {
-  buildAutoResumePrompt,
-  countConsecutiveInterruptedAutoResumes,
   foldReplayedUpdatesToEntries,
   normalizePromptBlocks,
   type ActiveWorkSummary,
@@ -106,16 +91,19 @@ import {
   type TurnTelemetryEvent,
   type TurnTelemetryHandle,
 } from "../observability";
-import {
-  SYSTEM_DEFAULT_ACCOUNT_ID,
-  resolveAccountProvider,
-  supportedSignInModesFor,
-  type AccountProviderId,
-  type AgentAccountsSnapshot,
-  type SignInMode,
+import type {
+  AgentAccountsSnapshot,
+  SignInMode,
 } from "../../shared/agent-accounts";
 import { getManagedAccountsStore, type ManagedAccountsStore } from "./accounts-store";
 import { HostSignInManager } from "./host-sign-in";
+import { IdleUpdateRouter, type ActiveSubagentTurn } from "./manager-idle-updates";
+import { BackgroundTaskTracker } from "./manager-background-tracker";
+import {
+  SHUTDOWN_INTERRUPTED_MESSAGE,
+  resumePersistedWork as resumePersistedWorkImpl,
+} from "./manager-resume";
+import { RuntimeAccountController } from "./manager-accounts";
 
 export type {
   ActiveWorkSummary,
@@ -128,15 +116,6 @@ export type {
   SendMessageResult,
 };
 
-interface ActiveSubagentTurn {
-  childExternalId: string;
-  conversationId: number | null;
-  turnId: string | null;
-  projector: TurnEventProjector | null;
-  pending: Record<string, unknown>[];
-  ready: Promise<void>;
-}
-
 interface ActiveTurnHandle {
   conversationId: number;
   agentId: string;
@@ -147,45 +126,6 @@ interface ActiveTurnHandle {
   /** True when cancellation came from daemon/host shutdown rather than an explicit user stop. */
   interruptedByShutdown?: boolean;
   promise: Promise<void>;
-}
-
-/** Late ACP updates after a turn settles are durable transcript messages, not drops. */
-interface IdleUpdateBuffer {
-  text: string;
-  thought: string;
-  startedAt: number;
-  lastAt: number;
-  timer: ReturnType<typeof setTimeout> | null;
-  messageId: string | null;
-  toolCalls: Map<string, DurableToolCall>;
-}
-
-const IDLE_UPDATE_FLUSH_MS = 900;
-const MAX_COMPLETED_IDLE_MESSAGES = 100;
-
-const SHUTDOWN_INTERRUPTED_MESSAGE =
-  "后台守护进程重启，本轮任务已中断；已保留重启前的全部进度，进程恢复后将自动接续或可点击「继续执行」。";
-const DEFAULT_MAX_AUTO_RESUME_ATTEMPTS = 2;
-const DEFAULT_MAX_INTERRUPTED_AGE_MS = 30 * 60 * 1000;
-
-function parseAutoResumeEnabled(explicit?: boolean): boolean {
-  if (explicit !== undefined) return explicit;
-  const raw = process.env.AUTUMNFLOW_AUTO_RESUME_INTERRUPTED;
-  if (raw === undefined || raw.trim() === "") return true;
-  const norm = raw.trim().toLowerCase();
-  return norm !== "0" && norm !== "false" && norm !== "off" && norm !== "no";
-}
-
-function parseMaxAutoResumeAttempts(explicit?: number): number {
-  if (typeof explicit === "number" && Number.isFinite(explicit) && explicit >= 0) {
-    return Math.floor(explicit);
-  }
-  const raw = process.env.AUTUMNFLOW_MAX_AUTO_RESUMES;
-  if (raw) {
-    const parsed = Number.parseInt(raw, 10);
-    if (Number.isFinite(parsed) && parsed >= 0) return parsed;
-  }
-  return DEFAULT_MAX_AUTO_RESUME_ATTEMPTS;
 }
 
 interface ReplayEntryCollector {
@@ -212,15 +152,12 @@ export class RuntimeManager {
   private readonly replayCollectors = new Map<string, ReplayEntryCollector>();
 
   private readonly activeTurns = new Map<number, ActiveTurnHandle>();
-  private readonly idleBuffers = new Map<number, IdleUpdateBuffer>();
-  private readonly completedIdleMessages = new Map<number, Set<string>>();
-  private readonly backgroundTasks: BackgroundTaskRegistry;
-  private readonly backgroundTaskSaveChains = new Map<number, Promise<void>>();
-  private readonly idleChildConversations = new Map<string, Promise<number>>();
-  private readonly idleChildParentTasks = new Map<number, { parentConversationId: number; taskId: string }>();
   private readonly deletingConversations = new Set<number>();
+  private readonly backgroundTracker: BackgroundTaskTracker;
+  private readonly idleRouter: IdleUpdateRouter;
   private readonly interactions: InteractionBroker;
   private readonly sessionOps: ConversationSessionOps;
+  private readonly accountController: RuntimeAccountController;
   readonly accountsStore: ManagedAccountsStore;
   readonly signInManager: HostSignInManager;
 
@@ -235,10 +172,21 @@ export class RuntimeManager {
     this.kernel = kernel;
     this.accountsStore = getManagedAccountsStore();
     this.signInManager = new HostSignInManager(this.accountsStore);
-    this.backgroundTasks = new BackgroundTaskRegistry({
-      onPersist: (conversationId, state, persistence) => {
-        this.enqueueBackgroundTasksPersist(conversationId, state, persistence);
-      },
+    this.backgroundTracker = new BackgroundTaskTracker({
+      kernel,
+      isShuttingDown: () => this.shuttingDown,
+      isDraining: () => this.draining,
+      isDeleting: (conversationId) => this.deletingConversations.has(conversationId),
+      hasActiveTurn: (conversationId) => this.activeTurns.has(conversationId),
+      resolveConversationIdForSession: (agentId, sessionId) =>
+        this.resolveConversationIdForSession(agentId, sessionId),
+      sendWakeupMessage: (conversationId, input) => this.sendMessage(conversationId, input),
+    });
+    this.idleRouter = new IdleUpdateRouter({
+      kernel,
+      backgroundTasks: this.backgroundTracker.registry,
+      triggerBackgroundWakeup: (conversationId, task, fullOutput) =>
+        this.backgroundTracker.triggerWakeup(conversationId, task, fullOutput),
     });
     this.interactions = new InteractionBroker({
       kernel,
@@ -255,6 +203,11 @@ export class RuntimeManager {
       registerOpenedSession: (agentId, conversationId, externalSessionId) => {
         this.markSessionAttached(agentId, conversationId, externalSessionId);
       },
+    });
+    this.accountController = new RuntimeAccountController({
+      accountsStore: this.accountsStore,
+      signInManager: this.signInManager,
+      getRuntime: (agentId) => this.getRuntime(agentId),
     });
   }
 
@@ -306,50 +259,12 @@ export class RuntimeManager {
     }
 
     // 4. Hydrate persisted BackgroundTasksDoc snapshots (including crash-interrupted tasks).
-    await this.hydratePersistedBackgroundTasks();
-  }
-
-  private async hydratePersistedBackgroundTasks(): Promise<void> {
-    const catalog = await this.kernel.snapshotCatalog();
-    if (!catalog) return;
-    for (const row of Object.values(catalog.byId)) {
-      const snap = await this.kernel.snapshotBackgroundTasks(row.conversationId);
-      if (snap && snap.items.length > 0) {
-        this.backgroundTasks.hydrate(row.conversationId, snap.items);
-      }
-    }
-  }
-
-  private enqueueBackgroundTasksPersist(
-    conversationId: number,
-    state: BackgroundTasksState,
-    persistence: "immediate" | "deferred",
-  ): void {
-    if (this.shuttingDown || this.deletingConversations.has(conversationId)) return;
-    const prev = this.backgroundTaskSaveChains.get(conversationId) ?? Promise.resolve();
-    const next = prev
-      .catch(() => {})
-      .then(async () => {
-        if (this.shuttingDown || this.deletingConversations.has(conversationId)) return;
-        await this.kernel.saveBackgroundTasks(conversationId, state, persistence);
-      })
-      .catch((err) => {
-        console.error(
-          `[RuntimeManager] Failed to persist BackgroundTasksDoc for conv ${conversationId}:`,
-          err,
-        );
-      })
-      .finally(() => {
-        if (this.backgroundTaskSaveChains.get(conversationId) === next) {
-          this.backgroundTaskSaveChains.delete(conversationId);
-        }
-      });
-    this.backgroundTaskSaveChains.set(conversationId, next);
+    await this.backgroundTracker.hydratePersistedTasks();
   }
 
   /** Wait for all in-flight BackgroundTasksDoc SQLite writes to settle. */
   async flushBackgroundTaskWrites(): Promise<void> {
-    await Promise.allSettled([...this.backgroundTaskSaveChains.values()]);
+    await this.backgroundTracker.flushWrites();
   }
 
   private registerRuntime(profile: RuntimeAgentProfile): ManagedAgentRuntime {
@@ -376,7 +291,7 @@ export class RuntimeManager {
         this.interactions.handleElicitationRequest(agentId, payload),
       onElicitationComplete: (agentId, params) =>
         this.interactions.handleElicitationComplete(agentId, params),
-      onTerminalEvent: (agentId, event) => this.handleTerminalEvent(agentId, event),
+      onTerminalEvent: (agentId, event) => this.backgroundTracker.handleTerminalEvent(agentId, event),
     });
     this.runtimes.set(profile.id, runtime);
     return runtime;
@@ -424,7 +339,6 @@ export class RuntimeManager {
 
   private handleRuntimeDisconnected(agentId: string): void {
     // Drop opened-session mappings for this disconnected agent so next turn re-opens/restores.
-    const now = this.kernel.now();
     for (const [key, convId] of [...this.sessionToConversation.entries()]) {
       if (key.startsWith(`${agentId}:`)) {
         this.sessionToConversation.delete(key);
@@ -432,19 +346,7 @@ export class RuntimeManager {
         this.openedSessions.delete(convId);
         this.openedSessionAgents.delete(convId);
         if (this.shuttingDown) continue;
-        for (const task of this.backgroundTasks.getState(convId).items) {
-          if (task.status === "running") {
-            this.backgroundTasks.update(convId, task.id, (prev) => ({
-              ...prev,
-              status: "cancelled",
-              updatedAt: now,
-              completedAt: now,
-              canStop: false,
-              notifyOnExit: false,
-              summary: prev.summary ?? "智能体连接已断开",
-            }));
-          }
-        }
+        this.backgroundTracker.cancelRunningForConversation(convId, "智能体连接已断开");
       }
     }
     this.emitAttachedSessions();
@@ -671,8 +573,8 @@ export class RuntimeManager {
   }
 
   async deleteConversation(conversationId: number, deleteRemote = false): Promise<void> {
-    this.clearIdleBuffer(conversationId);
-    this.backgroundTasks.clearConversation(conversationId);
+    this.idleRouter.clearIdleBuffer(conversationId);
+    this.backgroundTracker.clearConversation(conversationId);
     if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
     if (this.activeTurns.has(conversationId)) throw new Error("会话仍在运行，请先停止本轮再删除。");
     this.deletingConversations.add(conversationId);
@@ -804,7 +706,7 @@ export class RuntimeManager {
   // ── Turn Execution, Steering & Durable Inbox Auto-Drain ──
 
   async sendMessage(conversationId: number, input: SendMessageInput, expectedTurn?: string): Promise<SendMessageResult> {
-    await this.flushIdleBuffer(conversationId);
+    await this.idleRouter.flushIdleBuffer(conversationId);
     const meta = await this.kernel.snapshotMeta(conversationId);
     if (this.deletingConversations.has(conversationId)) throw new Error("此会话正在删除。");
     if (!meta) {
@@ -935,7 +837,7 @@ export class RuntimeManager {
     traceContext: { model?: string | null; approvalMode?: string | null } = {},
   ): void {
     // Never merge late background updates into a freshly started real turn.
-    void this.flushIdleBuffer(conversationId);
+    void this.idleRouter.flushIdleBuffer(conversationId);
     let telemetry: TurnTelemetryHandle | null = null;
     const projector = new TurnEventProjector({
       kernel: this.kernel,
@@ -1334,11 +1236,11 @@ export class RuntimeManager {
   // ── Background Tasks Registry & Auto-Wakeup Controls ──
 
   getBackgroundTasks(conversationId: number): BackgroundTasksState {
-    return this.backgroundTasks.getState(conversationId);
+    return this.backgroundTracker.getState(conversationId);
   }
 
   onBackgroundTasks(listener: BackgroundTasksListener): () => void {
-    return this.backgroundTasks.onChange(listener);
+    return this.backgroundTracker.onChange(listener);
   }
 
   setBackgroundTaskNotify(
@@ -1346,16 +1248,11 @@ export class RuntimeManager {
     taskId: string,
     notifyOnExit: boolean,
   ): boolean {
-    const updated = this.backgroundTasks.update(conversationId, taskId, (prev) => ({
-      ...prev,
-      notifyOnExit: prev.status === "running" ? notifyOnExit : false,
-      updatedAt: this.kernel.now(),
-    }));
-    return updated !== null;
+    return this.backgroundTracker.setNotifyOnExit(conversationId, taskId, notifyOnExit);
   }
 
   stopBackgroundTask(conversationId: number, taskId: string): boolean {
-    const task = this.backgroundTasks.get(conversationId, taskId);
+    const task = this.backgroundTracker.registry.get(conversationId, taskId);
     if (!task || task.status !== "running" || task.kind !== "terminal" || !task.terminalId) {
       return false;
     }
@@ -1368,143 +1265,7 @@ export class RuntimeManager {
   }
 
   dismissBackgroundTask(conversationId: number, taskId: string): boolean {
-    if (taskId === "*") {
-      return this.backgroundTasks.remove(conversationId, "*");
-    }
-    const task = this.backgroundTasks.get(conversationId, taskId);
-    if (!task || task.status === "running") return false;
-    return this.backgroundTasks.remove(conversationId, taskId);
-  }
-
-  private handleTerminalEvent(agentId: string, event: HostTerminalEvent): void {
-    const convId = this.resolveConversationIdForSession(agentId, event.sessionId);
-    if (convId === null) return;
-    const taskId = `terminal:${event.terminalId}`;
-
-    if (event.type === "started") {
-      const fullCommand = [event.command, ...event.args].filter(Boolean).join(" ").trim();
-      this.backgroundTasks.upsert(convId, {
-        id: taskId,
-        kind: "terminal",
-        title: formatTerminalTitle(event.command, event.args),
-        command: fullCommand || null,
-        status: "running",
-        startedAt: event.startedAt,
-        updatedAt: event.startedAt,
-        completedAt: null,
-        exitCode: null,
-        signal: null,
-        summary: null,
-        preview: null,
-        notifyOnExit: false,
-        canStop: true,
-        terminalId: event.terminalId,
-        childConversationId: null,
-      });
-      return;
-    }
-
-    const existing = this.backgroundTasks.get(convId, taskId);
-    const isActiveTurn = this.activeTurns.has(convId);
-    if (isActiveTurn && !existing?.notifyOnExit) {
-      this.backgroundTasks.remove(convId, taskId);
-      return;
-    }
-
-    const status: BackgroundTaskStatus = event.killedByUser
-      ? "cancelled"
-      : event.exitCode === 0
-      ? "completed"
-      : "failed";
-    const shouldWakeup = Boolean(existing?.notifyOnExit && !event.killedByUser);
-    const preview = truncateTaskPreview(event.output);
-    const summary = event.killedByUser
-      ? "已手动终止"
-      : event.exitCode === 0
-      ? "命令执行完成 (exit 0)"
-      : event.exitCode !== null
-      ? `命令退出码 ${event.exitCode}`
-      : event.signal
-      ? `收到信号 ${event.signal}`
-      : "命令已退出";
-
-    const updated =
-      this.backgroundTasks.update(convId, taskId, (prev) => ({
-        ...prev,
-        status,
-        updatedAt: event.completedAt,
-        completedAt: event.completedAt,
-        exitCode: event.exitCode,
-        signal: event.signal,
-        summary,
-        preview,
-        canStop: false,
-        notifyOnExit: false,
-      })) ??
-      this.backgroundTasks.upsert(convId, {
-        id: taskId,
-        kind: "terminal",
-        title: "后台命令",
-        command: null,
-        status,
-        startedAt: event.completedAt,
-        updatedAt: event.completedAt,
-        completedAt: event.completedAt,
-        exitCode: event.exitCode,
-        signal: event.signal,
-        summary,
-        preview,
-        notifyOnExit: false,
-        canStop: false,
-        terminalId: event.terminalId,
-        childConversationId: null,
-      });
-
-    if (!isActiveTurn) {
-      void this.kernel
-        .appendSystem(convId, {
-          text: `后台命令「${updated.title}」${summary}`,
-          kind: "background_task",
-        })
-        .catch((err) => {
-          console.error(
-            `[RuntimeManager] Failed to persist background terminal completion for conv ${convId}:`,
-            err,
-          );
-        });
-    }
-
-    if (shouldWakeup) {
-      void this.triggerBackgroundWakeup(convId, updated, event.output);
-    }
-  }
-
-  private async triggerBackgroundWakeup(
-    conversationId: number,
-    task: BackgroundTaskItem,
-    fullOutput?: string | null,
-  ): Promise<void> {
-    if (this.draining || this.deletingConversations.has(conversationId)) return;
-    const prompt = buildBackgroundWakeupPrompt(task, fullOutput);
-    try {
-      await this.sendMessage(conversationId, {
-        requestId: `bg-wakeup-${task.id}-${task.completedAt ?? this.kernel.now()}`,
-        text: prompt.text,
-        displayText: prompt.displayText,
-        delivery: "auto",
-      });
-    } catch (err) {
-      console.error(
-        `[RuntimeManager] Background wakeup failed for conv ${conversationId} task ${task.id}:`,
-        err,
-      );
-      void this.kernel
-        .appendSystem(conversationId, {
-          text: `后台任务「${task.title}」自动唤醒会话失败：${err instanceof Error ? err.message : String(err)}`,
-          kind: "background_task",
-        })
-        .catch(() => {});
-    }
+    return this.backgroundTracker.dismiss(conversationId, taskId);
   }
 
   // ── Inbound Event Routing from AcpClientEngine ──
@@ -1521,7 +1282,7 @@ export class RuntimeManager {
 
     const active = this.activeTurns.get(convId);
     if (event.type === "subagent_update") {
-      this.trackSubagentBackgroundTask(convId, event, Boolean(active));
+      this.backgroundTracker.trackSubagentUpdate(convId, event, Boolean(active));
     }
 
     if (active) {
@@ -1600,9 +1361,10 @@ export class RuntimeManager {
             : null,
       };
       if (active) {
-        this.routeChildSessionUpdate(agentId, convId, active, childInfo, params);
+        const subagents = (active.subagents ??= new Map<string, ActiveSubagentTurn>());
+        this.idleRouter.routeActiveChildSessionUpdate(agentId, convId, subagents, childInfo, params);
       } else {
-        this.routeIdleChildSessionUpdate(agentId, convId, childInfo, update);
+        this.idleRouter.routeIdleChildSessionUpdate(agentId, convId, childInfo, update);
       }
       return;
     }
@@ -1612,7 +1374,7 @@ export class RuntimeManager {
       return;
     }
 
-    if (this.captureIdleUpdate(convId, update)) return;
+    if (this.idleRouter.captureIdleUpdate(convId, update)) return;
 
     // Idle-time metadata updates (mode, config_options, available_commands, title).
     const kind = String(update.sessionUpdate ?? update.type ?? "");
@@ -1641,506 +1403,6 @@ export class RuntimeManager {
       const title = update.title.trim();
       void this.kernel.updateMeta(convId, (draft) => { draft.title = title; }).catch(() => {});
     }
-  }
-
-  /**
-   * Preserve content that arrives after the prompt turn has settled.
-   *
-   * ACP normally scopes session/update to a prompt turn, but background agents
-   * and Codex item/completed notifications can arrive late. Dropping them makes
-   * the UI lose real work, so buffer them into a synthetic assistant turn and
-   * commit it after a short quiet period.
-   */
-  private captureIdleUpdate(conversationId: number, update: Record<string, unknown>): boolean {
-    const kind = String(update.sessionUpdate ?? update.type ?? "");
-    const now = this.kernel.now();
-
-    if (kind === "agent_message_item") {
-      const phase = typeof update.phase === "string" ? update.phase : "";
-      const messageId = typeof update.messageId === "string" ? update.messageId : null;
-      if (messageId && this.wasIdleMessageCompleted(conversationId, messageId)) return true;
-      if (phase === "started") {
-        const buffer = this.ensureIdleBuffer(conversationId);
-        buffer.lastAt = now;
-        this.syncIdleStreamBackgroundTask(conversationId, buffer);
-        return true;
-      }
-      if (phase !== "completed") return false;
-      const text = typeof update.text === "string" ? update.text : "";
-      const buffer = this.ensureIdleBuffer(conversationId);
-      buffer.messageId = messageId;
-      if (text) buffer.text = text;
-      if (messageId) this.markIdleMessageCompleted(conversationId, messageId);
-      this.syncIdleStreamBackgroundTask(conversationId, buffer);
-      this.scheduleIdleFlush(conversationId, buffer, 0);
-      return true;
-    }
-
-    if (kind === "agent_message_chunk") {
-      const messageId = typeof update.messageId === "string" ? update.messageId : null;
-      if (messageId && this.wasIdleMessageCompleted(conversationId, messageId)) return true;
-      const text = extractTextFromContent(update.content ?? update.text);
-      if (!text) return true;
-      const buffer = this.ensureIdleBuffer(conversationId);
-      buffer.messageId = messageId;
-      buffer.text += text;
-      buffer.lastAt = now;
-      this.syncIdleStreamBackgroundTask(conversationId, buffer);
-      this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
-      return true;
-    }
-
-    if (kind === "agent_thought_chunk") {
-      const text = extractTextFromContent(update.content ?? update.text);
-      if (!text) return true;
-      const buffer = this.ensureIdleBuffer(conversationId);
-      buffer.thought += text;
-      buffer.lastAt = now;
-      this.syncIdleStreamBackgroundTask(conversationId, buffer);
-      this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
-      return true;
-    }
-
-    if (kind === "tool_call" || kind === "tool_call_update") {
-      const buffer = this.ensureIdleBuffer(conversationId);
-      this.captureIdleToolCall(buffer, update, now);
-      buffer.lastAt = now;
-      this.syncIdleStreamBackgroundTask(conversationId, buffer);
-      this.scheduleIdleFlush(conversationId, buffer, IDLE_UPDATE_FLUSH_MS);
-      return true;
-    }
-
-    return false;
-  }
-
-  private captureIdleToolCall(buffer: IdleUpdateBuffer, update: Record<string, unknown>, now: number): void {
-    const id =
-      (typeof update.toolCallId === "string" && update.toolCallId) ||
-      (typeof update.id === "string" && update.id) ||
-      `bg-tool-${randomUUID()}`;
-    const previous = buffer.toolCalls.get(id);
-    const rawStatus = typeof update.status === "string" ? update.status : previous?.status ?? "running";
-    const status: DurableToolCall["status"] =
-      rawStatus === "pending" ||
-      rawStatus === "in_progress" ||
-      rawStatus === "running" ||
-      rawStatus === "completed" ||
-      rawStatus === "failed" ||
-      rawStatus === "cancelled"
-        ? rawStatus
-        : "running";
-    const terminal = status === "completed" || status === "failed" || status === "cancelled";
-    const title =
-      (typeof update.title === "string" && update.title) ||
-      (typeof update.name === "string" && update.name) ||
-      previous?.title ||
-      "后台工具调用";
-    buffer.toolCalls.set(id, {
-      id,
-      title,
-      kind: typeof update.kind === "string" ? update.kind : previous?.kind ?? null,
-      name: typeof update.name === "string" ? update.name : previous?.name ?? null,
-      status,
-      startedAt: previous?.startedAt ?? now,
-      completedAt: terminal ? now : null,
-      rawInput: toStrictJson(update.rawInput ?? previous?.rawInput ?? null),
-      locations: previous?.locations ?? [],
-      rawOutput: toStrictJson(update.rawOutput ?? previous?.rawOutput ?? null),
-      rawError: toStrictJson(update.rawError ?? previous?.rawError ?? null),
-      content: previous?.content ?? [],
-      outputOverflow: null,
-      exitCode:
-        typeof update.exitCode === "number"
-          ? update.exitCode
-          : previous?.exitCode ?? null,
-      subagentId: previous?.subagentId ?? null,
-      subagentLabel: previous?.subagentLabel ?? null,
-    });
-  }
-
-  private ensureIdleBuffer(conversationId: number): IdleUpdateBuffer {
-    const existing = this.idleBuffers.get(conversationId);
-    if (existing) return existing;
-    const now = this.kernel.now();
-    const buffer: IdleUpdateBuffer = {
-      text: "",
-      thought: "",
-      startedAt: now,
-      lastAt: now,
-      timer: null,
-      messageId: null,
-      toolCalls: new Map(),
-    };
-    this.idleBuffers.set(conversationId, buffer);
-    return buffer;
-  }
-
-  private scheduleIdleFlush(conversationId: number, buffer: IdleUpdateBuffer, delayMs: number): void {
-    if (buffer.timer) clearTimeout(buffer.timer);
-    buffer.timer = setTimeout(() => {
-      buffer.timer = null;
-      void this.flushIdleBuffer(conversationId);
-    }, delayMs);
-    buffer.timer.unref?.();
-  }
-
-  private async flushIdleBuffer(conversationId: number): Promise<void> {
-    const buffer = this.idleBuffers.get(conversationId);
-    if (!buffer) return;
-    this.idleBuffers.delete(conversationId);
-    if (buffer.timer) clearTimeout(buffer.timer);
-    this.backgroundTasks.remove(conversationId, "idle-stream");
-    if (!buffer.text.trim() && !buffer.thought.trim() && buffer.toolCalls.size === 0) return;
-
-    const now = this.kernel.now();
-    const data: TurnEntryData = {
-      turnId: `bg-${randomUUID()}`,
-      externalTurnId: null,
-      userEntryId: null,
-      status: "done",
-      stopReason: "background",
-      errorMessage: null,
-      errorKind: null,
-      errorNextAction: null,
-      text: buffer.text,
-      progressText: null,
-      thought: buffer.thought || null,
-      thoughtTiming: buffer.thought
-        ? { startedAt: buffer.startedAt, completedAt: now }
-        : null,
-      toolCalls: [...buffer.toolCalls.values()],
-      plan: [],
-      contentBlocks: [],
-      artifacts: [],
-      images: [],
-      usage: null,
-      model: null,
-      mode: null,
-      startedAt: buffer.startedAt,
-      completedAt: now,
-    };
-    try {
-      await this.kernel.appendImportedEntries(conversationId, [{ kind: "af.turn", data }]);
-    } catch (err) {
-      console.error(`[RuntimeManager] Failed to persist idle background message for conv ${conversationId}:`, err);
-    }
-
-    const parentRef = this.idleChildParentTasks.get(conversationId);
-    if (parentRef) {
-      this.idleChildParentTasks.delete(conversationId);
-      const prevParentTask = this.backgroundTasks.get(
-        parentRef.parentConversationId,
-        parentRef.taskId,
-      );
-      const shouldWakeup = Boolean(prevParentTask?.notifyOnExit);
-      const updated = this.backgroundTasks.update(
-        parentRef.parentConversationId,
-        parentRef.taskId,
-        (prev) => ({
-          ...prev,
-          status: "completed",
-          updatedAt: now,
-          completedAt: now,
-          summary: "后台子会话已完成输出",
-          preview: truncateTaskPreview(buffer.text || buffer.thought || prev.preview),
-          notifyOnExit: false,
-        }),
-      );
-      if (shouldWakeup && updated) {
-        void this.triggerBackgroundWakeup(
-          parentRef.parentConversationId,
-          updated,
-          buffer.text || buffer.thought || null,
-        );
-      }
-    }
-  }
-
-  private clearIdleBuffer(conversationId: number): void {
-    const buffer = this.idleBuffers.get(conversationId);
-    if (buffer?.timer) clearTimeout(buffer.timer);
-    this.idleBuffers.delete(conversationId);
-    this.completedIdleMessages.delete(conversationId);
-    this.backgroundTasks.remove(conversationId, "idle-stream");
-  }
-
-  private syncIdleStreamBackgroundTask(conversationId: number, buffer: IdleUpdateBuffer): void {
-    const toolList = [...buffer.toolCalls.values()];
-    const latestTool = toolList.length > 0 ? toolList[toolList.length - 1] : null;
-    const preview = truncateTaskPreview(
-      buffer.text || buffer.thought || (latestTool ? `工具：${latestTool.title}` : null),
-    );
-    const title =
-      latestTool && !buffer.text.trim()
-        ? `后台执行：${latestTool.title}`
-        : "正在接收后台消息";
-    this.backgroundTasks.upsert(
-      conversationId,
-      {
-        id: "idle-stream",
-        kind: "background_stream",
-        title,
-        command: null,
-        status: "running",
-        startedAt: buffer.startedAt,
-        updatedAt: buffer.lastAt,
-        completedAt: null,
-        exitCode: null,
-        signal: null,
-        summary: toolList.length > 0 ? `${toolList.length} 个后台工具调用` : null,
-        preview,
-        notifyOnExit: false,
-        canStop: false,
-        terminalId: null,
-        childConversationId: null,
-      },
-      "deferred",
-    );
-  }
-
-  private trackSubagentBackgroundTask(
-    conversationId: number,
-    event: Extract<AcpSessionEvent, { type: "subagent_update" }>,
-    isActiveTurn: boolean,
-  ): void {
-    const taskId = `subagent:${event.agentId}`;
-    const state = event.state || "";
-    const terminal = /done|complete|finish|error|cancel|fail/i.test(state);
-    const now = this.kernel.now();
-    const existing = this.backgroundTasks.get(conversationId, taskId);
-    const label = event.label || existing?.title || event.agentId;
-
-    if (!terminal) {
-      this.backgroundTasks.upsert(conversationId, {
-        id: taskId,
-        kind: "subagent",
-        title: label,
-        command: null,
-        status: "running",
-        startedAt: existing?.startedAt ?? now,
-        updatedAt: now,
-        completedAt: null,
-        exitCode: null,
-        signal: null,
-        summary: event.summary ?? existing?.summary ?? (state || "运行中"),
-        preview: truncateTaskPreview(event.summary ?? existing?.preview),
-        notifyOnExit: existing?.notifyOnExit ?? false,
-        canStop: false,
-        terminalId: null,
-        childConversationId: existing?.childConversationId ?? null,
-      });
-      return;
-    }
-
-    if (isActiveTurn && !existing?.notifyOnExit) {
-      this.backgroundTasks.remove(conversationId, taskId);
-      return;
-    }
-
-    const status: BackgroundTaskStatus = /cancel/i.test(state)
-      ? "cancelled"
-      : /error|fail/i.test(state)
-      ? "failed"
-      : "completed";
-    const shouldWakeup = Boolean(existing?.notifyOnExit && existing.status === "running");
-    const updated = this.backgroundTasks.upsert(conversationId, {
-      id: taskId,
-      kind: "subagent",
-      title: label,
-      command: null,
-      status,
-      startedAt: existing?.startedAt ?? now,
-      updatedAt: now,
-      completedAt: now,
-      exitCode: null,
-      signal: null,
-      summary: event.summary ?? existing?.summary ?? (state || "已完成"),
-      preview: truncateTaskPreview(event.summary ?? existing?.preview),
-      notifyOnExit: false,
-      canStop: false,
-      terminalId: null,
-      childConversationId: existing?.childConversationId ?? null,
-    });
-    if (shouldWakeup) {
-      void this.triggerBackgroundWakeup(conversationId, updated, event.summary ?? null);
-    }
-  }
-
-  private routeIdleChildSessionUpdate(
-    agentId: string,
-    parentConversationId: number,
-    child: { childExternalId: string; parentExternalId: string; title: string | null },
-    update: Record<string, unknown>,
-  ): void {
-    const key = `${agentId}:${child.childExternalId}`;
-    let pending = this.idleChildConversations.get(key);
-    if (!pending) {
-      pending = (async () => {
-        const parentMeta = await this.kernel.snapshotMeta(parentConversationId);
-        const found = await this.kernel.findByExternalSession(agentId, child.childExternalId);
-        if (found) {
-          if (child.title && !found.title) {
-            await this.kernel
-              .updateMeta(found.conversationId, (draft) => {
-                draft.title = child.title;
-              })
-              .catch(() => {});
-          }
-          return found.conversationId;
-        }
-        const created = await this.kernel.createConversation({
-          agentId,
-          externalSessionId: child.childExternalId,
-          cwd: parentMeta?.cwd ?? null,
-          title: child.title,
-          origin: "subagent",
-          parentConversationId,
-          parentExternalSessionId: child.parentExternalId,
-        });
-        return created.conversationId;
-      })();
-      this.idleChildConversations.set(key, pending);
-      void pending.catch(() => {
-        this.idleChildConversations.delete(key);
-      });
-    }
-
-    void pending
-      .then((childConvId) => {
-        const handled = this.captureIdleUpdate(childConvId, update);
-        if (!handled) return;
-        const now = this.kernel.now();
-        const taskId = `subagent:${child.childExternalId}`;
-        this.idleChildParentTasks.set(childConvId, { parentConversationId, taskId });
-        const existing = this.backgroundTasks.get(parentConversationId, taskId);
-        const textHint = extractTextFromContent(update.content ?? update.text);
-        this.backgroundTasks.upsert(parentConversationId, {
-          id: taskId,
-          kind: "subagent",
-          title: child.title || existing?.title || `子会话 ${child.childExternalId.slice(0, 8)}`,
-          command: null,
-          status: "running",
-          startedAt: existing?.startedAt ?? now,
-          updatedAt: now,
-          completedAt: null,
-          exitCode: null,
-          signal: null,
-          summary: existing?.summary ?? "后台子会话输出中",
-          preview: truncateTaskPreview(textHint || existing?.preview),
-          notifyOnExit: existing?.notifyOnExit ?? false,
-          canStop: false,
-          terminalId: null,
-          childConversationId: childConvId,
-        });
-      })
-      .catch((err) => {
-        console.error(
-          `[RuntimeManager] Idle child session route failed for parent conv ${parentConversationId}:`,
-          err,
-        );
-      });
-  }
-
-  private wasIdleMessageCompleted(conversationId: number, messageId: string): boolean {
-    return this.completedIdleMessages.get(conversationId)?.has(messageId) ?? false;
-  }
-
-  private markIdleMessageCompleted(conversationId: number, messageId: string): void {
-    let set = this.completedIdleMessages.get(conversationId);
-    if (!set) {
-      set = new Set();
-      this.completedIdleMessages.set(conversationId, set);
-    }
-    set.add(messageId);
-    if (set.size > MAX_COMPLETED_IDLE_MESSAGES) {
-      const oldest = set.values().next().value;
-      if (oldest) set.delete(oldest);
-    }
-  }
-
-  private async flushAllIdleBuffers(): Promise<void> {
-    await Promise.allSettled([...this.idleBuffers.keys()].map((id) => this.flushIdleBuffer(id)));
-  }
-
-  private routeChildSessionUpdate(
-    agentId: string,
-    parentConversationId: number,
-    active: ActiveTurnHandle,
-    child: { childExternalId: string; parentExternalId: string; title: string | null },
-    params: Record<string, unknown>,
-  ): void {
-    const map = (active.subagents ??= new Map<string, ActiveSubagentTurn>());
-    const existing = map.get(child.childExternalId);
-    if (existing) {
-      if (existing.projector) {
-        existing.projector.handleRawUpdate(params);
-      } else {
-        existing.pending.push(params);
-      }
-      return;
-    }
-
-    const slot: ActiveSubagentTurn = {
-      childExternalId: child.childExternalId,
-      conversationId: null,
-      turnId: null,
-      projector: null,
-      pending: [params],
-      ready: Promise.resolve(),
-    };
-    map.set(child.childExternalId, slot);
-
-    slot.ready = (async () => {
-      const parentMeta = await this.kernel.snapshotMeta(parentConversationId);
-      const found = await this.kernel.findByExternalSession(agentId, child.childExternalId);
-      let childConvId: number;
-      if (found) {
-        childConvId = found.conversationId;
-        if (child.title && !found.title) {
-          await this.kernel.updateMeta(childConvId, (draft) => {
-            draft.title = child.title;
-          });
-        }
-      } else {
-        const created = await this.kernel.createConversation({
-          agentId,
-          externalSessionId: child.childExternalId,
-          cwd: parentMeta?.cwd ?? null,
-          title: child.title,
-          origin: "subagent",
-          parentConversationId,
-          parentExternalSessionId: child.parentExternalId,
-        });
-        childConvId = created.conversationId;
-      }
-
-      const begun = await this.kernel.beginTurn(childConvId, {
-        text: "",
-        displayText: "",
-        blocks: [],
-        omitUserEntry: true,
-      });
-
-      const childProjector = new TurnEventProjector({
-        kernel: this.kernel,
-        conversationId: childConvId,
-        turnId: begun.turnId,
-        onError: (err) => {
-          console.error(`[RuntimeManager] Subagent projector error on conv ${childConvId}:`, err);
-        },
-      });
-
-      slot.conversationId = childConvId;
-      slot.turnId = begun.turnId;
-      slot.projector = childProjector;
-
-      for (const buffered of slot.pending.splice(0)) {
-        childProjector.handleRawUpdate(buffered);
-      }
-      await childProjector.flush().catch(() => {});
-    })().catch((err) => {
-      console.error(`[RuntimeManager] Failed to route subagent update (${child.childExternalId}):`, err);
-    });
   }
 
   respondPermission(
@@ -2216,191 +1478,22 @@ export class RuntimeManager {
    *   to queued follow-ups out-of-order; if `autoResumeInterrupted` is enabled,
    *   a continuation turn starts first and subsequent inbox items drain after it.
    */
-  async resumePersistedWork(
+  resumePersistedWork(
     options: ResumePersistedWorkOptions = {},
   ): Promise<ResumePersistedWorkReport> {
-    const report: ResumePersistedWorkReport = {
-      drainedConversations: [],
-      resumedConversations: [],
-      deferredInboxConversations: [],
-      circuitBrokenConversations: [],
-    };
-    if (this.draining) return report;
-
-    const autoDrainInbox = options.autoDrainInbox ?? true;
-    const autoResumeInterrupted = parseAutoResumeEnabled(options.autoResumeInterrupted);
-    const maxAutoResumeAttempts = parseMaxAutoResumeAttempts(options.maxAutoResumeAttempts);
-    const maxInterruptedAgeMs = options.maxInterruptedAgeMs ?? DEFAULT_MAX_INTERRUPTED_AGE_MS;
-    const recoveredSet = new Set(options.recoveredConversations ?? []);
-    const recoveredBgSet = new Set(options.recoveredBackgroundTaskConversations ?? []);
-    const now = this.kernel.now();
-
-    const catalog = await this.kernel.snapshotCatalog();
-    if (!catalog) return report;
-    for (const row of Object.values(catalog.byId)) {
-      if (this.draining) break;
-      if (row.origin === "subagent") continue;
-      const convId = row.conversationId;
-      if (this.activeTurns.has(convId)) continue;
-      if (!this.runtimes.has(row.agentId)) continue;
-
-      const inbox = await this.kernel.snapshotInbox(convId);
-      // A crash between dispatch and acknowledgement has ambiguous delivery.
-      // Keep the item visible and require an explicit decision before replay.
-      if (inbox?.steeringId) await this.kernel.finishSteer(convId, inbox.steeringId, false);
-      const nextQueued = inbox?.items[0] ?? null;
-      const bgItems = this.backgroundTasks.getState(convId).items;
-      const interruptedBgTasks = bgItems.filter(
-        (item) =>
-          item.status === "interrupted" &&
-          (item.kind === "terminal" || item.kind === "subagent" || Boolean(item.preview)),
-      );
-      const hasInterruptedBg = interruptedBgTasks.length > 0;
-
-      let latestTurn: TurnEntryData | null = null;
-      let latestTurnInterrupted = recoveredSet.has(convId);
-      let recentEntries: Awaited<ReturnType<AutumnFlowDurableKernel["readEntriesWindow"]>>["entries"] = [];
-      if (latestTurnInterrupted || hasInterruptedBg || nextQueued || autoResumeInterrupted) {
-        const tail = await this.kernel.readEntriesWindow(convId, { limit: 12 });
-        recentEntries = tail.entries;
-        for (let i = tail.entries.length - 1; i >= 0; i -= 1) {
-          const entry = tail.entries[i];
-          if (entry.kind === "af.notice") continue;
-          if (entry.kind === "af.turn") {
-            latestTurn = entry.data;
-            if (entry.data.status === "interrupted") {
-              latestTurnInterrupted = true;
-            }
-          }
-          break;
-        }
-      }
-
-      if (latestTurnInterrupted) {
-        const interruptedAt = latestTurn?.completedAt ?? latestTurn?.startedAt ?? row.updatedAt;
-        const withinRecencyWindow =
-          recoveredSet.has(convId) || (Number.isFinite(interruptedAt) && now - interruptedAt <= maxInterruptedAgeMs);
-
-        if (autoResumeInterrupted && withinRecencyWindow) {
-          const consecutiveAutoResumes = countConsecutiveInterruptedAutoResumes(recentEntries);
-          if (consecutiveAutoResumes >= maxAutoResumeAttempts) {
-            console.warn(
-              `[RuntimeManager] Auto-resume circuit breaker tripped for conv ${convId} after ${consecutiveAutoResumes} consecutive interrupted recoveries; awaiting manual resume.`,
-            );
-            report.circuitBrokenConversations.push(convId);
-            if (nextQueued) report.deferredInboxConversations.push(convId);
-            continue;
-          }
-
-          let resumePrompt = latestTurn
-            ? buildAutoResumePrompt(recentEntries, latestTurn)
-            : "上一轮因后台进程异常中断，系统已在进程重启后自动恢复执行。请基于当前会话上下文继续完成剩余任务。";
-          if (hasInterruptedBg) {
-            resumePrompt = `${resumePrompt}\n\n${buildInterruptedBackgroundResumePrompt(interruptedBgTasks)}`;
-            for (const task of interruptedBgTasks) {
-              this.backgroundTasks.update(convId, task.id, (prev) => ({
-                ...prev,
-                notifyOnExit: false,
-                summary: "因重启中断，已随主轮次自动唤醒续跑",
-                updatedAt: now,
-              }));
-            }
-          }
-          try {
-            const prompt: BeginTurnInput = {
-              requestId: `auto-resume-${convId}-${latestTurn?.turnId ?? "latest"}`,
-              text: resumePrompt,
-              displayText: "继续执行（崩溃重启后自动恢复）",
-              blocks: [{ type: "text", text: resumePrompt }],
-            };
-            const turn = await this.kernel.beginTurn(convId, prompt);
-            if (!turn.duplicate) {
-              this.launchTurn(convId, row.agentId, turn.turnId, prompt);
-              report.resumedConversations.push(convId);
-            }
-          } catch (err) {
-            console.warn(`[RuntimeManager] Auto-resume failed for conv ${convId}:`, err);
-          }
-        } else if (nextQueued) {
-          report.deferredInboxConversations.push(convId);
-        }
-        continue;
-      }
-
-      if (hasInterruptedBg) {
-        const latestBgInterruptedAt = Math.max(
-          ...interruptedBgTasks.map((t) => t.completedAt ?? t.updatedAt ?? t.startedAt),
-        );
-        const withinRecencyWindow =
-          recoveredBgSet.has(convId) ||
-          (Number.isFinite(latestBgInterruptedAt) && now - latestBgInterruptedAt <= maxInterruptedAgeMs);
-
-        if (autoResumeInterrupted && withinRecencyWindow) {
-          const consecutiveAutoResumes = countConsecutiveInterruptedAutoResumes(recentEntries);
-          if (consecutiveAutoResumes >= maxAutoResumeAttempts) {
-            console.warn(
-              `[RuntimeManager] Background auto-resume circuit breaker tripped for conv ${convId} after ${consecutiveAutoResumes} consecutive interrupted recoveries; awaiting manual resume.`,
-            );
-            report.circuitBrokenConversations.push(convId);
-            if (nextQueued) report.deferredInboxConversations.push(convId);
-            continue;
-          }
-
-          let originalGoal = "";
-          for (let i = recentEntries.length - 1; i >= 0; i -= 1) {
-            const entry = recentEntries[i];
-            if (entry.kind === "af.user" && !entry.data.requestId?.startsWith("auto-resume-")) {
-              originalGoal = entry.data.text.trim();
-              break;
-            }
-          }
-          const resumeKey = interruptedBgTasks
-            .map((t) => `${t.id}@${t.completedAt ?? t.updatedAt}`)
-            .sort()
-            .join(",");
-          const resumePrompt = buildInterruptedBackgroundResumePrompt(interruptedBgTasks, originalGoal);
-          try {
-            const prompt: BeginTurnInput = {
-              requestId: `auto-resume-bg-${convId}-${resumeKey}`,
-              text: resumePrompt,
-              displayText: "继续执行（后台任务崩溃中断后自动恢复）",
-              blocks: [{ type: "text", text: resumePrompt }],
-            };
-            const turn = await this.kernel.beginTurn(convId, prompt);
-            if (!turn.duplicate) {
-              for (const task of interruptedBgTasks) {
-                this.backgroundTasks.update(convId, task.id, (prev) => ({
-                  ...prev,
-                  notifyOnExit: false,
-                  summary: "因重启中断，已自动唤醒续跑",
-                  updatedAt: now,
-                }));
-              }
-              this.launchTurn(convId, row.agentId, turn.turnId, prompt);
-              report.resumedConversations.push(convId);
-              continue;
-            }
-          } catch (err) {
-            console.warn(`[RuntimeManager] Background task auto-resume failed for conv ${convId}:`, err);
-            continue;
-          }
-        }
-      }
-
-      if (autoDrainInbox && nextQueued) {
-        try {
-          const nextTurn = await this.kernel.beginNextQueuedTurn(convId, () => !this.draining);
-          if (nextTurn) {
-            this.launchTurn(convId, row.agentId, nextTurn.turn.turnId, nextTurn.prompt);
-            report.drainedConversations.push(convId);
-          }
-        } catch (err) {
-          console.warn(`[RuntimeManager] Boot inbox drain failed for conv ${convId}:`, err);
-        }
-      }
-    }
-
-    return report;
+    return resumePersistedWorkImpl(
+      {
+        kernel: this.kernel,
+        backgroundTasks: this.backgroundTracker.registry,
+        isDraining: () => this.draining,
+        hasActiveTurn: (conversationId) => this.activeTurns.has(conversationId),
+        hasRuntime: (agentId) => this.runtimes.has(agentId),
+        launchTurn: (conversationId, agentId, turnId, input) => {
+          this.launchTurn(conversationId, agentId, turnId, input);
+        },
+      },
+      options,
+    );
   }
 
   inspectActiveWork(): ActiveWorkSummary {
@@ -2416,133 +1509,45 @@ export class RuntimeManager {
     };
   }
 
-  private resolveRuntimeAccountProvider(agentId: string): {
-    runtime: ManagedAgentRuntime;
-    provider: AccountProviderId;
-  } {
-    const runtime = this.getRuntime(agentId);
-    const provider = resolveAccountProvider(
-      runtime.profile.id,
-      runtime.profile.runtimeId,
-      runtime.profile.command,
-    );
-    if (!provider) {
-      throw new Error(`智能体 "${agentId}" 暂不支持托管多账号切换`);
-    }
-    return { runtime, provider };
-  }
-
   getAgentAccounts(agentId: string): AgentAccountsSnapshot {
-    const { provider } = this.resolveRuntimeAccountProvider(agentId);
-    const { activeAccountId, accounts } = this.accountsStore.listAccounts(provider);
-    return {
-      agentId,
-      provider,
-      supportedModes: supportedSignInModesFor(provider),
-      activeAccountId,
-      accounts,
-      flow: this.signInManager.getFlow(agentId),
-      canSaveCurrentSnapshot: this.accountsStore.canSaveCurrentSnapshot(provider),
-    };
+    return this.accountController.getAgentAccounts(agentId);
   }
 
-  async selectAgentAccount(agentId: string, accountId: string): Promise<AgentAccountsSnapshot> {
-    const { runtime, provider } = this.resolveRuntimeAccountProvider(agentId);
-    this.accountsStore.selectAccount(provider, accountId);
-    await runtime.reconnectAfterAccountChange(`Switched ${provider} account to ${accountId}`);
-    return this.getAgentAccounts(agentId);
+  selectAgentAccount(agentId: string, accountId: string): Promise<AgentAccountsSnapshot> {
+    return this.accountController.selectAgentAccount(agentId, accountId);
   }
 
   createAgentAccount(agentId: string, label?: string): AgentAccountsSnapshot {
-    const { provider } = this.resolveRuntimeAccountProvider(agentId);
-    if (provider !== "codex" && provider !== "opencode") {
-      throw new Error("Antigravity 请先通过「Google 登录 / 换号」添加账号");
-    }
-    this.accountsStore.createManagedProfile(provider, label);
-    return this.getAgentAccounts(agentId);
+    return this.accountController.createAgentAccount(agentId, label);
   }
 
   saveCurrentAgentAccount(agentId: string, label?: string): AgentAccountsSnapshot {
-    const { provider } = this.resolveRuntimeAccountProvider(agentId);
-    if (provider !== "antigravity") {
-      throw new Error("仅 Antigravity 支持保存当前本机凭据快照");
-    }
-    const saved = this.accountsStore.saveCurrentAntigravitySnapshot(label);
-    if (!saved) {
-      throw new Error("未检测到可读的本机 Antigravity 凭据文件（若使用系统钥匙串，请直接点击「Google 登录 / 换号」）。");
-    }
-    return this.getAgentAccounts(agentId);
+    return this.accountController.saveCurrentAgentAccount(agentId, label);
   }
 
-  async deleteAgentAccount(agentId: string, accountId: string): Promise<AgentAccountsSnapshot> {
-    const { runtime, provider } = this.resolveRuntimeAccountProvider(agentId);
-    const wasActive = this.accountsStore.getActiveAccountId(provider) === accountId;
-    this.accountsStore.deleteAccount(provider, accountId);
-    if (wasActive) {
-      await runtime.reconnectAfterAccountChange(`Deleted active ${provider} account`);
-    }
-    return this.getAgentAccounts(agentId);
+  deleteAgentAccount(agentId: string, accountId: string): Promise<AgentAccountsSnapshot> {
+    return this.accountController.deleteAgentAccount(agentId, accountId);
   }
 
   startAgentSignIn(
     agentId: string,
     opts: { mode?: SignInMode; accountId?: string; label?: string } = {},
   ): { snapshot: AgentAccountsSnapshot; terminal?: { ptyId: string; cwd: string } } {
-    const { runtime, provider } = this.resolveRuntimeAccountProvider(agentId);
-    const supported = supportedSignInModesFor(provider);
-    const mode = opts.mode && supported.includes(opts.mode) ? opts.mode : supported[0]!;
-
-    if (provider === "opencode") {
-      const targetAccountId =
-        opts.accountId?.trim() ||
-        (opts.label?.trim()
-          ? this.accountsStore.createManagedProfile("opencode", opts.label).id
-          : this.accountsStore.getActiveAccountId("opencode"));
-      const signInEnv = this.accountsStore.resolveSignInEnv("opencode", targetAccountId);
-      const terminal = runtime.startManagedTerminalAuth(["auth", "login"], signInEnv, {
-        provider: "opencode",
-        accountId: targetAccountId,
-      });
-      return { snapshot: this.getAgentAccounts(agentId), terminal };
-    }
-
-    let targetAccountId = opts.accountId?.trim() || "";
-    if (provider === "codex" && !targetAccountId) {
-      targetAccountId = this.accountsStore.createManagedProfile("codex", opts.label).id;
-    } else if (!targetAccountId) {
-      targetAccountId = SYSTEM_DEFAULT_ACCOUNT_ID;
-    }
-
-    this.signInManager.start({
-      agentId,
-      provider,
-      command: runtime.profile.command,
-      baseEnv: { ...process.env, ...runtime.profile.env },
-      mode: mode as Exclude<SignInMode, "terminal">,
-      accountId: targetAccountId,
-      onSignedIn: async () => {
-        await runtime.reconnectAfterAccountChange(`Signed in ${provider} account`);
-      },
-    });
-    return { snapshot: this.getAgentAccounts(agentId) };
+    return this.accountController.startAgentSignIn(agentId, opts);
   }
 
   submitAgentSignInCode(agentId: string, flowId: string, code: string): AgentAccountsSnapshot {
-    this.resolveRuntimeAccountProvider(agentId);
-    this.signInManager.submitCode(agentId, flowId, code);
-    return this.getAgentAccounts(agentId);
+    return this.accountController.submitAgentSignInCode(agentId, flowId, code);
   }
 
   cancelAgentSignIn(agentId: string, flowId?: string): AgentAccountsSnapshot {
-    this.resolveRuntimeAccountProvider(agentId);
-    this.signInManager.cancel(agentId, flowId);
-    return this.getAgentAccounts(agentId);
+    return this.accountController.cancelAgentSignIn(agentId, flowId);
   }
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
     this.signInManager.dispose();
-    await this.flushAllIdleBuffers();
+    await this.idleRouter.flushAllIdleBuffers();
     await this.flushBackgroundTaskWrites();
     this.capabilitiesObs?.detach();
     this.capabilitiesObs = null;
@@ -2558,9 +1563,8 @@ export class RuntimeManager {
     for (const id of this.openedSessions.keys()) revokeTerminalAccess(id);
     this.openedSessions.clear();
     this.openedSessionAgents.clear();
-    this.idleChildConversations.clear();
-    this.idleChildParentTasks.clear();
-    this.backgroundTasks.clearAll();
+    this.idleRouter.clearChildTracking();
+    this.backgroundTracker.clearAll();
     this.emitAttachedSessions();
     this.interactions.clear();
   }

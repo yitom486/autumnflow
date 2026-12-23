@@ -12,7 +12,9 @@ const SessionDeleteDialog = lazy(() =>
   import("@/components/universal/SessionDeleteDialog").then((m) => ({ default: m.SessionDeleteDialog })),
 );
 import { Sidebar } from "@/components/universal/Sidebar";
-import { InteractionPanel } from "@/components/universal/InteractionPanel";
+const InteractionPanel = lazy(() =>
+  import("@/components/universal/InteractionPanel").then((m) => ({ default: m.InteractionPanel })),
+);
 import { BackgroundTasksBar } from "@/components/universal/BackgroundTasksBar";
 import { SessionWorkspace } from "@/components/workbench/SessionWorkspace";
 import { StudioModals } from "@/components/universal/StudioModals";
@@ -501,14 +503,18 @@ export default function App() {
               onOpenDiff={(file) => s.setGitChangesOpen(true, file)}
               belowChat={
                 <>
-                  <InteractionPanel
-                    permissions={view.permissions}
-                    elicitations={s.authOpen ? [] : view.elicitations}
-                    onRespondPermission={actions.handlePermRespond}
-                    onTrustMcpTool={actions.handleTrustMcpTool}
-                    onRespondElicitation={actions.handleElicRespond}
-                    respondingId={s.respondingId}
-                  />
+                  {(view.permissions.length > 0 || (!s.authOpen && view.elicitations.length > 0)) && (
+                    <Suspense fallback={null}>
+                      <InteractionPanel
+                        permissions={view.permissions}
+                        elicitations={s.authOpen ? [] : view.elicitations}
+                        onRespondPermission={actions.handlePermRespond}
+                        onTrustMcpTool={actions.handleTrustMcpTool}
+                        onRespondElicitation={actions.handleElicRespond}
+                        respondingId={s.respondingId}
+                      />
+                    </Suspense>
+                  )}
 
                   {backgroundTasks}
 

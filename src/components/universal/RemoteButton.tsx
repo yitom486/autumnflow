@@ -135,7 +135,7 @@ export const RemoteButton: React.FC = () => {
         className={cn(
           "flex items-center gap-1.5 px-2.5 font-mono text-[11px] transition-colors",
           isWslNative
-            ? "bg-emerald-600 text-white hover:bg-emerald-500 font-semibold"
+            ? "bg-success text-success-foreground hover:bg-success/90 font-semibold"
             : base || distro
               ? "bg-primary text-primary-foreground hover:opacity-90"
               : "text-muted-foreground hover:bg-accent hover:text-foreground"
@@ -197,7 +197,7 @@ export const RemoteButton: React.FC = () => {
                         <Terminal className="h-3.5 w-3.5 shrink-0 text-primary" />
                         <span className="font-semibold text-xs truncate">WSL: {d}</span>
                         {isCurrentNative && (
-                          <span className="rounded-sm bg-emerald-500/15 px-1 py-0.2 text-[9.5px] font-mono text-emerald-500 font-medium">
+                          <span className="rounded-sm bg-success/15 px-1 py-0.2 text-[9.5px] font-mono text-success font-medium">
                             原生已连
                           </span>
                         )}
@@ -214,7 +214,7 @@ export const RemoteButton: React.FC = () => {
                           className={cn(
                             "flex items-center gap-1 rounded-sm px-2 py-1 font-mono text-[10.5px] font-medium transition-colors border shadow-xs",
                             isCurrentNative
-                              ? "bg-emerald-600 text-white border-emerald-500"
+                              ? "bg-success text-success-foreground border-success"
                               : "bg-primary text-primary-foreground hover:bg-primary/90 border-primary/20"
                           )}
                         >

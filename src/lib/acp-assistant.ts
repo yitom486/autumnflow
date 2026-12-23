@@ -2,10 +2,8 @@ import type { ThreadMessageLike } from "@assistant-ui/react";
 import type { Message } from "@/lib/message-types";
 import { partitionTurnContent } from "@/lib/threads";
 import { preprocessMarkdown } from "@/lib/markdown-preprocess";
-import {
-  isGenerativeTool,
-  splitInterleavedGenerativeContent,
-} from "@/components/assistant/toolkit";
+import { isGenerativeTool } from "@/components/assistant/generative-tool-matcher";
+import { splitInterleavedGenerativeContent } from "@/components/assistant/generative-placeholders";
 
 function toArgsRecord(value: Record<string, unknown>): Record<string, string> {
   const out: Record<string, string> = {};

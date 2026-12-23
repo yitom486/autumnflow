@@ -21,30 +21,18 @@ interface AuditBaselineEntry {
 }
 
 const ALLOWLIST_BASELINE: Readonly<Record<string, AuditBaselineEntry>> = {
-  // Technical exceptions: diagrams, terminal ANSI palette, sandbox shell, WCO/backdrop overlays
+  // Technical exceptions: diagrams, WCO/backdrop overlays, Jupyter cells
   "src/components/assistant/AcpMermaidDiagram.tsx": {
     max: 4,
     reason: "Mermaid diagram canvas styling",
-  },
-  "src/components/assistant/EditorialDiagramCard.tsx": {
-    max: 121,
-    reason: "Editorial SVG diagram color palette",
   },
   "src/components/assistant/InteractiveDiagram.tsx": {
     max: 7,
     reason: "Interactive SVG canvas diagram colors",
   },
-  "src/components/assistant/ReactArtifactCard.tsx": {
-    max: 13,
-    reason: "Sandboxed iframe HTML fallback theme styles",
-  },
   "src/components/ui/dialog.tsx": {
     max: 1,
     reason: "Modal backdrop scrim overlay",
-  },
-  "src/components/universal/TerminalDrawer.tsx": {
-    max: 20,
-    reason: "xterm.js ANSI 16-color terminal palette",
   },
   "src/components/universal/TitleBar.tsx": {
     max: 3,
@@ -62,18 +50,17 @@ const ALLOWLIST_BASELINE: Readonly<Record<string, AuditBaselineEntry>> = {
     max: 1,
     reason: "Settings modal backdrop scrim",
   },
+  "src/components/universal/WorkspacePickerModal.tsx": {
+    max: 1,
+    reason: "Workspace picker modal backdrop scrim",
+  },
 
   // Ratcheted legacy files (must strictly decrease over time, never increase)
-  "src/components/assistant/GenerativeCards.tsx": { max: 1, reason: "legacy baseline" },
   "src/components/assistant/TurnDiffViewer.tsx": { max: 17, reason: "legacy diff colors" },
   "src/components/atoms/Button.tsx": { max: 2, reason: "legacy baseline" },
   "src/components/primitives/ApprovalCard.tsx": { max: 1, reason: "legacy baseline" },
-  "src/components/primitives/FileDiff.tsx": { max: 23, reason: "legacy diff colors" },
-  "src/components/primitives/ImageGeneration.tsx": { max: 2, reason: "legacy baseline" },
-  "src/components/universal/DeepSeekCredentialsDialog.tsx": { max: 2, reason: "legacy baseline" },
-  "src/components/universal/QuotaCard.tsx": { max: 27, reason: "legacy quota bar colors" },
-  "src/components/universal/RemoteButton.tsx": { max: 8, reason: "legacy baseline" },
-  "src/components/universal/WorkspacePickerModal.tsx": { max: 7, reason: "legacy baseline" },
+  "src/components/primitives/FileDiff.tsx": { max: 8, reason: "legacy diff syntax highlight" },
+  "src/components/universal/QuotaCard.tsx": { max: 3, reason: "QuotaRing contract classes" },
   "src/components/workbench/FileTreePanel.tsx": { max: 7, reason: "legacy file icon colors" },
 };
 

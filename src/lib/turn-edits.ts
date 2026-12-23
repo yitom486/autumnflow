@@ -1,46 +1,9 @@
 import { applyPatch, parsePatch, reversePatch, createTwoFilesPatch } from "diff";
-import type { Message } from "./message-types";
 import { fsRead, fsWrite } from "./fs-api";
 import { isDirty, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { relativeFile, turnEdits, type Edit } from "./turn-edits-summary";
 
-type Edit = { before: string; after: string } | { patch: string };
-type Tools = NonNullable<Message["toolCalls"]>;
-const record = (v: unknown) => (v && typeof v === "object" ? (v as Record<string, unknown>) : {});
-export function turnEdits(tools: Tools, cwd?: string | null) {
-  const edits = new Map<string, Edit[]>();
-  const add = (file: unknown, edit: Edit) => {
-    if (typeof file !== "string" || !file) return;
-    const path = relativeFile(file, cwd);
-    const list = edits.get(path) ?? [];
-    list.push(edit);
-    edits.set(path, list);
-  };
-  for (const tool of tools) {
-    if (tool.status !== "completed") continue;
-    const blocks = tool.content?.filter((c) => c.type === "diff") ?? [];
-    if (blocks.length) {
-      for (const block of blocks)
-        if (typeof block.oldText === "string" && typeof block.newText === "string")
-          add(block.path, { before: block.oldText, after: block.newText });
-      continue;
-    }
-    const item = record(tool.rawInput);
-    const changes = record(tool.rawOutput).changes ?? item.changes;
-    if (Array.isArray(changes))
-      for (const entry of changes) {
-        const change = record(entry);
-        if (typeof change.diff === "string" && record(change.kind).type === "update")
-          add(change.path, { patch: change.diff });
-      }
-  }
-  return edits;
-}
-
-export function relativeFile(file: string, cwd?: string | null) {
-  const prefix = cwd?.replace(/\\/g, "/").replace(/\/$/, "") + "/";
-  const name = file.replace(/\\/g, "/");
-  return cwd && name.startsWith(prefix) ? name.slice(prefix.length) : name;
-}
+export { relativeFile, turnEdits, type Edit };
 
 // Only reverse edits attested by the agent's recorded diff. No Git-wide fallback.
 export function originalText(current: string, edits: Edit[]) {
