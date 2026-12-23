@@ -12,6 +12,17 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.12] - 2026-12-23
+
+### Fixed
+- **彻底修复等待首 token 阶段切换会话回来从顶部往下滚动的问题**：
+  - `AssistantChatView` 等待 `useExternalStoreRuntime` 将目标会话消息真正提交到 `assistant-ui` 后再执行 `restoreTo`，避免对离开会话的旧 DOM 提前消耗落位窗口；空闲历史会话与沉默思考期（`awaitingFirstToken`）关闭弹簧跟随以同步瞬间落底，进入增量输出后再平滑切回二阶自适应弹簧。
+  - `useStickToBottom` 切换会话与恢复时立即重置全局流式节拍并将 `restoreSettleUntilMs` 升级为滑动静默落位窗口（`600 ms` 起始、非流式水合波次 `+400 ms` 续期、硬上限 `2500 ms`）；消息根节点入场改用零位移纯淡入（`animate-message-fade-in`）并在离开会话时标记已展示消息，消除阅读锚点 `translateY` 垂直漂移。
+- **内置原生浏览器按会话与工作区隔离，并修复切换会话后视口黑屏/丢状态**：
+  - Studio MCP `browser_*` 工具从会话加密凭据自动注入 `conversationId` 与 `cwd`；`DesktopBrowserManager` 为每个标签页记录所属会话/工作区并隔离操作范围，后台会话调用 `browser_open` / `snapshot` / `eval` / `tabs` 不再抢占当前活跃窗口或其他会话的停靠浏览器视图。
+  - 工作台按目标工作区桶与会话映射路由浏览器标签页（后台工作区落入原工作区桶、同工作区后台会话在切入时自动展开）；`BrowserPane` 默认按当前会话过滤标签页并提供「其他会话 (N)」按需查看。
+  - 引入按窗口维护的 `dockedPanes` + 挂载实例令牌 `ownerId` 拦截旧视图卸载时的迟到隐藏竞态；隐藏停靠 `WebContentsView` 时保留挂载与非零尺寸（后台 CDP 持续可用），由隐藏切回显示且尺寸未变时执行 `1 px` 合成层轻推与 `webContents.invalidate()` 强制重绘，解决 Linux 桌面端切回黑屏问题，并补齐侧栏/文件树/焦点变化时的视口边界同步。
+
 ## [0.3.11] - 2026-12-23
 
 ### Fixed
@@ -718,7 +729,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.11...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.12...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -757,3 +768,4 @@
 [0.3.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.3
 [0.3.8]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.8
 [0.3.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.11
+[0.3.12]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.12
