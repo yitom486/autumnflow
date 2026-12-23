@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.11] - 2026-12-23
+
+### Fixed
+- **历史 `present_gen_ui` 截断 SVG 自动恢复与长标题滑块优化**：`toolkit.tsx` 渲染历史持久化消息时，若检测到旧版 `rawOutput.structuredContent` 中的 SVG 被截断，自动回溯同条工具调用完整的 `rawInput` 还原完整矢量图；同时优化长中文标题的 `Slider` 标签排版，避免挤压滑块轨道与数值读数。
+### Changed
+- **首屏 JS 体积再降 69 KB gzip（`981 KB → 912 KB`，距 1 MB 门禁余量扩至 87.6 KB）**：
+  - `InteractionPanel` 改为仅在存在待审批/待填写交互时按需 `React.lazy` 挂载，将 `@agentclientprotocol/sdk`、`zod` v4 与交互卡片全部移出首屏。
+  - 拆分零依赖 `turn-edits-summary.ts` 与 `generative-placeholders.ts`，并将 `AcpGenerativeToolCard` 与全部生成式卡片组件按需懒加载，将 `diff`、`json5` 与卡片渲染代码全部移出首屏。
+- **核心架构模块拆分与 UI 语义 Token 白名单收紧**：
+  - 完成 11 个核心巨型单文件（`server/runtime/manager.ts`、`server/durable/kernel.ts`、`server/durable/projector.ts`、`server/universal/mcp-ui-server.ts`、`desktop/main.ts`、`AssistantChatView.tsx`、`EditorialDiagramCard.tsx`、`ObservabilityDashboard.tsx`、`TerminalDrawer.tsx`、`gen-ui-catalog.tsx`、`toolkit.tsx`）的职责模块化拆分，全仓对外接口与 849 项测试 100% 兼容。
+  - 清理 7 个历史组件的硬编码字面色值为语义 Token，并将 `scripts/audit-ui.ts` 白名单配额由 `281` 收紧至 `52`（`-81.5%`）。
+
 ## [0.3.10] - 2026-12-22
 
 ### Added
@@ -706,7 +718,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.8...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.11...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -744,3 +756,4 @@
 [0.3.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.2
 [0.3.3]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.3
 [0.3.8]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.8
+[0.3.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.11
