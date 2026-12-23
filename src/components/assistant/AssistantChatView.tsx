@@ -335,7 +335,7 @@ function markMessageSeen(id: string | undefined) {
 }
 
 const enterAnimation = (id: string | undefined, seenAt: number | undefined) =>
-  seenAt || (id && seenMessageIds.has(id)) ? "" : "animate-fade-slide-in";
+  seenAt || (id && seenMessageIds.has(id)) ? "" : "animate-message-fade-in";
 const handleEnterAnimationEnd = (id: string | undefined) => (event: React.AnimationEvent) => {
   if (event.target === event.currentTarget) markMessageSeen(id);
 };
@@ -1223,6 +1223,9 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
       const key = boundKey.current;
       if (key === null) return;
       boundKey.current = null;
+      for (const message of boundMessages.current) {
+        markMessageSeen(message.id);
+      }
       const scroll = position();
       if (scroll.anchor) {
         const id = scroll.anchor.messageId;
