@@ -1,7 +1,11 @@
 import { BrowserWindow, clipboard, dialog, ipcMain, Notification, shell } from "electron";
 import * as fs from "node:fs";
 import { ensureGatewayToken } from "../server/universal/security";
-import type { BrowserBounds, BrowserViewportPreset } from "../shared/browser-types";
+import type {
+  BrowserOpenOptions,
+  BrowserViewportPayload,
+  BrowserViewportPreset,
+} from "../shared/browser-types";
 import type { DesktopBrowserManager } from "./browser-manager";
 import { addRecent, loadRecent } from "./recent";
 
@@ -153,22 +157,22 @@ export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
   });
   ipcMain.handle(
     "browser:setViewport",
-    (e, payload: { bounds?: BrowserBounds | null; visible: boolean }) => {
+    (e, payload: BrowserViewportPayload) => {
       host.assertOurSender(e, "browser:setViewport");
       browserManager.setDockedViewport(
         senderWin(e),
         payload?.bounds ?? null,
         Boolean(payload?.visible),
+        {
+          tabId: payload?.tabId,
+          ownerId: typeof payload?.ownerId === "string" ? payload.ownerId : undefined,
+        },
       );
     },
   );
   ipcMain.handle(
     "browser:open",
-    (
-      e,
-      url: string,
-      opts?: { tabId?: string; newTab?: boolean; viewport?: BrowserViewportPreset },
-    ) => {
+    (e, url: string, opts?: BrowserOpenOptions) => {
       host.assertOurSender(e, "browser:open");
       return browserManager.uiOpen(String(url || "about:blank"), opts);
     },

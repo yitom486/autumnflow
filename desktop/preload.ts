@@ -67,10 +67,18 @@ contextBridge.exposeInMainWorld("autumnflow", {
     setViewport: (payload: {
       bounds?: { x: number; y: number; width: number; height: number } | null;
       visible: boolean;
+      tabId?: string | null;
+      ownerId?: string;
     }): Promise<void> => ipcRenderer.invoke("browser:setViewport", payload),
     open: (
       url: string,
-      opts?: { tabId?: string; newTab?: boolean; viewport?: "desktop" | "tablet" | "mobile" },
+      opts?: {
+        tabId?: string;
+        newTab?: boolean;
+        viewport?: "desktop" | "tablet" | "mobile";
+        conversationId?: number | null;
+        cwd?: string | null;
+      },
     ): Promise<unknown> => ipcRenderer.invoke("browser:open", url, opts),
     navigate: (direction: "back" | "forward" | "reload", tabId?: string): Promise<unknown> =>
       ipcRenderer.invoke("browser:navigate", direction, tabId),

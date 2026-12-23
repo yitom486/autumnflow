@@ -5,6 +5,7 @@ import type { CallToolResult, ToolAnnotations } from "@modelcontextprotocol/serv
 import { z } from "zod";
 import type {
   BrowserActionResult,
+  BrowserCommand,
   BrowserConsoleResult,
   BrowserScreenshotResult,
   BrowserSnapshotResult,
@@ -13,6 +14,7 @@ import { dispatchBrowserCommand } from "../browser/relay";
 import { errorMessage } from "./errors";
 import { getStudioToolDescriptor } from "./studio-tools";
 import { STUDIO_READONLY_ANNOTATIONS, type RegisterStudioToolFn } from "./mcp-ui-types";
+import { terminalConversation, terminalWorkspaceCwd } from "./terminal-access";
 
 const BROWSER_INTERACTIVE_ANNOTATIONS: ToolAnnotations = {
   readOnlyHint: false,
@@ -24,11 +26,18 @@ const BROWSER_INTERACTIVE_ANNOTATIONS: ToolAnnotations = {
 const descFor = (name: string): string => getStudioToolDescriptor(name)!.description;
 
 async function runBrowserTool(
-  command: Parameters<typeof dispatchBrowserCommand>[0],
+  command: BrowserCommand,
   format: (result: Awaited<ReturnType<typeof dispatchBrowserCommand>>) => CallToolResult,
 ): Promise<CallToolResult> {
   try {
-    const result = await dispatchBrowserCommand(command);
+    const conversationId = command.conversationId ?? terminalConversation() ?? null;
+    const cwd = command.cwd ?? terminalWorkspaceCwd() ?? null;
+    const scopedCommand: BrowserCommand = {
+      ...command,
+      conversationId,
+      cwd,
+    };
+    const result = await dispatchBrowserCommand(scopedCommand);
     return format(result);
   } catch (err) {
     return {

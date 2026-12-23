@@ -9,6 +9,12 @@ import {
 import { startMcpUiServer, stopMcpUiServer } from "../../server/universal/mcp-ui-server";
 import { getStudioSkill } from "../../server/universal/studio-skills";
 import { ensureGatewayToken } from "../../server/universal/security";
+import { prepareTerminalAccess, revokeTerminalAccess } from "../../server/universal/terminal-access";
+import {
+  partitionBrowserTabsByScope,
+  resolveActiveScopedTab,
+} from "../../shared/browser-scope";
+import type { BrowserCommand, BrowserTabInfo } from "../../shared/browser-types";
 
 describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
   afterEach(async () => {
@@ -197,5 +203,93 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
     } finally {
       client.close();
     }
+  });
+
+  it("propagates session conversationId and workspace cwd from terminal-access headers into browser_* commands", async () => {
+    const received: BrowserCommand[] = [];
+    setLocalBrowserExecutor(async (cmd) => {
+      received.push(cmd);
+      return { ok: true, tabId: "btab-7", url: "http://127.0.0.1:41738/", title: "Montree" };
+    });
+
+    const access = prepareTerminalAccess();
+    access.bind(42, "/repo/montree-chat");
+    try {
+      const info = await startMcpUiServer(0);
+      const resp = await fetch(info.url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json, text/event-stream",
+          [access.header.name]: access.header.value,
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "tools/call",
+          params: { name: "browser_open", arguments: { url: "http://127.0.0.1:41738/" } },
+        }),
+      });
+      expect(resp.ok).toBe(true);
+      expect(received).toHaveLength(1);
+      expect(received[0]).toMatchObject({
+        action: "open",
+        url: "http://127.0.0.1:41738/",
+        conversationId: 42,
+        cwd: "/repo/montree-chat",
+      });
+    } finally {
+      revokeTerminalAccess(42);
+    }
+  });
+
+  it("partitions and resolves browser tabs strictly by conversation and workspace scope", () => {
+    const mkTab = (overrides: Partial<BrowserTabInfo>): BrowserTabInfo => ({
+      tabId: "btab-1",
+      url: "http://localhost:5173/",
+      title: "Tab",
+      loading: false,
+      canGoBack: false,
+      canGoForward: false,
+      active: false,
+      poppedOut: false,
+      viewportPreset: "desktop",
+      consoleErrorCount: 0,
+      networkErrorCount: 0,
+      agentControlled: false,
+      agentActionLabel: null,
+      ownerConversationId: null,
+      ownerCwd: null,
+      ...overrides,
+    });
+
+    const tabs: BrowserTabInfo[] = [
+      mkTab({ tabId: "btab-10", ownerConversationId: 10, ownerCwd: "/repo/alhazen-study" }),
+      mkTab({ tabId: "btab-42", ownerConversationId: 42, ownerCwd: "/repo/montree-chat", active: true }),
+      mkTab({ tabId: "btab-manual-alhazen", ownerConversationId: null, ownerCwd: "/repo/alhazen-study" }),
+    ];
+
+    const conv10 = partitionBrowserTabsByScope(tabs, {
+      conversationId: 10,
+      cwd: "/repo/alhazen-study",
+    });
+    expect(conv10.scopedTabs.map((t) => t.tabId)).toEqual(["btab-10", "btab-manual-alhazen"]);
+    expect(conv10.otherTabs.map((t) => t.tabId)).toEqual(["btab-42"]);
+
+    // Even when globalActiveTabId is btab-42, conv 10 resolves its own tab (btab-10), never btab-42
+    const active10 = resolveActiveScopedTab(conv10.scopedTabs, {
+      conversationId: 10,
+      preferredTabId: null,
+      globalActiveTabId: "btab-42",
+    });
+    expect(active10?.tabId).toBe("btab-10");
+
+    // Conversation 99 in an unrelated workspace sees 0 scoped tabs and 3 otherTabs
+    const conv99 = partitionBrowserTabsByScope(tabs, {
+      conversationId: 99,
+      cwd: "/repo/other",
+    });
+    expect(conv99.scopedTabs).toEqual([]);
+    expect(conv99.otherTabs).toHaveLength(3);
   });
 });

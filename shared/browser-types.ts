@@ -12,6 +12,35 @@ export interface BrowserBounds {
   height: number;
 }
 
+export interface BrowserScope {
+  /** Originating Durable conversation ID (`null` for unattached manual tabs). */
+  conversationId?: number | null;
+  /** Originating workspace directory path (`null` when unknown). */
+  cwd?: string | null;
+}
+
+export interface BrowserOpenOptions extends BrowserScope {
+  tabId?: string;
+  newTab?: boolean;
+  viewport?: BrowserViewportPreset;
+}
+
+export interface BrowserViewportPayload {
+  bounds?: BrowserBounds | null;
+  visible: boolean;
+  /** Specific tab currently hosted by the calling BrowserPane. */
+  tabId?: string | null;
+  /** Unique per-mount pane instance token used to ignore stale unmount hides. */
+  ownerId?: string;
+}
+
+export interface BrowserAgentOpenEvent extends BrowserScope {
+  tabId: string;
+  url: string;
+  /** True when the agent explicitly requested human takeover on this tab. */
+  humanRequired?: boolean;
+}
+
 export interface BrowserTabInfo {
   tabId: string;
   url: string;
@@ -26,6 +55,8 @@ export interface BrowserTabInfo {
   networkErrorCount: number;
   agentControlled: boolean;
   agentActionLabel: string | null;
+  ownerConversationId?: number | null;
+  ownerCwd?: string | null;
 }
 
 export interface BrowserStateSnapshot {
@@ -35,6 +66,8 @@ export interface BrowserStateSnapshot {
   tabs: BrowserTabInfo[];
   pausedForHuman: boolean;
   pauseReason: string | null;
+  pauseTabId?: string | null;
+  pauseConversationId?: number | null;
 }
 
 export interface BrowserConsoleEntry {
@@ -93,7 +126,7 @@ export interface BrowserActionResult {
   value?: unknown;
 }
 
-export type BrowserCommand =
+export type BrowserCommandPayload =
   | {
       action: "open";
       url: string;
@@ -170,6 +203,8 @@ export type BrowserCommand =
       reason: string;
       tabId?: string;
     };
+
+export type BrowserCommand = BrowserCommandPayload & BrowserScope;
 
 export type BrowserCommandResult =
   | BrowserSnapshotResult

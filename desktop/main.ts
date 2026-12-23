@@ -688,13 +688,15 @@ const browserManager = new DesktopBrowserManager({
       }
     }
   },
-  notifyAgentOpenedBrowser: (tabId, url) => {
-    const target =
-      BrowserWindow.getFocusedWindow() || win || [...windows].find((w) => !w.isDestroyed());
-    if (target && !target.isDestroyed()) {
-      try {
-        target.webContents.send("app:command", "workbench.openBrowser", { tabId, url });
-      } catch {}
+  notifyAgentOpenedBrowser: (event) => {
+    // Broadcast to every live window so whichever window owns that conversation/workspace
+    // routes the browser tab into its own bucket without hijacking unrelated windows.
+    for (const w of windows) {
+      if (!w.isDestroyed()) {
+        try {
+          w.webContents.send("app:command", "workbench.openBrowser", event);
+        } catch {}
+      }
     }
   },
 });

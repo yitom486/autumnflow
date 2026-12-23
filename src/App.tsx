@@ -321,7 +321,8 @@ export default function App() {
   useLayoutEffect(() => {
     suppressTreeResize();
     useWorkbenchStore.getState().setActiveWorkspace(view.effectiveCwd);
-  }, [view.effectiveCwd, suppressTreeResize]);
+    useWorkbenchStore.getState().consumePendingBrowserForConversation(s.activeConversationId);
+  }, [view.effectiveCwd, s.activeConversationId, suppressTreeResize]);
 
   const sidebarPanel = usePanelRef();
   const treePanel = usePanelRef();

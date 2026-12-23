@@ -1,7 +1,11 @@
 import { describe, expect, it, beforeEach } from "vitest";
 import { changedLines } from "../../src/lib/fs-api";
 import { matchesKey, registerCommands, runCommand, listCommands } from "../../src/lib/commands";
-import { useWorkbenchStore, isDirty } from "../../src/stores/useWorkbenchStore";
+import {
+  BROWSER_TAB_ID,
+  useWorkbenchStore,
+  isDirty,
+} from "../../src/stores/useWorkbenchStore";
 import { buildGitMaps } from "../../src/components/workbench/FileTreePanel";
 
 describe("changedLines", () => {
@@ -114,6 +118,63 @@ describe("workbench tabs", () => {
     expect(useWorkbenchStore.getState().tabs[0]?.text).toBe("async-updated");
     expect(useWorkbenchStore.getState().tabs[0]?.mtimeMs).toBe(99);
     expect(useWorkbenchStore.getState().activeId).toBe("alhazen-readme");
+  });
+
+  it("routes agent browser opens to the originating workspace/conversation without hijacking the active view", () => {
+    useWorkbenchStore.setState({
+      activeWorkspaceKey: "__default__",
+      workspaceTabs: {},
+      browserTabByConversation: {},
+      pendingBrowserByConversation: {},
+      tabs: [],
+      activeId: null,
+      fileTreeOpen: false,
+      defaultFileTreeOpen: false,
+      fileTreeByWorkspace: {},
+    });
+
+    const store = useWorkbenchStore.getState();
+    store.setActiveWorkspace("/repo/alhazen-study");
+    store.openTab({ ...base, id: "alhazen-doc", path: "README.md", preview: false });
+
+    // 1. Background agent in another workspace (/repo/montree-chat, conv 42) opens browser:
+    // active workspace (/repo/alhazen-study) must stay untouched on README.md.
+    store.openBrowserTab({
+      cwd: "/repo/montree-chat",
+      conversationId: 42,
+      tabId: "btab-42",
+      activeConversationId: 10,
+      fromAgent: true,
+    });
+    expect(useWorkbenchStore.getState().tabs.map((t) => t.id)).toEqual(["alhazen-doc"]);
+    expect(useWorkbenchStore.getState().activeId).toBe("alhazen-doc");
+    expect(useWorkbenchStore.getState().browserTabByConversation["42"]).toBe("btab-42");
+
+    // Switching to /repo/montree-chat immediately shows its pre-attached browser tab.
+    store.setActiveWorkspace("/repo/montree-chat");
+    expect(useWorkbenchStore.getState().tabs.map((t) => t.id)).toEqual([BROWSER_TAB_ID]);
+    expect(useWorkbenchStore.getState().activeId).toBe(BROWSER_TAB_ID);
+
+    // 2. Two conversations in the SAME workspace: viewing conv 43 on App.tsx while
+    // background conv 44 calls browser_open must NOT hijack conv 43's active editor tab.
+    store.openTab({ ...base, id: "montree-app", path: "App.tsx", preview: false });
+    expect(useWorkbenchStore.getState().activeId).toBe("montree-app");
+
+    store.openBrowserTab({
+      cwd: "/repo/montree-chat",
+      conversationId: 44,
+      tabId: "btab-44",
+      activeConversationId: 43,
+      fromAgent: true,
+    });
+    expect(useWorkbenchStore.getState().activeId).toBe("montree-app");
+    expect(useWorkbenchStore.getState().browserTabByConversation["44"]).toBe("btab-44");
+    expect(useWorkbenchStore.getState().pendingBrowserByConversation["44"]).toBe(true);
+
+    // Once the user switches to conv 44, its pending browser tab surfaces cleanly.
+    store.consumePendingBrowserForConversation(44);
+    expect(useWorkbenchStore.getState().activeId).toBe(BROWSER_TAB_ID);
+    expect(useWorkbenchStore.getState().pendingBrowserByConversation["44"]).toBeUndefined();
   });
 });
 

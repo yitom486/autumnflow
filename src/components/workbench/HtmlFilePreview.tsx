@@ -23,6 +23,7 @@ import {
 import { openFile } from "@/lib/workbench-actions";
 import { useThemeStore } from "@/stores/useThemeStore";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { useStudioStore } from "@/stores/useStudioStore";
 import { cn } from "@/lib/utils";
 
 export interface HtmlFilePreviewProps {
@@ -390,8 +391,15 @@ export const HtmlFilePreview: React.FC<HtmlFilePreviewProps> = ({
               type="button"
               onClick={() => {
                 const fullUrl = new URL(fsPreviewUrl(resolvedMountToken, path), window.location.origin).toString();
+                const studioState = useStudioStore.getState();
                 useWorkbenchStore.getState().openBrowserTab();
-                void window.autumnflow?.browser?.open(fullUrl, { newTab: true }).catch(() => {});
+                void window.autumnflow?.browser
+                  ?.open(fullUrl, {
+                    newTab: true,
+                    conversationId: studioState.activeConversationId,
+                    cwd: cwd ?? studioState.currentWorkspace,
+                  })
+                  .catch(() => {});
               }}
               className="inline-flex items-center gap-1 rounded px-2 py-0.5 hover:bg-accent hover:text-foreground transition-colors cursor-pointer"
               title="在工作台内置浏览器标签页中打开（支持独立窗口与 Agent 操控）"

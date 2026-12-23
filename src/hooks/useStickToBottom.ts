@@ -3,6 +3,7 @@ import {
   captureReadingAnchor,
   readStreamPacing,
   readingAnchorTop,
+  resetStreamPacing,
   stepFollowSpring,
   type ReadingAnchor,
 } from "@/lib/scroll-follow";
@@ -18,6 +19,10 @@ export const DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX = 4;
 
 /** 默认会话恢复瞬时落位窗口（ms），供 `restoreTo(null, undefined, { settleMs })` 显式启用。 */
 export const DEFAULT_RESTORE_SETTLE_WINDOW_MS = 600;
+/** 历史消息异步水合波次（Shiki / Mermaid / KaTeX / 图片）的滑动静默续期步长（ms）。 */
+export const DEFAULT_RESTORE_SETTLE_SLIDE_MS = 400;
+/** 滑动落位窗口的总上限（ms），避免极慢懒加载在 600ms 后漏出整屏下滑动画。 */
+export const DEFAULT_RESTORE_SETTLE_MAX_MS = 2500;
 
 export interface RestoreToOptions {
   /**
@@ -25,6 +30,10 @@ export interface RestoreToOptions {
    * 同步瞬间落位到底部，避免历史长会话从顶部一路动画滚到底部。
    */
   settleMs?: number;
+  /** 非流式水合波次触发时的滑动续期步长（ms，默认 min(settleMs, 400)）。 */
+  slideMs?: number;
+  /** 滑动落位窗口硬上限（ms，默认 max(settleMs, 2500)）。 */
+  maxSettleMs?: number;
 }
 
 export interface UseStickToBottomOptions {
@@ -62,6 +71,10 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 ) {
   const smoothFollow = options.smoothFollow ?? true;
   const instantThresholdPx = options.instantThresholdPx ?? DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX;
+  const smoothFollowRef = useRef(smoothFollow);
+  smoothFollowRef.current = smoothFollow;
+  const instantThresholdPxRef = useRef(instantThresholdPx);
+  instantThresholdPxRef.current = instantThresholdPx;
   const viewportRef = useRef<T | null>(null);
   const contentRef = useRef<HTMLDivElement | null>(null);
   const pinned = useRef(true);
@@ -78,6 +91,8 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const followVelocity = useRef<number>(0);
   /** 恢复到贴底会话后的瞬时落位窗口（ms 时间戳），窗口内历史内容水合直接同步贴底不从顶往下滚。 */
   const restoreSettleUntilMs = useRef<number>(0);
+  const restoreSettleCapUntilMs = useRef<number>(0);
+  const restoreSettleSlideMs = useRef<number>(0);
   /** 面板显隐/拖拽导致视口宽度或高度变化时的瞬时重排窗口（ms），避免打开文件/终端时聊天框出现向下滑动动画。 */
   const layoutSettleUntilMs = useRef<number>(0);
 
@@ -141,8 +156,17 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     const inRestoreSettle = restoreSettleUntilMs.current > 0 && nowMs <= restoreSettleUntilMs.current;
     if (restoreSettleUntilMs.current > 0 && nowMs > restoreSettleUntilMs.current) {
       restoreSettleUntilMs.current = 0;
+      restoreSettleCapUntilMs.current = 0;
+      restoreSettleSlideMs.current = 0;
     }
-    if (inRestoreSettle && (!readStreamPacing(nowMs).active || delta > 120)) {
+    const pacingActive = readStreamPacing(nowMs).active;
+    if (inRestoreSettle && (!pacingActive || delta > 120)) {
+      if (!pacingActive && restoreSettleSlideMs.current > 0 && restoreSettleCapUntilMs.current > 0) {
+        restoreSettleUntilMs.current = Math.min(
+          restoreSettleCapUntilMs.current,
+          Math.max(restoreSettleUntilMs.current, nowMs + restoreSettleSlideMs.current),
+        );
+      }
       snapToBottom();
       return;
     }
@@ -152,9 +176,9 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
     if (
-      !smoothFollow ||
+      !smoothFollowRef.current ||
       reducedMotion ||
-      delta <= instantThresholdPx ||
+      delta <= instantThresholdPxRef.current ||
       typeof window === "undefined" ||
       typeof window.requestAnimationFrame !== "function"
     ) {
@@ -218,7 +242,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     };
 
     followRaf.current = window.requestAnimationFrame(tick);
-  }, [smoothFollow, instantThresholdPx, cancelFollowEase, setPinned, snapToBottom, syncScrollMetrics]);
+  }, [cancelFollowEase, setPinned, snapToBottom, syncScrollMetrics]);
 
   const applyPending = useCallback(() => {
     const el = viewportRef.current;
@@ -238,16 +262,29 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const restoreTo = useCallback(
     (top: number | null, anchor?: ReadingAnchor, restoreOptions?: RestoreToOptions) => {
       cancelFollowEase();
+      resetStreamPacing();
       readingAnchor.current = top === null ? undefined : anchor;
       setPinned(top === null);
       pendingTop.current = top;
       if (top === null) {
         const settleMs = restoreOptions?.settleMs ?? 0;
-        const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-        restoreSettleUntilMs.current = settleMs > 0 ? nowMs + settleMs : 0;
+        if (settleMs > 0) {
+          const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+          const maxSettleMs = Math.max(settleMs, restoreOptions?.maxSettleMs ?? DEFAULT_RESTORE_SETTLE_MAX_MS);
+          const slideMs = Math.min(settleMs, restoreOptions?.slideMs ?? DEFAULT_RESTORE_SETTLE_SLIDE_MS);
+          restoreSettleUntilMs.current = nowMs + settleMs;
+          restoreSettleCapUntilMs.current = nowMs + maxSettleMs;
+          restoreSettleSlideMs.current = slideMs;
+        } else {
+          restoreSettleUntilMs.current = 0;
+          restoreSettleCapUntilMs.current = 0;
+          restoreSettleSlideMs.current = 0;
+        }
         snapToBottom();
       } else {
         restoreSettleUntilMs.current = 0;
+        restoreSettleCapUntilMs.current = 0;
+        restoreSettleSlideMs.current = 0;
         applyPending();
       }
     },
@@ -271,6 +308,8 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   const pauseFollowing = useCallback(() => {
     cancelFollowEase();
     restoreSettleUntilMs.current = 0;
+    restoreSettleCapUntilMs.current = 0;
+    restoreSettleSlideMs.current = 0;
     setPinned(false);
     pendingTop.current = null;
     readingAnchor.current = undefined;

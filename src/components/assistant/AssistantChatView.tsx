@@ -158,6 +158,7 @@ import type { AgentCapabilitiesView, AgentSessionControlsView } from "../../../s
 import { partitionTurnContent } from "@/lib/threads";
 import { activeKey, sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { DEFAULT_RESTORE_SETTLE_WINDOW_MS, useStickToBottom } from "@/hooks/useStickToBottom";
+import { resetStreamPacing } from "@/lib/scroll-follow";
 import { WallpaperLayer } from "@/components/universal/WallpaperLayer";
 import { cn } from "@/lib/utils";
 import { MessageScroller } from "@/components/primitives/MessageScroller";
@@ -1064,6 +1065,48 @@ const ThreadLoadEarlier: React.FC<{ onWillLoadEarlier?: () => void }> = ({ onWil
 
 // ---------- root view (composer 由 App 包在同一 Provider 内渲染) ----------
 
+/**
+ * Computes the last message id expected in assistant-ui's thread after
+ * `convertAcpMessages` folds consecutive identical system messages.
+ */
+function expectedLastThreadMessageId(messages: readonly Message[]): string | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role === "system" && i > 0) {
+      const prev = messages[i - 1];
+      if (prev.role === "system" && prev.content?.trim() === msg.content?.trim()) {
+        continue;
+      }
+    }
+    return msg.id;
+  }
+  return undefined;
+}
+
+/**
+ * True only when an active assistant turn is actually producing incremental output
+ * (text, reasoning, tool cards, plan, artifacts, blocks, or images).
+ * Idle transcripts and pre-first-token waiting states (`awaitingFirstToken`) snap
+ * synchronously without spring scroll animation so switching back never slides
+ * downward across lazy hydration waves.
+ */
+function hasActiveStreamOutput(messages: readonly Message[]): boolean {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg.role !== "assistant" || !msg.isStreaming) continue;
+    return Boolean(
+      msg.content ||
+        msg.thought ||
+        (msg.toolCalls && msg.toolCalls.length > 0) ||
+        (msg.plan && msg.plan.length > 0) ||
+        (msg.artifacts && msg.artifacts.length > 0) ||
+        (msg.contentBlocks && msg.contentBlocks.length > 0) ||
+        (msg.images && msg.images.length > 0),
+    );
+  }
+  return false;
+}
+
 export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   messages,
   contentReady = true,
@@ -1095,10 +1138,18 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   onRewindToEntry,
   onResumeInterrupted,
 }) => {
+  const liveStreamOutput = React.useMemo(() => hasActiveStreamOutput(messages), [messages]);
   const { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending } =
-    useStickToBottom<HTMLDivElement>();
+    useStickToBottom<HTMLDivElement>({ smoothFollow: liveStreamOutput });
   const [dragOver, setDragOver] = React.useState(false);
   const firstMessageId = useAuiState((s) => s.thread.messages[0]?.id);
+  const lastAuiMessageId = useAuiState((s) => s.thread.messages[s.thread.messages.length - 1]?.id);
+  const auiMessageCount = useAuiState((s) => s.thread.messages.length);
+  const expectedLastId = React.useMemo(() => expectedLastThreadMessageId(messages), [messages]);
+  const threadCommitted =
+    expectedLastId === undefined
+      ? auiMessageCount === 0
+      : lastAuiMessageId === expectedLastId;
 
   const [messageStore] = React.useState(createChatMessageStore);
   messageStore.sync(messages, pendingPermissions, pendingElicitations);
@@ -1178,6 +1229,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
         scroll.anchor.entryId = boundMessages.current.find((message) => message.id === id)?.entryId;
       }
       pauseFollowing();
+      resetStreamPacing();
       useStudioStore.getState().setScroll(key, scroll);
     };
     const unsubscribe = useStudioStore.subscribe((state, previous) => {
@@ -1191,8 +1243,15 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
 
   React.useLayoutEffect(() => {
     if (!contentReady || viewKey !== activeKey(useStudioStore.getState())) return;
+    if (boundKey.current === viewKey) {
+      boundMessages.current = messages;
+      return;
+    }
+    // Wait until useExternalStoreRuntime's useEffect has committed the target
+    // conversation's messages into assistant-ui; otherwise restoreTo snaps the
+    // departing session's DOM and burns the settle window before the new DOM mounts.
+    if (!threadCommitted) return;
     boundMessages.current = messages;
-    if (boundKey.current === viewKey) return;
     const saved = sessionOf(useStudioStore.getState(), viewKey).ui.scroll;
     restoreTo(
       saved && !saved.pinned ? saved.top : null,
@@ -1200,7 +1259,7 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
       { settleMs: DEFAULT_RESTORE_SETTLE_WINDOW_MS },
     );
     boundKey.current = viewKey;
-  }, [viewKey, contentReady, messages, restoreTo]);
+  }, [viewKey, contentReady, threadCommitted, messages, restoreTo]);
 
   // assistant-ui may commit a different local slice without changing the
   // outer transcript or the viewport height.

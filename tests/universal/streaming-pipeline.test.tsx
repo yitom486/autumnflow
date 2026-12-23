@@ -25,6 +25,7 @@ import {
   computeAdaptiveScrollParams,
   computeAnchorScrollDelta,
   getNextFollowScrollTop,
+  reportStreamPacing,
   resetStreamPacing,
   stepFollowSpring,
 } from "@/lib/scroll-follow";
@@ -746,6 +747,114 @@ describe("refresh-rate-independent scroll-follow & damped stick-to-bottom", () =
       expect(scrollTop).toBe(3700);
       expect(rafQueue.length).toBeGreaterThan(0);
     } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("extends sliding restore settle window across multi-wave hydration (>600ms) and resets stale stream pacing on session switch", async () => {
+    let now = 3000;
+    const rafQueue: Array<(ts: number) => void> = [];
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafQueue.push(cb);
+      return rafQueue.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    let resizeCb: ResizeObserverCallback | null = null;
+    class FakeResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCb = cb;
+      }
+      observe() {}
+      disconnect() {}
+    }
+    vi.stubGlobal("ResizeObserver", FakeResizeObserver);
+
+    let scrollTop = 0;
+    let scrollHeight = 500;
+    const clientHeight = 500;
+    let viewportEl: HTMLDivElement | null = null;
+    let contentEl: HTMLDivElement | null = null;
+    let restoreFn: ((top: number | null, anchor?: undefined, opts?: { settleMs?: number }) => void) | null = null;
+
+    function Harness({ smoothFollow }: { smoothFollow: boolean }) {
+      const { viewportRef, contentRef, restoreTo } = useStickToBottom<HTMLDivElement>({ smoothFollow });
+      restoreFn = restoreTo;
+      return (
+        <div ref={(el) => { viewportRef.current = el; viewportEl = el; }}>
+          <div ref={(el) => { contentRef.current = el; contentEl = el; }} />
+        </div>
+      );
+    }
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    try {
+      await act(async () => root.render(<Harness smoothFollow={true} />));
+      const viewport = viewportEl!;
+      const content = contentEl!;
+      Object.defineProperty(viewport, "scrollTop", {
+        get: () => scrollTop,
+        set: (v: number) => {
+          scrollTop = Math.max(0, Math.min(v, Math.max(0, scrollHeight - clientHeight)));
+        },
+        configurable: true,
+      });
+      Object.defineProperty(viewport, "scrollHeight", { get: () => scrollHeight, configurable: true });
+      Object.defineProperty(viewport, "clientHeight", { get: () => clientHeight, configurable: true });
+
+      // Simulate stale streaming pacing leaked from a departing session.
+      reportStreamPacing({ active: true, visualRate: 240, backlogWeight: 90 }, now);
+      restoreFn!(null, undefined, { settleMs: 600 });
+
+      // Five hydration waves spread across 1350ms (well past the initial 600ms window):
+      // every wave snaps synchronously with zero spring rAF animation.
+      for (const [dt, nextHeight] of [
+        [100, 1800],
+        [300, 2600],
+        [300, 3400],
+        [320, 4100],
+        [330, 4800],
+      ] as const) {
+        now += dt;
+        scrollHeight = nextHeight;
+        resizeCb!(
+          [{ target: content, contentRect: { width: 600, height: nextHeight } } as unknown as ResizeObserverEntry],
+          {} as ResizeObserver,
+        );
+        expect(scrollTop).toBe(nextHeight - clientHeight);
+        expect(rafQueue).toHaveLength(0);
+      }
+
+      // During silent waiting (`smoothFollow: false`), even a late expansion after the settle
+      // window expires snaps synchronously without launching any rAF spring animation.
+      await act(async () => root.render(<Harness smoothFollow={false} />));
+      now += 2000;
+      scrollHeight = 5200;
+      resizeCb!(
+        [{ target: content, contentRect: { width: 600, height: 5200 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollTop).toBe(4700);
+      expect(rafQueue).toHaveLength(0);
+
+      // Once live token output begins (`smoothFollow: true`), ResizeObserver still works
+      // without remounting and smoothly glides with the spring.
+      await act(async () => root.render(<Harness smoothFollow={true} />));
+      now += 50;
+      scrollHeight = 5248;
+      resizeCb!(
+        [{ target: content, contentRect: { width: 600, height: 5248 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(rafQueue.length).toBeGreaterThan(0);
+    } finally {
+      resetStreamPacing();
       await act(async () => root.unmount());
       host.remove();
       vi.unstubAllGlobals();

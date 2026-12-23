@@ -5,7 +5,7 @@
  * with URL navigation, multi-tab strip, responsive viewport presets, live Console/Network
  * diagnostics drawer, 1-click Popout/Dock window toggle, and Agent human-takeover banner.
  */
-import React, { useCallback, useEffect, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
@@ -25,7 +25,7 @@ import {
   Trash2,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
-import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { toBrowserConversationKey, useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { useStudioStore } from "@/stores/useStudioStore";
 import type {
   BrowserConsoleEntry,
@@ -33,6 +33,7 @@ import type {
   BrowserStateSnapshot,
   BrowserViewportPreset,
 } from "../../../shared/browser-types";
+import { partitionBrowserTabsByScope, resolveActiveScopedTab } from "../../../shared/browser-scope";
 
 const EMPTY_STATE: BrowserStateSnapshot = {
   available: false,
@@ -41,7 +42,16 @@ const EMPTY_STATE: BrowserStateSnapshot = {
   tabs: [],
   pausedForHuman: false,
   pauseReason: null,
+  pauseTabId: null,
+  pauseConversationId: null,
 };
+
+function makePaneOwnerId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return `bpane-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
 
 export const BrowserPane: React.FC = () => {
   const api = typeof window !== "undefined" ? window.autumnflow?.browser : undefined;
@@ -52,7 +62,10 @@ export const BrowserPane: React.FC = () => {
   const [consoleEntries, setConsoleEntries] = useState<BrowserConsoleEntry[]>([]);
   const [networkErrors, setNetworkErrors] = useState<BrowserNetworkError[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [showAllTabs, setShowAllTabs] = useState(false);
   const hostRef = useRef<HTMLDivElement>(null);
+  const mountOwnerIdRef = useRef<string>(makePaneOwnerId());
+  const lastViewportSigRef = useRef<string | null>(null);
 
   // Hide native WebContentsView whenever a full-screen overlay modal is open in React
   // so native Chromium never draws over dialogs or command palettes.
@@ -64,18 +77,53 @@ export const BrowserPane: React.FC = () => {
   );
   const occluded = modalOccluded || studioOccluded;
 
-  const activeTab = state.tabs.find((t) => t.tabId === state.activeTabId) ?? state.tabs[0] ?? null;
+  const activeConversationId = useStudioStore((s) => s.activeConversationId);
+  const activeCwd = useStudioStore((s) => s.currentWorkspace);
+  const activeWorkspaceKey = useWorkbenchStore((s) => s.activeWorkspaceKey);
+  const sidebarOpen = useWorkbenchStore((s) => s.sidebarOpen);
+  const fileTreeOpen = useWorkbenchStore((s) => s.fileTreeOpen);
+  const convKey = toBrowserConversationKey(activeConversationId, activeWorkspaceKey);
+  const preferredTabId = useWorkbenchStore((s) => s.browserTabByConversation[convKey] ?? null);
+
+  useEffect(() => {
+    setShowAllTabs(false);
+  }, [convKey]);
+
+  const { scopedTabs, otherTabs } = useMemo(
+    () =>
+      partitionBrowserTabsByScope(state.tabs, {
+        conversationId: activeConversationId,
+        cwd: activeCwd,
+      }),
+    [state.tabs, activeConversationId, activeCwd],
+  );
+  const visibleTabs = showAllTabs ? state.tabs : scopedTabs;
+  const activeTab = useMemo(
+    () =>
+      resolveActiveScopedTab(visibleTabs, {
+        conversationId: activeConversationId,
+        preferredTabId,
+        globalActiveTabId: state.activeTabId,
+      }),
+    [visibleTabs, activeConversationId, preferredTabId, state.activeTabId],
+  );
+
+  const showHumanBanner = Boolean(
+    state.pausedForHuman &&
+      (state.pauseTabId == null ||
+        state.pauseTabId === activeTab?.tabId ||
+        (activeConversationId != null && state.pauseConversationId === activeConversationId)),
+  );
 
   useEffect(() => {
     if (!api) return;
+    const ownerId = mountOwnerIdRef.current;
     let alive = true;
     void api
       .getState()
       .then((snap) => {
         if (!alive) return;
         setState(snap);
-        const cur = snap.tabs.find((t) => t.tabId === snap.activeTabId) ?? snap.tabs[0];
-        if (cur?.url && cur.url !== "about:blank") setUrlInput(cur.url);
       })
       .catch(() => {});
 
@@ -86,15 +134,20 @@ export const BrowserPane: React.FC = () => {
     return () => {
       alive = false;
       off();
-      void api.setViewport({ visible: false }).catch(() => {});
+      lastViewportSigRef.current = null;
+      void api.setViewport({ visible: false, tabId: null, ownerId }).catch(() => {});
     };
   }, [api]);
 
   useEffect(() => {
-    if (!urlFocused && activeTab?.url) {
-      setUrlInput(activeTab.url === "about:blank" ? "" : activeTab.url);
+    if (!urlFocused) {
+      if (activeTab?.url) {
+        setUrlInput(activeTab.url === "about:blank" ? "" : activeTab.url);
+      } else {
+        setUrlInput("http://localhost:5173");
+      }
     }
-  }, [activeTab?.url, urlFocused]);
+  }, [activeTab?.tabId, activeTab?.url, urlFocused]);
 
   const refreshConsole = useCallback(async () => {
     if (!api || !activeTab) return;
@@ -137,54 +190,113 @@ export const BrowserPane: React.FC = () => {
     return () => clearInterval(timer);
   }, [consoleOpen, refreshConsole]);
 
-  // Keep Electron WebContentsView bounds glued to our viewport placeholder div.
-  const syncBounds = useCallback(() => {
-    if (!api) return;
-    const el = hostRef.current;
-    const shouldShow = Boolean(el && activeTab && !activeTab.poppedOut && !occluded);
-    if (!shouldShow || !el) {
-      void api.setViewport({ visible: false }).catch(() => {});
-      return;
-    }
-    const r = el.getBoundingClientRect();
-    if (r.width < 40 || r.height < 40) {
-      void api.setViewport({ visible: false }).catch(() => {});
-      return;
-    }
-    void api
-      .setViewport({
-        visible: true,
-        bounds: {
-          x: Math.round(r.left),
-          y: Math.round(r.top),
-          width: Math.round(r.width),
-          height: Math.round(r.height),
-        },
-      })
-      .catch(() => {});
-  }, [api, activeTab, occluded]);
+  // Keep Electron WebContentsView bounds glued to our viewport placeholder div,
+  // scoped strictly to this conversation's resolved `activeTab` and this mount's `ownerId`.
+  const syncBounds = useCallback(
+    (force = false) => {
+      if (!api) return;
+      const ownerId = mountOwnerIdRef.current;
+      const el = hostRef.current;
+      const targetTabId = activeTab?.tabId ?? null;
+      const shouldShow = Boolean(el && activeTab && !activeTab.poppedOut && !occluded);
+      if (!shouldShow || !el || !targetTabId) {
+        const sig = `hidden:${targetTabId ?? ""}`;
+        if (!force && lastViewportSigRef.current === sig) return;
+        lastViewportSigRef.current = sig;
+        void api.setViewport({ visible: false, tabId: targetTabId, ownerId }).catch(() => {});
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      if (r.width < 40 || r.height < 40) {
+        const sig = `hidden:small:${targetTabId}`;
+        if (!force && lastViewportSigRef.current === sig) return;
+        lastViewportSigRef.current = sig;
+        void api.setViewport({ visible: false, tabId: targetTabId, ownerId }).catch(() => {});
+        return;
+      }
+      const bounds = {
+        x: Math.round(r.left),
+        y: Math.round(r.top),
+        width: Math.round(r.width),
+        height: Math.round(r.height),
+      };
+      const sig = `visible:${targetTabId}:${bounds.x},${bounds.y},${bounds.width},${bounds.height}`;
+      if (!force && lastViewportSigRef.current === sig) return;
+      lastViewportSigRef.current = sig;
+      void api
+        .setViewport({
+          visible: true,
+          bounds,
+          tabId: targetTabId,
+          ownerId,
+        })
+        .catch(() => {});
+    },
+    [api, activeTab, occluded],
+  );
 
   useEffect(() => {
     if (!api) return;
     const el = hostRef.current;
     let raf = 0;
-    const schedule = () => {
+    let pendingForce = false;
+    const schedule = (force = false) => {
+      if (force) pendingForce = true;
       if (raf) return;
       raf = requestAnimationFrame(() => {
         raf = 0;
-        syncBounds();
+        const shouldForce = pendingForce;
+        pendingForce = false;
+        syncBounds(shouldForce);
       });
     };
-    schedule();
-    const ro = el ? new ResizeObserver(schedule) : null;
-    if (el && ro) ro.observe(el);
-    window.addEventListener("resize", schedule);
+    schedule(true);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => schedule(false)) : null;
+    if (ro) {
+      if (el) ro.observe(el);
+      // Observing body catches horizontal `left` shifts when sidebar/chat panels resize
+      // without changing `hostRef`'s own width/height.
+      if (typeof document !== "undefined" && document.body) ro.observe(document.body);
+    }
+    const onResize = () => schedule(false);
+    const onFocus = () => schedule(true);
+    const onVisibility = () => {
+      if (typeof document !== "undefined" && !document.hidden) schedule(true);
+    };
+    window.addEventListener("resize", onResize);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro?.disconnect();
-      window.removeEventListener("resize", schedule);
+      window.removeEventListener("resize", onResize);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [api, syncBounds, consoleOpen]);
+  }, [
+    api,
+    syncBounds,
+    consoleOpen,
+    sidebarOpen,
+    fileTreeOpen,
+    convKey,
+    activeTab?.tabId,
+    activeTab?.poppedOut,
+    occluded,
+    showHumanBanner,
+    activeTab?.agentControlled,
+  ]);
+
+  const handleSelectTab = async (tabId: string) => {
+    if (!api) return;
+    useWorkbenchStore
+      .getState()
+      .setConversationBrowserTab(activeConversationId, tabId, activeWorkspaceKey);
+    try {
+      const next = await api.selectTab(tabId);
+      setState(next);
+    } catch {}
+  };
 
   const handleOpenUrl = async (target?: string, newTab = false) => {
     if (!api) return;
@@ -195,8 +307,15 @@ export const BrowserPane: React.FC = () => {
       const next = await api.open(raw, {
         tabId: newTab ? undefined : activeTab?.tabId,
         newTab,
+        conversationId: activeConversationId,
+        cwd: activeCwd,
       });
       setState(next);
+      if (next.activeTabId) {
+        useWorkbenchStore
+          .getState()
+          .setConversationBrowserTab(activeConversationId, next.activeTabId, activeWorkspaceKey);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -228,46 +347,56 @@ export const BrowserPane: React.FC = () => {
 
   return (
     <div className="flex h-full flex-col bg-background text-foreground select-none">
-      {/* Sub-tabs strip when >= 1 tab */}
-      {state.tabs.length > 0 && (
+      {/* Sub-tabs strip when >= 1 tab in scope or other sessions have open tabs */}
+      {(visibleTabs.length > 0 || otherTabs.length > 0) && (
         <div className="flex h-7 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-muted/30 px-1.5 text-[11px]">
-          {state.tabs.map((tab) => (
-            <div
-              key={tab.tabId}
-              role="button"
-              tabIndex={0}
-              onClick={() => void api.selectTab(tab.tabId).then(setState).catch(() => {})}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" || e.key === " ") {
-                  void api.selectTab(tab.tabId).then(setState).catch(() => {});
-                }
-              }}
-              className={cn(
-                "group flex h-5 max-w-44 shrink-0 cursor-pointer items-center gap-1.5 rounded px-2 transition-colors",
-                tab.active
-                  ? "bg-background text-foreground border border-border/80"
-                  : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
-              )}
-              title={tab.url}
-            >
-              <Globe className={cn("h-3 w-3 shrink-0", tab.loading && "animate-spin text-primary")} />
-              <span className="truncate">{tab.title || tab.url || "新标签页"}</span>
-              {tab.poppedOut && (
-                <ExternalLink className="h-2.5 w-2.5 shrink-0 text-primary" />
-              )}
-              <button
-                type="button"
-                aria-label="关闭浏览器标签"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  void api.closeTab(tab.tabId).then(setState).catch(() => {});
+          {visibleTabs.map((tab) => {
+            const isSelected = tab.tabId === activeTab?.tabId;
+            const isForeign =
+              tab.ownerConversationId != null && tab.ownerConversationId !== activeConversationId;
+            return (
+              <div
+                key={tab.tabId}
+                role="button"
+                tabIndex={0}
+                onClick={() => void handleSelectTab(tab.tabId)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    void handleSelectTab(tab.tabId);
+                  }
                 }}
-                className="ml-0.5 rounded p-0.5 opacity-60 hover:bg-accent hover:opacity-100"
+                className={cn(
+                  "group flex h-5 max-w-48 shrink-0 cursor-pointer items-center gap-1.5 rounded px-2 transition-colors",
+                  isSelected
+                    ? "bg-background text-foreground border border-border/80"
+                    : "text-muted-foreground hover:bg-accent/60 hover:text-foreground",
+                )}
+                title={tab.ownerCwd ? `${tab.url} (${tab.ownerCwd})` : tab.url}
               >
-                <X className="h-2.5 w-2.5" />
-              </button>
-            </div>
-          ))}
+                <Globe className={cn("h-3 w-3 shrink-0", tab.loading && "animate-spin text-primary")} />
+                <span className="truncate">{tab.title || tab.url || "新标签页"}</span>
+                {showAllTabs && isForeign && (
+                  <span className="shrink-0 rounded bg-muted px-1 font-mono text-[9px] text-muted-foreground">
+                    #{tab.ownerConversationId}
+                  </span>
+                )}
+                {tab.poppedOut && (
+                  <ExternalLink className="h-2.5 w-2.5 shrink-0 text-primary" />
+                )}
+                <button
+                  type="button"
+                  aria-label="关闭浏览器标签"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    void api.closeTab(tab.tabId).then(setState).catch(() => {});
+                  }}
+                  className="ml-0.5 rounded p-0.5 opacity-60 hover:bg-accent hover:opacity-100"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
+            );
+          })}
           <button
             type="button"
             onClick={() => void handleOpenUrl("about:blank", true)}
@@ -276,6 +405,21 @@ export const BrowserPane: React.FC = () => {
           >
             <Plus className="h-3 w-3" />
           </button>
+          {otherTabs.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setShowAllTabs((v) => !v)}
+              title={showAllTabs ? "切回仅显示当前会话关联的标签页" : "查看其他会话在后台打开的标签页"}
+              className={cn(
+                "ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10px] transition-colors",
+                showAllTabs
+                  ? "bg-primary/15 text-primary"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
+              )}
+            >
+              {showAllTabs ? "仅看当前会话" : `其他会话 (${otherTabs.length})`}
+            </button>
+          )}
         </div>
       )}
 
@@ -408,7 +552,7 @@ export const BrowserPane: React.FC = () => {
       </div>
 
       {/* Human Takeover Banner */}
-      {state.pausedForHuman && (
+      {showHumanBanner && (
         <div className="flex shrink-0 items-center gap-2 border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-xs text-foreground">
           <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-warning" />
           <span className="flex-1 truncate">
@@ -426,7 +570,7 @@ export const BrowserPane: React.FC = () => {
       )}
 
       {/* Agent Active Control Strip */}
-      {activeTab?.agentControlled && !state.pausedForHuman && (
+      {activeTab?.agentControlled && !showHumanBanner && (
         <div className="flex shrink-0 items-center gap-2 border-b border-primary/25 bg-primary/10 px-3 py-1 text-[11px] text-primary">
           <Bot className="h-3.5 w-3.5 shrink-0 animate-pulse" />
           <span className="truncate">{activeTab.agentActionLabel || "Agent 正在操作内置浏览器…"}</span>
@@ -471,6 +615,15 @@ export const BrowserPane: React.FC = () => {
               >
                 localhost:3000
               </button>
+              {otherTabs.length > 0 && !showAllTabs && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllTabs(true)}
+                  className="rounded-md border border-border bg-muted/50 px-2.5 py-1 text-xs text-foreground hover:bg-accent"
+                >
+                  查看其他会话的 {otherTabs.length} 个标签页
+                </button>
+              )}
             </div>
           </div>
         ) : activeTab.poppedOut ? (

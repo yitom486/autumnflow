@@ -1015,4 +1015,89 @@ describe("assistant-ui ACP thread (client smoke)", () => {
     });
     expect(el.querySelector('button[title="编辑后重发"]')).not.toBeNull();
   });
+
+  it("snaps synchronously without downward spring slide when switching back to a silent-waiting session before first token", async () => {
+    let now = 10_000;
+    const rafCalls: Array<FrameRequestCallback> = [];
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      rafCalls.push(cb);
+      return rafCalls.length;
+    });
+    vi.spyOn(window, "cancelAnimationFrame").mockImplementation(() => {});
+
+    const observerState: { cb: ResizeObserverCallback | null } = { cb: null };
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(cb: ResizeObserverCallback) {
+          observerState.cb = cb;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
+
+    const silentWaitingA: Message[] = [
+      { id: "u-a1", role: "user", content: "历史长消息 A", timestamp: "15:00" },
+      { id: "a-a1", role: "assistant", content: "历史回复 A", timestamp: "15:01" },
+      { id: "u-a2", role: "user", content: "刚发的新问题，模型正在沉默思考", timestamp: "15:05" },
+      { id: "a-wait", role: "assistant", content: "", isStreaming: true, startedAt: Date.now(), timestamp: "15:05" },
+    ];
+    const messagesB: Message[] = [
+      { id: "u-b1", role: "user", content: "会话 B", timestamp: "15:02" },
+    ];
+
+    try {
+      useStudioStore.getState().setActiveConversationId(10);
+      const { el, rerender } = await mountView({
+        messages: silentWaitingA,
+        isRunning: true,
+        chatProps: { contentReady: true },
+      });
+      const viewport = el.querySelector<HTMLDivElement>('[aria-label="会话消息"]')!;
+      const content = viewport.firstElementChild as HTMLDivElement;
+      let scrollHeight = 4000;
+      let scrollTop = 3600;
+      Object.defineProperties(viewport, {
+        clientHeight: { configurable: true, value: 400 },
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+        scrollTop: {
+          configurable: true,
+          get: () => scrollTop,
+          set: (v: number) => {
+            scrollTop = Math.max(0, Math.min(v, Math.max(0, scrollHeight - 400)));
+          },
+        },
+      });
+
+      // Switch away to short session B
+      scrollHeight = 500;
+      scrollTop = 0;
+      await rerender({ activeConversationId: 20, messages: messagesB, isRunning: false, chatProps: { contentReady: true } });
+
+      // Switch back to cached silent-waiting session A
+      scrollHeight = 4000;
+      scrollTop = 0;
+      rafCalls.length = 0;
+      await rerender({ activeConversationId: 10, messages: silentWaitingA, isRunning: true, chatProps: { contentReady: true } });
+
+      expect(scrollTop).toBe(3600);
+      expect(rafCalls).toHaveLength(0);
+
+      // Even 1500ms later (past settle window), late hydration waves while still awaiting
+      // the first token must snap synchronously with zero spring slide!
+      now += 1500;
+      scrollHeight = 5600;
+      observerState.cb?.(
+        [{ target: content, contentRect: { width: 700, height: 5600 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollTop).toBe(5200);
+      expect(rafCalls).toHaveLength(0);
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllGlobals();
+    }
+  });
 });

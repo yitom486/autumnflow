@@ -9,6 +9,21 @@ import { useThemeStore } from "@/stores/useThemeStore";
 import { useStudioStore, setGatewayPlatform } from "@/stores/useStudioStore";
 import { saveTab } from "@/lib/workbench-actions";
 import { validateWorkspace } from "@/lib/universal-api";
+import type { BrowserAgentOpenEvent } from "../../shared/browser-types";
+
+function parseBrowserOpenPayload(payload: unknown): BrowserAgentOpenEvent | null {
+  if (typeof payload !== "object" || payload === null) return null;
+  const tabId = "tabId" in payload && typeof payload.tabId === "string" ? payload.tabId : null;
+  const url = "url" in payload && typeof payload.url === "string" ? payload.url : null;
+  if (!tabId || !url) return null;
+  const conversationId =
+    "conversationId" in payload && typeof payload.conversationId === "number"
+      ? payload.conversationId
+      : null;
+  const cwd = "cwd" in payload && typeof payload.cwd === "string" ? payload.cwd : null;
+  const humanRequired = "humanRequired" in payload && payload.humanRequired === true;
+  return { tabId, url, conversationId, cwd, humanRequired };
+}
 
 const CHANGELOG_URL = "https://github.com/yitom486/autumnflow/blob/master/CHANGELOG.md";
 const ISSUES_URL = "https://github.com/yitom486/autumnflow/issues";
@@ -94,7 +109,25 @@ export function useWorkbenchCommands(opts: {
       { id: "view.toggleSidebar", title: "切换侧栏", group: "视图", keybinding: "Ctrl+B", run: () => wb().setSidebarOpen(!wb().sidebarOpen) },
       { id: "view.toggleFileTree", title: "切换文件树", group: "视图", keybinding: "Ctrl+Shift+E", run: () => wb().setFileTreeOpen(!wb().fileTreeOpen) },
       { id: "view.toggleTerminal", title: "切换终端", group: "视图", keybinding: "Ctrl+`", run: () => studio().setTerminalOpen() },
-      { id: "workbench.openBrowser", title: "打开内置浏览器", group: "视图", run: () => wb().openBrowserTab() },
+      {
+        id: "workbench.openBrowser",
+        title: "打开内置浏览器",
+        group: "视图",
+        run: (payload) => {
+          const parsed = parseBrowserOpenPayload(payload);
+          if (parsed) {
+            wb().openBrowserTab({
+              cwd: parsed.cwd,
+              conversationId: parsed.conversationId,
+              tabId: parsed.tabId,
+              activeConversationId: studio().activeConversationId,
+              fromAgent: true,
+            });
+            return;
+          }
+          wb().openBrowserTab();
+        },
+      },
       { id: "view.toggleTheme", title: "切换深色 / 浅色", group: "视图", run: () => { const t = useThemeStore.getState(); t.setTheme(t.theme === "light" ? "dark" : "light"); } },
       { id: "settings.open", title: "设置", group: "偏好", keybinding: "Ctrl+,", run: () => wb().openSettings("general") },
       { id: "settings.about", title: "关于 AutumnFlow", group: "帮助", run: () => wb().openSettings("about") },

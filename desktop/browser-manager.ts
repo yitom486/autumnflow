@@ -12,18 +12,22 @@ import WebSocket from "ws";
 import {
   BROWSER_VIEWPORT_WIDTHS,
   type BrowserActionResult,
+  type BrowserAgentOpenEvent,
   type BrowserBounds,
   type BrowserCommand,
   type BrowserCommandResult,
   type BrowserConsoleEntry,
   type BrowserConsoleResult,
   type BrowserNetworkError,
+  type BrowserOpenOptions,
+  type BrowserScope,
   type BrowserScreenshotResult,
   type BrowserSnapshotResult,
   type BrowserStateSnapshot,
   type BrowserTabInfo,
   type BrowserViewportPreset,
 } from "../shared/browser-types";
+import { normalizeBrowserWorkspace } from "../shared/browser-scope";
 import {
   buildAxSnapshot,
   validateBrowserUrl,
@@ -40,6 +44,12 @@ interface ManagedTab {
   tabId: string;
   view: WebContentsView;
   popoutWin: BrowserWindow | null;
+  /** Window whose contentView currently holds `view` as a docked child. */
+  attachedWin: BrowserWindow | null;
+  /** Last visibility state applied to the docked view (tracks hidden -> visible repaint transitions). */
+  dockedVisible: boolean;
+  /** Last bounds applied while docked (used to detect unchanged-bounds repaint nudges). */
+  lastDockedBounds: BrowserBounds | null;
   url: string;
   title: string;
   loading: boolean;
@@ -52,6 +62,15 @@ interface ManagedTab {
   debuggerAttached: boolean;
   agentControlled: boolean;
   agentActionLabel: string | null;
+  ownerConversationId: number | null;
+  ownerCwd: string | null;
+}
+
+interface DockedPaneState {
+  bounds: BrowserBounds;
+  visible: boolean;
+  tabId: string | null;
+  ownerId: string | null;
 }
 
 interface KeyDef {
@@ -116,19 +135,19 @@ function clampString(text: string, maxLen = 600): string {
 export interface BrowserManagerHost {
   getHostWindow: () => BrowserWindow | null;
   broadcastState: (snapshot: BrowserStateSnapshot) => void;
-  notifyAgentOpenedBrowser: (tabId: string, url: string) => void;
+  notifyAgentOpenedBrowser: (event: BrowserAgentOpenEvent) => void;
 }
 
 export class DesktopBrowserManager {
   private readonly host: BrowserManagerHost;
   private readonly tabs = new Map<string, ManagedTab>();
+  private readonly dockedPanes = new Map<BrowserWindow, DockedPaneState>();
   private tabSeq = 0;
   private activeTabId: string | null = null;
-  private dockedWin: BrowserWindow | null = null;
-  private dockedBounds: BrowserBounds = { x: 0, y: 0, width: 0, height: 0 };
-  private dockedVisible = false;
   private pausedForHuman = false;
   private pauseReason: string | null = null;
+  private pauseTabId: string | null = null;
+  private pauseConversationId: number | null = null;
   private disposed = false;
 
   // WebSocket bridge client to Studio MCP server
@@ -161,6 +180,8 @@ export class DesktopBrowserManager {
         networkErrorCount: tab.networkErrors.length,
         agentControlled: tab.agentControlled,
         agentActionLabel: tab.agentActionLabel,
+        ownerConversationId: tab.ownerConversationId,
+        ownerCwd: tab.ownerCwd,
       });
     }
     return {
@@ -170,6 +191,8 @@ export class DesktopBrowserManager {
       tabs: tabList,
       pausedForHuman: this.pausedForHuman,
       pauseReason: this.pauseReason,
+      pauseTabId: this.pauseTabId,
+      pauseConversationId: this.pauseConversationId,
     };
   }
 
@@ -180,7 +203,11 @@ export class DesktopBrowserManager {
 
   // ── Tab Lifecycle & Layout ──
 
-  private createTab(initialUrl = "about:blank", viewport: BrowserViewportPreset = "desktop"): ManagedTab {
+  private createTab(
+    initialUrl = "about:blank",
+    viewport: BrowserViewportPreset = "desktop",
+    scope?: BrowserScope,
+  ): ManagedTab {
     const tabId = `btab-${++this.tabSeq}`;
     const browserSession = session.fromPartition(BROWSER_PARTITION);
     const view = new WebContentsView({
@@ -204,6 +231,9 @@ export class DesktopBrowserManager {
       tabId,
       view,
       popoutWin: null,
+      attachedWin: null,
+      dockedVisible: false,
+      lastDockedBounds: null,
       url: initialUrl,
       title: "新标签页",
       loading: false,
@@ -216,14 +246,21 @@ export class DesktopBrowserManager {
       debuggerAttached: false,
       agentControlled: false,
       agentActionLabel: null,
+      ownerConversationId: scope?.conversationId ?? null,
+      ownerCwd: scope?.cwd?.trim() ? scope.cwd.trim() : null,
     };
 
     const wc = view.webContents;
     wc.setWindowOpenHandler(({ url }) => {
       const checked = validateBrowserUrl(url);
       if (checked.ok) {
-        const child = this.createTab(checked.url, tab.viewportPreset);
-        this.activeTabId = child.tabId;
+        const child = this.createTab(checked.url, tab.viewportPreset, {
+          conversationId: tab.ownerConversationId,
+          cwd: tab.ownerCwd,
+        });
+        if (!this.hasForeignDockedPane(child.ownerConversationId)) {
+          this.activeTabId = child.tabId;
+        }
         this.syncDockedAttachment();
         void child.view.webContents.loadURL(checked.url).catch(() => {});
         this.emitState();
@@ -268,23 +305,109 @@ export class DesktopBrowserManager {
     return tab;
   }
 
-  private resolveTab(tabId?: string, createIfEmpty = false): ManagedTab {
-    if (tabId) {
-      const found = this.tabs.get(tabId);
-      if (found && !found.view.webContents.isDestroyed()) return found;
-      throw new Error(`找不到浏览器标签页: ${tabId}`);
+  private isTabAlive(tab: ManagedTab | undefined): tab is ManagedTab {
+    return Boolean(tab && !tab.view.webContents.isDestroyed());
+  }
+
+  private adoptUnownedTab(tab: ManagedTab, scope?: BrowserScope): void {
+    if (scope?.conversationId != null && tab.ownerConversationId == null) {
+      tab.ownerConversationId = scope.conversationId;
     }
+    if (scope?.cwd?.trim() && !tab.ownerCwd) {
+      tab.ownerCwd = scope.cwd.trim();
+    }
+  }
+
+  private findScopedTab(scope?: BrowserScope, includeUnownedFallback = false): ManagedTab | null {
+    const convId = scope?.conversationId ?? null;
+    const normCwd = normalizeBrowserWorkspace(scope?.cwd);
+    const aliveTabs = [...this.tabs.values()].filter((t) => this.isTabAlive(t));
+    if (aliveTabs.length === 0) return null;
+
+    if (convId != null) {
+      const owned = aliveTabs.filter((t) => t.ownerConversationId === convId);
+      if (owned.length > 0) {
+        const activeOwned = this.activeTabId
+          ? owned.find((t) => t.tabId === this.activeTabId)
+          : undefined;
+        return activeOwned ?? owned[owned.length - 1] ?? null;
+      }
+      if (includeUnownedFallback) {
+        const unowned = aliveTabs.filter((t) => {
+          if (t.ownerConversationId !== null) return false;
+          const tabCwd = normalizeBrowserWorkspace(t.ownerCwd);
+          return !tabCwd || !normCwd || tabCwd === normCwd;
+        });
+        if (unowned.length > 0) {
+          return unowned[unowned.length - 1] ?? null;
+        }
+      }
+      return null;
+    }
+
+    if (normCwd) {
+      const unownedInWorkspace = aliveTabs.filter((t) => {
+        if (t.ownerConversationId !== null) return false;
+        const tabCwd = normalizeBrowserWorkspace(t.ownerCwd);
+        return !tabCwd || tabCwd === normCwd;
+      });
+      if (unownedInWorkspace.length > 0) {
+        const activeMatch = this.activeTabId
+          ? unownedInWorkspace.find((t) => t.tabId === this.activeTabId)
+          : undefined;
+        return activeMatch ?? unownedInWorkspace[unownedInWorkspace.length - 1] ?? null;
+      }
+      return null;
+    }
+
     if (this.activeTabId) {
       const active = this.tabs.get(this.activeTabId);
-      if (active && !active.view.webContents.isDestroyed()) return active;
+      if (this.isTabAlive(active)) return active;
     }
-    const first = [...this.tabs.values()].find((t) => !t.view.webContents.isDestroyed());
-    if (first) {
-      this.activeTabId = first.tabId;
-      return first;
+    return aliveTabs[0] ?? null;
+  }
+
+  private hasForeignDockedPane(conversationId: number | null): boolean {
+    if (conversationId == null) return false;
+    this.pruneDeadDockedPanes();
+    for (const pane of this.dockedPanes.values()) {
+      if (!pane.visible || !pane.tabId) continue;
+      const tab = this.tabs.get(pane.tabId);
+      if (!this.isTabAlive(tab)) continue;
+      if (tab.ownerConversationId !== conversationId) return true;
+    }
+    return false;
+  }
+
+  private resolveTab(tabId?: string, createIfEmpty = false, scope?: BrowserScope): ManagedTab {
+    if (tabId) {
+      const found = this.tabs.get(tabId);
+      if (this.isTabAlive(found)) {
+        this.adoptUnownedTab(found, scope);
+        return found;
+      }
+      throw new Error(`找不到浏览器标签页: ${tabId}`);
+    }
+
+    if (scope?.conversationId != null) {
+      const match = this.findScopedTab(scope, true);
+      if (match) {
+        this.adoptUnownedTab(match, scope);
+        return match;
+      }
+      if (createIfEmpty) {
+        return this.createTab("about:blank", "desktop", scope);
+      }
+      throw new Error("当前会话尚未打开内置浏览器标签页，请先调用 browser_open 打开网址。");
+    }
+
+    const match = this.findScopedTab(scope, false);
+    if (match) {
+      if (!this.activeTabId) this.activeTabId = match.tabId;
+      return match;
     }
     if (createIfEmpty) {
-      return this.createTab();
+      return this.createTab("about:blank", "desktop", scope);
     }
     throw new Error("当前没有打开的内置浏览器标签页，请先调用 browser_open 打开网址。");
   }
@@ -389,10 +512,32 @@ export class DesktopBrowserManager {
     this.emitState();
   }
 
+  private pruneDeadDockedPanes(): void {
+    for (const win of [...this.dockedPanes.keys()]) {
+      if (win.isDestroyed()) {
+        this.dockedPanes.delete(win);
+      }
+    }
+  }
+
+  private boundsEqual(a: BrowserBounds | null, b: BrowserBounds): boolean {
+    return Boolean(
+      a &&
+        a.x === b.x &&
+        a.y === b.y &&
+        a.width === b.width &&
+        a.height === b.height,
+    );
+  }
+
   private detachFromDockedWindow(tab: ManagedTab): void {
-    if (!this.dockedWin || this.dockedWin.isDestroyed()) return;
+    const win = tab.attachedWin;
+    tab.attachedWin = null;
+    tab.dockedVisible = false;
+    tab.lastDockedBounds = null;
+    if (!win || win.isDestroyed()) return;
     try {
-      this.dockedWin.contentView.removeChildView(tab.view);
+      win.contentView.removeChildView(tab.view);
     } catch {
       // ignore if not attached
     }
@@ -417,42 +562,78 @@ export class DesktopBrowserManager {
     };
   }
 
-  syncDockedAttachment(targetWin?: BrowserWindow | null): void {
-    if (targetWin && !targetWin.isDestroyed()) {
-      if (this.dockedWin && this.dockedWin !== targetWin && !this.dockedWin.isDestroyed()) {
-        for (const t of this.tabs.values()) {
-          if (!t.popoutWin) this.detachFromDockedWindow(t);
-        }
+  syncDockedAttachment(): void {
+    this.pruneDeadDockedPanes();
+
+    // Map each currently desired docked tabId -> its hosting BrowserWindow + container bounds.
+    const desiredByTab = new Map<string, { win: BrowserWindow; bounds: BrowserBounds }>();
+    for (const [hostWin, pane] of this.dockedPanes.entries()) {
+      const validBox = pane.visible && pane.bounds.width >= 40 && pane.bounds.height >= 40;
+      if (!validBox) continue;
+      // When a BrowserPane identifies itself with `ownerId`, its explicit `tabId` is
+      // authoritative (null = empty state for this session, never leak another session's tab).
+      const effectiveTabId = pane.ownerId !== null ? pane.tabId : (pane.tabId ?? this.activeTabId);
+      if (effectiveTabId && this.tabs.has(effectiveTabId)) {
+        desiredByTab.set(effectiveTabId, { win: hostWin, bounds: pane.bounds });
       }
-      this.dockedWin = targetWin;
-    } else if (!this.dockedWin || this.dockedWin.isDestroyed()) {
-      this.dockedWin = this.host.getHostWindow();
     }
-
-    const hostWin = this.dockedWin;
-    if (!hostWin || hostWin.isDestroyed()) return;
-
-    const validBox = this.dockedVisible && this.dockedBounds.width >= 40 && this.dockedBounds.height >= 40;
 
     for (const tab of this.tabs.values()) {
       if (tab.popoutWin && !tab.popoutWin.isDestroyed()) continue;
-      const shouldShow = validBox && tab.tabId === this.activeTabId;
-      if (shouldShow) {
+      if (tab.attachedWin && tab.attachedWin.isDestroyed()) {
+        tab.attachedWin = null;
+        tab.dockedVisible = false;
+        tab.lastDockedBounds = null;
+      }
+
+      const desired = desiredByTab.get(tab.tabId);
+      if (desired) {
         try {
-          if (!hostWin.contentView.children.includes(tab.view)) {
-            hostWin.contentView.addChildView(tab.view);
+          if (tab.attachedWin && tab.attachedWin !== desired.win) {
+            this.detachFromDockedWindow(tab);
           }
+          if (!desired.win.contentView.children.includes(tab.view)) {
+            desired.win.contentView.addChildView(tab.view);
+          }
+          tab.attachedWin = desired.win;
+
+          const targetBounds = this.computeTargetBounds(tab, desired.bounds);
+          const wasHidden = !tab.dockedVisible;
+          const sameBounds = this.boundsEqual(tab.lastDockedBounds, targetBounds);
+
           tab.view.setVisible(true);
-          tab.view.setBounds(this.computeTargetBounds(tab, this.dockedBounds));
+          if (wasHidden && sameBounds && targetBounds.width > 40) {
+            // Linux Aura/Ozone may keep a stale/blank compositor surface when re-showing a
+            // previously hidden WebContentsView with identical bounds. A synchronous 1px nudge
+            // + restore forces a fresh frame commit without stealing keyboard focus.
+            tab.view.setBounds({ ...targetBounds, width: targetBounds.width - 1 });
+            tab.view.setBounds(targetBounds);
+          } else {
+            tab.view.setBounds(targetBounds);
+          }
+
+          if (wasHidden && !tab.view.webContents.isDestroyed()) {
+            const wcWithInvalidate = tab.view.webContents as WebContents & {
+              invalidate?: () => void;
+            };
+            wcWithInvalidate.invalidate?.();
+          }
+
+          tab.dockedVisible = true;
+          tab.lastDockedBounds = targetBounds;
         } catch {
           // ignore window transition errors
         }
       } else {
+        // Keep the WebContentsView attached to its host window with non-zero bounds while
+        // hidden (`setVisible(false)`) instead of calling `removeChildView`:
+        // 1. Avoids Linux Electron compositor blank-surface regressions on rapid re-attach.
+        // 2. Preserves real layout geometry so background CDP snapshot/click/screenshot work.
         try {
           tab.view.setVisible(false);
-          hostWin.contentView.removeChildView(tab.view);
+          tab.dockedVisible = false;
         } catch {
-          // ignore if not attached
+          // ignore if already destroyed
         }
       }
     }
@@ -460,20 +641,51 @@ export class DesktopBrowserManager {
 
   // ── Renderer UI IPC Actions ──
 
-  setDockedViewport(win: BrowserWindow | null, bounds: BrowserBounds | null, visible: boolean): void {
-    if (bounds) this.dockedBounds = bounds;
-    this.dockedVisible = visible;
-    this.syncDockedAttachment(win);
+  setDockedViewport(
+    win: BrowserWindow | null,
+    bounds: BrowserBounds | null,
+    visible: boolean,
+    opts?: { tabId?: string | null; ownerId?: string },
+  ): void {
+    const hostWin = (win && !win.isDestroyed() ? win : null) ?? this.host.getHostWindow();
+    if (!hostWin || hostWin.isDestroyed()) return;
+
+    const existing = this.dockedPanes.get(hostWin);
+    // Reject stale async `visible: false` cleanup calls from a previously unmounted BrowserPane
+    // after a freshly mounted pane has already claimed this window.
+    if (!visible && opts?.ownerId && existing?.ownerId && opts.ownerId !== existing.ownerId) {
+      return;
+    }
+
+    const nextOwnerId = opts?.ownerId ?? existing?.ownerId ?? null;
+    const nextTabId = opts?.tabId !== undefined ? opts.tabId : (existing?.tabId ?? null);
+    const nextBounds = bounds ?? existing?.bounds ?? { x: 0, y: 0, width: 0, height: 0 };
+
+    this.dockedPanes.set(hostWin, {
+      bounds: nextBounds,
+      visible,
+      tabId: nextTabId,
+      ownerId: nextOwnerId,
+    });
+    if (visible && nextTabId && this.tabs.has(nextTabId)) {
+      this.activeTabId = nextTabId;
+    }
+    this.syncDockedAttachment();
   }
 
-  async uiOpen(url: string, opts?: { tabId?: string; newTab?: boolean; viewport?: BrowserViewportPreset }): Promise<BrowserStateSnapshot> {
-    await this.cmdOpen({
-      action: "open",
-      url,
-      tabId: opts?.tabId,
-      newTab: opts?.newTab,
-      viewport: opts?.viewport,
-    }, false);
+  async uiOpen(url: string, opts?: BrowserOpenOptions): Promise<BrowserStateSnapshot> {
+    await this.cmdOpen(
+      {
+        action: "open",
+        url,
+        tabId: opts?.tabId,
+        newTab: opts?.newTab,
+        viewport: opts?.viewport,
+        conversationId: opts?.conversationId ?? null,
+        cwd: opts?.cwd ?? null,
+      },
+      false,
+    );
     return this.getState();
   }
 
@@ -584,6 +796,8 @@ export class DesktopBrowserManager {
   uiResumeAfterHuman(): BrowserStateSnapshot {
     this.pausedForHuman = false;
     this.pauseReason = null;
+    this.pauseTabId = null;
+    this.pauseConversationId = null;
     this.emitState();
     return this.getState();
   }
@@ -609,6 +823,17 @@ export class DesktopBrowserManager {
   private destroyTab(tab: ManagedTab): void {
     this.tabs.delete(tab.tabId);
     this.detachFromDockedWindow(tab);
+    for (const pane of this.dockedPanes.values()) {
+      if (pane.tabId === tab.tabId) {
+        pane.tabId = null;
+      }
+    }
+    if (this.pauseTabId === tab.tabId) {
+      this.pausedForHuman = false;
+      this.pauseReason = null;
+      this.pauseTabId = null;
+      this.pauseConversationId = null;
+    }
     if (tab.popoutWin && !tab.popoutWin.isDestroyed()) {
       const pop = tab.popoutWin;
       tab.popoutWin = null;
@@ -753,7 +978,11 @@ export class DesktopBrowserManager {
       return this.cmdOpen(command, true);
     }
 
-    const tab = this.resolveTab(command.tabId, false);
+    const scope: BrowserScope = {
+      conversationId: command.conversationId ?? null,
+      cwd: command.cwd ?? null,
+    };
+    const tab = this.resolveTab(command.tabId, false, scope);
     const labelMap: Record<BrowserCommand["action"], string> = {
       open: "正在打开页面…",
       snapshot: "正在读取页面结构…",
@@ -812,21 +1041,48 @@ export class DesktopBrowserManager {
       throw new Error(checked.error);
     }
 
+    const scope: BrowserScope = {
+      conversationId: cmd.conversationId ?? null,
+      cwd: cmd.cwd ?? null,
+    };
+
     let tab: ManagedTab;
-    if (cmd.newTab || this.tabs.size === 0) {
-      tab = this.createTab(checked.url, cmd.viewport ?? "desktop");
-    } else {
-      tab = this.resolveTab(cmd.tabId, true);
+    if (cmd.tabId) {
+      tab = this.resolveTab(cmd.tabId, false, scope);
       if (cmd.viewport) tab.viewportPreset = cmd.viewport;
+    } else if (cmd.newTab) {
+      tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope);
+    } else {
+      // Reuse only a tab owned by this same conversation (or compatible unowned tab when unscoped).
+      // Never hijack a tab belonging to a different conversation or workspace.
+      const existing = this.findScopedTab(scope, false);
+      if (existing) {
+        tab = existing;
+        this.adoptUnownedTab(tab, scope);
+        if (cmd.viewport) tab.viewportPreset = cmd.viewport;
+      } else {
+        tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope);
+      }
     }
 
-    this.activeTabId = tab.tabId;
+    if (!fromAgent || this.activeTabId === null || !this.hasForeignDockedPane(tab.ownerConversationId)) {
+      this.activeTabId = tab.tabId;
+    }
     if (fromAgent) {
-      this.pausedForHuman = false;
-      this.pauseReason = null;
+      if (this.pauseTabId === null || this.pauseTabId === tab.tabId) {
+        this.pausedForHuman = false;
+        this.pauseReason = null;
+        this.pauseTabId = null;
+        this.pauseConversationId = null;
+      }
       tab.agentControlled = true;
       tab.agentActionLabel = `正在打开 ${checked.url}`;
-      this.host.notifyAgentOpenedBrowser(tab.tabId, checked.url);
+      this.host.notifyAgentOpenedBrowser({
+        tabId: tab.tabId,
+        url: checked.url,
+        conversationId: tab.ownerConversationId,
+        cwd: tab.ownerCwd,
+      });
     }
     this.syncDockedAttachment();
     this.emitState();
@@ -1159,12 +1415,57 @@ export class DesktopBrowserManager {
     tabs: BrowserTabInfo[];
     activeTabId: string | null;
   } {
+    const scope: BrowserScope = {
+      conversationId: cmd.conversationId ?? null,
+      cwd: cmd.cwd ?? null,
+    };
+
     if (cmd.op === "select" && cmd.tabId) {
-      this.uiSelectTab(cmd.tabId);
+      const target = this.tabs.get(cmd.tabId);
+      if (!target) {
+        throw new Error(`找不到浏览器标签页: ${cmd.tabId}`);
+      }
+      if (
+        scope.conversationId != null &&
+        target.ownerConversationId != null &&
+        target.ownerConversationId !== scope.conversationId
+      ) {
+        throw new Error(`标签页 ${cmd.tabId} 属于其他会话，无法在当前会话中切换。`);
+      }
+      if (!this.hasForeignDockedPane(target.ownerConversationId)) {
+        this.activeTabId = target.tabId;
+        this.syncDockedAttachment();
+        this.emitState();
+      }
     } else if (cmd.op === "close") {
-      this.uiCloseTab(cmd.tabId);
+      if (cmd.tabId) {
+        const target = this.tabs.get(cmd.tabId);
+        if (
+          target &&
+          scope.conversationId != null &&
+          target.ownerConversationId != null &&
+          target.ownerConversationId !== scope.conversationId
+        ) {
+          throw new Error(`标签页 ${cmd.tabId} 属于其他会话，无法在当前会话中关闭。`);
+        }
+        this.uiCloseTab(cmd.tabId);
+      } else if (scope.conversationId != null) {
+        const owned = this.findScopedTab(scope, false);
+        if (owned) this.uiCloseTab(owned.tabId);
+      } else {
+        this.uiCloseTab();
+      }
     }
+
     const st = this.getState();
+    if (scope.conversationId != null) {
+      const scopedTabs = st.tabs.filter((t) => t.ownerConversationId === scope.conversationId);
+      const scopedActiveId =
+        scopedTabs.find((t) => t.tabId === st.activeTabId)?.tabId ??
+        scopedTabs[scopedTabs.length - 1]?.tabId ??
+        null;
+      return { tabs: scopedTabs, activeTabId: scopedActiveId };
+    }
     return { tabs: st.tabs, activeTabId: st.activeTabId };
   }
 
@@ -1172,10 +1473,20 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "request_human" }>,
   ): BrowserActionResult {
-    this.activeTabId = tab.tabId;
+    if (!this.hasForeignDockedPane(tab.ownerConversationId)) {
+      this.activeTabId = tab.tabId;
+    }
     this.pausedForHuman = true;
     this.pauseReason = cmd.reason.trim() || "请直接在内置浏览器中完成登录或验证操作。";
-    this.host.notifyAgentOpenedBrowser(tab.tabId, tab.url);
+    this.pauseTabId = tab.tabId;
+    this.pauseConversationId = tab.ownerConversationId;
+    this.host.notifyAgentOpenedBrowser({
+      tabId: tab.tabId,
+      url: tab.url,
+      conversationId: tab.ownerConversationId,
+      cwd: tab.ownerCwd,
+      humanRequired: true,
+    });
     this.syncDockedAttachment();
     this.emitState();
     return {

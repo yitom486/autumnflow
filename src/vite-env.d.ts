@@ -42,17 +42,12 @@ interface Window {
     };
     browser?: {
       getState: () => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
-      setViewport: (payload: {
-        bounds?: import("../shared/browser-types").BrowserBounds | null;
-        visible: boolean;
-      }) => Promise<void>;
+      setViewport: (
+        payload: import("../shared/browser-types").BrowserViewportPayload,
+      ) => Promise<void>;
       open: (
         url: string,
-        opts?: {
-          tabId?: string;
-          newTab?: boolean;
-          viewport?: import("../shared/browser-types").BrowserViewportPreset;
-        },
+        opts?: import("../shared/browser-types").BrowserOpenOptions,
       ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       navigate: (
         direction: "back" | "forward" | "reload",

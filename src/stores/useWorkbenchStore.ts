@@ -19,6 +19,38 @@ export interface WorkspaceTabBucket {
   activeId: string | null;
 }
 
+export interface OpenBrowserTabOptions {
+  /** Originating workspace directory path (routes into that workspace's tab bucket). */
+  cwd?: string | null;
+  /** Originating conversation ID (associates the browser tab with that session). */
+  conversationId?: number | null;
+  /** Specific Electron browser tab ID to remember for that session. */
+  tabId?: string | null;
+  /** Currently active conversation in this window (prevents same-workspace background hijack). */
+  activeConversationId?: number | null;
+  /** True when triggered by an agent MCP tool call rather than an explicit user click. */
+  fromAgent?: boolean;
+}
+
+export function toBrowserConversationKey(
+  conversationId: number | null | undefined,
+  workspaceKey: string,
+): string {
+  return conversationId != null ? String(conversationId) : `draft:${workspaceKey}`;
+}
+
+function makeBrowserEditorTab(): EditorTab {
+  return {
+    id: BROWSER_TAB_ID,
+    path: "内置浏览器",
+    kind: "browser",
+    text: "",
+    savedText: "",
+    mtimeMs: null,
+    preview: false,
+  };
+}
+
 export interface EditorTab {
   /** Include the workspace so identical relative paths cannot share an editor buffer. */
   id: string;
@@ -65,6 +97,10 @@ interface WorkbenchState {
   fileTreeByWorkspace: Record<string, boolean>;
   activeWorkspaceKey: string;
   workspaceTabs: Record<string, WorkspaceTabBucket>;
+  /** Last selected/opened built-in browser tab ID per conversation (or draft workspace). */
+  browserTabByConversation: Record<string, string>;
+  /** Background conversations in the same workspace waiting to surface the browser tab when focused. */
+  pendingBrowserByConversation: Record<string, boolean>;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   paletteOpen: boolean;
@@ -92,7 +128,13 @@ interface WorkbenchState {
   }) => void;
   closeWorkspacePicker: () => void;
   openTab: (tab: Omit<EditorTab, "preview"> & { preview?: boolean }) => void;
-  openBrowserTab: () => void;
+  openBrowserTab: (opts?: OpenBrowserTabOptions) => void;
+  setConversationBrowserTab: (
+    conversationId: number | null | undefined,
+    tabId: string | null,
+    workspaceKey?: string,
+  ) => void;
+  consumePendingBrowserForConversation: (conversationId: number | null | undefined) => void;
   patchTab: (id: string, patch: Partial<EditorTab>) => void;
   pinTab: (id: string) => void;
   closeTab: (id: string) => void;
@@ -185,6 +227,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   fileTreeByWorkspace: initialPrefs.fileTreeByWorkspace,
   activeWorkspaceKey: DEFAULT_WORKSPACE_KEY,
   workspaceTabs: {},
+  browserTabByConversation: {},
+  pendingBrowserByConversation: {},
   settingsOpen: false,
   settingsTab: "general",
   paletteOpen: false,
@@ -286,20 +330,107 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       } else tabs = [...tabs, { ...tab, preview }];
       return commitActiveBucket(s, tabs, tab.id);
     }),
-  openBrowserTab: () =>
+  openBrowserTab: (opts) =>
     set((s) => {
+      const hasExplicitCwd = Boolean(opts?.cwd && opts.cwd.trim());
+      const targetKey = hasExplicitCwd ? toWorkspaceKey(opts?.cwd) : s.activeWorkspaceKey;
+      const convKey =
+        opts?.conversationId != null
+          ? toBrowserConversationKey(opts.conversationId, targetKey)
+          : opts?.tabId
+            ? toBrowserConversationKey(null, targetKey)
+            : null;
+
+      const browserTabByConversation =
+        convKey && opts?.tabId
+          ? { ...s.browserTabByConversation, [convKey]: opts.tabId }
+          : s.browserTabByConversation;
+
+      // Case 1: Agent opened a browser tab from a background workspace -> attach to that
+      // workspace's bucket without disturbing the currently viewed workspace.
+      if (targetKey !== s.activeWorkspaceKey) {
+        const existingBucket = s.workspaceTabs[targetKey] ?? { tabs: [], activeId: null };
+        const hasBrowser = existingBucket.tabs.some((t) => t.id === BROWSER_TAB_ID);
+        const nextBucketTabs = hasBrowser
+          ? existingBucket.tabs
+          : [...existingBucket.tabs, makeBrowserEditorTab()];
+        const nextPending =
+          convKey && s.pendingBrowserByConversation[convKey]
+            ? Object.fromEntries(
+                Object.entries(s.pendingBrowserByConversation).filter(([k]) => k !== convKey),
+              )
+            : s.pendingBrowserByConversation;
+        return {
+          workspaceTabs: {
+            ...s.workspaceTabs,
+            [targetKey]: { tabs: nextBucketTabs, activeId: BROWSER_TAB_ID },
+          },
+          browserTabByConversation,
+          pendingBrowserByConversation: nextPending,
+        };
+      }
+
+      // Case 2: Agent opened a browser tab from a *different* conversation inside the same
+      // workspace -> remember it for that conversation without stealing focus from the current one.
+      if (
+        opts?.fromAgent &&
+        opts.conversationId != null &&
+        opts.activeConversationId != null &&
+        opts.conversationId !== opts.activeConversationId
+      ) {
+        return {
+          browserTabByConversation,
+          pendingBrowserByConversation: convKey
+            ? { ...s.pendingBrowserByConversation, [convKey]: true }
+            : s.pendingBrowserByConversation,
+        };
+      }
+
+      // Case 3: Active conversation (or explicit user action) -> open & activate right now.
+      const nextPending =
+        convKey && s.pendingBrowserByConversation[convKey]
+          ? Object.fromEntries(
+              Object.entries(s.pendingBrowserByConversation).filter(([k]) => k !== convKey),
+            )
+          : s.pendingBrowserByConversation;
       const existing = s.tabs.find((t) => t.id === BROWSER_TAB_ID);
-      if (existing) return commitActiveBucket(s, s.tabs, BROWSER_TAB_ID);
-      const tab: EditorTab = {
-        id: BROWSER_TAB_ID,
-        path: "内置浏览器",
-        kind: "browser",
-        text: "",
-        savedText: "",
-        mtimeMs: null,
-        preview: false,
+      const nextTabs = existing ? s.tabs : [...s.tabs, makeBrowserEditorTab()];
+      return {
+        ...commitActiveBucket(s, nextTabs, BROWSER_TAB_ID),
+        browserTabByConversation,
+        pendingBrowserByConversation: nextPending,
       };
-      return commitActiveBucket(s, [...s.tabs, tab], BROWSER_TAB_ID);
+    }),
+  setConversationBrowserTab: (conversationId, tabId, workspaceKey) =>
+    set((s) => {
+      const key = toBrowserConversationKey(conversationId, workspaceKey ?? s.activeWorkspaceKey);
+      if (!tabId) {
+        if (!(key in s.browserTabByConversation)) return s;
+        const next = { ...s.browserTabByConversation };
+        delete next[key];
+        return { browserTabByConversation: next };
+      }
+      if (s.browserTabByConversation[key] === tabId) return s;
+      return {
+        browserTabByConversation: {
+          ...s.browserTabByConversation,
+          [key]: tabId,
+        },
+      };
+    }),
+  consumePendingBrowserForConversation: (conversationId) =>
+    set((s) => {
+      if (conversationId == null) return s;
+      const key = toBrowserConversationKey(conversationId, s.activeWorkspaceKey);
+      if (!s.pendingBrowserByConversation[key]) return s;
+      const nextPending = { ...s.pendingBrowserByConversation };
+      delete nextPending[key];
+      const existing = s.tabs.find((t) => t.id === BROWSER_TAB_ID);
+      const nextTabs = existing ? s.tabs : [...s.tabs, makeBrowserEditorTab()];
+      return {
+        ...commitActiveBucket(s, nextTabs, BROWSER_TAB_ID),
+        pendingBrowserByConversation: nextPending,
+      };
     }),
   patchTab: (id, patch) =>
     set((s) => {
