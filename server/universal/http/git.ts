@@ -183,8 +183,24 @@ const NUMSTAT_MAX_FILES = 300;
 const NUMSTAT_MAX_UNTRACKED_COUNT = 40;
 
 gitRouter.get("/numstat", async (c) => {
-  const resolved = await resolveRepo(c.req.query("cwd") || "");
-  if (!resolved.repo) return json({ ok: false, error: resolved.error }, 400);
+  const rawCwd = c.req.query("cwd") || "";
+  const resolved = await resolveRepo(rawCwd);
+  if (!resolved.repo) {
+    if (resolved.error === "该目录不是 git 仓库") {
+      return json({
+        ok: true,
+        isGitRepo: false,
+        repo: null,
+        branch: "",
+        totalFiles: 0,
+        totalAdditions: 0,
+        totalDeletions: 0,
+        truncated: false,
+        files: [],
+      });
+    }
+    return json({ ok: false, error: resolved.error }, 400);
+  }
   const repo = resolved.repo;
 
   const cached = gitNumstatCache.get(repo);

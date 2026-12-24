@@ -20,7 +20,7 @@ test("capability panel lists the MCP tools and skills and switches a tool off", 
 
     const panel = page.getByRole("dialog", { name: "MCP 与技能" });
     await expect(panel).toBeVisible();
-    await expect(panel.getByText("studio-ui", { exact: true })).toBeVisible();
+    await expect(panel.getByText("studio-ui", { exact: true }).first()).toBeVisible();
     await expect(panel.getByText("富交互卡片", { exact: true })).toBeVisible();
     await expect(panel.getByText("技能", { exact: true })).toBeVisible();
     // The skills land in the resources directory when the agent connects, so

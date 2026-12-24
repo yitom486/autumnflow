@@ -489,7 +489,8 @@ export interface GitNumstatFile {
 
 export interface GitNumstatResult {
   ok: true;
-  repo: string;
+  isGitRepo?: boolean;
+  repo: string | null;
   branch: string;
   totalFiles: number;
   totalAdditions: number;
