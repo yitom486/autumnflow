@@ -209,16 +209,74 @@ export const fsDelete = (cwd: string, path: string) => post<{ trashed: string }>
 
 export type FsWatchEvent = { type: string; path: string };
 
-/** SSE 监听；返回取消函数。断线 2s 后自动重连。 */
-export function fsWatch(cwd: string, onBatch: (events: FsWatchEvent[]) => void): () => void {
+export interface FsWatchOptions {
+  /** Called when the watch endpoint rejects permanently (e.g. 400/403/404 missing or forbidden cwd). */
+  onFatalError?: (err: FsApiError) => void;
+  /** Initial reconnect delay for transient disconnects (default 2000ms). */
+  initialRetryMs?: number;
+  /** Maximum exponential backoff delay for transient disconnects (default 30000ms). */
+  maxRetryMs?: number;
+}
+
+const NON_RETRYABLE_WATCH_STATUSES = new Set([400, 401, 403, 404]);
+
+/**
+ * SSE 监听；返回取消函数。
+ * - 目录不存在/非法/无权限（400/401/403/404）直接终止监听并透出真实错误，禁止死循环重试；
+ * - 临时断线采用指数退避（2s -> 30s），单次断线周期只报一次错避免弹窗风暴。
+ */
+export function fsWatch(
+  cwd: string,
+  onBatch: (events: FsWatchEvent[]) => void,
+  options: FsWatchOptions = {},
+): () => void {
   let stopped = false;
   let ctrl: AbortController | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  const initialDelay = Math.max(200, options.initialRetryMs ?? 2000);
+  const maxDelay = Math.max(initialDelay, options.maxRetryMs ?? 30_000);
+  let retryDelay = initialDelay;
+  let reportedTransientDisconnect = false;
+
+  const waitRetry = (ms: number) =>
+    new Promise<void>((resolve) => {
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        resolve();
+      }, ms);
+    });
+
   const run = async () => {
     while (!stopped) {
       ctrl = new AbortController();
       try {
         const res = await apiFetch(`${BASE}/watch?${new URLSearchParams({ cwd })}`, { signal: ctrl.signal });
-        if (!res.ok || !res.body) throw new Error(`watch HTTP ${res.status}`);
+        if (!res.ok) {
+          let data: unknown = {};
+          try {
+            data = await res.json();
+          } catch {
+            // Non-JSON error body falls back to HTTP status.
+          }
+          const record =
+            data !== null && typeof data === "object" ? (data as { error?: unknown }) : undefined;
+          const message =
+            typeof record?.error === "string" && record.error.trim()
+              ? record.error.trim()
+              : `watch HTTP ${res.status}`;
+          const apiErr = new FsApiError(res.status, message, data);
+          if (NON_RETRYABLE_WATCH_STATUSES.has(res.status)) {
+            stopped = true;
+            if (options.onFatalError) {
+              options.onFatalError(apiErr);
+            } else {
+              reportError("文件监听已停止", apiErr);
+            }
+            return;
+          }
+          throw apiErr;
+        }
+        if (!res.body) throw new Error(`watch HTTP ${res.status}`);
         const reader = res.body.getReader();
         const dec = new TextDecoder();
         let buf = "";
@@ -234,6 +292,10 @@ export function fsWatch(cwd: string, onBatch: (events: FsWatchEvent[]) => void):
             if (!line) continue;
             try {
               const msg = JSON.parse(line.slice(6));
+              if (msg.type === "ready" || msg.type === "batch" || msg.type === "ping") {
+                retryDelay = initialDelay;
+                reportedTransientDisconnect = false;
+              }
               if (msg.type === "batch" && !stopped) onBatch(msg.events);
               if (msg.type === "error") reportError("文件监听", new Error(msg.error));
             } catch (error) {
@@ -243,14 +305,24 @@ export function fsWatch(cwd: string, onBatch: (events: FsWatchEvent[]) => void):
         }
       } catch (err) {
         if (stopped) return;
-        reportError("文件监听断开，稍后重连", err);
+        if (!reportedTransientDisconnect) {
+          reportedTransientDisconnect = true;
+          reportError("文件监听断开，稍后重连", err);
+        }
       }
-      if (!stopped) await new Promise((r) => setTimeout(r, 2000));
+      if (!stopped) {
+        await waitRetry(retryDelay);
+        retryDelay = Math.min(maxDelay, retryDelay * 2);
+      }
     }
   };
   void run();
   return () => {
     stopped = true;
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     ctrl?.abort();
   };
 }

@@ -92,6 +92,8 @@ export interface Message {
   thoughtTiming?: { startedAt?: number; completedAt?: number };
   /** Grounded citations or reference sources. */
   citations?: Array<{ id: string; title: string; domain?: string; url?: string; icon?: import("react").ReactNode }>;
+  /** Live or settled high-level phase summary (e.g. from `update_focus` / `task_boundary`). */
+  focusSummary?: string | null;
   /** Background subagent or runtime status hint (e.g. "子智能体协同生成中", "深度推理与计算中"). */
   statusHint?: string;
   /** Active in-turn reconnect / retry status with expandable detail (live turn only). */

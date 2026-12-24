@@ -451,7 +451,22 @@ export function strField(obj: unknown, keys: string[]): string | null {
 export function toolPath(tc: Pick<WidgetTool, "title" | "locations" | "rawInput">): string | null {
   const loc = tc.locations?.find((l) => l && typeof l.path === "string" && l.path);
   if (loc) return loc.path;
-  const fromParams = strField(tc.rawInput, ["path", "file", "filePath", "filename", "pattern", "dir", "directory"]);
+  const fromParams = strField(tc.rawInput, [
+    "path",
+    "Path",
+    "TargetFile",
+    "AbsolutePath",
+    "FilePath",
+    "filePath",
+    "file",
+    "filename",
+    "ArtifactPath",
+    "pattern",
+    "dir",
+    "directory",
+    "DirectoryPath",
+    "SearchPath",
+  ]);
   if (fromParams) return fromParams;
   return extractFileFromTool(tc.title);
 }
@@ -498,19 +513,19 @@ export function resolveWidgetKey(tc: Pick<WidgetTool, "title" | "kind" | "name">
   ) return "terminal";
 
   if (
-    /^(write_|replace_|multi_|sed|edit|apply_|patch)/.test(name) ||
-    /^(writefile|editfile|write|edit|patch)$/.test(name)
+    /^(write_|replace_|multi_|sed|edit|apply_|patch|create_file|delete_file|remove_file)/.test(name) ||
+    /^(writefile|writetofile|editfile|write|edit|patch|createfile|deletefile)$/.test(name)
   ) return "file-edit";
 
   if (
     /^(read_|view_|cat|list_|show_|fetch_)/.test(name) ||
-    /^(readfile|viewfile|listfiles|listdir|read|view|cat|list|glob|dir|ls)$/.test(name)
+    /^(readfile|viewfile|viewfileoutline|viewcodeitem|listfiles|listdir|read|view|cat|list|glob|dir|ls)$/.test(name)
   ) return "file-read";
 
   if (
     /^(find_|grep|search)/.test(name) ||
     /search|grep/.test(name) ||
-    /^(searchfiles|findfiles|find|grep)$/.test(name)
+    /^(searchfiles|findfiles|findbyname|find|grep)$/.test(name)
   ) return "search";
 
   const title = tc.title || "";
@@ -519,6 +534,18 @@ export function resolveWidgetKey(tc: Pick<WidgetTool, "title" | "kind" | "name">
   }
   if (/^(read|view|show|list)\s/i.test(title)) return "file-read";
   return null;
+}
+
+/** True when a tool call mutates a workspace file (edit/diff/write/delete). */
+export function isFileEditTool(
+  tc: Pick<WidgetTool, "title" | "kind" | "name" | "content">,
+): boolean {
+  const kind = (tc.kind || "").toLowerCase();
+  if (kind === "edit" || kind === "diff" || kind === "delete") return true;
+  if (Array.isArray(tc.content) && tc.content.some((c) => c && typeof c === "object" && c.type === "diff")) {
+    return true;
+  }
+  return resolveWidgetKey(tc) === "file-edit";
 }
 
 /** Detects opaque machine-generated tool call IDs (e.g. call_01a..., tc-123..., hex/uuid hashes). */

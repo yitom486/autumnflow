@@ -13,7 +13,15 @@ import { Hono } from "hono";
 import { z } from "zod";
 import { json, jsonBody, optStr } from "./shared";
 import { errorMessage } from "../errors";
-import { runGit, resolveRepo, parsePorcelain, repoRelative, readTextFile } from "../git";
+import {
+  runGit,
+  resolveRepo,
+  parsePorcelain,
+  parseNumstatZ,
+  countUntrackedFileLines,
+  repoRelative,
+  readTextFile,
+} from "../git";
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 export type { GitFileChange } from "../git";
@@ -37,16 +45,39 @@ interface CachedGitStatus {
     truncated: boolean;
   };
 }
+interface CachedGitNumstat {
+  readonly expiresAt: number;
+  readonly payload: {
+    ok: true;
+    repo: string;
+    branch: string;
+    totalFiles: number;
+    totalAdditions: number;
+    totalDeletions: number;
+    truncated: boolean;
+    files: Array<{
+      path: string;
+      status: string;
+      additions: number;
+      deletions: number;
+      binary: boolean;
+    }>;
+  };
+}
 const TREE_STATUS_CACHE_TTL_MS = 800;
 const gitStatusInFlight = new Map<string, Promise<CachedGitStatus["payload"] | { ok: false; error: string }>>();
 const gitTreeStatusCache = new Map<string, CachedGitStatus>();
+const gitNumstatInFlight = new Map<string, Promise<CachedGitNumstat["payload"] | { ok: false; error: string }>>();
+const gitNumstatCache = new Map<string, CachedGitNumstat>();
 
 export function invalidateGitStatusCache(repo?: string): void {
   if (!repo) {
     gitTreeStatusCache.clear();
+    gitNumstatCache.clear();
     return;
   }
   gitTreeStatusCache.delete(`${repo}::tree`);
+  gitNumstatCache.delete(repo);
 }
 
 const reserveWorktree = createMiddleware<Worktree>(async (c, next) => {
@@ -140,6 +171,131 @@ gitRouter.get("/status", async (c) => {
     pending.finally(() => {
       if (gitStatusInFlight.get(key) === pending) {
         gitStatusInFlight.delete(key);
+      }
+    });
+  }
+
+  const result = await pending;
+  return result.ok ? json(result) : json(result, 500);
+});
+
+const NUMSTAT_MAX_FILES = 300;
+const NUMSTAT_MAX_UNTRACKED_COUNT = 40;
+
+gitRouter.get("/numstat", async (c) => {
+  const resolved = await resolveRepo(c.req.query("cwd") || "");
+  if (!resolved.repo) return json({ ok: false, error: resolved.error }, 400);
+  const repo = resolved.repo;
+
+  const cached = gitNumstatCache.get(repo);
+  if (cached && Date.now() < cached.expiresAt) {
+    return json(cached.payload);
+  }
+
+  let pending = gitNumstatInFlight.get(repo);
+  if (!pending) {
+    pending = (async () => {
+      const [branch, porcelain, headCheck] = await Promise.all([
+        runGit(repo, ["--no-optional-locks", "symbolic-ref", "--quiet", "HEAD"]),
+        runGit(repo, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall"]),
+        runGit(repo, ["--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD"]),
+      ]);
+      if (!porcelain.ok) {
+        return { ok: false as const, error: porcelain.out.slice(0, 300) || "git status 失败" };
+      }
+
+      const statusEntries = parsePorcelain(porcelain.out);
+      const hasHead = headCheck.ok && Boolean(headCheck.out.trim());
+      const numstatByPath = new Map<string, { additions: number; deletions: number; binary: boolean }>();
+
+      if (hasHead) {
+        const diff = await runGit(repo, ["--no-optional-locks", "diff", "--numstat", "-z", "HEAD"]);
+        if (diff.ok) {
+          for (const [p, entry] of parseNumstatZ(diff.out)) {
+            numstatByPath.set(p, {
+              additions: entry.additions,
+              deletions: entry.deletions,
+              binary: entry.binary,
+            });
+          }
+        }
+      } else {
+        const [stagedDiff, workDiff] = await Promise.all([
+          runGit(repo, ["--no-optional-locks", "diff", "--cached", "--numstat", "-z"]),
+          runGit(repo, ["--no-optional-locks", "diff", "--numstat", "-z"]),
+        ]);
+        for (const out of [stagedDiff.ok ? stagedDiff.out : "", workDiff.ok ? workDiff.out : ""]) {
+          for (const [p, entry] of parseNumstatZ(out)) {
+            const prev = numstatByPath.get(p);
+            if (prev) {
+              prev.additions += entry.additions;
+              prev.deletions += entry.deletions;
+              prev.binary = prev.binary || entry.binary;
+            } else {
+              numstatByPath.set(p, {
+                additions: entry.additions,
+                deletions: entry.deletions,
+                binary: entry.binary,
+              });
+            }
+          }
+        }
+      }
+
+      // Count lines for untracked text files (bounded so giant untracked trees stay fast).
+      const untracked = statusEntries.filter((f) => f.status === "?").slice(0, NUMSTAT_MAX_UNTRACKED_COUNT);
+      if (untracked.length > 0) {
+        await Promise.all(
+          untracked.map(async (entry) => {
+            if (numstatByPath.has(entry.path)) return;
+            const counted = await countUntrackedFileLines(repo, entry.path);
+            numstatByPath.set(entry.path, {
+              additions: counted.additions,
+              deletions: 0,
+              binary: counted.binary,
+            });
+          }),
+        );
+      }
+
+      let totalAdditions = 0;
+      let totalDeletions = 0;
+      const files: CachedGitNumstat["payload"]["files"] = [];
+      for (const entry of statusEntries) {
+        const stat = numstatByPath.get(entry.path) ?? { additions: 0, deletions: 0, binary: false };
+        totalAdditions += stat.additions;
+        totalDeletions += stat.deletions;
+        if (files.length < NUMSTAT_MAX_FILES) {
+          files.push({
+            path: entry.path,
+            status: entry.status,
+            additions: stat.additions,
+            deletions: stat.deletions,
+            binary: stat.binary,
+          });
+        }
+      }
+
+      const payload: CachedGitNumstat["payload"] = {
+        ok: true,
+        repo,
+        branch: branch.ok ? branch.out.trim().replace(/^refs\/heads\//, "") : "HEAD",
+        totalFiles: statusEntries.length,
+        totalAdditions,
+        totalDeletions,
+        truncated: !!porcelain.truncated || statusEntries.length > NUMSTAT_MAX_FILES,
+        files,
+      };
+      gitNumstatCache.set(repo, {
+        expiresAt: Date.now() + TREE_STATUS_CACHE_TTL_MS,
+        payload,
+      });
+      return payload;
+    })();
+    gitNumstatInFlight.set(repo, pending);
+    pending.finally(() => {
+      if (gitNumstatInFlight.get(repo) === pending) {
+        gitNumstatInFlight.delete(repo);
       }
     });
   }

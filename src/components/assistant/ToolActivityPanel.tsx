@@ -36,6 +36,7 @@ import {
 import {
   extractExitCode,
   extractFileFromTool,
+  fmtElapsed,
   isToolActive,
   resolveToolDisplayTitle,
   resolveWidgetKey,
@@ -46,6 +47,7 @@ import {
   toolText,
   type ToolActivityState,
 } from "@/components/assistant/tool-widget-utils";
+import { countTextDiffLines, countUnifiedDiffLines } from "@/lib/turn-edits-summary";
 import { useStudioStore } from "@/stores/useStudioStore";
 import { cn } from "@/lib/utils";
 
@@ -114,33 +116,59 @@ function computeDiffStats(
     for (const block of tc.content) {
       if (!block || typeof block !== "object") continue;
       if (block.type === "diff") {
-        const oldLines = typeof block.oldText === "string" ? block.oldText.split("\n").length : 0;
-        const newLines = typeof block.newText === "string" ? block.newText.split("\n").length : 0;
-        if (typeof block.oldText === "string" || typeof block.newText === "string") {
-          const oldSet = new Set((block.oldText || "").split("\n"));
-          const newSet = new Set((block.newText || "").split("\n"));
-          if (oldLines > 0 || newLines > 0) {
-            for (const line of (block.newText || "").split("\n")) {
-              if (!oldSet.has(line)) additions++;
-            }
-            for (const line of (block.oldText || "").split("\n")) {
-              if (!newSet.has(line)) deletions++;
-            }
-          }
-        }
+        const stats = countTextDiffLines(
+          typeof block.oldText === "string" ? block.oldText : null,
+          typeof block.newText === "string" ? block.newText : "",
+        );
+        additions += stats.additions;
+        deletions += stats.deletions;
       }
     }
   }
 
   if (additions === 0 && deletions === 0 && looksLikeUnifiedDiff(output)) {
-    for (const line of output.split("\n")) {
-      if (line.startsWith("+") && !line.startsWith("+++")) additions++;
-      else if (line.startsWith("-") && !line.startsWith("---")) deletions++;
-    }
+    const stats = countUnifiedDiffLines(output);
+    additions += stats.additions;
+    deletions += stats.deletions;
   }
 
   if (additions === 0 && deletions === 0) return null;
   return { additions, deletions };
+}
+
+/** Synthesize a concise, human-readable semantic label for active tool calls when no explicit `focusSummary` is emitted. */
+export function synthesizeActiveToolsLabel(activeTools: readonly WidgetTool[]): string | null {
+  if (activeTools.length === 0) return null;
+  if (activeTools.length === 1) {
+    const tool = activeTools[0]!;
+    const widgetKey = resolveWidgetKey(tool);
+    const category = resolveCategory(tool, widgetKey);
+    const displayTitle = resolveToolDisplayTitle(tool);
+    const file = widgetKey === "terminal" ? null : extractFileFromTool(displayTitle) || toolPath(tool);
+    const base = file ? file.replace(/\\/g, "/").split("/").pop() || file : null;
+    if (category === "edit" && base) return `正在编辑 ${base}`;
+    if (category === "read" && base) return `正在读取 ${base}`;
+    if (category === "search") return `正在检索代码…`;
+    if (category === "execute") {
+      const summary = strField(tool.rawInput, ["toolSummary", "Description", "description"]);
+      if (summary) return summary;
+      const cmd = toolCommand(tool);
+      if (cmd) {
+        const stripped = stripShellWrapper(cmd);
+        return `正在执行 ${stripped.length > 48 ? `${stripped.slice(0, 46)}…` : stripped}`;
+      }
+      return "正在执行命令…";
+    }
+    return `正在调用 ${displayTitle}…`;
+  }
+
+  const counts = new Map<SemanticToolCategory, number>();
+  for (const tool of activeTools) {
+    const cat = resolveCategory(tool, resolveWidgetKey(tool));
+    counts.set(cat, (counts.get(cat) ?? 0) + 1);
+  }
+  const parts = [...counts.entries()].map(([cat, n]) => `${CATEGORY_META[cat].label} ${n}`);
+  return `并行执行 ${activeTools.length} 项操作（${parts.join(" · ")}）`;
 }
 
 export function stripShellWrapper(raw: string): string {
@@ -629,6 +657,12 @@ export interface ToolActivityPanelProps {
   toolStates: ToolActivityState[];
   toolSummary: string;
   progress?: string | null;
+  /** High-level live/settled phase summary (e.g. from Antigravity `update_focus` / `task_boundary`). */
+  focusSummary?: string | null;
+  /** When true (focus summary or step plan is active), keep the raw tool list collapsed by default while running so the UI stays calm. */
+  hasStructuredOverview?: boolean;
+  startedAt?: number;
+  completedAt?: number;
   running: boolean;
   liveLabel: string;
   /** Optional persisted manual disclosure choice (`undefined` = auto-open while working, collapse on complete). */
@@ -650,6 +684,10 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
     toolStates,
     toolSummary,
     progress,
+    focusSummary,
+    hasStructuredOverview = false,
+    startedAt,
+    completedAt,
     running,
     liveLabel,
     userOpen,
@@ -663,7 +701,7 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
     const [showAllTools, setShowAllTools] = useState(false);
 
     const effectiveUserOpen = userOpen !== undefined ? userOpen : localUserOpen;
-    const isOpen = effectiveUserOpen ?? running;
+    const isOpen = effectiveUserOpen ?? (running && !hasStructuredOverview);
     const hiddenToolCount =
       !showAllTools && tools.length > DEFAULT_VISIBLE_TOOL_CARDS
         ? tools.length - DEFAULT_VISIBLE_TOOL_CARDS
@@ -721,6 +759,7 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
           {running ? (
             <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
               <span
+                data-slot="tool-group-live-label"
                 className="min-w-0 truncate font-medium text-foreground shimmer shimmer-speed-140 motion-reduce:animate-none"
                 title={liveLabel}
               >
@@ -731,13 +770,29 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
                   {toolSummary}
                 </span>
               )}
+              {startedAt != null && (
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground/75">
+                  <LiveElapsed startedAt={startedAt} completedAt={completedAt} />
+                </span>
+              )}
             </div>
           ) : hasTools ? (
             <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-medium text-foreground">工作记录</span>
+              <span
+                data-slot="tool-group-settled-label"
+                className="min-w-0 truncate font-medium text-foreground"
+                title={focusSummary || "工作记录"}
+              >
+                {focusSummary || "工作记录"}
+              </span>
               {toolSummary && (
                 <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                   {toolSummary}
+                </span>
+              )}
+              {startedAt != null && completedAt != null && completedAt > startedAt && (
+                <span className="font-mono text-[11px] tabular-nums text-muted-foreground/75">
+                  {fmtElapsed(completedAt - startedAt)}
                 </span>
               )}
               {hasProgress && (
@@ -748,7 +803,13 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
             </div>
           ) : (
             <div className="flex min-w-0 flex-1 flex-wrap items-baseline gap-x-2 gap-y-0.5">
-              <span className="font-medium text-foreground">阶段推进记录</span>
+              <span
+                data-slot="tool-group-settled-label"
+                className="min-w-0 truncate font-medium text-foreground"
+                title={focusSummary || "阶段推进记录"}
+              >
+                {focusSummary || "阶段推进记录"}
+              </span>
               {hasProgress && (
                 <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
                   ({progress!.trim().length} 字 · (已收拢))

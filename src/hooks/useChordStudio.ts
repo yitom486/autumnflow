@@ -173,6 +173,7 @@ export function useConversationList() {
       agentId: string;
       cwd?: string | null;
       additionalDirectories?: string[];
+      mcpServers?: JsonValue[];
       title?: string | null;
       codeMode?: boolean;
       approvalMode?: HostApprovalMode;

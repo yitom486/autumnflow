@@ -113,4 +113,67 @@ describe("TurnDiffViewer Component", () => {
     });
     container.remove();
   });
+
+  it("displays precomputed per-file +/- line counts and totals immediately without clicking, and falls back to inline diffs", async () => {
+    const gitFileSpy = vi.spyOn(universalApi, "gitFile").mockResolvedValue({
+      ok: true,
+      repo: "/workspace",
+      file: "src/button.tsx",
+      binary: false,
+      truncated: false,
+      before: "",
+      after: "",
+      unified: "",
+    } as unknown as Awaited<ReturnType<typeof universalApi.gitFile>>);
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+
+    await act(async () => {
+      root.render(
+        h(TurnDiffViewer, {
+          files: ["src/button.tsx"],
+          cwd: "/workspace",
+          fileSummaries: [
+            {
+              path: "src/button.tsx",
+              status: "modified",
+              additions: 3,
+              deletions: 1,
+              inlineDiffs: [
+                {
+                  oldText: "const x = 1;",
+                  newText: "const x = 2;\nconst y = 3;\nconst z = 4;",
+                },
+              ],
+              unifiedPatches: [],
+              editCount: 2,
+            },
+          ],
+        }),
+      );
+    });
+
+    // Immediate header totals and per-file stats without expanding
+    expect(container.querySelector('[data-slot="turn-diff-totals"]')?.textContent).toContain("+3");
+    expect(container.querySelector('[data-slot="turn-diff-totals"]')?.textContent).toContain("−1");
+    expect(container.querySelector('[data-slot="turn-diff-file-stats"]')?.textContent).toContain("+3");
+    expect(container.textContent).toContain("×2");
+
+    // Clicking expands inline fallback diff even when gitFile returned empty (e.g. already committed)
+    const fileBtn = Array.from(container.querySelectorAll("button")).find((b) =>
+      b.textContent?.includes("button.tsx"),
+    );
+    await act(async () => {
+      fileBtn?.click();
+    });
+    expect(container.textContent).toContain("const z = 4;");
+
+    gitFileSpy.mockRestore();
+    await act(async () => {
+      root.unmount();
+    });
+    container.remove();
+  });
 });

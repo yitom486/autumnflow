@@ -78,7 +78,15 @@ export class ConversationSessionOps {
     });
 
     if (forkedExternalSessionId) {
-      this.host.registerOpenedSession(meta.agentId, created.conversationId, forkedExternalSessionId);
+      if (runtime.profile.runtimeId === "codex-native") {
+        // Codex `thread/fork` in @yitom/acp-client does not forward `config.mcp_servers`,
+        // leaving the forked thread without MCP servers (and without a fresh studio-ui
+        // terminal-access header). Unsubscribe the bare fork now so the first turn
+        // transparently resumes it via `ensureSessionOpen` with full merged MCP servers.
+        await runtime.closeSession(forkedExternalSessionId).catch(() => {});
+      } else {
+        this.host.registerOpenedSession(meta.agentId, created.conversationId, forkedExternalSessionId);
+      }
       if (forkedConfigOptions !== undefined) {
         const parsed = parseAcpConfigOptions(forkedConfigOptions);
         if (parsed.length > 0) {

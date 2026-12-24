@@ -44,8 +44,14 @@ import {
   type TodoItemStatus,
 } from "@/components/agents/todo-list";
 import { ReasoningPanel } from "@/components/assistant/ReasoningPanel";
-import { ToolActivityPanel } from "@/components/assistant/ToolActivityPanel";
-import { turnEdits, relativeFile } from "@/lib/turn-edits-summary";
+import {
+  ToolActivityPanel,
+  synthesizeActiveToolsLabel,
+} from "@/components/assistant/ToolActivityPanel";
+import {
+  turnEdits,
+  summarizeTurnFileChanges,
+} from "@/lib/turn-edits-summary";
 const TurnChangesLazy = React.lazy(() =>
   import("@/components/assistant/TurnChanges").then((m) => ({ default: m.TurnChanges })),
 );
@@ -146,8 +152,6 @@ const GenUiCanvasMount: React.FC = () => {
 };
 import {
   fmtElapsed,
-  resolveToolDisplayTitle,
-  toolPath,
   isToolActive,
   resolveSettledToolStatus,
   toolActivityStatus,
@@ -516,22 +520,16 @@ const AssistantMessageView: React.FC = React.memo(() => {
     [acp?.content, acp?.progressContent, acp?.toolCalls]
   );
 
-  // 本轮实际改动过的文件（edit/diff/delete 且能定位路径），去重保序。
+  // 本轮实际改动过的文件与增删行预统计（兼容标准 ACP diff、Codex changes、Antigravity edit/write 等），去重保序。
   const edits = React.useMemo(() => turnEdits(acp?.toolCalls ?? [], cwd), [acp?.toolCalls, cwd]);
-  const editedFiles = React.useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const tc of acp?.toolCalls || []) {
-      const kind = (tc.kind || "").toLowerCase();
-      if (kind !== "edit" && kind !== "diff" && kind !== "delete") continue;
-      const p = relativeFile(toolPath(tc) ?? "", cwd);
-      if (p && !seen.has(p)) {
-        seen.add(p);
-        out.push(p);
-      }
-    }
-    return Array.from(new Set([...out, ...edits.keys()]));
-  }, [acp?.toolCalls, edits, cwd]);
+  const fileSummaries = React.useMemo(
+    () => summarizeTurnFileChanges(acp?.toolCalls ?? [], cwd),
+    [acp?.toolCalls, cwd],
+  );
+  const editedFiles = React.useMemo(
+    () => Array.from(new Set([...fileSummaries.map((s) => s.path), ...edits.keys()])),
+    [fileSummaries, edits],
+  );
 
   // 常规工具（命令执行、文件编辑等）保持在折叠区；生成式 UI 工具内嵌于正文流渲染
   const regularTools = React.useMemo(() => {
@@ -559,10 +557,18 @@ const AssistantMessageView: React.FC = React.memo(() => {
     const count = toolStates.filter((toolState) => toolState === state).length;
     return count ? [`${label} ${count}`] : [];
   }).join(" · ");
-  const latestTool = activeTools.length > 0 ? activeTools[activeTools.length - 1] : null;
-  const liveLabel = toolStates.includes("approval") ? "正在等待工具审批" : latestTool
-    ? `正在调用 ${resolveToolDisplayTitle(latestTool)}…`
-    : (acp?.statusHint || "正在执行工具…");
+  const focusSummary = acp?.focusSummary?.trim() || null;
+  const synthesizedActiveLabel = React.useMemo(
+    () => synthesizeActiveToolsLabel(activeTools),
+    [activeTools],
+  );
+  const liveLabel = toolStates.includes("approval")
+    ? "正在等待工具审批"
+    : focusSummary
+      ? focusSummary
+      : synthesizedActiveLabel
+        ? synthesizedActiveLabel
+        : acp?.statusHint || "正在执行工具…";
 
   const hasProgress = Boolean(progress && progress.trim().length > 0);
   const isThinkingLive = Boolean(
@@ -574,6 +580,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
   const showToolPanel =
     regularTools.length > 0 ||
     hasProgress ||
+    Boolean(focusSummary) ||
     (running && Boolean(acp?.statusHint) && !isThinkingLive && !acp?.retryNotice);
 
   const citations: CitationItem[] = React.useMemo(() => {
@@ -616,6 +623,9 @@ const AssistantMessageView: React.FC = React.memo(() => {
   }, [acp?.citations, acp?.content, running]);
 
   const headerStatusHint = React.useMemo(() => {
+    if (focusSummary) {
+      return focusSummary.length > 36 ? `${focusSummary.slice(0, 34)}…` : focusSummary;
+    }
     const raw = acp?.statusHint?.trim();
     if (!raw) return "生成中…";
     // 工具执行流已有 AgentActivity 独立展示，顶栏不重复输出冗长命令与已完成文案，保持单行精简
@@ -627,19 +637,20 @@ const AssistantMessageView: React.FC = React.memo(() => {
     }
     // 强制单行上限截断（最多 24 个字符）
     return raw.length > 24 ? `${raw.slice(0, 22)}…` : raw;
-  }, [acp?.statusHint]);
+  }, [focusSummary, acp?.statusHint]);
 
   // If this is an orphan/synthetic message id without backing in store, never render a phantom hanging capsule
   if (!acp && !running) {
     return null;
   }
-  // 首 token 到达前：无正文、无思考、无工具调用。
+  // 首 token 到达前：无正文、无思考、无工具调用、无阶段焦点。
   // 不渲染整张卡（空卡会被骨架屏撑成又高又窄），只给一行紧凑状态胶囊。
   const awaitingFirstToken =
     running &&
     Boolean(acp) &&
     !acp?.content &&
     !acp?.thought &&
+    !focusSummary &&
     !acp?.artifacts?.length &&
     !acp?.contentBlocks?.length &&
     !(acp?.plan && acp.plan.length > 0) &&
@@ -682,6 +693,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
     !hasTerminalNotice &&
     !acp.content &&
     !acp.thought &&
+    !focusSummary &&
     !acp.artifacts?.length &&
     !acp.contentBlocks?.length &&
     !(acp.plan && acp.plan.length > 0) &&
@@ -853,17 +865,23 @@ const AssistantMessageView: React.FC = React.memo(() => {
               toolStates={toolStates}
               toolSummary={toolSummary}
               progress={progress}
+              focusSummary={focusSummary}
+              hasStructuredOverview={Boolean(focusSummary || (acp.plan && acp.plan.length > 0))}
+              startedAt={acp.startedAt}
+              completedAt={acp.completedAt}
               running={running}
               liveLabel={liveLabel}
               userOpen={activityOpen}
               onUserOpenChange={setActivityOpen}
             />
           )}
-          {editedFiles.length > 0 && !running && (
+          {editedFiles.length > 0 && (
             <React.Suspense fallback={null}>
               <TurnDiffViewerLazy
                 edits={edits}
                 files={editedFiles}
+                fileSummaries={fileSummaries}
+                running={running}
                 cwd={cwd}
                 className="my-2"
                 onOpenChangesModal={() => setTurnChangesOpen(true)}

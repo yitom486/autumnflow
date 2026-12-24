@@ -41,6 +41,7 @@ import {
 } from "@yitom/acp-client/plugin";
 import type { CustomAgentRecord, JsonValue } from "../../shared/durable-types";
 import { toStrictJson } from "../../shared/durable-types";
+import { createEnhancedAntigravityDialect } from "./antigravity-dialect";
 
 export interface RuntimeAgentProfile {
   id: string;
@@ -327,7 +328,16 @@ function withNativePolicy(
                     ...init.agentCapabilities?.sessionCapabilities,
                     fork: {},
                   },
-                  ...(runtimeId === "codex-native" ? { auth: { logout: {} } } : {}),
+                  ...(runtimeId === "codex-native"
+                    ? {
+                        mcpCapabilities: {
+                          ...init.agentCapabilities?.mcpCapabilities,
+                          http: true,
+                          stdio: true,
+                        },
+                        auth: { logout: {} },
+                      }
+                    : {}),
                 },
               } as T;
             }
@@ -403,22 +413,29 @@ export function resolveRuntimePlugin(
 
   const builtinPlugin = DEFAULT_RUNTIME_REGISTRY.get(runtimeId);
   if (builtinPlugin) {
-    if (profile.builtin) return builtinPlugin;
+    const decoratedPlugin =
+      runtimeId === "antigravity-cli" || runtimeId === "agy"
+        ? {
+            ...builtinPlugin,
+            dialect: createEnhancedAntigravityDialect(builtinPlugin.dialect),
+          }
+        : builtinPlugin;
+    if (profile.builtin) return decoratedPlugin;
     // User customized command/args on a known runtime: keep dialect/capabilities/quota,
     // disable dynamic CLI overwrite so the user's exact command executes.
     return {
-      ...builtinPlugin,
+      ...decoratedPlugin,
       manifest: {
-        ...builtinPlugin.manifest,
+        ...decoratedPlugin.manifest,
         id: profile.id,
         name: profile.title || profile.name,
-        description: profile.description || builtinPlugin.manifest.description,
+        description: profile.description || decoratedPlugin.manifest.description,
         command: profile.command,
         args: [...profile.args],
       },
-      spawn: builtinPlugin.spawn
+      spawn: decoratedPlugin.spawn
         ? {
-            ...builtinPlugin.spawn,
+            ...decoratedPlugin.spawn,
             resolveCommand: undefined,
           }
         : undefined,

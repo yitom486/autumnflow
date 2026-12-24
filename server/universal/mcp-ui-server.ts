@@ -42,6 +42,7 @@ import {
 } from "./mcp-node-adapter";
 import { registerBrowserTools } from "./mcp-ui-browser-tools";
 import { registerPresentationTools } from "./mcp-ui-presentations";
+import { registerProgressTools } from "./mcp-ui-progress";
 import { registerTerminalAndSkillTools } from "./mcp-ui-terminal-skills";
 import {
   STUDIO_READONLY_ANNOTATIONS,
@@ -235,6 +236,7 @@ export function createMcpUiServer(
     return tool;
   };
 
+  registerProgressTools(registerStudioTool);
   registerTerminalAndSkillTools(registerStudioTool, { isSkillEnabled });
   registerPresentationTools(registerStudioTool);
   registerBrowserTools(registerStudioTool);

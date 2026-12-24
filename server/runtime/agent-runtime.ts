@@ -11,7 +11,6 @@
 import { terminalContext, terminalPrompt } from "../../shared/terminal-context";
 import { resolveAccountProvider } from "../../shared/agent-accounts";
 import { getManagedAccountsStore } from "./accounts-store";
-import * as fsp from "node:fs/promises";
 import * as path from "node:path";
 import * as acp from "@agentclientprotocol/sdk/unstable";
 import {
@@ -53,6 +52,17 @@ import type { AcpTerminalOutputSnapshot } from "@yitom/acp-client/internal";
 import { getMcpUiServerInfo } from "../universal/mcp-ui-server";
 import { supportsCodeMode } from "../../shared/acp-code-mode";
 import { ensureStudioResources } from "../universal/studio-agent-resources";
+import { getStudioResourcesDir } from "../universal/studio-resource-path";
+import {
+  computeMcpServersFingerprint,
+  normalizeAcpMcpServers,
+  readGlobalMcpServers,
+  sanitizeMcpServerMeta,
+  type AcpMcpServerEntry,
+  type FilteredMcpServerEntry,
+  type GlobalMcpConfigResult,
+  type McpTransportKind,
+} from "../universal/mcp-config";
 import { TerminalAuthentication } from "../universal/terminal-auth";
 import { whichCommand } from "../universal/platform/spawn";
 import {
@@ -93,6 +103,7 @@ export const CLIENT_GENERATIVE_UI_HINT = [
   "  {\"id\":\"m\",\"type\":\"Metric\",\"props\":{\"label\":\"预估 QPS\",\"value\":\"{{qps}} req/s\"}}",
   "  ```",
   "- **方案对比拍板 / 核对清单 / 轻量指标卡**：调用 `show_interactive_card`（`decision` / `checklist` / `metrics` / `form`，`data` 必须非空；权限审批走原生 ACP `request_permission`）。",
+  "- **多步骤任务实时进展**：执行 3 步以上复杂任务且运行时无原生 focus/plan 工具时，阶段切换调用 `report_focus`、有序步骤调用 `report_steps`（简单问答勿调用）。",
   "- **多字段配置收集**：优先用原生 ACP elicitation 表单，未协商支持时调用 `prompt_form`。",
   "- **定制前端交互原型**：调用 `render_react_sandbox`（服务端预编译 TSX，自动适配宿主主题）。",
   "- **内置原生浏览器（本地 Web 自测 & 外部网页操控）**：调用 `browser_open` / `browser_snapshot`（优先使用紧凑 AXTree + `ref` 低成本交互） / `browser_click` / `browser_type` / `browser_console`（查控制台与 4xx/5xx 报错） / `browser_screenshot`（按需视觉核验）；遇登录、2FA 或验证码时调用 `browser_request_human` 提示用户在工作台同屏完成。",
@@ -151,6 +162,56 @@ export interface ManagedRuntimeCallbacks {
   onStderrLine?: (agentId: string, line: string) => void;
 }
 
+export type McpConfigLayer = "builtin" | "global" | "project" | "session";
+
+export interface InjectedMcpServerRecord {
+  name: string;
+  source: McpConfigLayer;
+  transport: McpTransportKind;
+  command: string | null;
+  args: string[];
+  envKeys: string[];
+  url: string | null;
+  headerKeys: string[];
+}
+
+export interface SessionMcpInjectionReport {
+  sessionId: string;
+  cwd: string;
+  openedAt: string;
+  restoreMethod: "new" | "resume" | "load";
+  mcpStatus: "none" | "accepted" | "not_accepted";
+  appliedFingerprint: string;
+  servers: InjectedMcpServerRecord[];
+  warnings: string[];
+  filtered: FilteredMcpServerEntry[];
+}
+
+export interface LiveRuntimeMcpServerStatus {
+  name: string;
+  runtimeStatus: string;
+  tools: string[];
+  toolsError: string | null;
+  authStatus: string | null;
+  serverInfo: { name: string; version: string } | null;
+}
+
+export interface LiveRuntimeMcpProbe {
+  supported: boolean;
+  probedAt: string | null;
+  error: string | null;
+  servers: LiveRuntimeMcpServerStatus[];
+}
+
+export interface PlannedSessionMcp {
+  servers: AcpMcpServerEntry[];
+  records: InjectedMcpServerRecord[];
+  warnings: string[];
+  filtered: FilteredMcpServerEntry[];
+  fingerprint: string;
+  globalConfig: GlobalMcpConfigResult;
+}
+
 export interface OpenRuntimeSessionOptions {
   terminalAccessHeader?: { name: string; value: string };
   cwd?: string | null;
@@ -162,6 +223,11 @@ export interface OpenRuntimeSessionOptions {
   codeMode?: boolean;
   trustedMcpTools?: TrustedMcpRule[];
   mcpServers?: unknown[];
+  /** Explicit provenance-tagged layers (`project` < `session`), merged over global `mcp.json`. */
+  mcpLayers?: {
+    project?: unknown[];
+    session?: unknown[];
+  };
   suppressReplayUpdates?: boolean;
   nativeOptions?: Record<string, unknown>;
 }
@@ -240,23 +306,6 @@ export function toAcpPromptBlocks(blocks: readonly DurablePromptBlock[]): AcpPro
   return out;
 }
 
-async function readConfiguredMcpServers(resourcesDir: string): Promise<unknown[]> {
-  try {
-    const raw = await fsp.readFile(path.join(resourcesDir, "mcp.json"), "utf8");
-    const parsed = JSON.parse(raw) as { mcpServers?: unknown };
-    if (!parsed || !Array.isArray(parsed.mcpServers)) return [];
-    return parsed.mcpServers.filter(
-      (entry) =>
-        entry !== null &&
-        typeof entry === "object" &&
-        typeof (entry as { name?: unknown }).name === "string" &&
-        (entry as { name: string }).name.trim().length > 0,
-    );
-  } catch {
-    return [];
-  }
-}
-
 export class ManagedAgentRuntime {
   readonly profile: RuntimeAgentProfile;
   readonly hostGuard: StudioHostGuard;
@@ -270,7 +319,8 @@ export class ManagedAgentRuntime {
   private lastError: string | null = null;
   private startedAt: string | null = null;
   private lastQuota: AcpAgentQuota | null = null;
-  private configuredMcpServers: unknown[] = [];
+  private resourcesDir: string | null = null;
+  private readonly sessionMcpReports = new Map<string, SessionMcpInjectionReport>();
   private readonly pendingTerminalAccounts = new Map<string, { provider: "opencode"; accountId: string }>();
 
   constructor(profile: RuntimeAgentProfile, callbacks: ManagedRuntimeCallbacks = {}) {
@@ -389,7 +439,7 @@ export class ManagedAgentRuntime {
     const defaultRules =
       process.env.ACP_DISABLE_UI_PROMPT_HINT === "1" ? "" : CLIENT_GENERATIVE_UI_HINT;
     const resourcesDir = await ensureStudioResources(defaultRules);
-    this.configuredMcpServers = await readConfiguredMcpServers(resourcesDir);
+    this.resourcesDir = resourcesDir;
 
     const effectiveEnv = { ...process.env, ...this.buildExtraEnv() };
     const basePlugin = resolveRuntimePlugin(this.profile, effectiveEnv);
@@ -574,6 +624,7 @@ export class ManagedAgentRuntime {
   async disconnect(reason?: string): Promise<void> {
     this.terminalAuth.dispose();
     this.hostGuard.releaseAll();
+    this.sessionMcpReports.clear();
     const engine = this.engine;
     this.engine = null;
     if (engine) {
@@ -594,51 +645,262 @@ export class ManagedAgentRuntime {
     return this.engine;
   }
 
-  private buildSessionMcpServers(
-    extra?: unknown[],
-    header?: OpenRuntimeSessionOptions["terminalAccessHeader"],
-    useStudioCodeMode?: boolean,
-  ): unknown[] {
+  private resolveResourcesDir(): string {
+    return this.resourcesDir ?? getStudioResourcesDir();
+  }
+
+  async readGlobalMcpConfig(): Promise<GlobalMcpConfigResult> {
+    return readGlobalMcpServers(this.resolveResourcesDir());
+  }
+
+  /**
+   * Plan the normalized, deduplicated ACP `mcpServers` list across all layers
+   * (`global` < `project` < `session`) while keeping built-in `studio-ui` protected.
+   * Always reads `~/.autumnflow/resources/mcp.json` fresh so edits take effect without reconnect.
+   */
+  async planSessionMcpServers(options: {
+    mcpServers?: unknown[];
+    mcpLayers?: { project?: unknown[]; session?: unknown[] };
+    terminalAccessHeader?: OpenRuntimeSessionOptions["terminalAccessHeader"];
+    useStudioCodeMode?: boolean;
+  } = {}): Promise<PlannedSessionMcp> {
     const engine = this.engine;
     const initCaps = (engine?.initializeResponse?.agentCapabilities ?? {}) as Record<string, unknown>;
     const isNative = Boolean(this.runtimePlugin.transport);
     const supportsHttp = isNative || parseMcpHttpSupported(initCaps);
 
-    // Deduplicate by `name`: later entries (project-level / session-level) win over
-    // global `~/.autumnflow/resources/mcp.json`, while built-in `studio-ui` stays protected.
-    const byName = new Map<string, unknown>();
-    const unnamed: unknown[] = [];
-    for (const entry of [...this.configuredMcpServers, ...(extra ?? [])]) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const rawName = (entry as { name?: unknown }).name;
-      const name = typeof rawName === "string" ? rawName.trim() : "";
-      if (!name) {
-        unnamed.push(entry);
-        continue;
-      }
-      byName.set(name, entry);
+    const globalConfig = await this.readGlobalMcpConfig();
+    const projectNorm = options.mcpLayers?.project
+      ? normalizeAcpMcpServers(options.mcpLayers.project, {
+          source: "project",
+          allowReserved: false,
+        })
+      : { servers: [], warnings: [], filtered: [] };
+    const rawSessionLayer = options.mcpLayers?.session ?? options.mcpServers ?? [];
+    const sessionNorm = normalizeAcpMcpServers(rawSessionLayer, {
+      source: "session",
+      allowReserved: false,
+    });
+
+    const warnings = [
+      ...globalConfig.warnings,
+      ...projectNorm.warnings,
+      ...sessionNorm.warnings,
+    ];
+    const filtered = [
+      ...globalConfig.filtered,
+      ...projectNorm.filtered,
+      ...sessionNorm.filtered,
+    ];
+
+    const byName = new Map<string, { entry: AcpMcpServerEntry; source: McpConfigLayer }>();
+    for (const entry of globalConfig.servers) {
+      byName.set(entry.name, { entry, source: "global" });
+    }
+    for (const entry of projectNorm.servers) {
+      byName.set(entry.name, { entry, source: "project" });
+    }
+    for (const entry of sessionNorm.servers) {
+      byName.set(entry.name, { entry, source: "session" });
     }
 
-    const servers: unknown[] = [...byName.values(), ...unnamed];
-    const hasStudioUi = byName.has("studio-ui");
+    const servers: AcpMcpServerEntry[] = [];
+    const records: InjectedMcpServerRecord[] = [];
+    for (const { entry, source } of byName.values()) {
+      servers.push(entry);
+      const meta = sanitizeMcpServerMeta(entry);
+      if (meta) {
+        records.push({ ...meta, source });
+      }
+    }
+
     const mcpInfo = getMcpUiServerInfo();
-    if (supportsHttp && mcpInfo && !hasStudioUi) {
+    if (supportsHttp && mcpInfo) {
       const headers: Array<{ name: string; value: string }> = [];
-      if (header) headers.push(header);
-      if (useStudioCodeMode) {
+      if (options.terminalAccessHeader) headers.push(options.terminalAccessHeader);
+      if (options.useStudioCodeMode) {
         headers.push({ name: "x-autumnflow-mcp-mode", value: "codemode" });
       }
-      servers.push({
+      const studioEntry: AcpMcpServerEntry = {
         name: "studio-ui",
         type: "http",
-        url: useStudioCodeMode ? mcpInfo.codemodeUrl : mcpInfo.url,
+        url: options.useStudioCodeMode ? mcpInfo.codemodeUrl : mcpInfo.url,
         headers,
-      });
+      };
+      servers.push(studioEntry);
+      const meta = sanitizeMcpServerMeta(studioEntry);
+      if (meta) {
+        records.push({ ...meta, source: "builtin" });
+      }
     }
-    return servers;
+
+    return {
+      servers,
+      records,
+      warnings,
+      filtered,
+      fingerprint: computeMcpServersFingerprint(servers),
+      globalConfig,
+    };
   }
 
-  async openSession(options: OpenRuntimeSessionOptions = {}): Promise<AcpSessionOpened> {
+  getSessionMcpReport(sessionId: string): SessionMcpInjectionReport | null {
+    return this.sessionMcpReports.get(sessionId) ?? null;
+  }
+
+  describeRuntimeEnv(): {
+    runtimeId: string;
+    command: string;
+    resolvedCommand: string | null;
+    args: string[];
+    codexHome: string | null;
+    accountProvider: string | null;
+    activeAccountId: string | null;
+    connected: boolean;
+    agentInfo: JsonValue;
+  } {
+    const extraEnv = this.buildExtraEnv();
+    const provider = resolveAccountProvider(
+      this.profile.id,
+      this.profile.runtimeId,
+      this.profile.command,
+    );
+    const activeAccountId = provider ? getManagedAccountsStore().getActiveAccountId(provider) : null;
+    const codexHome =
+      this.profile.runtimeId === "codex-native"
+        ? (extraEnv.CODEX_HOME ?? resolveNativeCodexHome({ ...process.env, ...extraEnv }) ?? null)
+        : null;
+    const mergedPath = extraEnv.PATH ?? process.env.PATH;
+    const resolvedCommand = this.profile.command ? whichCommand(this.profile.command, mergedPath) : null;
+    return {
+      runtimeId: this.profile.runtimeId,
+      command: this.profile.command,
+      resolvedCommand,
+      args: [...this.profile.args],
+      codexHome,
+      accountProvider: provider,
+      activeAccountId,
+      connected: this.connected,
+      agentInfo: toStrictJson(this.engine?.initializeResponse?.agentInfo ?? null),
+    };
+  }
+
+  /**
+   * Probe live per-session MCP server connection & tool discovery status directly from
+   * runtimes that expose a native inspection RPC (`codex-native`, `claude-sdk`).
+   */
+  async inspectSessionMcpRuntime(sessionId: string): Promise<LiveRuntimeMcpProbe> {
+    if (!this.engine?.isConnected || !sessionId.trim()) {
+      return { supported: false, probedAt: null, error: null, servers: [] };
+    }
+    const probedAt = new Date().toISOString();
+
+    if (this.profile.runtimeId === "codex-native") {
+      try {
+        const servers: LiveRuntimeMcpServerStatus[] = [];
+        let cursor: string | null = null;
+        for (let page = 0; page < 10; page += 1) {
+          const raw = await this.requestAgent("mcpServerStatus/list", {
+            threadId: sessionId,
+            ...(cursor ? { cursor } : {}),
+          });
+          const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : null;
+          const data = Array.isArray(rec?.data) ? rec.data : [];
+          for (const item of data) {
+            if (!item || typeof item !== "object") continue;
+            const entry = item as Record<string, unknown>;
+            const name = typeof entry.name === "string" ? entry.name : "";
+            if (!name) continue;
+            const toolsObj =
+              entry.tools && typeof entry.tools === "object" && !Array.isArray(entry.tools)
+                ? (entry.tools as Record<string, unknown>)
+                : {};
+            const serverInfoObj =
+              entry.serverInfo && typeof entry.serverInfo === "object"
+                ? (entry.serverInfo as Record<string, unknown>)
+                : null;
+            servers.push({
+              name,
+              runtimeStatus:
+                typeof entry.runtimeStatus === "string" ? entry.runtimeStatus : "unknown",
+              tools: Object.keys(toolsObj).sort(),
+              toolsError: typeof entry.toolsError === "string" ? entry.toolsError : null,
+              authStatus: typeof entry.authStatus === "string" ? entry.authStatus : null,
+              serverInfo:
+                serverInfoObj && typeof serverInfoObj.name === "string"
+                  ? {
+                      name: serverInfoObj.name,
+                      version:
+                        typeof serverInfoObj.version === "string" ? serverInfoObj.version : "",
+                    }
+                  : null,
+            });
+          }
+          const nextCursor =
+            typeof rec?.nextCursor === "string" && rec.nextCursor.trim() ? rec.nextCursor : null;
+          if (!nextCursor) break;
+          cursor = nextCursor;
+        }
+        servers.sort((a, b) => a.name.localeCompare(b.name));
+        return { supported: true, probedAt, error: null, servers };
+      } catch (err) {
+        return {
+          supported: true,
+          probedAt,
+          error: err instanceof Error ? err.message : String(err),
+          servers: [],
+        };
+      }
+    }
+
+    if (this.profile.runtimeId === "claude-sdk") {
+      try {
+        const raw = await this.requestAgent("claude/mcp/status", { sessionId });
+        const items = Array.isArray(raw) ? raw : [];
+        const servers: LiveRuntimeMcpServerStatus[] = [];
+        for (const item of items) {
+          if (!item || typeof item !== "object") continue;
+          const entry = item as Record<string, unknown>;
+          const name = typeof entry.name === "string" ? entry.name : "";
+          if (!name) continue;
+          const rawTools = Array.isArray(entry.tools) ? entry.tools : [];
+          const tools = rawTools
+            .map((t) =>
+              typeof t === "string"
+                ? t
+                : t && typeof t === "object" && typeof (t as { name?: unknown }).name === "string"
+                  ? (t as { name: string }).name
+                  : "",
+            )
+            .filter(Boolean)
+            .sort();
+          servers.push({
+            name,
+            runtimeStatus: typeof entry.status === "string" ? entry.status : "unknown",
+            tools,
+            toolsError: typeof entry.error === "string" ? entry.error : null,
+            authStatus: null,
+            serverInfo: null,
+          });
+        }
+        servers.sort((a, b) => a.name.localeCompare(b.name));
+        return { supported: true, probedAt, error: null, servers };
+      } catch (err) {
+        return {
+          supported: true,
+          probedAt,
+          error: err instanceof Error ? err.message : String(err),
+          servers: [],
+        };
+      }
+    }
+
+    return { supported: false, probedAt: null, error: null, servers: [] };
+  }
+
+  async openSession(
+    options: OpenRuntimeSessionOptions = {},
+  ): Promise<AcpSessionOpened & { mcpReport: SessionMcpInjectionReport }> {
     const effectiveCwd = this.resolveDefaultWorkspaceRoot(options.cwd);
     const roots = this.hostGuard.sessionRootsFor(effectiveCwd, options.additionalDirectories);
     const engine = await this.requireEngine(effectiveCwd);
@@ -646,11 +908,13 @@ export class ManagedAgentRuntime {
     const nativePtc = supportsCodeMode(initCaps);
     const useNativePtc = Boolean(options.codeMode) && nativePtc;
     const useStudioCodeMode = Boolean(options.codeMode) && !nativePtc;
-    const mcpServers = this.buildSessionMcpServers(
-      options.mcpServers,
-      options.terminalAccessHeader,
+    const mcpPlan = await this.planSessionMcpServers({
+      mcpServers: options.mcpServers,
+      mcpLayers: options.mcpLayers,
+      terminalAccessHeader: options.terminalAccessHeader,
       useStudioCodeMode,
-    );
+    });
+    const mcpServers = mcpPlan.servers;
     const trustedMcpTools = toAcpTrustedMcpRules(options.trustedMcpTools);
 
     const createOpts: AcpCreateSessionOptions = {
@@ -674,7 +938,19 @@ export class ManagedAgentRuntime {
       throw this.toRuntimeError(result.error);
     }
     this.hostGuard.rememberSessionRoots(result.value.sessionId, roots);
-    return result.value;
+    const mcpReport: SessionMcpInjectionReport = {
+      sessionId: result.value.sessionId,
+      cwd: effectiveCwd,
+      openedAt: new Date().toISOString(),
+      restoreMethod: result.value.restoreMethod,
+      mcpStatus: result.value.openReport.mcpStatus,
+      appliedFingerprint: mcpPlan.fingerprint,
+      servers: mcpPlan.records,
+      warnings: mcpPlan.warnings,
+      filtered: mcpPlan.filtered,
+    };
+    this.sessionMcpReports.set(result.value.sessionId, mcpReport);
+    return { ...result.value, mcpReport };
   }
 
   async promptSession(
@@ -810,6 +1086,7 @@ export class ManagedAgentRuntime {
   }
 
   async closeSession(sessionId: string): Promise<void> {
+    this.sessionMcpReports.delete(sessionId);
     if (!this.engine?.isConnected) return;
     const result = await this.engine.closeSession(sessionId);
     this.hostGuard.forgetSession(sessionId);
@@ -822,6 +1099,7 @@ export class ManagedAgentRuntime {
     if (!this.engine?.isConnected) throw new Error("智能体未连接，无法删除外部记录。");
     const result = await this.engine.deleteSession(sessionId);
     if (!result.ok) throw this.toRuntimeError(result.error);
+    this.sessionMcpReports.delete(sessionId);
     this.hostGuard.forgetSession(sessionId);
   }
 

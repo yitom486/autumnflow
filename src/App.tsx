@@ -16,6 +16,11 @@ import { Sidebar } from "@/components/universal/Sidebar";
 const InteractionPanel = lazy(() =>
   import("@/components/universal/InteractionPanel").then((m) => ({ default: m.InteractionPanel })),
 );
+const WorkspaceChangesDock = lazy(() =>
+  import("@/components/universal/WorkspaceChangesDock").then((m) => ({
+    default: m.WorkspaceChangesDock,
+  })),
+);
 import { BackgroundTasksBar } from "@/components/universal/BackgroundTasksBar";
 import { SessionWorkspace } from "@/components/workbench/SessionWorkspace";
 import { StudioModals } from "@/components/universal/StudioModals";
@@ -485,6 +490,16 @@ export default function App() {
                         onTrustMcpTool={actions.handleTrustMcpTool}
                         onRespondElicitation={actions.handleElicRespond}
                         respondingId={s.respondingId}
+                      />
+                    </Suspense>
+                  )}
+
+                  {view.effectiveCwd && (
+                    <Suspense fallback={null}>
+                      <WorkspaceChangesDock
+                        cwd={view.effectiveCwd}
+                        isStreaming={view.isStreaming}
+                        onOpenReview={(file) => s.setGitChangesOpen(true, file)}
                       />
                     </Suspense>
                   )}

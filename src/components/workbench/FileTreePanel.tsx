@@ -515,7 +515,14 @@ export const FileTreePanel = React.memo(function FileTreePanel({ cwd }: { cwd: s
           setGit((prev) => (areGitMapsEqual(prev, next) ? prev : next));
         } catch (error) {
           if (cwdRef.current !== c) continue;
-          if (!(error instanceof Error && error.message === "该目录不是 git 仓库")) {
+          const msg = error instanceof Error ? error.message : String(error ?? "");
+          const isExpectedDirError =
+            msg === "该目录不是 git 仓库" ||
+            msg === "cwd 不存在" ||
+            msg === "cwd 不是目录" ||
+            msg === "cwd 不能为空" ||
+            msg === "无效的工作区目录";
+          if (!isExpectedDirError) {
             reportError("文件树 Git 状态", error);
           }
           const empty = buildGitMaps([]);
@@ -572,44 +579,52 @@ export const FileTreePanel = React.memo(function FileTreePanel({ cwd }: { cwd: s
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", onVisibility);
     }
-    const stop = fsWatch(cwd, (events) => {
-      const dirs = new Set(
-        events
-          .filter((e) => e.type !== "change")
-          .map((e) => (e.path.includes("/") ? e.path.slice(0, e.path.lastIndexOf("/")) : "")),
-      );
-      const rulesChanged = events.some((e) => e.path === ".gitignore" || e.path.endsWith("/.gitignore"));
-      if (rulesChanged) {
-        setRulesRevision((v) => v + 1);
-        if (events.some((e) => e.path === ".gitignore")) {
-          dirs.add("");
-          // Mark cached subtrees stale but only refresh visible, open folders.
-          const invalidate = (nodes: TreeNode[]) => {
-            for (const node of nodes) {
-              if (!node.loaded && !pendingDirs.current.has(node.id)) continue;
-              pendingDirs.current.delete(node.id);
-              staleDirs.current.add(node.id);
-              if (treeRef.current?.get(node.id)?.isOpen) dirs.add(node.id);
-              if (node.children) invalidate(node.children);
-            }
-          };
-          invalidate(dataRef.current);
+    const stop = fsWatch(
+      cwd,
+      (events) => {
+        const dirs = new Set(
+          events
+            .filter((e) => e.type !== "change")
+            .map((e) => (e.path.includes("/") ? e.path.slice(0, e.path.lastIndexOf("/")) : "")),
+        );
+        const rulesChanged = events.some((e) => e.path === ".gitignore" || e.path.endsWith("/.gitignore"));
+        if (rulesChanged) {
+          setRulesRevision((v) => v + 1);
+          if (events.some((e) => e.path === ".gitignore")) {
+            dirs.add("");
+            // Mark cached subtrees stale but only refresh visible, open folders.
+            const invalidate = (nodes: TreeNode[]) => {
+              for (const node of nodes) {
+                if (!node.loaded && !pendingDirs.current.has(node.id)) continue;
+                pendingDirs.current.delete(node.id);
+                staleDirs.current.add(node.id);
+                if (treeRef.current?.get(node.id)?.isOpen) dirs.add(node.id);
+                if (node.children) invalidate(node.children);
+              }
+            };
+            invalidate(dataRef.current);
+          }
         }
-      }
-      for (const d of dirs) {
-        const n = d === "" ? null : findNode(dataRef.current, d);
-        if (d !== "" && !treeRef.current?.get(d)?.isOpen) {
-          if (pendingDirs.current.delete(d) || n?.loaded) staleDirs.current.add(d);
-          continue;
+        for (const d of dirs) {
+          const n = d === "" ? null : findNode(dataRef.current, d);
+          if (d !== "" && !treeRef.current?.get(d)?.isOpen) {
+            if (pendingDirs.current.delete(d) || n?.loaded) staleDirs.current.add(d);
+            continue;
+          }
+          if (d === "" || n?.loaded || pendingDirs.current.has(d) || staleDirs.current.has(d)) void loadDir(d);
         }
-        if (d === "" || n?.loaded || pendingDirs.current.has(d) || staleDirs.current.has(d)) void loadDir(d);
-      }
-      void applyWatchEvents(cwd, events);
-      if (rulesChanged) void refreshGit();
-      else if (shouldRefreshGitForEvents(events, gitRef.current.fileMap)) {
-        scheduleGitRefresh();
-      }
-    });
+        void applyWatchEvents(cwd, events);
+        if (rulesChanged) void refreshGit();
+        else if (shouldRefreshGitForEvents(events, gitRef.current.fileMap)) {
+          scheduleGitRefresh();
+        }
+      },
+      {
+        onFatalError: (err) => {
+          if (cwdRef.current === cwd) setError(err.message);
+        },
+      },
+    );
     return () => {
       stop();
       if (gitTimer) clearTimeout(gitTimer);

@@ -19,6 +19,13 @@ export {
   type ModelVariantGroupView,
 } from "./catalog";
 export {
+  createEnhancedAntigravityDialect,
+  extractMetaToolSignals,
+  isMetaStatusToolName,
+  synthesizeEditDiffBlocks,
+  type ExtractedMetaToolSignals,
+} from "./antigravity-dialect";
+export {
   StudioHostGuard,
   sessionCwdStorage,
   createStudioAcpEngineTransport,
@@ -31,9 +38,21 @@ export {
   toAcpPromptBlocks,
   toAcpTrustedMcpRules,
   type AgentRuntimeStatusView,
+  type InjectedMcpServerRecord,
+  type LiveRuntimeMcpProbe,
+  type LiveRuntimeMcpServerStatus,
   type ManagedRuntimeCallbacks,
+  type McpConfigLayer,
   type OpenRuntimeSessionOptions,
+  type PlannedSessionMcp,
+  type SessionMcpInjectionReport,
 } from "./agent-runtime";
+export {
+  buildMcpDiagnostics,
+  type McpDiagnosticsSnapshot,
+  type McpServerDiagnosticEntry,
+  type McpServerDiagnosticState,
+} from "./mcp-diagnostics";
 export {
   RuntimeManager,
   type SendMessageInput,

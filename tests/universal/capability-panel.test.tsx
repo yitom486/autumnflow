@@ -6,6 +6,8 @@ import { CapabilityPanel } from "../../src/components/universal/CapabilityPanel"
 const {
   useStudioCatalog,
   getMcpInfo,
+  getMcpDiagnostics,
+  reloadMcpServersApi,
   setCapability,
   getProjectCapabilities,
   setProjectMcpTrustApi,
@@ -13,6 +15,8 @@ const {
 } = vi.hoisted(() => ({
   useStudioCatalog: vi.fn(),
   getMcpInfo: vi.fn(),
+  getMcpDiagnostics: vi.fn(),
+  reloadMcpServersApi: vi.fn(),
   setCapability: vi.fn(),
   getProjectCapabilities: vi.fn(),
   setProjectMcpTrustApi: vi.fn(),
@@ -26,6 +30,8 @@ vi.mock("../../src/hooks/useChordStudio", () => ({
 vi.mock("../../src/lib/universal-api", async (original) => ({
   ...(await original<typeof import("../../src/lib/universal-api")>()),
   getMcpInfo,
+  getMcpDiagnostics,
+  reloadMcpServersApi,
   getProjectCapabilities,
   setProjectMcpTrustApi,
   setProjectExtensionEnabledApi,
@@ -89,6 +95,8 @@ function makeCatalogState(overrides?: {
 beforeEach(() => {
   useStudioCatalog.mockReset();
   getMcpInfo.mockReset();
+  getMcpDiagnostics.mockReset();
+  reloadMcpServersApi.mockReset();
   setCapability.mockReset();
   getProjectCapabilities.mockReset();
   setProjectMcpTrustApi.mockReset();
@@ -99,6 +107,7 @@ beforeEach(() => {
     url: "http://127.0.0.1:25920/mcp",
     port: 25920,
   });
+  getMcpDiagnostics.mockResolvedValue(null);
   getProjectCapabilities.mockResolvedValue(null);
   setCapability.mockResolvedValue({ tools: {}, skills: {} });
 });
@@ -144,6 +153,7 @@ describe("capability panel (Chord StudioCatalog)", () => {
     const view = await renderPanel();
     try {
       const text = panel()?.textContent ?? "";
+      expect(panel()?.className).toContain("sm:max-w-[min(880px,calc(100vw-32px))]");
       expect(text).toContain("studio-ui");
       expect(text).toContain("25920");
       expect(text).toContain("已发现客户端");
@@ -258,6 +268,144 @@ describe("capability panel (Chord StudioCatalog)", () => {
       expect(setProjectMcpTrustApi).toHaveBeenCalledWith("/repo/demo", true, "a".repeat(64));
       expect(panel()?.textContent ?? "").toContain("MCP 已信任");
       expect(panel()?.textContent ?? "").toContain("1 个空闲会话");
+    } finally {
+      await view.unmount();
+    }
+  });
+
+  it("renders per-server MCP injection and runtime diagnostics including discovered tools and errors", async () => {
+    getMcpDiagnostics.mockResolvedValue({
+      generatedAt: "2026-12-25T00:00:00.000Z",
+      agentId: "codex",
+      cwd: "D:/demo",
+      runtimeEnv: {
+        runtimeId: "codex-native",
+        command: "codex",
+        resolvedCommand: "C:/Program Files/Codex/codex.exe",
+        args: [],
+        codexHome: "C:/Users/demo/.codex",
+        accountProvider: "codex",
+        activeAccountId: null,
+        connected: true,
+        agentInfo: { name: "codex", version: "0.178.0" },
+      },
+      globalConfig: {
+        path: "C:/Users/demo/.autumnflow/resources/mcp.json",
+        exists: false,
+        serverCount: 0,
+        error: null,
+        warnings: [],
+      },
+      projectConfig: {
+        cwd: "D:/demo",
+        sourcesFound: [".agents/mcp.json"],
+        trustStatus: "trusted",
+        mcpTrusted: true,
+        serverCount: 2,
+        activeCount: 2,
+        warnings: [],
+      },
+      session: {
+        conversationId: 7,
+        externalSessionId: "thr_1",
+        attached: true,
+        sessionConfiguredCount: 0,
+        mcpStatus: "accepted",
+        restoreMethod: "new",
+        openedAt: "2026-12-25T00:00:00.000Z",
+        driftDetected: true,
+      },
+      runtimeProbe: { supported: true, probedAt: "2026-12-25T00:00:00.000Z", error: null, servers: [] },
+      filtered: [],
+      warnings: ["检测到 MCP 配置已变更"],
+      servers: [
+        {
+          name: "wechat-archive-A",
+          source: "project",
+          transport: "stdio",
+          command: "python",
+          args: ["server.py", "--chat", "A"],
+          envKeys: [],
+          url: null,
+          headerKeys: [],
+          state: "connected",
+          stateLabel: "正常运行",
+          reason: null,
+          injectedIntoSession: true,
+          runtimeStatus: "connected",
+          tools: ["conversation_stats", "search_messages"],
+          toolsError: null,
+        },
+        {
+          name: "broken-mcp",
+          source: "project",
+          transport: "stdio",
+          command: "python",
+          args: ["broken.py"],
+          envKeys: [],
+          url: null,
+          headerKeys: [],
+          state: "init_failed",
+          stateLabel: "初始化失败",
+          reason: "process exited with code 1",
+          injectedIntoSession: true,
+          runtimeStatus: "failed",
+          tools: [],
+          toolsError: "process exited with code 1",
+        },
+      ],
+    });
+
+    const view = await renderPanel({ cwd: "D:/demo", conversationId: 7 });
+    try {
+      const text = panel()?.textContent ?? "";
+      expect(text).toContain("MCP 注入与运行时诊断");
+      expect(text).toContain("配置已变更 · 下轮自动重载");
+      expect(text).toContain("wechat-archive-A");
+      expect(text).toContain("正常运行");
+      expect(text).toContain("conversation_stats, search_messages");
+      expect(text).toContain("broken-mcp");
+      expect(text).toContain("初始化失败");
+      expect(text).toContain("process exited with code 1");
+      expect(text).toContain("C:/Users/demo/.codex");
+
+      const reloadedDiag = {
+        ...(await getMcpDiagnostics.mock.results[0]!.value),
+        session: {
+          ...(await getMcpDiagnostics.mock.results[0]!.value).session,
+          driftDetected: false,
+        },
+        servers: [
+          (await getMcpDiagnostics.mock.results[0]!.value).servers[0],
+          {
+            ...(await getMcpDiagnostics.mock.results[0]!.value).servers[1],
+            state: "connected" as const,
+            stateLabel: "正常运行",
+            tools: ["recovered_tool"],
+            toolsError: null,
+            reason: null,
+          },
+        ],
+      };
+      reloadMcpServersApi.mockResolvedValueOnce({
+        reloaded: true,
+        detachedSessions: 1,
+        diagnostics: reloadedDiag,
+      });
+
+      const reloadBtn = Array.from(panel()!.querySelectorAll("button")).find((b) =>
+        b.textContent?.includes("重载 MCP"),
+      );
+      expect(reloadBtn).toBeTruthy();
+      await act(async () => reloadBtn!.click());
+
+      expect(reloadMcpServersApi).toHaveBeenCalledWith({
+        agentId: "codex",
+        cwd: "D:/demo",
+        conversationId: 7,
+      });
+      expect(panel()?.textContent ?? "").toContain("recovered_tool");
+      expect(panel()?.textContent ?? "").toContain("已重新加载当前会话的 MCP 服务");
     } finally {
       await view.unmount();
     }

@@ -20,6 +20,20 @@ export interface StudioToolDescriptor {
 
 export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
+    name: "report_focus",
+    title: "阶段焦点概述",
+    summary: "更新折叠工具栏上方的单行实时阶段摘要",
+    description:
+      "【阶段焦点】在多步骤任务（3+ 次工具调用）或切换工作阶段时调用，传入 3-12 字简洁进行时短语（如 '排查 MCP 注入链路'），在工作台折叠栏顶部展示高层次当前进展；简单问答勿调用。若运行时已原生提供 update_focus 则优先使用原生工具。",
+  },
+  {
+    name: "report_steps",
+    title: "任务步骤清单",
+    summary: "展示并实时更新当前任务的有序步骤进度清单",
+    description:
+      "【步骤清单】在 3-10 步有序任务中调用，每次传入完整有序步骤数组 steps: [{ title, status }]（status 为 pending / in_progress / completed / cancelled），实时更新对话顶部执行计划进度。若运行时已原生提供 update_steps / plan 则优先使用原生能力。",
+  },
+  {
     name: "list_session_terminals",
     title: "会话终端状态",
     summary: "只读查看本会话用户已共享的 PTY 状态",

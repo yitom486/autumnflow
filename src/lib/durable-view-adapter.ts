@@ -216,6 +216,7 @@ function entryToMessage(entry: TranscriptEntryView): Message {
         role: "assistant",
         content,
         progressContent: d.progressText ?? undefined,
+        focusSummary: d.focusSummary ?? undefined,
         thought: d.thought ?? undefined,
         thoughtTiming: d.thoughtTiming
           ? {
@@ -342,6 +343,7 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
     role: "assistant",
     content: live.text,
     progressContent: live.progressText || undefined,
+    focusSummary: live.focusSummary ?? undefined,
     thought: live.thought || undefined,
     thoughtTiming: live.thoughtTiming
       ? {
@@ -482,6 +484,7 @@ export function coalesceBackgroundAssistantMessages(messages: Message[]): Messag
       seenAt: msg.seenAt ?? prev.seenAt,
       usage: mergeDisplayUsage(prev.usage, msg.usage),
       citations: msg.citations?.length ? msg.citations : prev.citations,
+      focusSummary: msg.focusSummary ?? prev.focusSummary,
       statusHint: msg.statusHint ?? prev.statusHint,
       model: msg.model ?? prev.model,
       mode: msg.mode ?? prev.mode,

@@ -251,11 +251,49 @@ function safeRealpathInside(root: string, absPath: string): string | null {
   }
 }
 
+function canonicalizeWorkspacePath(real: string): string {
+  if (process.platform === "win32" && /^[a-z]:/.test(real)) {
+    return real[0]!.toUpperCase() + real.slice(1);
+  }
+  return real;
+}
+
+function findWorkspaceState(
+  store: PersistedExtensionStore,
+  canonicalRoot: string,
+): WorkspaceExtensionState | undefined {
+  const direct = store.workspaces[canonicalRoot];
+  if (direct) return direct;
+  if (process.platform === "win32") {
+    const lower = canonicalRoot.toLowerCase();
+    for (const [key, value] of Object.entries(store.workspaces)) {
+      if (key.toLowerCase() === lower) return value;
+    }
+  }
+  return undefined;
+}
+
+function upsertWorkspaceState(
+  store: PersistedExtensionStore,
+  canonicalRoot: string,
+  state: WorkspaceExtensionState,
+): void {
+  if (process.platform === "win32") {
+    const lower = canonicalRoot.toLowerCase();
+    for (const key of Object.keys(store.workspaces)) {
+      if (key !== canonicalRoot && key.toLowerCase() === lower) {
+        delete store.workspaces[key];
+      }
+    }
+  }
+  store.workspaces[canonicalRoot] = state;
+}
+
 export function resolveValidWorkspaceRoot(rawCwd: string | null | undefined): string | null {
   if (!rawCwd || !rawCwd.trim()) return null;
   try {
     const abs = path.resolve(rawCwd.trim());
-    const real = fs.realpathSync(abs);
+    const real = canonicalizeWorkspacePath(fs.realpathSync(abs));
     if (!fs.statSync(real).isDirectory()) return null;
     if (dangerousRootReason(real)) return null;
     return real;
@@ -295,7 +333,8 @@ function readUtf8Safe(
     return null;
   }
   try {
-    return fs.readFileSync(real, "utf8");
+    const raw = fs.readFileSync(real, "utf8");
+    return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
   } catch {
     return null;
   }
@@ -536,11 +575,46 @@ function parseMarkdownFrontmatter(raw: string): ParsedMarkdownFrontmatter {
   }
   const yaml = match[1];
   const body = match[2];
+  const yamlLines = yaml.split("\n");
   const readField = (field: string): string | undefined => {
-    const re = new RegExp(`^${field}:\\s*(.+)$`, "m");
-    const m = yaml.match(re);
-    if (!m) return undefined;
-    return m[1].trim().replace(/^["']|["']$/g, "");
+    const keyRe = new RegExp(`^${field}:\\s*(.*)$`);
+    for (let i = 0; i < yamlLines.length; i += 1) {
+      const m = yamlLines[i]!.match(keyRe);
+      if (!m) continue;
+      const inline = m[1]!.trim();
+      // Handle YAML block scalars (`>`, `>-`, `>+`, `|`, `|-`, `|+`) or empty value followed by indented continuation lines.
+      if (/^[>|][+-]?$/.test(inline) || inline === "") {
+        const folded = inline.startsWith(">") || inline === "";
+        const collected: string[] = [];
+        let baseIndent: number | null = null;
+        for (let j = i + 1; j < yamlLines.length; j += 1) {
+          const next = yamlLines[j]!;
+          if (/^\s*$/.test(next)) {
+            if (collected.length > 0) collected.push("");
+            continue;
+          }
+          const indentMatch = next.match(/^(\s+)/);
+          if (!indentMatch) break;
+          const indent = indentMatch[1]!.length;
+          if (baseIndent === null) baseIndent = indent;
+          if (indent < baseIndent) break;
+          collected.push(next.slice(baseIndent).trimEnd());
+        }
+        while (collected.length > 0 && collected[collected.length - 1] === "") {
+          collected.pop();
+        }
+        if (collected.length === 0) return undefined;
+        if (folded) {
+          return collected
+            .map((line) => line.trim())
+            .filter(Boolean)
+            .join(" ");
+        }
+        return collected.join("\n").trim();
+      }
+      return inline.replace(/^["']|["']$/g, "");
+    }
+    return undefined;
   };
   return {
     name: readField("name"),
@@ -844,7 +918,7 @@ function scanWorkspaceInternal(rawCwd: string | null | undefined): InternalScanR
   if (!root) return null;
 
   const store = readStore();
-  const wsState = store.workspaces[root] ?? emptyWorkspaceState();
+  const wsState = findWorkspaceState(store, root) ?? emptyWorkspaceState();
   const sourcesFound = new Set<string>();
   const warnings: string[] = [];
 
@@ -862,7 +936,7 @@ function scanWorkspaceInternal(rawCwd: string | null | undefined): InternalScanR
   }
   const plugins = [...pluginMap.values()].sort((a, b) => a.view.name.localeCompare(b.view.name));
 
-  // 2. MCP servers: plugin MCPs < .mcp.json < .agent/mcp.json < .agents/mcp.json
+  // 2. MCP servers: plugin MCPs < .mcp.json < .agent/mcp.json < .agents/mcp_config.json < .agents/mcp.json
   const mcpMap = new Map<string, InternalMcpEntry>();
   for (const plugin of plugins) {
     for (const server of plugin.mcpServers) {
@@ -871,7 +945,12 @@ function scanWorkspaceInternal(rawCwd: string | null | undefined): InternalScanR
       }
     }
   }
-  for (const relMcp of [".mcp.json", path.join(".agent", "mcp.json"), path.join(".agents", "mcp.json")]) {
+  for (const relMcp of [
+    ".mcp.json",
+    path.join(".agent", "mcp.json"),
+    path.join(".agents", "mcp_config.json"),
+    path.join(".agents", "mcp.json"),
+  ]) {
     const entries = parseMcpJsonFile(
       root,
       path.join(root, relMcp),
@@ -1049,10 +1128,10 @@ export function setProjectMcpTrust(
     throw new Error("项目 MCP 配置已发生变化，请刷新后重新确认信任");
   }
   const store = readStore();
-  const ws = store.workspaces[cwd] ?? emptyWorkspaceState();
+  const ws = findWorkspaceState(store, cwd) ?? emptyWorkspaceState();
   ws.trustedMcpFingerprint = trusted ? mcpFingerprint : null;
   ws.trustedAt = trusted ? Date.now() : null;
-  store.workspaces[cwd] = ws;
+  upsertWorkspaceState(store, cwd, ws);
   writeStore(store);
   return inspectProjectExtensions(cwd)!;
 }
@@ -1070,7 +1149,7 @@ export function setProjectExtensionEnabled(
   if (!cleanName) throw new Error("扩展名称不能为空");
 
   const store = readStore();
-  const ws = store.workspaces[root] ?? emptyWorkspaceState();
+  const ws = findWorkspaceState(store, root) ?? emptyWorkspaceState();
   const targetMap =
     kind === "server"
       ? ws.disabledServers
@@ -1078,7 +1157,7 @@ export function setProjectExtensionEnabled(
         ? ws.disabledSkills
         : ws.disabledPlugins;
   targetMap[cleanName] = !enabled;
-  store.workspaces[root] = ws;
+  upsertWorkspaceState(store, root, ws);
   writeStore(store);
   return inspectProjectExtensions(root)!;
 }

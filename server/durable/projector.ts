@@ -33,6 +33,9 @@ import {
 import type { AutumnFlowDurableKernel } from "./kernel";
 import type { TurnTelemetryEvent } from "../observability";
 import {
+  extractMetaToolSignals,
+} from "../runtime/antigravity-dialect";
+import {
   asRecord,
   asString,
   boundToolContentBlocks,
@@ -225,6 +228,11 @@ export class TurnEventProjector {
       }
 
       case "thread_goal": {
+        const goalRec = asRecord(event.goal);
+        const goalFocus =
+          event.state === "set"
+            ? (asString(goalRec?.status) ?? asString(goalRec?.title) ?? null)
+            : null;
         this.enqueueStructural(async () => {
           await this.kernel.updateMeta(
             this.conversationId,
@@ -233,6 +241,17 @@ export class TurnEventProjector {
             },
             this.ctx,
           );
+          if (goalFocus) {
+            await this.kernel.patchLiveTurn(
+              this.conversationId,
+              (live) => {
+                if (!live.active) return;
+                if (!live.focusSummary) live.focusSummary = goalFocus;
+              },
+              "immediate",
+              this.ctx,
+            );
+          }
         });
         return;
       }
@@ -518,6 +537,49 @@ export class TurnEventProjector {
     const rawTitle = asString(u.title);
     const rawName = asString(u.name) ?? asString(asRecord(u._meta)?.toolName);
     const rawKind = asString(u.kind);
+    const metaSignals = extractMetaToolSignals(u);
+
+    // Pure meta-status/planning tools (`update_focus`, `update_steps`, `task_boundary`,
+    // `todo_write`) update first-class Durable focus/plan/goal state directly instead
+    // of cluttering the tool card list with empty meta rows.
+    if (metaSignals.isMetaTool) {
+      this.enqueueStructural(async () => {
+        await this.kernel.patchLiveTurn(
+          this.conversationId,
+          (live) => {
+            if (!live.active) return;
+            live.status = live.status === "starting" ? "running" : live.status;
+            const stubIdx = live.toolCalls.findIndex((t) => t.id === callId);
+            if (stubIdx >= 0) {
+              live.toolCalls.splice(stubIdx, 1);
+            }
+            if (metaSignals.focusSummary) {
+              if (!metaSignals.focusSummaryIsFallback || !live.focusSummary) {
+                live.focusSummary = metaSignals.focusSummary;
+                live.statusHint = metaSignals.focusSummary;
+              }
+            }
+            if (metaSignals.planEntries) {
+              live.plan = metaSignals.planEntries;
+            }
+          },
+          "immediate",
+          this.ctx,
+        );
+        if (metaSignals.goalUpdate) {
+          const goalUpdate = metaSignals.goalUpdate;
+          await this.kernel.updateMeta(
+            this.conversationId,
+            (meta) => {
+              meta.goal =
+                goalUpdate.state === "cleared" ? null : toStrictJson(goalUpdate.goal);
+            },
+            this.ctx,
+          );
+        }
+      });
+      return;
+    }
     const hasStatus = u.status !== undefined && u.status !== null;
     const mappedStatus = hasStatus ? mapRawToolStatus(u.status) : null;
     const locations = parseLocations(u.locations);
@@ -660,6 +722,16 @@ export class TurnEventProjector {
         "immediate",
         this.ctx,
       );
+      if (metaSignals.planProposed) {
+        const proposed = metaSignals.planProposed;
+        await this.kernel.updateMeta(
+          this.conversationId,
+          (meta) => {
+            meta.planProposed = proposed;
+          },
+          this.ctx,
+        );
+      }
     });
   }
 
@@ -692,17 +764,31 @@ export class TurnEventProjector {
       const metaRec = asRecord(u._meta) ?? asRecord(info._meta);
       const goal = metaRec?.goal;
       const planProposed = asString(metaRec?.planProposed);
-      if (title || goal !== undefined || planProposed) {
+      const focus = asString(metaRec?.focus) ?? asString(metaRec?.focusSummary);
+      if (title || goal !== undefined || planProposed || focus) {
         this.enqueueStructural(async () => {
-          await this.kernel.updateMeta(
-            this.conversationId,
-            (meta) => {
-              if (title) meta.title = title;
-              if (goal !== undefined) meta.goal = toStrictJson(goal);
-              if (planProposed) meta.planProposed = planProposed;
-            },
-            this.ctx,
-          );
+          if (title || goal !== undefined || planProposed) {
+            await this.kernel.updateMeta(
+              this.conversationId,
+              (meta) => {
+                if (title) meta.title = title;
+                if (goal !== undefined) meta.goal = toStrictJson(goal);
+                if (planProposed) meta.planProposed = planProposed;
+              },
+              this.ctx,
+            );
+          }
+          if (focus) {
+            await this.kernel.patchLiveTurn(
+              this.conversationId,
+              (live) => {
+                if (!live.active) return;
+                live.focusSummary = focus;
+              },
+              "immediate",
+              this.ctx,
+            );
+          }
         });
       }
       return;

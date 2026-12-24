@@ -59,6 +59,9 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
     if (p.isOpen && (!prevOpenRef.current || prevHintRef.current !== effectiveHint)) {
       setCwd(effectiveHint);
       setSelectedAgentId(p.activeAgentId || p.agents?.[0]?.id || "");
+      if (!prevOpenRef.current) {
+        setMcpJson("[]");
+      }
       setError(null);
     }
     prevOpenRef.current = p.isOpen;
@@ -83,11 +86,47 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
   const handleCreate = () => {
     setError(null);
     let mcp: unknown[] = [];
-    if (mcpJson.trim()) {
+    const cleanedJson = mcpJson.replace(/^\uFEFF/, "").trim();
+    if (cleanedJson) {
       try {
-        const parsed = JSON.parse(mcpJson);
-        if (!Array.isArray(parsed)) throw new Error("须为数组");
-        mcp = parsed;
+        const parsed: unknown = JSON.parse(cleanedJson);
+        let list: unknown[];
+        if (Array.isArray(parsed)) {
+          list = parsed;
+        } else if (
+          parsed &&
+          typeof parsed === "object" &&
+          "mcpServers" in parsed
+        ) {
+          const inner = (parsed as { mcpServers: unknown }).mcpServers;
+          if (Array.isArray(inner)) {
+            list = inner;
+          } else if (inner && typeof inner === "object") {
+            list = Object.entries(inner as Record<string, unknown>).map(([name, cfg]) =>
+              cfg && typeof cfg === "object" && !Array.isArray(cfg)
+                ? { name, ...(cfg as Record<string, unknown>) }
+                : cfg,
+            );
+          } else {
+            throw new Error("mcpServers 须为数组或对象映射");
+          }
+        } else {
+          throw new Error("须为 MCP 服务数组，或包含 mcpServers 字段的 JSON 对象");
+        }
+        for (const item of list) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) {
+            throw new Error("每一项必须是包含 name 与 command/url 的对象");
+          }
+          const rec = item as Record<string, unknown>;
+          const name = typeof rec.name === "string" ? rec.name.trim() : "";
+          const hasTransport =
+            (typeof rec.command === "string" && rec.command.trim().length > 0) ||
+            (typeof rec.url === "string" && rec.url.trim().length > 0) ||
+            (typeof rec.serverUrl === "string" && rec.serverUrl.trim().length > 0);
+          if (!name) throw new Error("MCP 服务缺少非空 name 字段");
+          if (!hasTransport) throw new Error(`MCP 服务 "${name}" 缺少 command 或 url`);
+        }
+        mcp = list;
       } catch (e: unknown) {
         setError("MCP JSON 非法: " + errorMessage(e));
         return;
@@ -110,7 +149,12 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
       <div className="w-full max-w-lg rounded-2xl border border-border bg-card p-5 text-foreground space-y-4 text-xs" onClick={(e) => e.stopPropagation()}>
         <div className="flex items-center justify-between border-b border-border pb-2">
           <h2 className="font-bold text-sm">新会话设置</h2>
-          <button onClick={p.onClose} className="p-1 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted">
+          <button
+            type="button"
+            aria-label="关闭"
+            onClick={p.onClose}
+            className="p-1 rounded-lg text-muted-foreground hover:text-foreground hover:bg-muted focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+          >
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -217,7 +261,7 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
 
         <div className="space-y-1">
           <span className="flex items-center gap-1.5 font-semibold text-muted-foreground">
-            <Boxes className="w-3.5 h-3.5" /> MCP Servers（JSON 数组{p.supportsMcpHttp ? "，支持 stdio / http" : ""}）
+            <Boxes className="w-3.5 h-3.5" /> MCP Servers（JSON 数组或 {"{ mcpServers }"}，{p.supportsMcpHttp ? "支持 stdio / http" : "支持 stdio"}）
           </span>
           <textarea
             value={mcpJson}
@@ -229,7 +273,11 @@ export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => 
           />
         </div>
 
-        {error && <div className="p-2 rounded-lg bg-destructive/50 border border-destructive/40 text-destructive">{error}</div>}
+        {error && (
+          <div role="alert" className="px-3 py-2 rounded-lg bg-destructive/10 border border-destructive/40 text-destructive">
+            {error}
+          </div>
+        )}
 
         <div className="flex justify-end gap-2 pt-1">
           <Button size="sm" variant="secondary" onClick={p.onClose} className="text-xs">取消</Button>

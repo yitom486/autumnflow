@@ -113,6 +113,7 @@ export const AgentStatusChip: React.FC<{
   onOpenAuth: () => void;
   onLogout: () => void;
   authOk?: boolean | null;
+  conversationId?: number | null;
   sessionId?: string | null;
   /** Agent selection is only allowed on new-session drafts; existing sessions stay locked to their bound runtime. */
   canSwitchAgent?: boolean;
@@ -120,6 +121,7 @@ export const AgentStatusChip: React.FC<{
   codeModeOn?: boolean;
   onToggleCodeMode?: (enabled: boolean) => void;
   currentWorkspace?: string | null;
+  onOpenCapabilities?: () => void;
 }> = ({
   agents,
   activeAgentId,
@@ -129,12 +131,14 @@ export const AgentStatusChip: React.FC<{
   onOpenAuth,
   onLogout,
   authOk,
+  conversationId = null,
   sessionId,
   canSwitchAgent,
   onNewSession,
   codeModeOn = false,
   onToggleCodeMode,
   currentWorkspace = null,
+  onOpenCapabilities,
 }) => {
   const [open, setOpen] = useState(false);
   const [refreshingQuota, setRefreshingQuota] = useState(false);
@@ -389,7 +393,11 @@ export const AgentStatusChip: React.FC<{
               <Button
                 size="sm"
                 variant="ghost"
-                onClick={() => { setOpen(false); setCapabilityOpen(true); }}
+                onClick={() => {
+                  setOpen(false);
+                  if (onOpenCapabilities) onOpenCapabilities();
+                  else setCapabilityOpen(true);
+                }}
                 className="h-7 px-2.5 text-xs gap-1.5 text-muted-foreground hover:text-foreground"
                 title="查看并切换智能体可用的 MCP 工具与内置技能"
               >
@@ -416,6 +424,7 @@ export const AgentStatusChip: React.FC<{
             onClose={() => setCapabilityOpen(false)}
             agentId={activeAgentId}
             cwd={currentWorkspace}
+            conversationId={conversationId}
           />
         </Suspense>
       )}
@@ -464,6 +473,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   compact,
 }) => {
   const [menuOpen, setMenuOpen] = useState(false);
+  const [capabilityOpen, setCapabilityOpen] = useState(false);
   const [compactInputOpen, setCompactInputOpen] = useState(false);
   const [compactInstructions, setCompactInstructions] = useState("");
   const menuRef = useRef<HTMLDivElement>(null);
@@ -509,12 +519,14 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           onOpenAuth={onOpenAuth}
           onLogout={onLogout}
           authOk={authOk}
+          conversationId={conversationId}
           sessionId={sessionId}
           canSwitchAgent={conversationId == null && !sessionId}
           onNewSession={() => onNewSession()}
           codeModeOn={codeModeOn}
           onToggleCodeMode={onToggleCodeMode}
           currentWorkspace={currentWorkspace}
+          onOpenCapabilities={() => setCapabilityOpen(true)}
         />
         <GatewayDot />
         <div className="min-w-0 hidden @lg:block">
@@ -867,6 +879,18 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
                 </button>
               )}
 
+              <button
+                type="button"
+                onClick={() => {
+                  setMenuOpen(false);
+                  setCapabilityOpen(true);
+                }}
+                className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+              >
+                <PlugZap className="w-3.5 h-3.5" />
+                <span>MCP 与技能</span>
+              </button>
+
               <div className="my-1 border-t border-border/60" />
 
               <button
@@ -884,6 +908,17 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           )}
         </div>
       </div>
+      {capabilityOpen && (
+        <Suspense fallback={null}>
+          <CapabilityPanel
+            isOpen={capabilityOpen}
+            onClose={() => setCapabilityOpen(false)}
+            agentId={activeAgentId}
+            cwd={currentWorkspace}
+            conversationId={conversationId}
+          />
+        </Suspense>
+      )}
     </header>
   );
 };

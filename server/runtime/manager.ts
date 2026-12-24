@@ -15,6 +15,7 @@
  *   execute cleanly through `AcpClientEngine`.
  */
 import { prepareTerminalAccess, revokeTerminalAccess } from "../universal/terminal-access";
+import { normalizeAcpMcpServers } from "../universal/mcp-config";
 import {
   buildProjectRulesPromptPrefix,
   resolveActiveProjectMcpServers,
@@ -104,6 +105,7 @@ import {
   resumePersistedWork as resumePersistedWorkImpl,
 } from "./manager-resume";
 import { RuntimeAccountController } from "./manager-accounts";
+import { buildMcpDiagnostics, type McpDiagnosticsSnapshot } from "./mcp-diagnostics";
 
 export type {
   ActiveWorkSummary,
@@ -144,6 +146,8 @@ export class RuntimeManager {
   private readonly openedSessions = new Map<number, string>();
   /** `conversationId` -> `agentId` for currently opened runtime sessions */
   private readonly openedSessionAgents = new Map<number, string>();
+  /** `conversationId` -> effective MCP servers fingerprint applied when opened */
+  private readonly openedSessionMcpFingerprints = new Map<number, string>();
   /** Conversations that already received `.agents/rules` injection in this runtime lifecycle */
   private readonly projectRulesDelivered = new Set<number>();
   private readonly attachedListeners = new Set<(ids: number[]) => void>();
@@ -345,6 +349,7 @@ export class RuntimeManager {
         revokeTerminalAccess(convId);
         this.openedSessions.delete(convId);
         this.openedSessionAgents.delete(convId);
+        this.openedSessionMcpFingerprints.delete(convId);
         if (this.shuttingDown) continue;
         this.backgroundTracker.cancelRunningForConversation(convId, "智能体连接已断开");
       }
@@ -426,6 +431,7 @@ export class RuntimeManager {
     agentId: string;
     cwd?: string | null;
     additionalDirectories?: string[];
+    mcpServers?: unknown[];
     title?: string | null;
     codeMode?: boolean;
     approvalMode?: HostApprovalMode;
@@ -439,10 +445,16 @@ export class RuntimeManager {
       await this.kernel.recordWorkspace(input.cwd);
     }
 
+    const normalizedSessionMcps =
+      Array.isArray(input.mcpServers) && input.mcpServers.length > 0
+        ? normalizeAcpMcpServers(input.mcpServers, { source: "session", allowReserved: false }).servers
+        : [];
+
     const { conversationId } = await this.kernel.createConversation({
       agentId: runtime.id,
       cwd: input.cwd ?? null,
       additionalDirectories: input.additionalDirectories ?? [],
+      mcpServers: normalizedSessionMcps,
       title: input.title ?? null,
       origin: "created",
       codeMode: Boolean(input.codeMode),
@@ -476,15 +488,33 @@ export class RuntimeManager {
     }
     const runtime = this.getRuntime(meta.agentId);
     const alreadyOpen = this.openedSessions.get(conversationId);
+    const effectiveCwd = meta.cwd?.trim() || runtime.profile.defaultCwd?.trim() || null;
+    const projectMcpServers = resolveActiveProjectMcpServers(effectiveCwd);
+    const sessionMcpServers = Array.isArray(meta.mcpServers) ? meta.mcpServers : [];
+
     if (alreadyOpen && runtime.connected && alreadyOpen === meta.externalSessionId) {
-      return { externalSessionId: alreadyOpen, restored: true };
+      const desiredPlan = await runtime.planSessionMcpServers({
+        mcpLayers: {
+          project: projectMcpServers,
+          session: sessionMcpServers,
+        },
+        useStudioCodeMode: Boolean(meta.codeMode),
+      });
+      const appliedFingerprint = this.openedSessionMcpFingerprints.get(conversationId);
+      if (!appliedFingerprint || appliedFingerprint === desiredPlan.fingerprint) {
+        return { externalSessionId: alreadyOpen, restored: true };
+      }
+      // Effective MCP config drifted (e.g. `.agents/mcp.json` or global `mcp.json` changed on disk,
+      // or project trust/toggles changed). Actively close/unsubscribe the live runtime session
+      // before resuming so runtimes like Codex app-server reload the updated `config.mcp_servers`.
+      await runtime.closeSession(alreadyOpen).catch(() => {});
+      this.openedSessions.delete(conversationId);
+      this.openedSessionAgents.delete(conversationId);
+      this.openedSessionMcpFingerprints.delete(conversationId);
+      this.emitAttachedSessions();
     }
 
     const desiredModeId = meta.modeId?.trim() || null;
-
-    const projectMcpServers = resolveActiveProjectMcpServers(meta.cwd);
-    const sessionMcpServers = Array.isArray(meta.mcpServers) ? meta.mcpServers : [];
-    const mergedMcpServers: unknown[] = [...projectMcpServers, ...sessionMcpServers];
 
     const access = prepareTerminalAccess();
     const opened = await runtime.openSession({
@@ -494,13 +524,17 @@ export class RuntimeManager {
       resumeSessionId: meta.externalSessionId,
       restorePolicy: options?.restorePolicy ?? "restore-or-create",
       codeMode: meta.codeMode,
-      mcpServers: mergedMcpServers,
+      mcpLayers: {
+        project: projectMcpServers,
+        session: sessionMcpServers,
+      },
       trustedMcpTools: meta.trustedMcpTools,
       suppressReplayUpdates: options?.suppressReplayUpdates ?? true,
     });
 
     const sessionId = opened.sessionId;
     access.bind(conversationId, meta.cwd);
+    this.openedSessionMcpFingerprints.set(conversationId, opened.mcpReport.appliedFingerprint);
     this.markSessionAttached(meta.agentId, conversationId, sessionId);
 
     // Re-apply persisted conversation mode via standard ACP `session/set_mode`
@@ -598,6 +632,7 @@ export class RuntimeManager {
       revokeTerminalAccess(conversationId);
       this.openedSessions.delete(conversationId);
       this.openedSessionAgents.delete(conversationId);
+      this.openedSessionMcpFingerprints.delete(conversationId);
       this.projectRulesDelivered.delete(conversationId);
       this.emitAttachedSessions();
     } finally {
@@ -614,18 +649,76 @@ export class RuntimeManager {
     const targetRoot = resolveValidWorkspaceRoot(rawCwd);
     if (!targetRoot) return 0;
     let detached = 0;
-    for (const [conversationId] of [...this.openedSessions]) {
+    for (const [conversationId, extSessionId] of [...this.openedSessions]) {
       if (this.activeTurns.has(conversationId)) continue;
       const meta = await this.kernel.snapshotMeta(conversationId);
       const convRoot = resolveValidWorkspaceRoot(meta?.cwd);
       if (convRoot && convRoot === targetRoot) {
+        const agentId = this.openedSessionAgents.get(conversationId) ?? meta?.agentId;
+        if (agentId && this.runtimes.has(agentId)) {
+          const rt = this.runtimes.get(agentId)!;
+          if (rt.connected) {
+            // Unsubscribe/close the idle remote thread (e.g. Codex `thread/unsubscribe`)
+            // so the next `thread/resume` reloads with the updated `config.mcp_servers`.
+            await rt.closeSession(extSessionId).catch(() => {});
+          }
+        }
         this.openedSessions.delete(conversationId);
         this.openedSessionAgents.delete(conversationId);
+        this.openedSessionMcpFingerprints.delete(conversationId);
         detached += 1;
       }
     }
     if (detached > 0) this.emitAttachedSessions();
     return detached;
+  }
+
+  async inspectMcpDiagnostics(query: {
+    agentId?: string | null;
+    cwd?: string | null;
+    conversationId?: number | null;
+  }): Promise<McpDiagnosticsSnapshot> {
+    return buildMcpDiagnostics(
+      {
+        kernel: this.kernel,
+        getRuntime: (agentId) => this.runtimes.get(agentId) ?? null,
+        getOpenedSessionId: (conversationId) => this.openedSessions.get(conversationId),
+      },
+      query,
+    );
+  }
+
+  /**
+   * Force-reloads MCP servers for an idle conversation by closing the remote
+   * thread (`thread/unsubscribe` on Codex), re-opening with freshly resolved
+   * global/project/session MCP definitions, and returning live diagnostics.
+   */
+  async reloadConversationMcp(conversationId: number): Promise<McpDiagnosticsSnapshot> {
+    const meta = await this.kernel.snapshotMeta(conversationId);
+    if (!meta) {
+      throw new Error(`会话 ${conversationId} 不存在`);
+    }
+    if (this.activeTurns.has(conversationId)) {
+      throw new Error("当前会话正在生成回复，请等待本轮结束或取消后再重载 MCP");
+    }
+    const existingSessionId = this.openedSessions.get(conversationId);
+    const runtime = this.getRuntime(meta.agentId);
+    if (existingSessionId) {
+      if (runtime.connected) {
+        await runtime.closeSession(existingSessionId).catch(() => {});
+      }
+      this.openedSessions.delete(conversationId);
+      this.openedSessionAgents.delete(conversationId);
+      this.openedSessionMcpFingerprints.delete(conversationId);
+      this.sessionToConversation.delete(`${meta.agentId}:${existingSessionId}`);
+      this.emitAttachedSessions();
+    }
+    await this.ensureSessionOpen(conversationId);
+    return this.inspectMcpDiagnostics({
+      agentId: meta.agentId,
+      cwd: meta.cwd,
+      conversationId,
+    });
   }
 
   async listRemoteSessions(agentId: string, options: AcpListSessionsOptions = {}): Promise<AcpSessionPage> {
@@ -656,7 +749,7 @@ export class RuntimeManager {
         cwd: options.cwd ?? null,
         resumeSessionId: externalSessionId,
         restorePolicy: "restore-only",
-        mcpServers: projectMcpServers,
+        mcpLayers: { project: projectMcpServers },
         suppressReplayUpdates: false,
       });
 
@@ -669,6 +762,7 @@ export class RuntimeManager {
       });
 
       access.bind(conversationId, options.cwd ?? null);
+      this.openedSessionMcpFingerprints.set(conversationId, opened.mcpReport.appliedFingerprint);
       this.markSessionAttached(agentId, conversationId, opened.sessionId);
 
       const commands = await runtime.waitForAvailableCommands(opened.sessionId, 150);

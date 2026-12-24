@@ -222,6 +222,7 @@ export function useStudioActions({
           agentId: targetAgentId,
           cwd,
           additionalDirectories: settings.additionalDirectories,
+          mcpServers: settings.mcpServers.map((s) => toStrictJson(s)),
           codeMode: draftCodeMode,
           approvalMode: preferredApprovalMode,
           modeId: preferredModeId,

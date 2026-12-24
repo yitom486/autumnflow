@@ -11,6 +11,7 @@ export interface AppError {
   message: string;
   detail?: string;
   at: number;
+  count?: number;
 }
 
 type Listener = (errors: AppError[]) => void;
@@ -41,14 +42,28 @@ export function subscribeErrors(fn: Listener): () => void {
 
 export function reportError(source: string, err: unknown, detail?: string): AppError {
   const message = err instanceof Error ? err.message : String(err ?? "未知错误");
-  const entry: AppError = {
-    id: `err-${Date.now()}-${seq++}`,
-    source,
-    message,
-    detail: detail ?? (err instanceof Error ? err.stack?.split("\n").slice(0, 6).join("\n") : undefined),
-    at: Date.now(),
-  };
-  errors = [entry, ...errors].slice(0, 20);
+  const nextDetail =
+    detail ?? (err instanceof Error ? err.stack?.split("\n").slice(0, 6).join("\n") : undefined);
+  const now = Date.now();
+  const existing = errors.find((e) => e.source === source && e.message === message);
+  const entry: AppError = existing
+    ? {
+        ...existing,
+        detail: nextDetail ?? existing.detail,
+        at: now,
+        count: (existing.count ?? 1) + 1,
+      }
+    : {
+        id: `err-${now}-${seq++}`,
+        source,
+        message,
+        detail: nextDetail,
+        at: now,
+        count: 1,
+      };
+  errors = existing
+    ? [entry, ...errors.filter((e) => e.id !== existing.id)]
+    : [entry, ...errors].slice(0, 20);
   // Always keep a console trace for devtools.
   console.error(`[${source}]`, err);
   emit();
