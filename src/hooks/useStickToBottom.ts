@@ -39,6 +39,8 @@ export interface RestoreToOptions {
 export interface UseStickToBottomOptions {
   /** Enable refresh-rate-independent exponential easing for large block expansions (default: true). */
   smoothFollow?: boolean;
+  /** Only user-initiated scrolling may request an adjacent history page. */
+  onHistoryEdge?: (direction: "before" | "after") => void;
   /** Growth deltas <= this threshold snap synchronously in ResizeObserver with zero frame lag. */
   instantThresholdPx?: number;
 }
@@ -69,6 +71,8 @@ function nestedScrollHandles(target: EventTarget | null, viewport: HTMLElement, 
 export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   options: UseStickToBottomOptions = {},
 ) {
+  const historyEdge = useRef(options.onHistoryEdge);
+  historyEdge.current = options.onHistoryEdge;
   const smoothFollow = options.smoothFollow ?? true;
   const instantThresholdPx = options.instantThresholdPx ?? DEFAULT_INSTANT_FOLLOW_THRESHOLD_PX;
   const smoothFollowRef = useRef(smoothFollow);
@@ -293,14 +297,14 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
 
   // Read geometry only when leaving a session or prepending a page, never
   // on every scroll event. lastTop still works for a temporarily hidden view.
-  const position = useCallback(() => {
+  const position = useCallback((forceAnchor = false) => {
     const el = viewportRef.current;
     const content = contentRef.current;
     const liveTop = el && el.clientHeight > 0 ? el.scrollTop : lastTop.current;
-    const anchor = !pinned.current && el && content ? captureReadingAnchor(el, content) : undefined;
+    const anchor = (forceAnchor || !pinned.current) && el && content ? captureReadingAnchor(el, content) : undefined;
     return {
       top: pendingTop.current ?? liveTop,
-      pinned: pinned.current,
+      pinned: !forceAnchor && pinned.current,
       ...(anchor ? { anchor } : {}),
     };
   }, []);
@@ -328,6 +332,18 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
     syncScrollMetrics(el);
     el.dataset.stickPinned = pinned.current ? "true" : "false";
 
+    let intentUntil = 0;
+    const checkEdge = (delta: number) => {
+      if (delta < 0 && el.scrollTop <= 160) historyEdge.current?.("before");
+      else if (delta > 0 && distanceFromBottom(el) <= 160) historyEdge.current?.("after");
+      else return;
+      intentUntil = 0;
+    };
+    const markIntent = (delta: number) => {
+      intentUntil = performance.now() + 300;
+      // No scroll event fires when already against an edge.
+      if ((delta < 0 && el.scrollTop <= 1) || (delta > 0 && distanceFromBottom(el) <= 1)) checkEdge(delta);
+    };
     const onScroll = () => {
       const delta = el.scrollTop - lastTop.current;
       const layoutChanged =
@@ -342,6 +358,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       // or reattach a paused reader near the bottom.
       if (delta < -1 && remaining > AT_BOTTOM_TOLERANCE_PX && userScrollbarMove) pauseFollowing();
       else if (delta > 0 && remaining <= AT_BOTTOM_TOLERANCE_PX) setPinned(true);
+      if (scrollbarPointerActive.current || (!layoutChanged && performance.now() < intentUntil)) checkEdge(delta);
     };
     const onPointerDown = (e: PointerEvent) => {
       if (e.target !== el) {
@@ -372,20 +389,28 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       if (e.deltaY !== 0 && readingAnchor.current) pauseFollowing();
       if (e.deltaY < 0 && (el.scrollTop > 0 || pendingTop.current !== null)) pauseFollowing();
       if (e.deltaY > 0 && distanceFromBottom(el) <= AT_BOTTOM_TOLERANCE_PX) restoreTo(null);
+      if (e.deltaY) markIntent(e.deltaY);
     };
     const onKey = (e: KeyboardEvent) => {
       if (e.defaultPrevented || !(e.target instanceof Element) ||
           e.target.closest("input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return;
       const up = ["ArrowUp", "PageUp", "Home"].includes(e.key) || (e.key === " " && e.shiftKey);
       const down = ["ArrowDown", "PageDown", "End"].includes(e.key) || (e.key === " " && !e.shiftKey);
-      if (up && !nestedScrollHandles(e.target, el, -1)) pauseFollowing();
+      if (up && !nestedScrollHandles(e.target, el, -1)) {
+        pauseFollowing();
+        markIntent(-1);
+      }
       if (down && !nestedScrollHandles(e.target, el, 1)) {
         if (distanceFromBottom(el) <= AT_BOTTOM_TOLERANCE_PX) restoreTo(null);
         else if (readingAnchor.current) pauseFollowing();
+        markIntent(1);
       }
     };
     const onTouchMove = (e: TouchEvent) => {
-      if (!nestedScrollHandles(e.target, el, 0)) pauseFollowing();
+      if (!nestedScrollHandles(e.target, el, 0)) {
+        pauseFollowing();
+        markIntent(0);
+      }
     };
     const onDisclosure = (e: MouseEvent) => {
       if (!(e.target instanceof Element)) return;

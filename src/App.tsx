@@ -1,4 +1,5 @@
-import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import React, { Suspense, lazy, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useRestoreHistory } from "@/hooks/useRestoreHistory";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AcpComposer } from "@/components/assistant/AcpComposer";
 import { SteerReceipts } from "@/components/assistant/SteerReceipts";
@@ -33,10 +34,7 @@ import {
   useWorkbenchCommands,
 } from "@/hooks";
 import { projectTranscriptAndLiveToMessages, projectTranscriptMessages } from "@/lib/durable-view-adapter";
-import type { Message } from "@/lib/message-types";
-import { useActiveSession, useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
-
-const EMPTY_MESSAGES: Message[] = [];
+import { useStudioShallow, useStudioStore } from "@/stores/useStudioStore";
 
 const FileTreePanel = lazy(() => import("@/components/workbench/FileTreePanel"));
 const EditorPane = lazy(() => import("@/components/workbench/EditorPane"));
@@ -69,40 +67,7 @@ interface StudioChatPaneProps {
   sessionLoading: boolean;
   onDeleteConversation: (id: number | null) => void;
   onOpenDiff: (file?: string | null) => void;
-  belowChat: React.ReactNode;
-}
-
-/** Rebuild just enough of the Chord window to reach an off-screen bookmark.
- * Drive each request from the observed cursor, not a timer or live text deltas.
- */
-function useRestoreHistory(
-  ready: boolean,
-  oldestEntryId: number | null,
-  loadEarlier: StudioChatPaneProps["view"]["convView"]["loadEarlier"],
-) {
-  const anchor = useActiveSession((session) => session.ui.scroll?.anchor);
-  const [settled, setSettled] = useState<typeof anchor>();
-  const needsPage = ready && anchor?.entryId != null && oldestEntryId != null &&
-    oldestEntryId > anchor.entryId && settled !== anchor;
-
-  useEffect(() => {
-    if (!ready || !anchor || settled === anchor) return;
-    if (!needsPage) {
-      setSettled(anchor);
-      return;
-    }
-    let cancelled = false;
-    const stop = () => {
-      if (!cancelled) setSettled(anchor);
-    };
-    // An older daemon may return zero at its window limit. Fall back to the
-    // available history on errors or lack of progress, never loop or block chat.
-    void loadEarlier(200).then(({ loaded }) => {
-      if (!loaded) stop();
-    }, stop);
-    return () => { cancelled = true; };
-  }, [ready, anchor, settled, needsPage, oldestEntryId, loadEarlier]);
-  return needsPage;
+  belowChat: (returnToLatest?: () => void) => React.ReactNode;
 }
 
 /**
@@ -161,27 +126,24 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
     () => Array.from(new Set([...(additionalDirs ?? []), ...recentWorkspaces.map((w) => w.path)])),
     [additionalDirs, recentWorkspaces],
   );
-  const restoringHistory = useRestoreHistory(
-    contentReady,
-    stream.transcript?.hasEarlier ? stream.transcript.oldestEntryId : null,
-    view.convView.loadEarlier,
-  );
-  const threadReady = contentReady && !restoringHistory;
-  const threadMessages = threadReady ? messages : EMPTY_MESSAGES;
+  const history = useRestoreHistory(messages, contentReady, stream.transcript, stream.live, view.convView.readHistory);
+  const returnToLatest = history.browsing || history.keepLatest ? history.jumpToLatest : undefined;
+  const composer = useMemo(() => belowChat(returnToLatest), [belowChat, returnToLatest]);
 
   return (
     <AcpAssistantProvider
-      messages={threadMessages}
+      messages={history.threadMessages}
       isRunning={isStreaming}
-      hasEarlier={threadReady && Boolean(stream.transcript?.hasEarlier)}
-      onLoadEarlier={async () => {
-        await view.convView.loadEarlier(60);
-      }}
+      historyWindow={history.browsing}
+      hasEarlier={history.hasEarlier}
+      onLoadEarlier={history.loadEarlier}
       conversationId={activeConversationId}
       conversations={view.sessions}
       onSend={(t) => {
         const text = t ?? "";
-        if (!actions.runLocal(text)) void actions.handleSend(text, { delivery: "auto" });
+        if (actions.runLocal(text)) return;
+        returnToLatest?.();
+        void actions.handleSend(text, { delivery: "auto" });
       }}
       onStop={() => void actions.handleStop()}
       onNewSession={actions.handleNewSession}
@@ -202,8 +164,12 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
       }}
     >
       <AssistantChatView
-        messages={threadMessages}
-        contentReady={threadReady}
+        messages={history.threadMessages}
+        contentReady={contentReady}
+        onCancelRestore={history.keepLatest}
+        onLoadNewer={history.hasNewer ? history.loadNewer : undefined}
+        historyLoading={!!history.loading}
+        onJumpToLatest={history.browsing ? history.jumpToLatest : undefined}
         pendingPermissions={view.permissions}
         pendingElicitations={view.elicitations}
         capabilities={view.runtimeCaps}
@@ -242,7 +208,7 @@ const StudioChatPane: React.FC<StudioChatPaneProps> = ({
         history={projectTranscriptMessages(stream.transcript)}
         turnId={stream.live?.active ? stream.live.turnId : null}
       />
-      {belowChat}
+      {composer}
     </AcpAssistantProvider>
   );
 };
@@ -502,7 +468,7 @@ export default function App() {
               sessionLoading={sessionLoading}
               onDeleteConversation={setDeleteTargetId}
               onOpenDiff={(file) => s.setGitChangesOpen(true, file)}
-              belowChat={
+              belowChat={(returnToLatest) => (
                 <>
                   {(view.permissions.length > 0 || (!s.authOpen && view.elicitations.length > 0)) && (
                     <Suspense fallback={null}>
@@ -520,7 +486,10 @@ export default function App() {
                   {backgroundTasks}
 
                   <AcpComposer
-                    onSendAttachmentOnly={() => void actions.handleSend("", { delivery: "queue" })}
+                    onSendAttachmentOnly={() => {
+                      returnToLatest?.();
+                      void actions.handleSend("", { delivery: "queue" });
+                    }}
                     onStop={actions.handleStop}
                     queuedPrompts={view.queuedPrompts}
                     queuePaused={view.convView.inbox?.paused}
@@ -531,7 +500,10 @@ export default function App() {
                     onPrioritizeQueued={(id) => void actions.handlePrioritizeQueued(id)}
                     onSteerQueued={(id) => void actions.handleSteerQueued(id)}
                     onQueue={(text) => void actions.handleSend(text, { delivery: "queue" })}
-                    onSubmitPrompt={actions.handleSubmitPrompt}
+                    onSubmitPrompt={(text) => {
+                      returnToLatest?.();
+                      actions.handleSubmitPrompt(text);
+                    }}
                     onSteer={actions.handleSteer}
                     supportsSteeringInject={view.supportsSteeringInject}
                     onClear={() => !view.isStreaming && actions.handleNewSession()}
@@ -569,7 +541,7 @@ export default function App() {
                     onToggleTerminal={() => s.setTerminalOpen(!s.terminalOpen)}
                   />
                 </>
-              }
+              )}
             />
           </SessionWorkspace>
         </ResizablePanel>

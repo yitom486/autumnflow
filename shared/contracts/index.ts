@@ -135,6 +135,9 @@ export type ModelVariantGroupDto = {
   }>;
 };
 
+export type HistoryDirection = "before" | "around" | "after";
+export const HISTORY_PAGE_SIZE = 40;
+
 export type TranscriptWindowDto = {
   entries: TranscriptEntryView[];
   hasEarlier: boolean;
@@ -792,6 +795,10 @@ export const ConversationView = remote("autumnflow.conversation-view", {
       submissionId: opt(int()), position: opt(int()), text: opt(str()), previous: opt(str()),
     }),obj({changed:bool()})),
     clearInbox: method(undefined, obj({ removed: int() })),
+    readHistory: method(
+      obj({ entryId: int(), direction: oneOf("before", "around", "after") }),
+      TranscriptWindowSchema,
+    ),
     loadEarlier: method(
       obj({ limit: opt(int()) }),
       obj({

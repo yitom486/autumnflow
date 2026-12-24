@@ -18,6 +18,7 @@ import {
   ConversationList,
   ConversationView,
   StudioCatalog,
+  type HistoryDirection,
   type AgentRuntimeStatusDto,
 } from "../../shared/contracts";
 import type {
@@ -380,6 +381,11 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
     return ref.clearInbox(BACKGROUND_CONTEXT);
   }, [ref]);
 
+  const readHistory = useCallback(async (entryId: number, direction: HistoryDirection) => {
+    if (!ref) throw new Error("会话尚未连接，无法加载历史消息");
+    return ref.readHistory({ entryId, direction }, BACKGROUND_CONTEXT);
+  }, [ref]);
+
   const loadEarlier = useCallback(
     async (limit = 60) => {
       if (!ref) return { loaded: 0, hasEarlier: false };
@@ -547,6 +553,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       steerQueued,
       clearInbox,
       changeQueue,
+      readHistory,
       loadEarlier,
       fork,
       rewind,
@@ -584,6 +591,7 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       steerQueued,
       clearInbox,
       changeQueue,
+      readHistory,
       loadEarlier,
       fork,
       rewind,

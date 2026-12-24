@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import { useQueryClient, useMutation, useQuery } from "@tanstack/react-query";
 import {
   ArrowDown,
@@ -15,17 +15,21 @@ import { Textarea } from "@/components/ui/textarea";
 import { gitRemote, gitRemoteOperation } from "@/lib/git-remote";
 import { invalidateGit } from "@/lib/acp-queries";
 import { useWorkbenchStore, isDirty } from "@/stores/useWorkbenchStore";
+import type { GitStatusResult } from "@/lib/universal-api";
 import type { GitRemoteOperation, GitRemoteState } from "../../../shared/git-remote";
 
 interface Props {
   cwd: string;
   active: boolean;
   busy: boolean;
-  dirty: boolean;
+  status?: GitStatusResult;
+  onReview: () => void;
   localBranches: string[];
 }
 
-export function GitRemotePanel({ cwd, active, busy, dirty, localBranches }: Props) {
+export function GitRemotePanel({ cwd, active, busy, status, onReview, localBranches }: Props) {
+  const reasonId = useId();
+  const unsaved = useWorkbenchStore((s) => s.tabs.some(isDirty));
   const qc = useQueryClient();
   const [remote, select] = useState("");
   const [adding, setAdding] = useState(false);
@@ -92,6 +96,20 @@ export function GitRemotePanel({ cwd, active, busy, dirty, localBranches }: Prop
     );
   const { head, branch, upstream, target, github, ahead, behind, pushBlocked } = state;
   const ready = !!head && !!branch;
+  const files = status?.files ?? [];
+  const untracked = files.filter((file) => file.worktree === "?").length;
+  const changes = [
+    untracked && `${untracked} 个未跟踪文件`,
+    files.length > untracked && `${files.length - untracked} 个本地变更`,
+  ].filter(Boolean).join("、");
+  const worktreeIssue = !status ? "无法核对工作区状态，请刷新重试"
+    : status.truncated ? "变更列表过长，请先核对本地改动"
+    : changes ? `请先处理 ${changes}`
+    : unsaved ? "请先保存编辑器中的修改" : "";
+  const pullIssue = working ? "正在处理 Git 操作，请稍候"
+    : !branch ? "请先切换到本地分支"
+    : !head ? "请先创建初始提交"
+    : worktreeIssue;
   const dest = state.remote + "/" + target;
   const pulls = mutation.data?.pulls ?? (mutation.data?.pr ? [mutation.data.pr] : []);
   const showAdd = adding || !state.remotes.length;
@@ -210,7 +228,8 @@ export function GitRemotePanel({ cwd, active, busy, dirty, localBranches }: Prop
               <Button
                 size="sm"
                 variant="outline"
-                disabled={working || dirty || !ready}
+                disabled={!!pullIssue}
+                aria-describedby={pullIssue ? reasonId : undefined}
                 onClick={() => run({ action: "pull" }, "抓取 " + dest + " 并快进本地 " + branch + "？分叉时会停止。")}
               >
                 <ArrowDown />
@@ -239,7 +258,14 @@ export function GitRemotePanel({ cwd, active, busy, dirty, localBranches }: Prop
                 推送
               </Button>
             </div>
-            {dirty && <p className="text-muted-foreground">拉取或检出前请先处理本地改动。推送只包含已提交内容。</p>}
+            {pullIssue && (
+              <div className="flex flex-wrap items-center gap-x-2 text-muted-foreground">
+                <span id={reasonId} role="status">暂时无法拉取，{pullIssue}。</span>
+                {!working && !!files.length && (
+                  <Button size="xs" variant="outline" onClick={onReview}>查看变更</Button>
+                )}
+              </div>
+            )}
             {pushBlocked && <p className="text-warning">{pushBlocked}</p>}
             {!!behind && !!ahead && <p className="text-warning">分支已分叉，请在终端合并或变基后再同步。</p>}
             {!!state.outgoing.length && (
@@ -274,7 +300,7 @@ export function GitRemotePanel({ cwd, active, busy, dirty, localBranches }: Prop
                       <Button
                         size="xs"
                         variant="ghost"
-                        disabled={working || dirty}
+                        disabled={working || !!worktreeIssue}
                         onClick={() =>
                           run(
                             { action: "checkout", branch: b },

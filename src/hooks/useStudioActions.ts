@@ -108,7 +108,7 @@ export function useStudioActions({
   );
 
   const handleSelectWorkspace = useCallback(
-    (path: string, name?: string) => {
+    (path: string, name?: string, openingConversationId?: number) => {
       const prevConvId = useStudioStore.getState().activeConversationId;
       const before = useStudioStore.getState().currentWorkspace;
       useStudioStore.getState().setWorkspace(path, name);
@@ -116,6 +116,12 @@ export function useStudioActions({
       void studioCatalog.recordWorkspace(after || path, name ?? null).catch(() => {});
 
       if (after && (!before || !isSameCwd(before, after))) {
+        // Sidebar immediately opens the requested conversation. Don't first
+        // select (or prune on departure from) an unrelated recent conversation.
+        if (openingConversationId != null) {
+          pruneEmptyConversationIfNeeded(prevConvId, openingConversationId);
+          return;
+        }
         const activeAgent = useStudioStore.getState().activeAgentId;
         const rows = Object.values(convList.catalog?.byId ?? {})
           .filter((r) => r.origin !== "subagent" && r.agentId === activeAgent && isSameCwd(r.cwd, after))
