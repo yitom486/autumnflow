@@ -1,15 +1,13 @@
 /**
- * 工作台流畅度 P0（文件树预取 / git 合并 / 保存中态）：纯逻辑 + saveTab 接线。
+ * 工作台流畅度 P0（文件树刷新 / git 合并 / 保存中态）：纯逻辑 + saveTab 接线。
  * fs 层走全局 fetch mock（不断真实网关）。
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import {
-  HOVER_PREFETCH_MS,
   RefreshCoalescer,
   areGitMapsEqual,
   buildGitMaps,
   replaceChildren,
-  shouldPrefetchDir,
   shouldRefreshGitForEvents,
 } from "@/components/workbench/FileTreePanel";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
@@ -24,17 +22,6 @@ beforeEach(() => {
 afterEach(() => {
   globalThis.fetch = realFetch;
   useWorkbenchStore.setState({ tabs: [], activeId: null });
-});
-
-describe("tree hover prefetch", () => {
-  it("only prefetches unloaded dirs", () => {
-    expect(HOVER_PREFETCH_MS).toBe(250);
-    expect(shouldPrefetchDir({ type: "dir", loaded: false })).toBe(true);
-    expect(shouldPrefetchDir({ type: "dir", loaded: true })).toBe(false);
-    expect(shouldPrefetchDir({ type: "file" })).toBe(false);
-    expect(shouldPrefetchDir(null)).toBe(false);
-    expect(shouldPrefetchDir(undefined)).toBe(false);
-  });
 });
 
 describe("RefreshCoalescer", () => {

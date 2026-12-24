@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { expect, test } from "@playwright/test";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { launchWebStack, type LaunchedWebStack } from "./helpers/launch-web-stack";
 
@@ -103,6 +103,114 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     expect(await viewport.evaluate((node) => node.scrollTop)).toBeGreaterThan(originalTop + 100);
     await page.getByTestId("scroll-to-bottom").click();
     await expect(viewport.getByText(/^Paragraph 42 /)).toBeInViewport();
+  });
+
+  test("shows recent messages while recovering a cold bookmark, then returns to the original line", async () => {
+    test.setTimeout(120_000);
+    const { page } = stack;
+    let delayHistory = false;
+    await page.routeWebSocket("**/api/chord*", (ws) => {
+      const server = ws.connectToServer();
+      server.onMessage((message) => {
+        if (delayHistory) setTimeout(() => ws.send(message), 500);
+        else ws.send(message);
+      });
+    });
+    await page.reload({ waitUntil: "domcontentloaded" });
+    const sidebar = page.locator("aside").first();
+    const input = page.locator("textarea").first();
+    const viewport = page.getByLabel("会话消息", { exact: true });
+    // Exceed the initial 60-entry server window with real mock turns.
+    for (let turn = 1; turn <= 45; turn++) {
+      const prompt = "trigger_inspect_session turn" + String(turn).padStart(2, "0");
+      await input.fill(prompt);
+      await input.press("Enter");
+      await page.waitForFunction((line) => {
+        const view = document.querySelector('[aria-label="会话消息"]');
+        const rows = view?.querySelectorAll("[data-from]");
+        const last = rows?.[rows.length - 1];
+        return view?.textContent?.includes(line) && last?.getAttribute("data-from") === "assistant" &&
+          last.textContent?.includes("studio-ui");
+      }, prompt);
+    }
+    const earlier = page.getByTitle("加载更早的历史消息");
+    await earlier.click();
+    await expect(viewport).toContainText("turn16");
+    await viewport.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -500, bubbles: true }));
+      el.scrollTop = 50;
+    });
+    await expect(viewport).toContainText("turn01");
+    await viewport.evaluate((el) => {
+      el.dispatchEvent(new WheelEvent("wheel", { deltaY: -500, bubbles: true }));
+      el.scrollTop = 80;
+    });
+    await expect(page.getByTestId("scroll-to-bottom")).toBeVisible();
+    const top = await viewport.evaluate((el) => el.scrollTop);
+    await page.clock.install();
+    await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible();
+    await page.clock.fastForward(610_000);
+    await stack.restartDaemon();
+    await expect(sidebar.getByTitle("绑定运行时：Alpha Runtime")).toBeVisible();
+    delayHistory = true;
+    await sidebar.getByTitle("绑定运行时：Alpha Runtime").click();
+    await expect(page.getByText("正在恢复阅读位置…")).toBeVisible({ timeout: 15000 });
+    await expect(viewport).toContainText("turn45");
+    await expect(viewport).toContainText("turn01");
+    await expect.poll(() => viewport.evaluate((el) => el.scrollTop)).toBeCloseTo(top, 0);
+    await expect(viewport).not.toContainText("turn45");
+    await page.getByTestId("scroll-to-bottom").click();
+    await expect(viewport).toContainText("turn45");
+    await expect(page.getByTestId("scroll-to-bottom")).toBeHidden();
+    delayHistory = false;
+    await earlier.click();
+    await expect(viewport).toContainText("turn16");
+    await earlier.click();
+    await expect(viewport).toContainText("turn01");
+    await viewport.evaluate((el) => { el.scrollTop = 80; });
+    await input.fill("trigger_inspect_session turn46");
+    await input.press("Enter");
+    await expect(viewport.getByText("trigger_inspect_session turn46", { exact: true }).first()).toBeInViewport();
+  });
+
+  test("loads directories on expansion while Git is pending and refreshes changed ignore rules", async () => {
+    const { page, workspaceA } = stack;
+    mkdirSync(join(workspaceA, "source"));
+    writeFileSync(join(workspaceA, "source", "demo.log"), "sample");
+    writeFileSync(join(workspaceA, ".gitignore"), "*.tmp\n");
+    let requests = 0;
+    page.on("request", (request) => {
+      const url = new URL(request.url());
+      if (url.pathname.endsWith("/fs/list") && url.searchParams.get("dir") === "source") requests++;
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    const gitRequested = page.waitForRequest("**/git/status?*mode=tree");
+    await page.route("**/git/status?*mode=tree", async (route) => {
+      await held;
+      await route.fulfill({ json: { ok: true, repo: workspaceA, files: [] } });
+    });
+    await page.evaluate(() => localStorage.setItem("acp_workbench_prefs_v1", JSON.stringify({ sidebarOpen: true, fileTreeOpen: true })));
+    await page.reload({ waitUntil: "domcontentloaded" });
+    const tree = page.getByRole("tree", { name: "工作区文件" });
+    const dir = tree.getByText("source", { exact: true });
+    try {
+      await gitRequested;
+      await dir.hover();
+      await page.waitForTimeout(400); // Previous hover prefetch fired after 250 ms.
+      expect(requests).toBe(0);
+      await dir.click();
+      await expect(tree.getByText("demo.log")).toBeVisible();
+      expect(requests).toBe(1);
+    } finally {
+      release();
+    }
+    const refreshed = page.waitForResponse((response) => response.url().includes("/fs/list?") &&
+      new URL(response.url()).searchParams.get("dir") === "source");
+    writeFileSync(join(workspaceA, ".gitignore"), "*.log\n");
+    await refreshed;
+    await expect(tree.getByRole("treeitem", { name: "demo.log" }).locator('[title*="已被 .gitignore 忽略"]')).toBeVisible();
   });
 
   test("keeps the sent file snapshot separate from live editor links and external citations", async () => {
@@ -282,6 +390,26 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await terminal.getByRole("button", { name: "返回当前项目" }).click();
     await expect(review).toContainText("main");
     await expect(terminal.getByRole("button", { name: "Preview", exact: true })).toHaveCount(0);
+  });
+
+  test("explains a blocked pull and links to the untracked file", async () => {
+    const { page, workspaceA, tmpDir } = stack;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspaceA });
+    git("init", "-q", "-b", "main");
+    git("add", "README.md");
+    git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgSign=false", "commit", "-qm", "initial");
+    git("remote", "add", "origin", join(tmpDir, "offline.git"));
+    writeFileSync(join(workspaceA, "local.json"), "{}");
+
+    await page.locator('[title^="查看本地代码变更"]').first().click();
+    await page.getByRole("button", { name: "远程与 PR" }).click();
+    const panel = page.getByLabel("远程同步");
+    const pull = panel.getByRole("button", { name: "拉取", exact: true });
+    await expect(pull).toHaveAccessibleDescription(/1 个未跟踪文件/, { timeout: 15000 });
+    await expect(pull).toBeDisabled();
+    await page.setViewportSize({ width: 720, height: 780 });
+    await panel.getByRole("button", { name: "查看变更" }).press("Enter");
+    await expect(page.getByRole("button", { name: "暂存 local.json", exact: true })).toBeVisible();
   });
 
   test("commits only staged content, pushes locally and confirms before sharing a GitHub PR", async () => {
@@ -644,7 +772,8 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await page.goto(stack.appUrl(workspaceB), { waitUntil: "domcontentloaded" });
     await expect(input).toBeVisible({ timeout: 15_000 });
     await sidebar.getByRole("button", { name: "新会话", exact: true }).first().click();
-    await expect(page.getByText(workspaceB)).toBeVisible({ timeout: 10_000 });
+    // The welcome view displays portable separators even on Windows.
+    await expect(page.getByText(workspaceB.replaceAll("\\", "/"))).toBeVisible({ timeout: 10_000 });
     await input.fill("trigger_inspect_session");
     await input.press("Enter");
     await expect(page.locator('[data-from="assistant"]').last()).toContainText(workspaceB, {

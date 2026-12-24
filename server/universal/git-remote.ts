@@ -149,8 +149,10 @@ function gitFailure(output: string) {
 }
 
 async function ensureClean(repo: string) {
-  const result = await runGit(repo, ["status", "--porcelain=v1", "-z"]);
-  if (!result.ok || result.out) throw new Error("请先提交或储藏本地修改，并处理未跟踪的文件。");
+  // Include untracked paths even when status.showUntrackedFiles is disabled.
+  const result = await runGit(repo, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-unormal"]);
+  if (!result.ok) throw new Error("无法核对工作区状态，请检查 Git 和目录权限后重试。");
+  if (result.out || result.truncated) throw new Error("请先提交或储藏本地修改，并处理未跟踪的文件。");
 }
 
 async function checkBranch(repo: string, branch: string) {

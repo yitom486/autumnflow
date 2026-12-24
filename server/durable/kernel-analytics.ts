@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { EntryId, Session } from "@earendil-works/pi-durable";
+import { HISTORY_PAGE_SIZE, type HistoryDirection } from "../../shared/contracts";
 import type { TranscriptEntryView } from "../../shared/durable-types";
 import { ConversationCatalogDoc } from "./documents";
 import { AfTurnEntry, toTranscriptEntryView } from "./entries";
@@ -46,6 +47,37 @@ export async function readKernelEntriesWindow(
       oldestEntryId: entries.length > 0 ? entries[0].id : null,
     };
   }, ctx);
+}
+
+/** Read adjacent entries in a single fork-aware transaction. IDs are global,
+ * so never infer an offset from the distance between two IDs. */
+export async function readHistoryPage(
+  session: Session, conversationId: number, entryId: number, direction: HistoryDirection,
+) {
+  if (!Number.isSafeInteger(entryId) || entryId < 1) throw new Error("历史消息位置无效");
+  const id = asConversationId(conversationId);
+  const limit = direction === "around" ? HISTORY_PAGE_SIZE / 2 : HISTORY_PAGE_SIZE;
+  return session.commit(async (tx) => {
+    const older = direction === "after" || entryId === 1 ? [] : (await tx.scanEntries({
+      conversationId: id, maxEntryId: asEntryId(entryId - 1), order: "descending",
+    }, limit + 1)).items;
+    const newer = direction === "before" ? [] : (await tx.scanEntries({
+      conversationId: id, minEntryId: asEntryId(direction === "around" ? entryId : entryId + 1), order: "ascending",
+    }, limit)).items;
+    if (direction === "around" && Number(newer[0]?.id) !== entryId) {
+      throw new Error("在当前会话中找不到上次阅读的消息");
+    }
+    // Nearest first so the wire budget always retains the requested bookmark.
+    const nearest: TranscriptEntryView[] = [];
+    for (let i = 0; i < limit; i++) {
+      for (const record of [newer[i], older[i]]) {
+        if (!record) continue;
+        const view = toTranscriptEntryView(record);
+        if (view) nearest.push(view);
+      }
+    }
+    return { nearest, hasEarlier: direction === "after" || older.length > limit };
+  }, BACKGROUND_CONTEXT);
 }
 
 /**

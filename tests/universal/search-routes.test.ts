@@ -13,7 +13,7 @@ const RG_SAMPLE = [
   JSON.stringify({
     type: "match",
     data: {
-      path: { text: "src\\a.ts" },
+      path: { text: ".\\src\\a.ts" },
       lines: { text: "const hello = 1;\n" },
       line_number: 3,
       submatches: [{ m: [6, 11], replacement: null }],

@@ -6,6 +6,7 @@ import {
   ComposerPrimitive,
   MessagePrimitive,
   ThreadPrimitive,
+  useAui,
   useAuiState,
   type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
@@ -190,6 +191,11 @@ export interface AssistantChatViewProps {
   messages: Message[];
   /** True once the conversation renderer is bound to the currently selected session. */
   contentReady?: boolean;
+  /** Present while older pages are loading behind a readable tail preview. */
+  onCancelRestore?: () => void;
+  onLoadNewer?: () => Promise<void>;
+  onJumpToLatest?: () => void;
+  historyLoading?: boolean;
   /** Pending permissions belonging to the currently active conversation. */
   pendingPermissions?: PendingPermission[];
   /** Pending elicitations belonging to the currently active conversation. */
@@ -1110,6 +1116,10 @@ function hasActiveStreamOutput(messages: readonly Message[]): boolean {
 export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   messages,
   contentReady = true,
+  onCancelRestore,
+  onLoadNewer,
+  onJumpToLatest,
+  historyLoading,
   pendingPermissions = [],
   pendingElicitations = [],
   capabilities = null,
@@ -1138,9 +1148,23 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   onRewindToEntry,
   onResumeInterrupted,
 }) => {
+  const aui = useAui();
+  const canLoadEarlier = useAuiState((s) => s.thread.hasEarlier && !s.thread.isLoadingEarlier);
+  const detached = React.useRef(false);
+  detached.current = !!onLoadNewer;
+  function loadEdge(direction: "before" | "after"): void {
+    if (historyLoading || onCancelRestore || !contentReady) return;
+    if (direction === "before" && canLoadEarlier) {
+      preserveReadingPosition();
+      void aui.thread().loadEarlier();
+    } else if (direction === "after" && onLoadNewer) {
+      preserveReadingPosition();
+      void onLoadNewer();
+    }
+  }
   const liveStreamOutput = React.useMemo(() => hasActiveStreamOutput(messages), [messages]);
   const { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending } =
-    useStickToBottom<HTMLDivElement>({ smoothFollow: liveStreamOutput });
+    useStickToBottom<HTMLDivElement>({ smoothFollow: liveStreamOutput, onHistoryEdge: loadEdge });
   const [dragOver, setDragOver] = React.useState(false);
   const firstMessageId = useAuiState((s) => s.thread.messages[0]?.id);
   const lastAuiMessageId = useAuiState((s) => s.thread.messages[s.thread.messages.length - 1]?.id);
@@ -1215,18 +1239,40 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
   const viewKey = useStudioStore(activeKey);
   const boundKey = React.useRef<string | null>(null);
   const boundMessages = React.useRef(messages);
+  const previewKey = React.useRef<string | null>(null);
+  const readingKey = React.useRef<string | null>(null);
+  React.useLayoutEffect(() => {
+    if (onJumpToLatest) {
+      readingKey.current = viewKey;
+    } else if (readingKey.current === viewKey && contentReady && threadCommitted) {
+      readingKey.current = null;
+      restoreTo(null, undefined, { settleMs: DEFAULT_RESTORE_SETTLE_WINDOW_MS });
+    } else if (readingKey.current !== viewKey) {
+      readingKey.current = null;
+    }
+  }, [viewKey, onJumpToLatest, contentReady, threadCommitted, restoreTo]);
+  const restoring = !!onCancelRestore;
+  const keepReading = () => {
+    if (!onCancelRestore || viewKey !== activeKey(useStudioStore.getState())) return;
+    // Keep the user's current viewport when the outstanding page arrives.
+    boundKey.current = viewKey;
+    boundMessages.current = messages;
+    previewKey.current = null;
+    onCancelRestore();
+  };
 
   React.useLayoutEffect(() => {
     // The next layout effect runs after React replaces the old DOM. Snapshot
     // synchronously on navigation while the departing paragraphs still exist.
     const save = () => {
+      previewKey.current = null;
       const key = boundKey.current;
       if (key === null) return;
       boundKey.current = null;
       for (const message of boundMessages.current) {
         markMessageSeen(message.id);
       }
-      const scroll = position();
+      const scroll = position(detached.current);
       if (scroll.anchor) {
         const id = scroll.anchor.messageId;
         scroll.anchor.entryId = boundMessages.current.find((message) => message.id === id)?.entryId;
@@ -1254,15 +1300,35 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
     // conversation's messages into assistant-ui; otherwise restoreTo snaps the
     // departing session's DOM and burns the settle window before the new DOM mounts.
     if (!threadCommitted) return;
+    if (restoring) {
+      // Do not bind the provisional tail. Navigating away now must preserve
+      // the original bookmark, not replace it with the preview's scrollTop.
+      if (previewKey.current !== viewKey) restoreTo(null);
+      previewKey.current = viewKey;
+      return;
+    }
     boundMessages.current = messages;
-    const saved = sessionOf(useStudioStore.getState(), viewKey).ui.scroll;
-    restoreTo(
-      saved && !saved.pinned ? saved.top : null,
-      saved?.anchor,
-      { settleMs: DEFAULT_RESTORE_SETTLE_WINDOW_MS },
-    );
-    boundKey.current = viewKey;
-  }, [viewKey, contentReady, threadCommitted, messages, restoreTo]);
+    const restore = () => {
+      const state = useStudioStore.getState();
+      if (activeKey(state) !== viewKey || boundKey.current === viewKey) return;
+      previewKey.current = null;
+      const saved = sessionOf(state, viewKey).ui.scroll;
+      restoreTo(
+        saved && !saved.pinned ? saved.top : null,
+        saved?.anchor,
+        { settleMs: DEFAULT_RESTORE_SETTLE_WINDOW_MS },
+      );
+      boundKey.current = viewKey;
+    };
+    if (previewKey.current !== viewKey) {
+      restore();
+      return;
+    }
+    // assistant-ui preserves the preview's viewport on prepend even with
+    // autoScroll off. Apply the bookmark after its first-message layout effect.
+    const frame = requestAnimationFrame(restore);
+    return () => cancelAnimationFrame(frame);
+  }, [viewKey, contentReady, restoring, threadCommitted, firstMessageId, messages, restoreTo]);
 
   // assistant-ui may commit a different local slice without changing the
   // outer transcript or the viewport height.
@@ -1329,11 +1395,19 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           正在加载会话…
         </div>
       )}
+      {restoring && (
+        <div className="absolute inset-x-0 top-2 z-30 flex justify-center pointer-events-none">
+          <div className="pointer-events-auto flex items-center gap-2 rounded-lg border border-border bg-card px-2 py-1 text-xs text-muted-foreground">
+            <span role="status">正在恢复阅读位置…</span>
+            <Button size="xs" variant="outline" onClick={keepReading}>留在最新</Button>
+          </div>
+        </div>
+      )}
       <MessageScroller
         navigation="rail"
         externalViewportRef={viewportRef}
         autoScroll={false}
-        onItemSelect={pauseFollowing}
+        onItemSelect={() => { keepReading(); pauseFollowing(); }}
         showScrollToBottom={false}
         railClassName="right-2.5 z-20"
       >
@@ -1346,6 +1420,12 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
           scrollToBottomOnThreadSwitch={false}
           tabIndex={0}
           aria-label="会话消息"
+          onWheelCapture={restoring ? (e) => { if (!e.ctrlKey && e.deltaY) keepReading(); } : undefined}
+          onTouchMoveCapture={restoring ? keepReading : undefined}
+          onPointerDownCapture={restoring ? (e) => { if (e.target === e.currentTarget) keepReading(); } : undefined}
+          onKeyDownCapture={restoring ? (e) => {
+            if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(e.key)) keepReading();
+          } : undefined}
           className="group/viewport flex-1 overflow-y-auto [overflow-anchor:none] [scrollbar-gutter:stable] p-4 md:p-6 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
         >
           <ThreadPrimitive.Empty>
@@ -1453,20 +1533,38 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
             <ThreadPrimitive.Messages>
               {renderThreadMessage}
             </ThreadPrimitive.Messages>
+            {onLoadNewer && (
+              <div className="flex justify-center pb-14">
+                <Button variant="outline" size="sm" disabled={historyLoading} onClick={() => loadEdge("after")}>
+                  加载较新的消息
+                </Button>
+              </div>
+            )}
           </div>
           <ThreadPrimitive.ViewportFooter className="max-w-3xl xl:max-w-4xl 2xl:max-w-5xl mx-auto sticky bottom-0 z-10 flex justify-center pointer-events-none h-0 overflow-visible">
-            <ThreadPrimitive.ScrollToBottom asChild behavior="instant">
+            {onLoadNewer ? (
               <Button
-                variant="default"
                 size="sm"
                 data-testid="scroll-to-bottom"
-                onClick={() => restoreTo(null)}
-                className="absolute bottom-4 h-9 pointer-events-auto rounded-full border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 hover:text-primary-foreground disabled:invisible group-data-[stick-pinned=true]/viewport:invisible group-data-[stick-pinned=true]/viewport:pointer-events-none"
+                className="absolute bottom-4 h-9 pointer-events-auto rounded-full px-4 shadow-lg"
+                onClick={onJumpToLatest}
               >
-                <ArrowDown className="size-4 text-primary-foreground" />
-                跳到最新
+                <ArrowDown className="size-4" />跳到最新
               </Button>
-            </ThreadPrimitive.ScrollToBottom>
+            ) : (
+              <ThreadPrimitive.ScrollToBottom asChild behavior="instant">
+                <Button
+                  variant="default"
+                  size="sm"
+                  data-testid="scroll-to-bottom"
+                  onClick={() => { onJumpToLatest?.(); restoreTo(null); }}
+                  className="absolute bottom-4 h-9 pointer-events-auto rounded-full border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 hover:text-primary-foreground disabled:invisible group-data-[stick-pinned=true]/viewport:invisible group-data-[stick-pinned=true]/viewport:pointer-events-none"
+                >
+                  <ArrowDown className="size-4 text-primary-foreground" />
+                  跳到最新
+                </Button>
+              </ThreadPrimitive.ScrollToBottom>
+            )}
           </ThreadPrimitive.ViewportFooter>
         </ThreadPrimitive.Viewport>
       </MessageScroller>

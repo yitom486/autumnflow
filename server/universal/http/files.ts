@@ -166,29 +166,16 @@ async function loadIgnore(root: string): Promise<ReturnType<typeof ignore> | nul
   let st: fs.Stats;
   try {
     st = await fs.promises.stat(file);
-  } catch {
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     ignoreCache.delete(root);
     return null;
   }
   const hit = ignoreCache.get(root);
   if (hit && hit.mtimeMs === st.mtimeMs) return hit.ig;
-  let ig: ReturnType<typeof ignore> | null = null;
-  try {
-    ig = ignore().add(await fs.promises.readFile(file, "utf8"));
-  } catch {
-    ig = null;
-  }
-  if (ig) ignoreCache.set(root, { mtimeMs: st.mtimeMs, ig });
-  else ignoreCache.delete(root);
+  const ig = ignore().add(await fs.promises.readFile(file, "utf8"));
+  ignoreCache.set(root, { mtimeMs: st.mtimeMs, ig });
   return ig;
-}
-
-/** 该路径是否被 .gitignore 忽略（相对工作区根，POSIX 分隔）。 */
-async function isIgnored(root: string, rel: string): Promise<boolean> {
-  if (!rel) return false;
-  const ig = await loadIgnore(root);
-  if (!ig) return false;
-  return matchesIgnore(ig, rel);
 }
 
 /**
@@ -322,7 +309,11 @@ filesRouter.get("/list", handle(async (c) => {
   if (!st.isDirectory()) throw new FsError(400, "dir 不是目录");
   const showSystemHidden = c.req.query("hidden") === "1";
   const hideIgnored = c.req.query("hideIgnored") === "1";
-  const dirents = await fs.promises.readdir(abs, { withFileTypes: true });
+  // Resolve one consistent ignore snapshot per listing, including its mtime check.
+  const [dirents, matcher] = await Promise.all([
+    fs.promises.readdir(abs, { withFileTypes: true }),
+    loadIgnore(root),
+  ]);
   const entries: Array<{
     name: string;
     path: string;
@@ -337,7 +328,7 @@ filesRouter.get("/list", handle(async (c) => {
     const ignored =
       e.name === "node_modules" ||
       SYSTEM_HIDDEN_NAMES.has(e.name) ||
-      (await isIgnored(root, childRel));
+      (matcher !== null && matchesIgnore(matcher, childRel));
     if (hideIgnored && ignored) continue;
     const isLink = e.isSymbolicLink();
     let type: "file" | "dir" | "other" = e.isDirectory() ? "dir" : e.isFile() ? "file" : "other";
@@ -729,7 +720,10 @@ filesRouter.get("/watch", handle(async (c) => {
         depth: 20,
       });
       watcher.on("all", (type: string, p: string) => {
-        pending.push({ type, path: path.relative(root, p).split(path.sep).join("/") });
+        const rel = path.relative(root, p).split(path.sep).join("/");
+        if (rel === ".gitignore") ignoreCache.delete(root);
+        else if (rel.endsWith("/.gitignore")) nestedIgnoreCache.delete(path.dirname(p));
+        pending.push({ type, path: rel });
         if (!timer) timer = setTimeout(() => {
           timer = null;
           const batch = pending; pending = [];

@@ -5,6 +5,7 @@ import {
   type AppendMessage,
   type ThreadMessageLike,
 } from "@assistant-ui/react";
+import { HISTORY_PAGE_SIZE } from "../../../shared/contracts";
 import { activeKey, useActiveSession, useStudioStore } from "@/stores/useStudioStore";
 import { convertAcpMessages, extractAppendText } from "@/lib/acp-assistant";
 import type { Message } from "@/lib/message-types";
@@ -21,6 +22,7 @@ export interface AcpAssistantProviderProps {
   isRunning: boolean;
   /** Whether the Durable journal has older entries beyond the currently loaded window. */
   hasEarlier?: boolean;
+  historyWindow?: boolean;
   /** Fetch the next older page of Durable journal entries via Chord. */
   onLoadEarlier?: () => Promise<void>;
   /** Active Durable conversationId (null when on a fresh draft). */
@@ -36,7 +38,7 @@ export interface AcpAssistantProviderProps {
 }
 
 /** Local render window page size so very long transcripts mount smoothly. */
-export const ACP_THREAD_PAGE_SIZE = 40;
+export const ACP_THREAD_PAGE_SIZE = HISTORY_PAGE_SIZE;
 
 /**
  * Binds Chord-synced Durable conversation transcripts to assistant-ui via
@@ -55,6 +57,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
   messages,
   isRunning,
   hasEarlier = false,
+  historyWindow = false,
   onLoadEarlier,
   conversationId = null,
   conversations = [],
@@ -89,7 +92,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
   // New entries may have pushed the saved message outside the local slice.
   const anchorIndex = anchorId ? messages.findIndex((message) => message.id === anchorId) : -1;
   const visibleCount = anchorIndex < 0 ? pageSize : Math.max(pageSize, messages.length - anchorIndex);
-  const hasLocalHidden = messages.length > visibleCount;
+  const hasLocalHidden = !historyWindow && messages.length > visibleCount;
   const visibleMessages = useMemo(
     () => (hasLocalHidden ? messages.slice(messages.length - visibleCount) : messages),
     [hasLocalHidden, messages, visibleCount],
@@ -131,6 +134,7 @@ export const AcpAssistantProvider: React.FC<AcpAssistantProviderProps> = ({
     if (!cur.hasLocalHidden) {
       if (!cur.hasEarlier || !cur.onLoadEarlier) return;
       await cur.onLoadEarlier();
+      return;
     }
     const studio = useStudioStore.getState();
     if (activeKey(studio) !== cur.viewKey) return;

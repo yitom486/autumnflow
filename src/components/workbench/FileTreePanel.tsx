@@ -127,14 +127,6 @@ export class RefreshCoalescer {
   }
 }
 
-/** 悬停预取延时：鼠标停留目录这么久未展开，后台悄悄加载一层（命中即省一次 RTT）。 */
-export const HOVER_PREFETCH_MS = 250;
-
-/** 该节点值得悬停预取？（未加载过的目录；根目录由挂载加载，不走这里） */
-export function shouldPrefetchDir(node: { type: string; loaded?: boolean } | null | undefined): boolean {
-  return !!node && node.type === "dir" && !node.loaded;
-}
-
 export const STATUS_LABEL: Record<string, string> = { M: "已修改", A: "已添加", D: "已删除", R: "已重命名", "?": "未跟踪", U: "冲突", C: "已复制" };
 export function statusClass(s: string): string {
   if (s === "D" || s === "U") return "text-destructive";
@@ -258,8 +250,6 @@ interface FileTreeRowContextValue {
   activeId: string | undefined;
   reduce: boolean;
   cwdRef: React.RefObject<string | null>;
-  schedulePrefetch: (node: TreeNode) => void;
-  cancelPrefetch: () => void;
   setMenu: React.Dispatch<React.SetStateAction<MenuState | null>>;
 }
 
@@ -276,7 +266,7 @@ const FileTreeRow = React.memo(function FileTreeRow({
 }: NodeRendererProps<TreeNode>) {
   const ctx = useContext(FileTreeRowContext);
   if (!ctx) return null;
-  const { git, activeId, reduce, cwdRef, schedulePrefetch, cancelPrefetch, setMenu } = ctx;
+  const { git, activeId, reduce, cwdRef, setMenu } = ctx;
   const d = node.data;
   const isDir = d.type === "dir";
   const st = isDir ? null : git.fileMap.get(d.id);
@@ -310,10 +300,6 @@ const FileTreeRow = React.memo(function FileTreeRow({
         if (isDir) node.toggle();
         else if (cwdRef.current && d.type === "file") void openFile(cwdRef.current, d.id, { pin: false });
       }}
-      onMouseEnter={() => {
-        if (isDir) schedulePrefetch(d);
-      }}
-      onMouseLeave={cancelPrefetch}
       onDoubleClick={() => {
         if (!isDir && cwdRef.current && d.type === "file") void openFile(cwdRef.current, d.id, { pin: true });
       }}
@@ -394,7 +380,7 @@ const FileTreeRow = React.memo(function FileTreeRow({
   );
 });
 
-export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
+export const FileTreePanel = React.memo(function FileTreePanel({ cwd }: { cwd: string | null }) {
   // 用户在系统里开了"减少动态效果"时，展开/收起的动画就不播。
   const reduce = useReducedMotion() ?? false;
   const [data, setData] = useState<TreeNode[]>([]);
@@ -483,15 +469,28 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
     return () => clearTimeout(timer);
   }, [searchOpen, cwd, query]);
 
+  const staleDirs = useRef(new Set<string>());
+  const pendingDirs = useRef(new Map<string, symbol>());
   const loadDir = useCallback(async (dir: string) => {
     if (!cwd) return;
+    const hideIgnored = hideIgnoredRef.current;
+    const request = Symbol();
+    pendingDirs.current.set(dir, request);
+    const isCurrent = () => pendingDirs.current.get(dir) === request &&
+      cwdRef.current === cwd && hideIgnoredRef.current === hideIgnored;
     try {
-      const res = await fsList(cwd, dir, { hideIgnored: hideIgnoredRef.current });
+      const res = await fsList(cwd, dir, { hideIgnored });
+      if (!isCurrent()) return;
+      staleDirs.current.delete(dir);
       setData((d) => replaceChildren(d, dir, res.entries.map(toNode)));
       setTruncated(res.truncated ? { total: res.total ?? res.entries.length, shown: res.entries.length } : null);
       setError(null);
     } catch (e) {
+      if (!isCurrent()) return;
       if (dir === "") setError((e as Error).message);
+      else reportError("文件树", e);
+    } finally {
+      if (pendingDirs.current.get(dir) === request) pendingDirs.current.delete(dir);
     }
   }, [cwd]);
 
@@ -508,12 +507,17 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
         try {
           // 文件树徽标走轻量的 mode=tree（-unormal + --no-optional-locks），不递归展开海量未跟踪子目录。
           const r = await gitStatus(c, { mode: "tree" });
+          if (cwdRef.current !== c) continue;
           const repo = (r.repo || "").replace(/\\/g, "/");
           const here = c.replace(/\\/g, "/");
           const prefix = here.startsWith(repo + "/") ? here.slice(repo.length + 1) + "/" : "";
           const next = buildGitMaps(r.files, prefix);
           setGit((prev) => (areGitMapsEqual(prev, next) ? prev : next));
-        } catch {
+        } catch (error) {
+          if (cwdRef.current !== c) continue;
+          if (!(error instanceof Error && error.message === "该目录不是 git 仓库")) {
+            reportError("文件树 Git 状态", error);
+          }
           const empty = buildGitMaps([]);
           setGit((prev) => (areGitMapsEqual(prev, empty) ? prev : empty)); // 不是 git 仓库
         }
@@ -524,25 +528,10 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
     }
   }, []);
 
-  const prefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const cancelPrefetch = useCallback(() => {
-    if (prefetchTimer.current) {
-      clearTimeout(prefetchTimer.current);
-      prefetchTimer.current = null;
-    }
-  }, []);
-  const schedulePrefetch = useCallback((n: TreeNode) => {
-    cancelPrefetch();
-    if (!shouldPrefetchDir(n)) return;
-    prefetchTimer.current = setTimeout(() => {
-      prefetchTimer.current = null;
-      // 期间已展开（onToggle 加载过）就不用；还停留在未加载态才后台取一层
-      if (shouldPrefetchDir(findNode(dataRef.current, n.id))) void loadDir(n.id);
-    }, HOVER_PREFETCH_MS);
-  }, [cancelPrefetch, loadDir]);
-
   useEffect(() => {
     setData([]);
+    setError(null);
+    setTruncated(null);
     setGit((prev) => {
       const empty = buildGitMaps([]);
       return areGitMapsEqual(prev, empty) ? prev : empty;
@@ -550,6 +539,17 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
     if (!cwd) return;
     void loadDir("");
     void refreshGit();
+    return () => {
+      pendingDirs.current.clear();
+      staleDirs.current.clear();
+    };
+  }, [cwd, loadDir, refreshGit]);
+
+  // Reopen the watcher only when its ignore rules change. Chokidar needs a
+  // fresh scan to start watching descendants of newly unignored directories.
+  const [rulesRevision, setRulesRevision] = useState(0);
+  useEffect(() => {
+    if (!cwd) return;
     let gitTimer: ReturnType<typeof setTimeout> | null = null;
     let gitStaleWhileHidden = false;
     const scheduleGitRefresh = () => {
@@ -578,30 +578,58 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
           .filter((e) => e.type !== "change")
           .map((e) => (e.path.includes("/") ? e.path.slice(0, e.path.lastIndexOf("/")) : "")),
       );
+      const rulesChanged = events.some((e) => e.path === ".gitignore" || e.path.endsWith("/.gitignore"));
+      if (rulesChanged) {
+        setRulesRevision((v) => v + 1);
+        if (events.some((e) => e.path === ".gitignore")) {
+          dirs.add("");
+          // Mark cached subtrees stale but only refresh visible, open folders.
+          const invalidate = (nodes: TreeNode[]) => {
+            for (const node of nodes) {
+              if (!node.loaded && !pendingDirs.current.has(node.id)) continue;
+              pendingDirs.current.delete(node.id);
+              staleDirs.current.add(node.id);
+              if (treeRef.current?.get(node.id)?.isOpen) dirs.add(node.id);
+              if (node.children) invalidate(node.children);
+            }
+          };
+          invalidate(dataRef.current);
+        }
+      }
       for (const d of dirs) {
         const n = d === "" ? null : findNode(dataRef.current, d);
-        if (d === "" || n?.loaded) void loadDir(d);
+        if (d !== "" && !treeRef.current?.get(d)?.isOpen) {
+          if (pendingDirs.current.delete(d) || n?.loaded) staleDirs.current.add(d);
+          continue;
+        }
+        if (d === "" || n?.loaded || pendingDirs.current.has(d) || staleDirs.current.has(d)) void loadDir(d);
       }
       void applyWatchEvents(cwd, events);
-      if (shouldRefreshGitForEvents(events, gitRef.current.fileMap)) {
+      if (rulesChanged) void refreshGit();
+      else if (shouldRefreshGitForEvents(events, gitRef.current.fileMap)) {
         scheduleGitRefresh();
       }
     });
     return () => {
       stop();
-      cancelPrefetch();
       if (gitTimer) clearTimeout(gitTimer);
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
       }
     };
-  }, [cwd, loadDir, refreshGit, cancelPrefetch]);
+  }, [cwd, loadDir, refreshGit, rulesRevision]);
 
   const onToggle = useCallback((id: string) => {
-    cancelPrefetch();
     const n = findNode(dataRef.current, id);
-    if (n && n.type === "dir" && !n.loaded) void loadDir(id);
-  }, [cancelPrefetch, loadDir]);
+    if (!n || !treeRef.current?.isOpen(id)) return;
+    const refreshOpen = (node: TreeNode) => {
+      if ((!node.loaded || staleDirs.current.has(node.id)) && !pendingDirs.current.has(node.id)) void loadDir(node.id);
+      for (const child of node.children ?? []) {
+        if (child.type === "dir" && treeRef.current?.isOpen(child.id)) refreshOpen(child);
+      }
+    };
+    refreshOpen(n);
+  }, [loadDir]);
 
   const parentOf = (id: string) => (id.includes("/") ? id.slice(0, id.lastIndexOf("/")) : "");
 
@@ -668,11 +696,9 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
       activeId,
       reduce,
       cwdRef,
-      schedulePrefetch,
-      cancelPrefetch,
       setMenu,
     }),
-    [git, activeId, reduce, schedulePrefetch, cancelPrefetch],
+    [git, activeId, reduce],
   );
 
   if (!cwd) {
@@ -830,6 +856,6 @@ export const FileTreePanel: React.FC<{ cwd: string | null }> = ({ cwd }) => {
       )}
     </div>
   );
-};
+});
 
 export default FileTreePanel;

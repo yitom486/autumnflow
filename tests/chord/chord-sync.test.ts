@@ -151,6 +151,10 @@ describe("Chord multi-client real-time delta sync & WebSocket transport", () => 
     })));
     const view = await client.get(ConversationView, { conversationId }, BACKGROUND_CONTEXT);
     try {
+      const middle = await view.readHistory({ entryId: ids[100], direction: "around" }, BACKGROUND_CONTEXT);
+      const before = await view.readHistory({ entryId: middle.oldestEntryId!, direction: "before" }, BACKGROUND_CONTEXT);
+      const after = await view.readHistory({ entryId: middle.entries.at(-1)!.id, direction: "after" }, BACKGROUND_CONTEXT);
+      expect([...before.entries, ...middle.entries, ...after.entries].map((e) => e.id)).toEqual(ids.slice(40, 160));
       expect(view.transcript.value.entries).toHaveLength(60);
       for (const loaded of [200, 200, 65, 0]) {
         expect((await view.loadEarlier({ limit: 200 }, BACKGROUND_CONTEXT)).loaded).toBe(loaded);

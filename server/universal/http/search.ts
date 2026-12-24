@@ -130,7 +130,7 @@ export function parseRgJson(stdout: string, limit: number): { matches: SearchMat
     if (typeof p !== "string" || typeof text !== "string") continue;
     const sub = Array.isArray(ev.data.submatches) ? ev.data.submatches[0] : undefined;
     const col = sub && Array.isArray(sub.m) ? Number(sub.m[0]) + 1 : 1;
-    if (!pushMatch(matches, p.replace(/\\/g, "/"), Number(ev.data.line_number) || 1, col || 1, text.replace(/\r?\n$/, ""), limit)) {
+    if (!pushMatch(matches, p.replace(/\\/g, "/").replace(/^\.\//, ""), Number(ev.data.line_number) || 1, col || 1, text.replace(/\r?\n$/, ""), limit)) {
       truncated = true;
       break;
     }
@@ -231,6 +231,7 @@ searchRouter.get("/", async (c) => {
     "!.git/**",
     "--",
     q,
+    ".", // Explicit root: rg otherwise reads the child's open stdin pipe.
   ], root);
   if (r.ok && r.stdout.trim()) {
     engine = "rg";

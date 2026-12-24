@@ -20,9 +20,10 @@ describe("Prompt block normalization & missing-binary runtime safety", () => {
     return dir;
   };
 
-  afterEach(() => {
+  afterEach(async () => {
     for (const dir of tempDirs.splice(0)) {
-      fs.rmSync(dir, { recursive: true, force: true });
+      // A terminating mock process can briefly hold its cwd open on Windows.
+      await fs.promises.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
     }
   });
 

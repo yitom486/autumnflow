@@ -87,6 +87,14 @@ it("publishes the reviewed commit, tracks it, fetches without merging and only p
   expect(await call()).toMatchObject({ ahead: 1, behind: 1 });
 });
 
+it("rejects untracked files before pulling even when the user's status hides them", async () => {
+  git(cwd, "config", "status.showUntrackedFiles", "no");
+  mkdirSync(join(cwd, ".claude"));
+  writeFileSync(join(cwd, ".claude", "local.json"), "{}");
+  const result = await call({ action: "pull", version: (await call()).version }, 409);
+  expect(result.error).toContain("未跟踪");
+});
+
 it("refuses changed destinations, mirror pushes, detached HEAD and ambiguous push targets", async () => {
   const old = await call();
   git(cwd, "remote", "set-url", "--push", "origin", join(root, "other.git"));

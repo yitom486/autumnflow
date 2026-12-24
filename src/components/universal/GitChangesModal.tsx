@@ -288,7 +288,8 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
             cwd={cwd}
             active={panel === "remote"}
             busy={busy}
-            dirty={files.length > 0}
+            status={statusQuery.isError ? undefined : statusQuery.data}
+            onReview={() => setPanel("changes")}
             localBranches={data?.branches ?? []}
           />
         )}

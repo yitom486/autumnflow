@@ -1,4 +1,5 @@
 /** 工作台文件接口（/api/universal/fs/*），与网关其余接口一样走令牌鉴权。 */
+import { reportError } from "@/lib/error-bus";
 import { apiFetch } from "@/lib/gateway-auth";
 
 const BASE = "/api/universal/fs";
@@ -233,13 +234,16 @@ export function fsWatch(cwd: string, onBatch: (events: FsWatchEvent[]) => void):
             if (!line) continue;
             try {
               const msg = JSON.parse(line.slice(6));
-              if (msg.type === "batch") onBatch(msg.events);
-            } catch {}
+              if (msg.type === "batch" && !stopped) onBatch(msg.events);
+              if (msg.type === "error") reportError("文件监听", new Error(msg.error));
+            } catch (error) {
+              reportError("文件监听事件", error);
+            }
           }
         }
       } catch (err) {
         if (stopped) return;
-        console.debug("[fsWatch] 断开，稍后重连:", (err as Error)?.message);
+        reportError("文件监听断开，稍后重连", err);
       }
       if (!stopped) await new Promise((r) => setTimeout(r, 2000));
     }

@@ -51,6 +51,7 @@ import {
   type StudioPrincipal,
   type TranscriptWindowDto,
 } from "../../shared/contracts";
+import { readHistoryPage } from "../durable/kernel-analytics";
 import { AutumnFlowDurableKernel, toTranscriptEntryView } from "../durable";
 import { getStudioMcpHealthSnapshot, studioMcpHealth, RuntimeManager } from "../runtime";
 import {
@@ -435,6 +436,17 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
             return { removed };
           },
 
+          // Independent reads never replace the shared live subscription or disturb other windows.
+          readHistory: async ({ entryId, direction }) => {
+            const { nearest, hasEarlier } = await readHistoryPage(kernel.session, conversationId, entryId, direction);
+            const { window } = buildInitialTranscriptWindow(nearest.reverse(), hasEarlier);
+            const entries = window.entries.sort((a, b) => a.id - b.id);
+            const oldestEntryId = entries[0]?.id ?? null;
+            return {
+              entries, oldestEntryId,
+              hasEarlier: hasEarlier || (oldestEntryId !== null && nearest.some((e) => e.id < oldestEntryId)),
+            };
+          },
           loadEarlier: async ({ limit }) => {
             const step = Math.max(1, Math.min(limit ?? 60, 200));
             const cursor = currentWindow.oldestEntryId;

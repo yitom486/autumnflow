@@ -74,7 +74,7 @@ export interface SidebarProps {
   onCleanupEmpty?: () => void;
   currentWorkspace?: string | null;
   recentWorkspaces?: RecentWorkspace[];
-  onSelectWorkspace?: (path: string, name?: string) => void;
+  onSelectWorkspace?: (path: string, name?: string, openingConversationId?: number) => void;
   onOpenSettings?: () => void;
   onImportHistory?: () => void;
 }
@@ -681,7 +681,7 @@ export const Sidebar: React.FC<SidebarProps> = React.memo((p) => {
               if (sess) {
                 if (sess.cwd && p.onSelectWorkspace && p.currentWorkspace !== sess.cwd) {
                   const grp = projectGroups.find((g) => g.path && isSameCwd(g.path, sess.cwd));
-                  p.onSelectWorkspace(sess.cwd, grp?.name);
+                  p.onSelectWorkspace(sess.cwd, grp?.name, sess.conversationId ?? undefined);
                 }
                 p.onOpenSession(sess);
               }
