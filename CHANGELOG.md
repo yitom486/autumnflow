@@ -12,6 +12,15 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.14] - 2026-12-24
+
+### Added
+- **统一桌面与 Web 系统通知体系（全覆盖阻塞交互、多会话后台与托盘常驻）**：
+  - 权限审批卡、高危运维二次确认（`opsRisk.level === "high"` 自动提升 `critical` 优先级）、多选/单选提问选项卡、Elicitation 表单/URL 验证、执行计划待批准（`planProposed`）、内置浏览器人工接管（`browser_request_human`）、后台终端/子智能体任务以及智能体登录过期（`awaiting_auth`）全部接入系统通知；点击通知自动拉起主窗口并精准跳转到对应会话、浏览器标签或认证面板。
+  - 全局监听 `ConversationCatalog` 中所有后台会话的状态跃迁：即使前台正在查看其他会话，后台会话弹出待确认或完成/失败/中断也可按策略推送系统通知；关窗缩进系统托盘常驻期间，若后台新增待确认审批或浏览器人工接管，主进程直接发 `critical` 系统通知并刷新托盘提示与角标。
+  - 新增系统级持久注意提醒：`app.setBadgeCount` 未处理待确认计数角标、Windows/Linux 任务栏高亮闪烁（`flashFrame`）、macOS Dock 弹跳（`dock.bounce`）、Web 标签页标题计数与 Web `Notification` API 回退，窗口聚焦或待确认清零后自动清除。
+  - 设置面板新增「通知」选项卡：提供总开关、5 类事件分类开关、前台查看其他会话时提醒后台会话开关、任务栏闪烁与角标开关、静音开关、Web 通知权限授权入口及「发送测试通知」按钮。
+
 ## [0.3.13] - 2026-12-24
 
 ### Fixed
@@ -736,7 +745,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.13...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.14...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -777,3 +786,4 @@
 [0.3.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.11
 [0.3.12]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.12
 [0.3.13]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.13
+[0.3.14]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.14
