@@ -88,7 +88,7 @@ export interface EditorTab {
   saving?: boolean;
 }
 
-export type SettingsTab = "general" | "appearance" | "gateway" | "about";
+export type SettingsTab = "general" | "appearance" | "notifications" | "gateway" | "about";
 
 interface WorkbenchState {
   sidebarOpen: boolean;

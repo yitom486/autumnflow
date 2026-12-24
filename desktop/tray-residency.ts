@@ -41,6 +41,12 @@ export class DesktopTrayResidency {
       settings: this.backgroundSettings,
       onAllWorkDone: () =>
         this.notify("后台任务已完成", "AutumnFlow 里已经没有进行中的任务了。"),
+      onInteractionNeeded: (pendingCount) =>
+        this.notify(
+          "智能体等待你的确认",
+          `有 ${pendingCount} 项权限审批或提问需要你处理，点击打开窗口继续。`,
+          "critical",
+        ),
       onIdleExit: () => {
         console.log(
           `[Electron] 后台空闲超过 ${this.backgroundSettings.idleExitMinutes} 分钟，自动退出`,
@@ -58,10 +64,10 @@ export class DesktopTrayResidency {
     return app.getPath("userData");
   }
 
-  notify(title: string, body: string): void {
+  notify(title: string, body: string, urgency: "low" | "normal" | "critical" = "normal"): void {
     if (!Notification.isSupported()) return;
     try {
-      const notification = new Notification({ title, body });
+      const notification = new Notification({ title, body, urgency });
       notification.on("click", () => this.host.openMainWindow());
       notification.show();
     } catch (err) {
@@ -163,10 +169,23 @@ export class DesktopTrayResidency {
         this.host.quitApp();
         return;
       }
+      const pendingInteractions =
+        (work.active.permissionsCount ?? work.active.permissions?.length ?? 0) +
+        (work.active.elicitationsCount ?? work.active.elicitations?.length ?? 0);
+      this.backgroundKeeper.markAttention(pendingInteractions);
+      try {
+        app.setBadgeCount(pendingInteractions);
+      } catch {
+        // ignore unsupported badge APIs
+      }
       if (this.tray) {
-        this.tray.setToolTip(
-          `AutumnFlow · ${work.count > 0 ? `${work.count} 项任务进行中` : "空闲中"}`,
-        );
+        const statusText =
+          pendingInteractions > 0
+            ? `${pendingInteractions} 项等待你确认`
+            : work.count > 0
+              ? `${work.count} 项任务进行中`
+              : "空闲中";
+        this.tray.setToolTip(`AutumnFlow · ${statusText}`);
       }
       if (!this.backgroundKeeper.markWork(work.count)) {
         this.leave();

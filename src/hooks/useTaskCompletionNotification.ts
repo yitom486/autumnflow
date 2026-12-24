@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { Message } from "@/lib/message-types";
 import { buildTaskCompletionNotification } from "@/lib/task-notifications";
+import { dispatchStudioNotification } from "@/stores/useNotificationStore";
 
 export interface UseTaskCompletionNotificationOptions {
   conversationId: number | null;
@@ -13,10 +14,11 @@ export interface UseTaskCompletionNotificationOptions {
 }
 
 /**
- * Notify the desktop shell when the active turn settles.
+ * Notify the desktop/web shell when the active turn settles.
  *
- * The main process decides whether to actually show the notification (it skips
- * focused windows), and deduplicates by conversation + turn id across windows.
+ * Honors user notification preferences (`useNotificationStore`), delegates
+ * window-focus suppression to Electron main (or `document.hasFocus()` on Web),
+ * and deduplicates by conversation + turn id across windows.
  */
 export function useTaskCompletionNotification({
   conversationId,
@@ -64,7 +66,29 @@ export function useTaskCompletionNotification({
       message,
     });
     if (!payload) return;
-    void window.autumnflow?.notifications?.taskDone(payload).catch?.(() => {});
+
+    void dispatchStudioNotification(
+      {
+        category: "task_done",
+        dedupeKey: `task:${key}`,
+        title: payload.title,
+        body: payload.body,
+        urgency: payload.status === "error" ? "normal" : "low",
+        flashFrame: payload.status === "error" || payload.status === "interrupted",
+        conversationId: payload.conversationId,
+        action:
+          payload.conversationId != null
+            ? { kind: "open_conversation", conversationId: payload.conversationId }
+            : { kind: "focus" },
+      },
+      {
+        isActiveConversation: true,
+        legacyTaskDone: {
+          turnId: payload.turnId,
+          status: payload.status,
+        },
+      },
+    );
   }, [
     agentName,
     conversationId,

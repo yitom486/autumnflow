@@ -25,6 +25,10 @@ contextBridge.exposeInMainWorld("autumnflow", {
   close: (): Promise<void> => ipcRenderer.invoke("window:close"),
   isMaximized: (): Promise<boolean> => ipcRenderer.invoke("window:isMaximized"),
   notifications: {
+    send: (payload: DesktopNotificationPayload): Promise<boolean> =>
+      ipcRenderer.invoke("notification:send", payload),
+    setBadge: (count: number): Promise<void> =>
+      ipcRenderer.invoke("notification:setBadge", count),
     taskDone: (payload: TaskDoneNotification): Promise<boolean> =>
       ipcRenderer.invoke("notification:taskDone", payload),
   },
@@ -101,9 +105,27 @@ contextBridge.exposeInMainWorld("autumnflow", {
 type UpdateInstallMode = "silent" | "elevated" | "manual";
 type LinuxPackageType = "appimage" | "deb" | "rpm" | "pacman";
 
+type DesktopNotificationPayload = {
+  category: "interaction" | "browser_human" | "task_done" | "background_task" | "auth_required" | "system";
+  dedupeKey: string;
+  title: string;
+  body: string;
+  urgency?: "low" | "normal" | "critical";
+  silent?: boolean;
+  allowWhenFocused?: boolean;
+  flashFrame?: boolean;
+  conversationId?: number | null;
+  action?:
+    | { kind: "open_conversation"; conversationId: number }
+    | { kind: "open_browser"; conversationId: number | null; tabId?: string | null; cwd?: string | null }
+    | { kind: "open_auth"; agentId?: string | null }
+    | { kind: "focus" };
+};
+
 type TaskDoneNotification = {
   conversationId?: number | null;
   turnId?: string;
+  status?: string;
   title: string;
   body: string;
 };

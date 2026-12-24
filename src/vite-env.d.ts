@@ -14,9 +14,14 @@ interface Window {
     close?: () => Promise<void>;
     isMaximized?: () => Promise<boolean>;
     notifications?: {
-      taskDone: (payload: {
+      send?: (
+        payload: import("../shared/notifications").DesktopNotificationRequest,
+      ) => Promise<boolean>;
+      setBadge?: (count: number) => Promise<void>;
+      taskDone?: (payload: {
         conversationId?: number | null;
         turnId?: string;
+        status?: string;
         title: string;
         body: string;
       }) => Promise<boolean>;

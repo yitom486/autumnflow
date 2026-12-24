@@ -39,6 +39,8 @@ export interface BrowserAgentOpenEvent extends BrowserScope {
   url: string;
   /** True when the agent explicitly requested human takeover on this tab. */
   humanRequired?: boolean;
+  /** Human-readable reason shown when `humanRequired` is true. */
+  pauseReason?: string | null;
 }
 
 export interface BrowserTabInfo {

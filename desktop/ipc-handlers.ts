@@ -1,4 +1,4 @@
-import { BrowserWindow, clipboard, dialog, ipcMain, Notification, shell } from "electron";
+import { BrowserWindow, clipboard, dialog, ipcMain, shell } from "electron";
 import * as fs from "node:fs";
 import { ensureGatewayToken } from "../server/universal/security";
 import type {
@@ -6,15 +6,16 @@ import type {
   BrowserViewportPayload,
   BrowserViewportPreset,
 } from "../shared/browser-types";
+import { parseDesktopNotificationRequest } from "../shared/notifications";
 import type { DesktopBrowserManager } from "./browser-manager";
+import type { DesktopNotificationCenter } from "./desktop-notifications";
 import { addRecent, loadRecent } from "./recent";
-
-const TASK_NOTIFICATION_DEDUPE_MS = 10 * 60_000;
 
 export interface DesktopIpcHost {
   readonly isDev: boolean;
   readonly windows: Set<BrowserWindow>;
   readonly browserManager: DesktopBrowserManager;
+  readonly notificationCenter: DesktopNotificationCenter;
   getPrimaryWindow(): BrowserWindow | null;
   assertOurSender(e: Electron.IpcMainInvokeEvent, channel: string): void;
   openMainWindow(): void;
@@ -30,7 +31,6 @@ const senderWin = (e: Electron.IpcMainInvokeEvent) => BrowserWindow.fromWebConte
  * controls, desktop task notifications, recent folders, built-in browser, and dev token).
  */
 export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
-  const notifiedTaskKeys = new Map<string, number>();
 
   // Native Desktop IPC Handlers: Folder selection & system explorer reveal
   ipcMain.handle("dialog:openDirectory", async (event, opts?: { defaultPath?: string }) => {
@@ -80,46 +80,28 @@ export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
     return senderWin(e)?.isMaximized() ?? false;
   });
 
+  ipcMain.handle("notification:send", (event, raw: unknown) => {
+    host.assertOurSender(event, "notification:send");
+    const parsed = parseDesktopNotificationRequest(raw);
+    if (!parsed) return false;
+    return host.notificationCenter.send(parsed);
+  });
+
+  ipcMain.handle("notification:setBadge", (event, rawCount: unknown) => {
+    host.assertOurSender(event, "notification:setBadge");
+    const count = typeof rawCount === "number" ? rawCount : 0;
+    host.notificationCenter.setAttentionBadge(count);
+  });
+
   ipcMain.handle("notification:taskDone", (event, raw: unknown) => {
     host.assertOurSender(event, "notification:taskDone");
-    if (!Notification.isSupported()) return false;
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return false;
-    const payload = raw as Record<string, unknown>;
-    const title = typeof payload.title === "string" ? payload.title.trim().slice(0, 160) : "";
-    const body = typeof payload.body === "string" ? payload.body.trim().slice(0, 500) : "";
-    if (!title || !body) return false;
-    const conversationId =
-      typeof payload.conversationId === "number" &&
-      Number.isInteger(payload.conversationId) &&
-      payload.conversationId > 0
-        ? payload.conversationId
-        : null;
-    const turnId = typeof payload.turnId === "string" ? payload.turnId.slice(0, 200) : "";
-    const key = `${conversationId ?? "draft"}:${turnId || title}`;
-    const now = Date.now();
-    for (const [existingKey, at] of notifiedTaskKeys) {
-      if (now - at > TASK_NOTIFICATION_DEDUPE_MS) notifiedTaskKeys.delete(existingKey);
-    }
-    if (notifiedTaskKeys.has(key)) return false;
-    // The user is already looking at the app: don't steal attention.
-    if ([...host.windows].some((w) => !w.isDestroyed() && w.isFocused())) return false;
-    notifiedTaskKeys.set(key, now);
-    try {
-      const notification = new Notification({ title, body });
-      notification.on("click", () => {
-        host.openMainWindow();
-        const target =
-          BrowserWindow.getFocusedWindow() || [...host.windows].find((w) => !w.isDestroyed());
-        if (target && !target.isDestroyed() && conversationId != null) {
-          target.webContents.send("app:command", "conversation.open", conversationId);
-        }
-      });
-      notification.show();
-      return true;
-    } catch (err) {
-      console.warn("[Electron] task notification failed:", err);
-      return false;
-    }
+    const parsed = parseDesktopNotificationRequest(
+      raw && typeof raw === "object" && !Array.isArray(raw)
+        ? { category: "task_done", ...raw }
+        : raw,
+    );
+    if (!parsed) return false;
+    return host.notificationCenter.send(parsed);
   });
 
   // ---- 工作台：新窗口 / 最近文件夹 / 在文件管理器中显示 / 复制路径 ----

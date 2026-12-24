@@ -65,21 +65,25 @@ export class BackgroundKeeper {
   private hadWork = false;
   private doneNotified = false;
   private exited = false;
+  private lastPendingInteractions = 0;
   private settings: BackgroundSettings;
   private readonly now: () => number;
   private readonly onAllWorkDone: () => void;
   private readonly onIdleExit: () => void;
+  private readonly onInteractionNeeded: (pendingCount: number) => void;
 
   constructor(opts: {
     settings: BackgroundSettings;
     now?: () => number;
     onAllWorkDone?: () => void;
     onIdleExit?: () => void;
+    onInteractionNeeded?: (pendingCount: number) => void;
   }) {
     this.settings = { ...opts.settings };
     this.now = opts.now ?? (() => Date.now());
     this.onAllWorkDone = opts.onAllWorkDone ?? (() => {});
     this.onIdleExit = opts.onIdleExit ?? (() => {});
+    this.onInteractionNeeded = opts.onInteractionNeeded ?? (() => {});
   }
 
   /** Window closed with work in flight; start a background session. */
@@ -88,12 +92,14 @@ export class BackgroundKeeper {
     this.hadWork = false;
     this.doneNotified = false;
     this.exited = false;
+    this.lastPendingInteractions = 0;
   }
 
   /** A window came back (or the app is quitting): stop tracking. */
   end(): void {
     this.idleSince = null;
     this.hadWork = false;
+    this.lastPendingInteractions = 0;
   }
 
   updateSettings(settings: BackgroundSettings): void {
@@ -108,6 +114,19 @@ export class BackgroundKeeper {
 
   get notified(): boolean {
     return this.doneNotified;
+  }
+
+  /**
+   * Track blocking user interaction requests (permissions / elicitations) while
+   * running headlessly in the system tray. Fires `onInteractionNeeded` whenever
+   * the pending count increases so closed-window tasks never stall silently.
+   */
+  markAttention(pendingCount: number): void {
+    const pending = Number.isFinite(pendingCount) ? Math.max(0, Math.floor(pendingCount)) : 0;
+    if (pending > this.lastPendingInteractions) {
+      this.onInteractionNeeded(pending);
+    }
+    this.lastPendingInteractions = pending;
   }
 
   /**

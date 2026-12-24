@@ -29,6 +29,7 @@ import {
   useAppBootAndShortcuts,
   useConversationStream,
   useStudioActions,
+  useStudioNotifications,
   useStudioSessionView,
   useTaskCompletionNotification,
   useWorkbenchCommands,
@@ -247,6 +248,11 @@ export default function App() {
   });
 
   // Chord RPC actions for conversations, runtimes, prompts & approvals
+  useStudioNotifications({
+    activeConversationId,
+    view,
+  });
+
   const actions = useStudioActions({
     activeConversationId,
     attachments: s.attachments,

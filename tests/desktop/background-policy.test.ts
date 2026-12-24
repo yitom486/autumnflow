@@ -153,4 +153,29 @@ describe("BackgroundKeeper", () => {
     keeper.end();
     expect(keeper.idleMiss).toBeNull();
   });
+
+  it("fires onInteractionNeeded whenever pending interactions increase during tray residency", () => {
+    const alerts: number[] = [];
+    const keeper = new BackgroundKeeper({
+      settings: { enabled: true, idleExitMinutes: 30 },
+      now: time.now,
+      onInteractionNeeded: (count) => alerts.push(count),
+    });
+    keeper.begin();
+
+    keeper.markAttention(0);
+    expect(alerts).toEqual([]);
+
+    keeper.markAttention(1);
+    keeper.markAttention(1); // steady -> no duplicate
+    expect(alerts).toEqual([1]);
+
+    keeper.markAttention(2); // another interaction arrived -> alert again
+    expect(alerts).toEqual([1, 2]);
+
+    keeper.markAttention(1); // one resolved -> no alert
+    keeper.markAttention(0);
+    keeper.markAttention(1); // new interaction after clearing -> re-armed
+    expect(alerts).toEqual([1, 2, 1]);
+  });
 });

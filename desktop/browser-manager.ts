@@ -1486,6 +1486,7 @@ export class DesktopBrowserManager {
       conversationId: tab.ownerConversationId,
       cwd: tab.ownerCwd,
       humanRequired: true,
+      pauseReason: this.pauseReason,
     });
     this.syncDockedAttachment();
     this.emitState();

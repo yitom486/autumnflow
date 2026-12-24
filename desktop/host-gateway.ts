@@ -15,11 +15,14 @@ export interface ActiveWorkSnapshot {
   count: number;
   summary: string;
   active: {
-    turns: Array<{ turnId: string; agentId: string; sessionId: string; ageMs: number }>;
+    turns: Array<{ conversationId?: number; turnId?: string; agentId?: string; sessionId?: string; ageMs?: number }>;
     ptys: Array<{ id: string; cwd: string }>;
-    permissions: Array<{ agentId: string; sessionId: string; title: string }>;
-    elicitations: Array<{ agentId: string; sessionId: string; message: string }>;
-    subagents: Array<{ agentId: string; sessionId: string }>;
+    permissionsCount?: number;
+    elicitationsCount?: number;
+    permissions?: Array<{ agentId: string; sessionId: string; title: string }>;
+    elicitations?: Array<{ agentId: string; sessionId: string; message: string }>;
+    subagents?: Array<{ agentId: string; sessionId: string }>;
+    connectedAgents?: string[];
   };
 }
 

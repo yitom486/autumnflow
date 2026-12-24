@@ -32,6 +32,7 @@ import {
   writeGpuFallback,
 } from "./window-recovery";
 import { DesktopGatewayController } from "./host-gateway";
+import { DesktopNotificationCenter } from "./desktop-notifications";
 import { DesktopTrayResidency } from "./tray-residency";
 import { registerDesktopIpcHandlers } from "./ipc-handlers";
 
@@ -661,9 +662,16 @@ async function createWindow(cwd?: string): Promise<BrowserWindow> {
   });
   w.on("focus", () => {
     win = w;
+    notificationCenter.clearWindowFlash(w);
   });
   return w;
 }
+
+const notificationCenter = new DesktopNotificationCenter({
+  windows,
+  getPrimaryWindow: () => win,
+  openMainWindow,
+});
 
 function reportStartupFailure(error: unknown) {
   console.error("[Electron] 启动或页面加载失败:", error);
@@ -691,12 +699,33 @@ const browserManager = new DesktopBrowserManager({
   notifyAgentOpenedBrowser: (event) => {
     // Broadcast to every live window so whichever window owns that conversation/workspace
     // routes the browser tab into its own bucket without hijacking unrelated windows.
+    let deliveredToWindow = false;
     for (const w of windows) {
       if (!w.isDestroyed()) {
+        deliveredToWindow = true;
         try {
           w.webContents.send("app:command", "workbench.openBrowser", event);
         } catch {}
       }
+    }
+    // In headless tray residency (all windows closed), raise the human-takeover notification
+    // directly from the main process so browser login/2FA pauses never go unnoticed.
+    if (event.humanRequired && !deliveredToWindow) {
+      notificationCenter.send({
+        category: "browser_human",
+        dedupeKey: `browser-human:${event.tabId}:${event.pauseReason ?? ""}`,
+        title: "内置浏览器 · 需要人工接管",
+        body: event.pauseReason?.trim() || "请打开内置浏览器完成登录、验证或敏感确认操作。",
+        urgency: "critical",
+        flashFrame: true,
+        conversationId: event.conversationId ?? null,
+        action: {
+          kind: "open_browser",
+          conversationId: event.conversationId ?? null,
+          tabId: event.tabId,
+          cwd: event.cwd ?? null,
+        },
+      });
     }
   },
 });
@@ -732,6 +761,7 @@ registerDesktopIpcHandlers({
   isDev,
   windows,
   browserManager,
+  notificationCenter,
   getPrimaryWindow: () => win,
   assertOurSender,
   openMainWindow,

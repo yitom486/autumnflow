@@ -1,9 +1,16 @@
 import React, { useEffect } from "react";
-import { X, Settings2, Info, RefreshCw, Download, RotateCw, ExternalLink, CheckCircle2, AlertTriangle, FolderOpen, Copy, Server, Palette } from "lucide-react";
+import { X, Settings2, Info, RefreshCw, Download, RotateCw, ExternalLink, CheckCircle2, AlertTriangle, FolderOpen, Copy, Server, Palette, Bell } from "lucide-react";
 import { useWorkbenchStore, type SettingsTab } from "@/stores/useWorkbenchStore";
 import { useUpdateStore } from "@/stores/useUpdateStore";
 import { useThemeStore, THEMES, type ThemeId } from "@/stores/useThemeStore";
 import { useStudioStore } from "@/stores/useStudioStore";
+import {
+  dispatchStudioNotification,
+  getWebNotificationPermission,
+  requestWebNotificationPermission,
+  useNotificationStore,
+  type WebNotificationPermissionState,
+} from "@/stores/useNotificationStore";
 import { AppearancePanel } from "@/components/workbench/AppearancePanel";
 import { getGatewayBase, getGatewayToken, isCookieAuth, isLoopbackBase, setGatewayBase, setGatewayToken, verifyGatewayToken } from "@/lib/gateway-auth";
 import { cn } from "@/lib/utils";
@@ -93,6 +100,204 @@ const GeneralPanel: React.FC = () => {
           </button>
         </div>
       </Row>
+    </div>
+  );
+};
+
+const NotificationsPanel: React.FC = () => {
+  const prefs = useNotificationStore((s) => s.prefs);
+  const setPref = useNotificationStore((s) => s.setPref);
+  const resetPrefs = useNotificationStore((s) => s.resetPrefs);
+  const isElectron = Boolean(window.autumnflow?.notifications?.send || window.autumnflow?.notifications?.taskDone);
+  const [webPerm, setWebPerm] = React.useState<WebNotificationPermissionState>(() =>
+    getWebNotificationPermission(),
+  );
+  const [testState, setTestState] = React.useState<{ ok: boolean; text: string } | null>(null);
+
+  const handleRequestWebPerm = async () => {
+    const res = await requestWebNotificationPermission();
+    setWebPerm(res);
+  };
+
+  const handleTest = async () => {
+    setTestState(null);
+    if (!isElectron && webPerm !== "granted") {
+      const granted = await requestWebNotificationPermission();
+      setWebPerm(granted);
+      if (granted !== "granted") {
+        setTestState({ ok: false, text: "浏览器未授予通知权限，请先在地址栏允许通知。" });
+        return;
+      }
+    }
+    const ok = await dispatchStudioNotification(
+      {
+        category: "system",
+        dedupeKey: `test:${Date.now()}`,
+        title: "AutumnFlow · 测试通知",
+        body: "系统通知正常生效：权限审批、选项卡、浏览器人工接管与后台任务都将按此处设置提醒你。",
+        urgency: "normal",
+        allowWhenFocused: true,
+        flashFrame: false,
+        action: { kind: "focus" },
+      },
+      { isActiveConversation: false, forceTest: true },
+    );
+    setTestState(
+      ok
+        ? { ok: true, text: "已发送测试通知。" }
+        : { ok: false, text: "未能触发系统通知，请检查操作系统「请勿打扰」或通知权限。" },
+    );
+  };
+
+  return (
+    <div>
+      <h3 className="text-sm font-semibold mb-1">系统通知</h3>
+      <Row
+        title="启用桌面 / 浏览器系统通知"
+        desc="应用切到后台或最小化时提醒需要你确认的事项与已完成的任务。"
+      >
+        <Switch
+          checked={prefs.enabled}
+          onChange={(v) => setPref("enabled", v)}
+          label="启用系统通知"
+        />
+      </Row>
+
+      {!isElectron && (
+        <Row
+          title="浏览器通知权限"
+          desc={
+            webPerm === "granted"
+              ? "已授权：当前 Web 模式可直接弹出系统通知。"
+              : webPerm === "denied"
+                ? "已被浏览器拒绝：请在浏览器站点设置中重新允许通知。"
+                : webPerm === "unsupported"
+                  ? "当前浏览器环境不支持 Web Notification API。"
+                  : "Web 模式需先授予浏览器通知权限。"
+          }
+        >
+          <button
+            type="button"
+            className={btn}
+            disabled={webPerm === "granted" || webPerm === "unsupported"}
+            onClick={() => void handleRequestWebPerm()}
+          >
+            <Bell className="h-3.5 w-3.5" />
+            {webPerm === "granted" ? "已授权" : "请求权限"}
+          </button>
+        </Row>
+      )}
+
+      <h3 className="text-sm font-semibold mt-5 mb-1">通知类型</h3>
+      <Row
+        title="权限审批、选项卡与执行计划"
+        desc="工具授权卡、高危运维二次确认、多选提问、表单填写与执行计划待批准。"
+      >
+        <Switch
+          checked={prefs.interactions}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("interactions", v)}
+          label="权限审批与交互提问通知"
+        />
+      </Row>
+      <Row
+        title="内置浏览器人工接管"
+        desc="Agent 遇到登录、2FA 或验证码并暂停等待人工操作时立即提醒。"
+      >
+        <Switch
+          checked={prefs.browserHuman}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("browserHuman", v)}
+          label="内置浏览器人工接管通知"
+        />
+      </Row>
+      <Row
+        title="对话任务完成、失败与中断"
+        desc="覆盖当前会话与所有后台会话，点击通知直接定位到对应会话。"
+      >
+        <Switch
+          checked={prefs.taskCompletion}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("taskCompletion", v)}
+          label="对话任务结算通知"
+        />
+      </Row>
+      <Row
+        title="后台终端与子智能体任务"
+        desc="长耗时终端命令或后台子任务结束、失败、中断时发出通知。"
+      >
+        <Switch
+          checked={prefs.backgroundTasks}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("backgroundTasks", v)}
+          label="后台终端与子智能体通知"
+        />
+      </Row>
+      <Row
+        title="智能体登录过期提醒"
+        desc="运行时凭证失效或需要重新授权登录时发出提醒。"
+      >
+        <Switch
+          checked={prefs.authRequired}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("authRequired", v)}
+          label="智能体登录过期通知"
+        />
+      </Row>
+
+      <h3 className="text-sm font-semibold mt-5 mb-1">提醒方式</h3>
+      <Row
+        title="前台查看其他会话时提醒后台会话"
+        desc="当窗口处于前台查看会话 B 时，后台会话 A 弹出审批卡或完成任务仍会弹通知。"
+      >
+        <Switch
+          checked={prefs.notifyOtherSessionsWhenFocused}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("notifyOtherSessionsWhenFocused", v)}
+          label="前台时仍提醒后台会话"
+        />
+      </Row>
+      <Row
+        title="任务栏闪烁与角标计数"
+        desc="存在未处理的待确认项时在任务栏高亮/Dock 弹跳并显示数量角标，聚焦窗口后自动清除。"
+      >
+        <Switch
+          checked={prefs.flashTaskbar}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("flashTaskbar", v)}
+          label="任务栏闪烁与角标计数"
+        />
+      </Row>
+      <Row
+        title="静音通知"
+        desc="仅显示系统通知横幅，不播放系统提示音。"
+      >
+        <Switch
+          checked={prefs.silent}
+          disabled={!prefs.enabled}
+          onChange={(v) => setPref("silent", v)}
+          label="静音通知"
+        />
+      </Row>
+
+      <div className="mt-5 flex flex-wrap items-center gap-2">
+        <button type="button" className={primary} onClick={() => void handleTest()}>
+          <Bell className="h-3.5 w-3.5" /> 发送测试通知
+        </button>
+        <button type="button" className={btn} onClick={resetPrefs}>
+          恢复默认
+        </button>
+        {testState && (
+          <span
+            className={cn(
+              "text-xs",
+              testState.ok ? "text-success" : "text-destructive",
+            )}
+          >
+            {testState.text}
+          </span>
+        )}
+      </div>
     </div>
   );
 };
@@ -379,6 +584,7 @@ export const SettingsModal: React.FC = () => {
   const tabs: Array<{ id: SettingsTab; label: string; icon: React.ReactNode }> = [
     { id: "general", label: "通用", icon: <Settings2 className="h-4 w-4" /> },
     { id: "appearance", label: "外观与主题", icon: <Palette className="h-4 w-4" /> },
+    { id: "notifications", label: "通知", icon: <Bell className="h-4 w-4" /> },
     { id: "gateway", label: "网关", icon: <Server className="h-4 w-4" /> },
     { id: "about", label: "关于与更新", icon: <Info className="h-4 w-4" /> },
   ];
@@ -410,6 +616,8 @@ export const SettingsModal: React.FC = () => {
             <GeneralPanel />
           ) : tab === "appearance" ? (
             <AppearancePanel />
+          ) : tab === "notifications" ? (
+            <NotificationsPanel />
           ) : tab === "gateway" ? (
             <GatewayPanel />
           ) : (

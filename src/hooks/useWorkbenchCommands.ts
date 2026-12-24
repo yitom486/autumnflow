@@ -72,6 +72,18 @@ export function useWorkbenchCommands(opts: {
         },
       },
       {
+        id: "auth.open",
+        title: "打开认证面板",
+        group: "会话",
+        hidden: true,
+        run: (payload) => {
+          if (typeof payload === "string" && payload.trim()) {
+            studio().setActiveAgentId(payload.trim());
+          }
+          studio().setAuthOpen(true);
+        },
+      },
+      {
         id: "workspace.openFolder", title: "打开文件夹…", group: "文件", keybinding: "Ctrl+O",
         run: () => {
           wb().openWorkspacePicker();
