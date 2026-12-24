@@ -12,6 +12,8 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.13] - 2026-12-24
+
 ### Fixed
 - 恢复长会话时先显示最近的消息，按书签直接读取上次阅读的段落。向上或向下滚到历史页边缘时按需翻页，可随时跳到最新消息。主动滚动或选择「留在最新」可停止自动定位。
 - 文件树在展开目录时按需读取，每次列目录只检查一次忽略规则，根目录的 `.gitignore` 变化时自动刷新已展开目录。切换工作区后忽略旧目录的迟到响应。工作区搜索明确指定当前目录，避免等待标准输入直至超时。
@@ -734,7 +736,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.12...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.13...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -774,3 +776,4 @@
 [0.3.8]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.8
 [0.3.11]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.11
 [0.3.12]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.12
+[0.3.13]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.13
