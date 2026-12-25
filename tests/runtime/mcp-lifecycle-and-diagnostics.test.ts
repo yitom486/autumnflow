@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -479,6 +479,168 @@ describe("MCP config normalization, BOM/Windows canonicalization, Chord import, 
       expect(serverByName(diagManualReload.servers, "wechat-archive-A")?.state).toBe("connected");
       expect(serverByName(diagManualReload.servers, "archive-materials")?.state).toBe("connected");
     } finally {
+      await manager.shutdown();
+      await kernel.close();
+      await stopMcpUiServer();
+    }
+  }, 25000);
+
+  it("waits boundedly for Codex external MCP cold-start convergence without blocking on hung servers or built-in-only sessions", async () => {
+    const wsSlow = path.join(tmpRoot, "codex-cold-start-slow");
+    const wsHang = path.join(tmpRoot, "codex-cold-start-hang");
+    const wsBare = path.join(tmpRoot, "codex-cold-start-bare");
+    fs.mkdirSync(path.join(wsSlow, ".agents"), { recursive: true });
+    fs.mkdirSync(path.join(wsHang, ".agents"), { recursive: true });
+    fs.mkdirSync(wsBare, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(wsSlow, ".agents", "mcp.json"),
+      JSON.stringify(
+        [
+          {
+            name: "wechat-archive-A",
+            command: process.execPath,
+            args: [MOCK_MCP_SERVER, "--chat", "A", "--slow-start"],
+            env: [],
+          },
+          {
+            name: "archive-materials",
+            command: process.execPath,
+            args: [MOCK_MCP_SERVER, "--materials", "--delayed-register"],
+            env: [],
+          },
+        ],
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const snapSlow = inspectProjectExtensions(wsSlow)!;
+    setProjectMcpTrust(wsSlow, true, snapSlow.mcpFingerprint!);
+
+    fs.writeFileSync(
+      path.join(wsHang, ".agents", "mcp.json"),
+      JSON.stringify(
+        [
+          {
+            name: "wechat-archive-A",
+            command: process.execPath,
+            args: [MOCK_MCP_SERVER, "--chat", "A"],
+            env: [],
+          },
+          {
+            name: "hung-mcp",
+            command: process.execPath,
+            args: [MOCK_MCP_SERVER, "--hang-start"],
+            env: [],
+          },
+        ],
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    const snapHang = inspectProjectExtensions(wsHang)!;
+    setProjectMcpTrust(wsHang, true, snapHang.mcpFingerprint!);
+
+    await startMcpUiServer(25964);
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath: path.join(tmpRoot, "codex-cold-start.sqlite"),
+      toolOutputsDir: path.join(tmpRoot, "codex-cold-start-spools"),
+    });
+    const manager = new RuntimeManager(kernel);
+    const prevReadyTimeout = process.env.AUTUMNFLOW_MCP_READY_TIMEOUT_MS;
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await manager.init();
+      await manager.upsertCustomAgent({
+        id: "mock-codex-cold",
+        name: "mock-codex-cold",
+        title: "Mock Codex Cold Start",
+        description: "Mock Codex App Server with slow/hung MCP startup",
+        homepage: null,
+        runtimeId: "codex-native",
+        command: process.execPath,
+        args: [MOCK_CODEX_SERVER, "--studio"],
+        env: {},
+        defaultCwd: wsSlow,
+        authHint: null,
+        installHint: null,
+      });
+
+      const rt = manager.getRuntime("mock-codex-cold");
+
+      // 1. Slow cold-start + delayed registration: openSession waits until both servers converge to connected
+      const convSlow = await manager.createConversation({
+        agentId: "mock-codex-cold",
+        cwd: wsSlow,
+        openImmediately: true,
+      });
+      const slowReport = rt.getSessionMcpReport(convSlow.externalSessionId!);
+      expect(slowReport?.readiness?.status).toBe("ready");
+      expect(slowReport?.readiness?.pendingServers).toEqual([]);
+      expect(slowReport?.readiness?.waitedMs).toBeGreaterThanOrEqual(150);
+
+      const diagSlow = await manager.inspectMcpDiagnostics({
+        agentId: "mock-codex-cold",
+        cwd: wsSlow,
+        conversationId: convSlow.conversationId,
+      });
+      expect(diagSlow.servers.find((s) => s.name === "wechat-archive-A")).toMatchObject({
+        state: "connected",
+        tools: ["conversation_stats", "get_context", "ranked_search", "search_messages"],
+      });
+      expect(diagSlow.servers.find((s) => s.name === "archive-materials")).toMatchObject({
+        state: "connected",
+        tools: ["list_materials", "read_material", "search_materials"],
+      });
+
+      // 2. Built-in-only session (no external MCP servers): skips readiness probing completely (0ms)
+      const convBare = await manager.createConversation({
+        agentId: "mock-codex-cold",
+        cwd: wsBare,
+        openImmediately: true,
+      });
+      const bareReport = rt.getSessionMcpReport(convBare.externalSessionId!);
+      expect(bareReport?.readiness).toEqual({
+        status: "skipped",
+        waitedMs: 0,
+        pendingServers: [],
+      });
+
+      // 3. Hung external MCP server: bounded timeout exits cleanly without throwing, warns, and keeps healthy servers usable
+      process.env.AUTUMNFLOW_MCP_READY_TIMEOUT_MS = "250";
+      warnSpy.mockClear();
+      const startedAt = Date.now();
+      const convHang = await manager.createConversation({
+        agentId: "mock-codex-cold",
+        cwd: wsHang,
+        openImmediately: true,
+      });
+      const elapsedMs = Date.now() - startedAt;
+      expect(elapsedMs).toBeLessThan(2000);
+
+      const hangReport = rt.getSessionMcpReport(convHang.externalSessionId!);
+      expect(hangReport?.readiness?.status).toBe("timed_out");
+      expect(hangReport?.readiness?.pendingServers).toEqual(["hung-mcp"]);
+      expect(
+        warnSpy.mock.calls.some((args) => String(args[0] ?? "").includes("hung-mcp")),
+      ).toBe(true);
+
+      const diagHang = await manager.inspectMcpDiagnostics({
+        agentId: "mock-codex-cold",
+        cwd: wsHang,
+        conversationId: convHang.conversationId,
+      });
+      expect(diagHang.servers.find((s) => s.name === "hung-mcp")?.state).toBe("starting");
+      expect(diagHang.servers.find((s) => s.name === "wechat-archive-A")?.state).toBe("connected");
+    } finally {
+      warnSpy.mockRestore();
+      if (prevReadyTimeout === undefined) {
+        delete process.env.AUTUMNFLOW_MCP_READY_TIMEOUT_MS;
+      } else {
+        process.env.AUTUMNFLOW_MCP_READY_TIMEOUT_MS = prevReadyTimeout;
+      }
       await manager.shutdown();
       await kernel.close();
       await stopMcpUiServer();

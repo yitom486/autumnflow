@@ -23,12 +23,13 @@ import {
   type ProjectMcpTrustStatus,
 } from "../universal/project-extensions";
 import { getStudioResourcesDir } from "../universal/studio-resource-path";
-import type {
-  LiveRuntimeMcpProbe,
-  LiveRuntimeMcpServerStatus,
-  ManagedAgentRuntime,
-  McpConfigLayer,
-  SessionMcpInjectionReport,
+import {
+  isMcpServerPendingStatus,
+  type LiveRuntimeMcpProbe,
+  type LiveRuntimeMcpServerStatus,
+  type ManagedAgentRuntime,
+  type McpConfigLayer,
+  type SessionMcpInjectionReport,
 } from "./agent-runtime";
 import { getStudioMcpHealthSnapshot, type McpHealthSnapshot } from "./mcp-health";
 
@@ -146,10 +147,15 @@ function classifyInjectedServer(
   }
   if (live) {
     const status = live.runtimeStatus.toLowerCase();
-    if (status === "starting") {
+    if (isMcpServerPendingStatus(status)) {
       return { state: "starting", reason: null };
     }
-    if (status === "failed" || status === "authenticationrequired" || status === "cancelled") {
+    if (
+      status === "failed" ||
+      status === "authenticationrequired" ||
+      status === "needs-auth" ||
+      status === "cancelled"
+    ) {
       return {
         state: "init_failed",
         reason: live.toolsError || `运行时状态: ${live.runtimeStatus}`,
@@ -432,9 +438,12 @@ export async function buildMcpDiagnostics(
     if (entries.has(live.name)) continue;
     const status = live.runtimeStatus.toLowerCase();
     const state: McpServerDiagnosticState =
-      status === "starting"
+      isMcpServerPendingStatus(status)
         ? "starting"
-        : status === "failed" || status === "authenticationrequired"
+        : status === "failed" ||
+            status === "authenticationrequired" ||
+            status === "needs-auth" ||
+            status === "cancelled"
           ? "init_failed"
           : live.toolsError
             ? "discovery_failed"

@@ -12,10 +12,54 @@ function extractMcpServers(params) {
   return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : {};
 }
 
-function buildMockMcpStatusList(servers) {
+function buildMockMcpStatusList(servers, pollCount = 1) {
   const data = [];
   for (const [name, cfg] of Object.entries(servers)) {
     const args = Array.isArray(cfg?.args) ? cfg.args : [];
+    if (args.includes("--hang-start")) {
+      data.push({
+        name,
+        runtimeStatus: "starting",
+        authStatus: "unsupported",
+        tools: {},
+        toolsError: null,
+        resources: [],
+        resourceTemplates: [],
+        serverInfo: null,
+      });
+      continue;
+    }
+    if (args.includes("--delayed-register")) {
+      if (pollCount <= 1) {
+        continue;
+      }
+      if (pollCount === 2) {
+        data.push({
+          name,
+          runtimeStatus: "starting",
+          authStatus: "unsupported",
+          tools: {},
+          toolsError: null,
+          resources: [],
+          resourceTemplates: [],
+          serverInfo: null,
+        });
+        continue;
+      }
+    }
+    if (args.includes("--slow-start") && pollCount <= 2) {
+      data.push({
+        name,
+        runtimeStatus: "starting",
+        authStatus: "unsupported",
+        tools: {},
+        toolsError: null,
+        resources: [],
+        resourceTemplates: [],
+        serverInfo: null,
+      });
+      continue;
+    }
     if (args.includes("--fail-init")) {
       data.push({
         name,
@@ -101,7 +145,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       }
       const nextId = params.threadId ?? (threadSeq === 0 ? "new-thread" : `new-thread-${threadSeq}`);
       threadSeq += 1;
-      loadedThreads.set(nextId, { mcpServers: extractMcpServers(params), cwd: params.cwd ?? cwd });
+      loadedThreads.set(nextId, {
+        mcpServers: extractMcpServers(params),
+        cwd: params.cwd ?? cwd,
+        statusPolls: 0,
+      });
       reply({ thread: { id: nextId }, model: "test-model" });
       break;
     }
@@ -113,7 +161,11 @@ for await (const line of createInterface({ input: process.stdin })) {
       // Mirror real Codex 0.178.0 behavior: calling thread/resume on an already-loaded
       // thread ignores updated config.mcp_servers until thread/unsubscribe is called first.
       if (!loadedThreads.has(tid)) {
-        loadedThreads.set(tid, { mcpServers: extractMcpServers(params), cwd: params.cwd ?? cwd });
+        loadedThreads.set(tid, {
+          mcpServers: extractMcpServers(params),
+          cwd: params.cwd ?? cwd,
+          statusPolls: 0,
+        });
       }
       reply({ thread: { id: tid }, model: "test-model" });
       break;
@@ -121,13 +173,18 @@ for await (const line of createInterface({ input: process.stdin })) {
     case "thread/fork": {
       const forkedId = `forked-thread-${++threadSeq}`;
       // Mirror real Codex 0.178.0 behavior: bare thread/fork without config.mcp_servers gets {}.
-      loadedThreads.set(forkedId, { mcpServers: extractMcpServers(params), cwd: params.cwd ?? cwd });
+      loadedThreads.set(forkedId, {
+        mcpServers: extractMcpServers(params),
+        cwd: params.cwd ?? cwd,
+        statusPolls: 0,
+      });
       reply({ thread: { id: forkedId }, model: "test-model" });
       break;
     }
     case "mcpServerStatus/list": {
       const state = params?.threadId ? loadedThreads.get(params.threadId) : null;
-      reply(buildMockMcpStatusList(state?.mcpServers ?? {}));
+      if (state) state.statusPolls += 1;
+      reply(buildMockMcpStatusList(state?.mcpServers ?? {}, state?.statusPolls ?? 1));
       break;
     }
     case "thread/items/list":

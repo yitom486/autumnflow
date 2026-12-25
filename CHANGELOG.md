@@ -11,6 +11,7 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **外部 MCP 冷启动有界就绪等待**：在支持会话级实时 MCP 状态探测的运行时（`codex-native` / `claude-sdk`）上，`ManagedAgentRuntime.openSession()` 会在注入全局/项目/会话级外部 MCP 后轮询等待其离开 `starting`/`pending`/`connecting`/`initializing` 并完成注册（默认上限 5 秒，可通过 `AUTUMNFLOW_MCP_READY_TIMEOUT_MS` 调整或置 `0` 关闭），超时仅记录告警不阻塞对话，纯内置 `studio-ui` 会话零额外开销，消除冷启动首轮工具目录尚未收敛的竞态。
 
 ## [0.3.16] - 2026-12-25
 
