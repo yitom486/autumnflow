@@ -35,6 +35,7 @@ export {
 export {
   ManagedAgentRuntime,
   CLIENT_GENERATIVE_UI_HINT,
+  isMcpServerPendingStatus,
   toAcpPromptBlocks,
   toAcpTrustedMcpRules,
   type AgentRuntimeStatusView,
@@ -43,9 +44,11 @@ export {
   type LiveRuntimeMcpServerStatus,
   type ManagedRuntimeCallbacks,
   type McpConfigLayer,
+  type McpReadinessWaitResult,
   type OpenRuntimeSessionOptions,
   type PlannedSessionMcp,
   type SessionMcpInjectionReport,
+  type SessionMcpReadinessSummary,
 } from "./agent-runtime";
 export {
   buildMcpDiagnostics,

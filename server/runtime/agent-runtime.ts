@@ -92,6 +92,49 @@ import { getStudioMcpHealthSnapshot, studioMcpHealth, type McpHealthSnapshot } f
 /** Last-resort idle ceiling for a prompt; long builds/tests may be silent for minutes. */
 const PROMPT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 
+/**
+ * Default bounded ceiling to wait for newly injected external MCP servers to finish
+ * cold-start initialization after `openSession` on runtimes with live status probing
+ * (`codex-native`, `claude-sdk`). Override with `AUTUMNFLOW_MCP_READY_TIMEOUT_MS` (`0` disables).
+ */
+const DEFAULT_MCP_READY_TIMEOUT_MS = 5_000;
+const MAX_MCP_READY_TIMEOUT_MS = 15_000;
+const DEFAULT_MCP_READY_POLL_MS = 100;
+const MIN_MCP_READY_POLL_MS = 25;
+
+const MCP_SERVER_PENDING_STATUSES = new Set([
+  "starting",
+  "pending",
+  "connecting",
+  "initializing",
+]);
+
+/** Whether a live runtime MCP server status indicates startup/initialization is still in flight. */
+export function isMcpServerPendingStatus(status: string): boolean {
+  return MCP_SERVER_PENDING_STATUSES.has(status.trim().toLowerCase());
+}
+
+function resolveMcpReadyTimeoutMs(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override)) {
+    return Math.max(0, Math.min(MAX_MCP_READY_TIMEOUT_MS, Math.floor(override)));
+  }
+  const rawEnv = process.env.AUTUMNFLOW_MCP_READY_TIMEOUT_MS?.trim();
+  if (rawEnv !== undefined && rawEnv !== "") {
+    const parsed = Number(rawEnv);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.max(0, Math.min(MAX_MCP_READY_TIMEOUT_MS, Math.floor(parsed)));
+    }
+  }
+  return DEFAULT_MCP_READY_TIMEOUT_MS;
+}
+
+function resolveMcpReadyPollMs(override?: number): number {
+  if (typeof override === "number" && Number.isFinite(override)) {
+    return Math.max(MIN_MCP_READY_POLL_MS, Math.min(1_000, Math.floor(override)));
+  }
+  return DEFAULT_MCP_READY_POLL_MS;
+}
+
 export const CLIENT_GENERATIVE_UI_HINT = [
   "【AutumnFlow 客户端交互与可视化能力 / Client Interactive UI】",
   "当前客户端已内置 `studio-ui` MCP（若工具被延迟暴露，先通过目录检索确认真实签名）。请按场景精准使用，**普通代码问答、改动说明、简单列表直接输出简洁 Markdown，不要强行套卡片**：",
@@ -176,6 +219,12 @@ export interface InjectedMcpServerRecord {
   headerKeys: string[];
 }
 
+export interface SessionMcpReadinessSummary {
+  status: "skipped" | "ready" | "timed_out" | "probe_error";
+  waitedMs: number;
+  pendingServers: string[];
+}
+
 export interface SessionMcpInjectionReport {
   sessionId: string;
   cwd: string;
@@ -186,6 +235,7 @@ export interface SessionMcpInjectionReport {
   servers: InjectedMcpServerRecord[];
   warnings: string[];
   filtered: FilteredMcpServerEntry[];
+  readiness?: SessionMcpReadinessSummary;
 }
 
 export interface LiveRuntimeMcpServerStatus {
@@ -202,6 +252,10 @@ export interface LiveRuntimeMcpProbe {
   probedAt: string | null;
   error: string | null;
   servers: LiveRuntimeMcpServerStatus[];
+}
+
+export interface McpReadinessWaitResult extends SessionMcpReadinessSummary {
+  probe: LiveRuntimeMcpProbe;
 }
 
 export interface PlannedSessionMcp {
@@ -231,6 +285,10 @@ export interface OpenRuntimeSessionOptions {
   };
   suppressReplayUpdates?: boolean;
   nativeOptions?: Record<string, unknown>;
+  /** Override bounded cold-start readiness wait ceiling for external MCP servers (`0` disables). */
+  mcpReadyTimeoutMs?: number;
+  /** Override poll interval while waiting for external MCP servers to finish cold-start. */
+  mcpReadyPollMs?: number;
 }
 
 /** Convert Durable `TrustedMcpRule[]` into `@yitom/acp-client`'s `AcpTrustedMcpRule[]`. */
@@ -905,6 +963,136 @@ export class ManagedAgentRuntime {
     return { supported: false, probedAt: null, error: null, servers: [] };
   }
 
+  /** Whether this runtime exposes a native per-session live MCP inspection RPC. */
+  supportsLiveMcpProbe(): boolean {
+    return this.profile.runtimeId === "codex-native" || this.profile.runtimeId === "claude-sdk";
+  }
+
+  /**
+   * Poll live per-session MCP status up to a bounded deadline until every expected external
+   * MCP server has left transient cold-start states (`starting`/`pending`/`connecting`/`initializing`)
+   * and been registered by the runtime. Never throws or blocks beyond `timeoutMs`.
+   */
+  async waitForSessionMcpReady(
+    sessionId: string,
+    expectedExternalNames: readonly string[],
+    options?: { timeoutMs?: number; pollMs?: number },
+  ): Promise<McpReadinessWaitResult> {
+    const emptyProbe: LiveRuntimeMcpProbe = {
+      supported: this.supportsLiveMcpProbe(),
+      probedAt: null,
+      error: null,
+      servers: [],
+    };
+    const timeoutMs = resolveMcpReadyTimeoutMs(options?.timeoutMs);
+    if (
+      expectedExternalNames.length === 0 ||
+      timeoutMs <= 0 ||
+      !this.engine?.isConnected ||
+      !sessionId.trim() ||
+      !this.supportsLiveMcpProbe()
+    ) {
+      return {
+        status: "skipped",
+        waitedMs: 0,
+        pendingServers: [],
+        probe: emptyProbe,
+      };
+    }
+
+    const pollMs = resolveMcpReadyPollMs(options?.pollMs);
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    const minFinalProbeBudgetMs = Math.min(50, timeoutMs);
+    let pendingServers = [...expectedExternalNames];
+    let lastProbe: LiveRuntimeMcpProbe = emptyProbe;
+
+    while (true) {
+      if (!this.engine?.isConnected) {
+        return {
+          status: "probe_error",
+          waitedMs: Date.now() - startedAt,
+          pendingServers,
+          probe: lastProbe,
+        };
+      }
+
+      const probeBudgetMs = Math.max(minFinalProbeBudgetMs, deadline - Date.now());
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const raceResult = await Promise.race([
+        this.inspectSessionMcpRuntime(sessionId).then((probe) => ({
+          timedOut: false as const,
+          probe,
+        })),
+        new Promise<{ timedOut: true }>((resolve) => {
+          timer = setTimeout(() => resolve({ timedOut: true }), probeBudgetMs);
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+
+      if (raceResult.timedOut) {
+        break;
+      }
+
+      const probe = raceResult.probe;
+      lastProbe = probe;
+      if (!probe.supported) {
+        return {
+          status: "skipped",
+          waitedMs: Date.now() - startedAt,
+          pendingServers: [],
+          probe,
+        };
+      }
+      if (probe.error !== null) {
+        console.warn(
+          `[AgentRuntime:${this.id}] MCP cold-start readiness probe failed for session ${sessionId}: ${probe.error}`,
+        );
+        return {
+          status: "probe_error",
+          waitedMs: Date.now() - startedAt,
+          pendingServers,
+          probe,
+        };
+      }
+
+      const liveByName = new Map(probe.servers.map((server) => [server.name, server]));
+      pendingServers = expectedExternalNames.filter((name) => {
+        const live = liveByName.get(name);
+        if (!live) return true;
+        if (live.tools.length > 0 || Boolean(live.toolsError)) return false;
+        return isMcpServerPendingStatus(live.runtimeStatus);
+      });
+
+      if (pendingServers.length === 0) {
+        return {
+          status: "ready",
+          waitedMs: Date.now() - startedAt,
+          pendingServers: [],
+          probe,
+        };
+      }
+
+      const remainingAfterProbe = deadline - Date.now();
+      if (remainingAfterProbe <= 0) {
+        break;
+      }
+      const sleepMs = Math.min(pollMs, remainingAfterProbe);
+      await new Promise<void>((resolve) => setTimeout(resolve, sleepMs));
+    }
+
+    const waitedMs = Date.now() - startedAt;
+    console.warn(
+      `[AgentRuntime:${this.id}] MCP cold-start readiness wait timed out after ${waitedMs}ms for session ${sessionId}; still pending: ${pendingServers.join(", ")}`,
+    );
+    return {
+      status: "timed_out",
+      waitedMs,
+      pendingServers,
+      probe: lastProbe,
+    };
+  }
+
   async openSession(
     options: OpenRuntimeSessionOptions = {},
   ): Promise<AcpSessionOpened & { mcpReport: SessionMcpInjectionReport }> {
@@ -945,6 +1133,32 @@ export class ManagedAgentRuntime {
       throw this.toRuntimeError(result.error);
     }
     this.hostGuard.rememberSessionRoots(result.value.sessionId, roots);
+
+    const expectedExternalNames =
+      result.value.openReport.mcpStatus === "accepted"
+        ? mcpPlan.records.filter((record) => record.source !== "builtin").map((record) => record.name)
+        : [];
+    let readiness: SessionMcpReadinessSummary = {
+      status: "skipped",
+      waitedMs: 0,
+      pendingServers: [],
+    };
+    if (expectedExternalNames.length > 0 && this.supportsLiveMcpProbe()) {
+      const waitResult = await this.waitForSessionMcpReady(
+        result.value.sessionId,
+        expectedExternalNames,
+        {
+          timeoutMs: options.mcpReadyTimeoutMs,
+          pollMs: options.mcpReadyPollMs,
+        },
+      );
+      readiness = {
+        status: waitResult.status,
+        waitedMs: waitResult.waitedMs,
+        pendingServers: waitResult.pendingServers,
+      };
+    }
+
     const mcpReport: SessionMcpInjectionReport = {
       sessionId: result.value.sessionId,
       cwd: effectiveCwd,
@@ -955,6 +1169,7 @@ export class ManagedAgentRuntime {
       servers: mcpPlan.records,
       warnings: mcpPlan.warnings,
       filtered: mcpPlan.filtered,
+      readiness,
     };
     this.sessionMcpReports.set(result.value.sessionId, mcpReport);
     return { ...result.value, mcpReport };
