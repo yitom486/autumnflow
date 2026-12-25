@@ -165,6 +165,7 @@ import { DEFAULT_RESTORE_SETTLE_WINDOW_MS, useStickToBottom } from "@/hooks/useS
 import { resetStreamPacing } from "@/lib/scroll-follow";
 import { WallpaperLayer } from "@/components/universal/WallpaperLayer";
 import { cn } from "@/lib/utils";
+import { useCopy } from "@/lib/hooks/use-copy";
 import { MessageScroller } from "@/components/primitives/MessageScroller";
 import { ActionSwap, MagneticButton } from "@/components/atoms/MotionButtons";
 import { Citations, type CitationItem } from "@/components/primitives/Citations";
@@ -494,7 +495,6 @@ const AssistantMessageView: React.FC = React.memo(() => {
   const messageId = useAuiState((s) => s.message.id);
   const running = useAuiState((s) => s.message.status?.type === "running");
   const threadRunning = useAuiState((s) => s.thread.isRunning);
-  const isCopied = useAuiState((s) => s.message.isCopied);
   const {
     agentName,
     cwd,
@@ -519,6 +519,27 @@ const AssistantMessageView: React.FC = React.memo(() => {
     () => partitionTurnContent(acp?.content || "", acp?.progressContent, (acp?.toolCalls?.length ?? 0) > 0),
     [acp?.content, acp?.progressContent, acp?.toolCalls]
   );
+
+  const copyableText = React.useMemo(
+    () => stripGenerativeToolPlaceholders(conclusion || acp?.content || ""),
+    [conclusion, acp?.content],
+  );
+  const copyableTextRef = React.useRef(copyableText);
+  copyableTextRef.current = copyableText;
+  const writeAssistantClipboard = React.useCallback(async () => {
+    const text = copyableTextRef.current;
+    if (!text) throw new Error("Nothing to copy");
+    if (window.autumnflow?.workbench?.copyText) {
+      await window.autumnflow.workbench.copyText(text);
+    } else if (navigator.clipboard) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      throw new Error("Clipboard API unavailable");
+    }
+  }, []);
+  const { copied: isCopied, copy: handleCopyAssistant } = useCopy({
+    onCopy: writeAssistantClipboard,
+  });
 
   // 本轮实际改动过的文件与增删行预统计（兼容标准 ACP diff、Codex changes、Antigravity edit/write 等），去重保序。
   const edits = React.useMemo(() => turnEdits(acp?.toolCalls ?? [], cwd), [acp?.toolCalls, cwd]);
@@ -722,7 +743,11 @@ const AssistantMessageView: React.FC = React.memo(() => {
       data-message-id={messageId}
       data-preview-text=""
       data-from="assistant"
-      className={cn("w-full group", enterAnimation(messageId, acp?.seenAt))}
+      className={cn(
+        "w-full group",
+        !running && !isLatestMessage && "[contain-intrinsic-size:auto_240px] [content-visibility:auto]",
+        enterAnimation(messageId, acp?.seenAt),
+      )}
       onAnimationEnd={handleEnterAnimationEnd(messageId)}
     >
       <MessageContent className="w-full min-w-0 max-w-full">
@@ -965,66 +990,69 @@ const AssistantMessageView: React.FC = React.memo(() => {
         </>
 
         {/* 固定 h-7 槽位：bar 的挂载/卸载只换透明度，不挤布局；
-            hover 时官方 Floating 模式以 data-floating 浮层盖在卡内 */}
+            hover 时官方 Floating 模式以 data-floating 浮层盖在卡内。
+            不再对整条 ActionBar 传 hideWhenRunning，避免流式期间隐藏当前与历史气泡的复制按钮；
+            仅对会改写轮次的重新生成/分支/回溯按钮在运行期隐藏。 */}
         <div className="flex items-center gap-1 h-7 text-muted-foreground select-none">
           <BranchPickerView />
           <ActionBarPrimitive.Root
-            hideWhenRunning
             autohide="not-last"
             autohideFloat="always"
             className="flex items-center gap-1 data-[floating=true]:absolute data-[floating=true]:bottom-2 data-[floating=true]:left-3 data-[floating=true]:z-10 data-[floating=true]:rounded-full data-[floating=true]:border data-[floating=true]:border-border data-[floating=true]:bg-card/95 data-[floating=true]:px-1.5 data-[floating=true]:py-1 data-[floating=true]:shadow-md data-[floating=true]:backdrop-blur"
           >
-            <ActionBarPrimitive.Copy asChild>
-              <MagneticButton
-                strength={0.2}
-                onClick={() => {
-                  const toCopy = stripGenerativeToolPlaceholders(conclusion || acp?.content || "");
-                  if (toCopy) {
-                    navigator.clipboard.writeText(toCopy).catch(() => {});
-                  }
-                }}
-                className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
-                title="复制最终结论"
-              >
-                <ActionSwap stateKey={isCopied ? "copied" : "idle"}>
-                  {isCopied ? <Check className="w-3.5 h-3.5 text-success" /> : <Copy className="w-3.5 h-3.5" />}
-                </ActionSwap>
-              </MagneticButton>
-            </ActionBarPrimitive.Copy>
-            <ActionBarPrimitive.Reload asChild>
-              <MagneticButton
-                strength={0.2}
-                className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors"
-                title="重新生成"
-              >
-                <RefreshCw className="w-3.5 h-3.5" />
-              </MagneticButton>
-            </ActionBarPrimitive.Reload>
-            {acp.entryId != null && capabilities?.fork === "checkpoint" && onForkAtEntry && (
-              <MagneticButton
-                strength={0.2}
-                onClick={() => void onForkAtEntry(acp.entryId!)}
-                className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
-                title="从此检查点创建分支会话"
-              >
-                <GitFork className="w-3.5 h-3.5" />
-              </MagneticButton>
-            )}
-            {acp.entryId != null && capabilities?.rewind && onRewindToEntry && (
-              <MagneticButton
-                strength={0.2}
-                onClick={() => void onRewindToEntry(acp.entryId!, false)}
-                className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
-                title={
-                  sessionControls?.rewind === "conversation"
-                    ? "回溯对话至此检查点（不修改工作区文件）"
-                    : sessionControls?.rewind === "files"
-                      ? "回滚工作区文件至此检查点"
-                      : "回溯至此检查点"
-                }
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-              </MagneticButton>
+            <MagneticButton
+              strength={0.2}
+              disabled={!copyableText}
+              data-copied={isCopied ? "true" : undefined}
+              onClick={() => {
+                if (copyableText) void handleCopyAssistant();
+              }}
+              className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+              title={running ? "复制当前已生成内容" : "复制最终结论"}
+              aria-label={running ? "复制当前已生成内容" : "复制最终结论"}
+            >
+              <ActionSwap stateKey={isCopied ? "copied" : "idle"}>
+                {isCopied ? <Check className="w-3.5 h-3.5 text-success" /> : <Copy className="w-3.5 h-3.5" />}
+              </ActionSwap>
+            </MagneticButton>
+            {!threadRunning && (
+              <>
+                <ActionBarPrimitive.Reload asChild>
+                  <MagneticButton
+                    strength={0.2}
+                    className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors"
+                    title="重新生成"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                  </MagneticButton>
+                </ActionBarPrimitive.Reload>
+                {acp.entryId != null && capabilities?.fork === "checkpoint" && onForkAtEntry && (
+                  <MagneticButton
+                    strength={0.2}
+                    onClick={() => void onForkAtEntry(acp.entryId!)}
+                    className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
+                    title="从此检查点创建分支会话"
+                  >
+                    <GitFork className="w-3.5 h-3.5" />
+                  </MagneticButton>
+                )}
+                {acp.entryId != null && capabilities?.rewind && onRewindToEntry && (
+                  <MagneticButton
+                    strength={0.2}
+                    onClick={() => void onRewindToEntry(acp.entryId!, false)}
+                    className="p-1.5 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors cursor-pointer"
+                    title={
+                      sessionControls?.rewind === "conversation"
+                        ? "回溯对话至此检查点（不修改工作区文件）"
+                        : sessionControls?.rewind === "files"
+                          ? "回滚工作区文件至此检查点"
+                          : "回溯至此检查点"
+                    }
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                  </MagneticButton>
+                )}
+              </>
             )}
           </ActionBarPrimitive.Root>
         </div>

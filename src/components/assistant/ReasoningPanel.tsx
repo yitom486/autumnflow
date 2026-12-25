@@ -102,11 +102,17 @@ export const ReasoningPanel: React.FC<ReasoningPanelProps> = memo(
     useEffect(() => {
       if (!isThinkingLive || !thoughtTiming?.startedAt) return;
       const start = thoughtTiming.startedAt;
-      setLiveElapsedMs(Math.max(0, Date.now() - start));
-      const timer = setInterval(() => {
+      const tick = () => {
+        if (typeof document !== "undefined" && document.hidden) return;
         setLiveElapsedMs(Math.max(0, Date.now() - start));
-      }, 200);
-      return () => clearInterval(timer);
+      };
+      tick();
+      const timer = setInterval(tick, 200);
+      document.addEventListener("visibilitychange", tick);
+      return () => {
+        clearInterval(timer);
+        document.removeEventListener("visibilitychange", tick);
+      };
     }, [isThinkingLive, thoughtTiming?.startedAt]);
 
     const settledMs =

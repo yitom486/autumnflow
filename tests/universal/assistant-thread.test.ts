@@ -1103,4 +1103,59 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("keeps one-click copy enabled on the streaming assistant bubble and copies current text while hiding mutating actions", async () => {
+    const writeText = vi.fn(async () => {});
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    try {
+      const { el } = await mountView({
+        messages: [
+          { id: "u-1", role: "user", content: "第一个问题", timestamp: "16:00" },
+          { id: "a-prev", role: "assistant", content: "上一轮的回答内容", timestamp: "16:01", isStreaming: false },
+          { id: "u-2", role: "user", content: "第二个问题", timestamp: "16:02" },
+          {
+            id: "a-live",
+            role: "assistant",
+            content: "正在回答中的一半正文内容",
+            timestamp: "16:02",
+            isStreaming: true,
+          },
+        ],
+        isRunning: true,
+      });
+
+      const streamingCopyBtn = el.querySelector<HTMLButtonElement>('button[title="复制当前已生成内容"]');
+      expect(streamingCopyBtn).not.toBeNull();
+      expect(streamingCopyBtn?.disabled).toBe(false);
+
+      // Mutating turn actions stay hidden while the thread is running.
+      expect(el.querySelector('button[title="重新生成"]')).toBeNull();
+
+      await act(async () => {
+        streamingCopyBtn!.click();
+      });
+      expect(writeText).toHaveBeenCalledWith("正在回答中的一半正文内容");
+
+      // Hovering an earlier completed assistant bubble while a new turn is running
+      // still surfaces its copy button (no longer blocked by ActionBarPrimitive hideWhenRunning).
+      const prevBubble = el.querySelector<HTMLElement>('[data-message-id="a-prev"]');
+      expect(prevBubble).not.toBeNull();
+      await act(async () => {
+        prevBubble!.dispatchEvent(new MouseEvent("mouseenter", { bubbles: true }));
+      });
+      const prevCopyBtn = prevBubble!.querySelector<HTMLButtonElement>('button[title="复制最终结论"]');
+      expect(prevCopyBtn).not.toBeNull();
+      expect(prevCopyBtn?.disabled).toBe(false);
+      await act(async () => {
+        prevCopyBtn!.click();
+      });
+      expect(writeText).toHaveBeenLastCalledWith("上一轮的回答内容");
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
 });

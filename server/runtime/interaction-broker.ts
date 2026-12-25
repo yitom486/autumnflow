@@ -476,6 +476,16 @@ export class InteractionBroker {
     return false;
   }
 
+  hasPendingForAgent(agentId: string): boolean {
+    for (const pending of this.pendingPermissions.values()) {
+      if (pending.agentId === agentId) return true;
+    }
+    for (const pending of this.pendingElicitations.values()) {
+      if (pending.agentId === agentId && !pending.accepted) return true;
+    }
+    return false;
+  }
+
   cancelPendingForConversation(conversationId: number): void {
     for (const [, pending] of [...this.pendingPermissions.entries()]) {
       if (pending.conversationId === conversationId) {

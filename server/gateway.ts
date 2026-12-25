@@ -14,6 +14,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { staticFileResponse } from "./static-files";
 import { stopMcpUiServer } from "./universal/mcp-ui-server";
+import { closeAllWorkspaceWatchers } from "./universal/http/files";
 import { getObservability } from "./observability";
 import { errorMessage } from "./universal/errors";
 
@@ -123,6 +124,9 @@ export function buildApp() {
 }
 
 export async function shutdownBridges() {
+  await closeAllWorkspaceWatchers().catch((err) => {
+    console.warn(`[Server] 关闭工作区文件监听失败: ${(err as Error)?.message || err}`);
+  });
   // When attached to a persistent out-of-process daemon, detaching the gateway
   // must NEVER terminate StudioCore or running ACP agent turns.
   if (getActiveDaemonClient()) {

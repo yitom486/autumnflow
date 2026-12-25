@@ -93,6 +93,7 @@ export interface SessionTerminal {
   open: boolean;
   floating: boolean;
   height?: number;
+  lastActiveAt?: number;
   request?: { cwd: string | null; command?: string };
 }
 

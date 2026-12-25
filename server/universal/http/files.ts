@@ -696,53 +696,155 @@ filesRouter.post("/delete", jsonBody(deleteBody), handle(async (c) => {
   return json({ ok: true, path: rel, trashed: where });
 }));
 
-// GET /watch?cwd= : SSE，推送 { type: add|change|unlink|addDir|unlinkDir, path }（100ms 合并）
+interface WatchSubscriber {
+  send: (obj: unknown) => void;
+}
+
+interface SharedWorkspaceWatcher {
+  root: string;
+  subscribers: Set<WatchSubscriber>;
+  watcher: { close(): Promise<void> } | null;
+  pending: Array<{ type: string; path: string }>;
+  batchTimer: ReturnType<typeof setTimeout> | null;
+  closed: boolean;
+}
+
+const sharedWorkspaceWatchers = new Map<string, SharedWorkspaceWatcher>();
+
+export function getActiveWorkspaceWatcherCount(): number {
+  return sharedWorkspaceWatchers.size;
+}
+
+export async function closeAllWorkspaceWatchers(): Promise<void> {
+  const entries = [...sharedWorkspaceWatchers.values()];
+  sharedWorkspaceWatchers.clear();
+  await Promise.allSettled(
+    entries.map(async (entry) => {
+      entry.closed = true;
+      if (entry.batchTimer) {
+        clearTimeout(entry.batchTimer);
+        entry.batchTimer = null;
+      }
+      entry.subscribers.clear();
+      await entry.watcher?.close();
+    }),
+  );
+}
+
+function disposeSharedWatcherIfUnused(entry: SharedWorkspaceWatcher): void {
+  if (entry.closed || entry.subscribers.size > 0) return;
+  entry.closed = true;
+  if (sharedWorkspaceWatchers.get(entry.root) === entry) {
+    sharedWorkspaceWatchers.delete(entry.root);
+  }
+  if (entry.batchTimer) {
+    clearTimeout(entry.batchTimer);
+    entry.batchTimer = null;
+  }
+  void entry.watcher?.close();
+}
+
+// GET /watch?cwd= : SSE，按工作区根目录引用计数共享单一 chokidar watcher，推送 { type: batch, events }（100ms 合并）
 filesRouter.get("/watch", handle(async (c) => {
   const root = resolveRoot(c.req.query("cwd") || "");
-  const { watch } = await import("chokidar");
+  const [{ watch }, loadedIgnore] = await Promise.all([
+    import("chokidar"),
+    loadIgnore(root),
+  ]);
   const enc = new TextEncoder();
   // chokidar 的 ignored 是同步回调，所以规则要先读出来（按 mtime 缓存）。
-  const ignoreMatcher = (await loadIgnore(root)) ?? ignore();
-  let watcher: Awaited<ReturnType<typeof watch>> | null = null;
-  let timer: ReturnType<typeof setTimeout> | null = null;
+  const ignoreMatcher = loadedIgnore ?? ignore();
+
+  let shared = sharedWorkspaceWatchers.get(root);
+  if (!shared || shared.closed) {
+    const entry: SharedWorkspaceWatcher = {
+      root,
+      subscribers: new Set<WatchSubscriber>(),
+      watcher: null,
+      pending: [],
+      batchTimer: null,
+      closed: false,
+    };
+    const broadcast = (obj: unknown) => {
+      for (const sub of [...entry.subscribers]) {
+        sub.send(obj);
+      }
+    };
+    const watcher = watch(root, {
+      ignoreInitial: true,
+      ignored: (p: string) => shouldIgnoreWatchPath(root, p, ignoreMatcher),
+      awaitWriteFinish: { stabilityThreshold: 120, pollInterval: 60 },
+      depth: 12,
+    });
+    watcher.on("all", (type: string, p: string) => {
+      if (entry.closed) return;
+      const rel = path.relative(root, p).split(path.sep).join("/");
+      if (rel === ".gitignore") ignoreCache.delete(root);
+      else if (rel.endsWith("/.gitignore")) nestedIgnoreCache.delete(path.dirname(p));
+      entry.pending.push({ type, path: rel });
+      if (!entry.batchTimer) {
+        entry.batchTimer = setTimeout(() => {
+          entry.batchTimer = null;
+          if (entry.closed) return;
+          const batch = entry.pending;
+          entry.pending = [];
+          if (batch.length > 0) broadcast({ type: "batch", events: batch });
+        }, 100);
+      }
+    });
+    watcher.on("error", (e: unknown) => {
+      if (!entry.closed) broadcast({ type: "error", error: String((e as Error)?.message || e) });
+    });
+    entry.watcher = watcher;
+    sharedWorkspaceWatchers.set(root, entry);
+    shared = entry;
+  }
+
   let ping: ReturnType<typeof setInterval> | null = null;
-  let pending: Array<{ type: string; path: string }> = [];
+  let subscriber: WatchSubscriber | null = null;
+  let unsubscribed = false;
+
+  const unsubscribe = () => {
+    if (unsubscribed) return;
+    unsubscribed = true;
+    if (ping) {
+      clearInterval(ping);
+      ping = null;
+    }
+    if (subscriber && shared) {
+      shared.subscribers.delete(subscriber);
+      disposeSharedWatcherIfUnused(shared);
+      subscriber = null;
+    }
+  };
+
   const stream = new ReadableStream({
     start(controller) {
       const send = (obj: unknown) => {
-        try { controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`)); } catch {}
+        if (unsubscribed) return;
+        try {
+          controller.enqueue(enc.encode(`data: ${JSON.stringify(obj)}\n\n`));
+        } catch {
+          unsubscribe();
+        }
       };
+      subscriber = { send };
+      shared.subscribers.add(subscriber);
       send({ type: "ready", root });
-      watcher = watch(root, {
-        ignoreInitial: true,
-        ignored: (p: string) => shouldIgnoreWatchPath(root, p, ignoreMatcher),
-        awaitWriteFinish: { stabilityThreshold: 80, pollInterval: 20 },
-        depth: 20,
-      });
-      watcher.on("all", (type: string, p: string) => {
-        const rel = path.relative(root, p).split(path.sep).join("/");
-        if (rel === ".gitignore") ignoreCache.delete(root);
-        else if (rel.endsWith("/.gitignore")) nestedIgnoreCache.delete(path.dirname(p));
-        pending.push({ type, path: rel });
-        if (!timer) timer = setTimeout(() => {
-          timer = null;
-          const batch = pending; pending = [];
-          send({ type: "batch", events: batch });
-        }, 100);
-      });
-      watcher.on("error", (e: unknown) => send({ type: "error", error: String((e as Error)?.message || e) }));
       ping = setInterval(() => send({ type: "ping" }), 25_000);
+      ping.unref?.();
     },
     cancel() {
-      if (timer) clearTimeout(timer);
-      if (ping) clearInterval(ping);
-      void watcher?.close();
+      unsubscribe();
     },
   });
-  c.req.raw.signal?.addEventListener("abort", () => {
-    if (ping) clearInterval(ping);
-    void watcher?.close();
-  });
+
+  if (c.req.raw.signal?.aborted) {
+    unsubscribe();
+  } else {
+    c.req.raw.signal?.addEventListener("abort", unsubscribe, { once: true });
+  }
+
   return new Response(stream, {
     headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", Connection: "keep-alive" },
   });

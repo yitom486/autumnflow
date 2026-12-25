@@ -72,10 +72,26 @@ export const createSessionSlice: StateCreator<StudioState, [], [], SessionSlice>
           sessions = {
             ...sessions,
             ...(terminal === draft?.terminal ? { [DRAFT_KEY]: { ...draft, terminal: undefined } } : {}),
-            [key]: { ...sessions[key], terminal: { ...terminal, storageKey: key, restoreFrom: source.storageKey } },
+            [key]: {
+              ...sessions[key],
+              terminal: {
+                ...terminal,
+                storageKey: key,
+                restoreFrom: source.storageKey,
+                lastActiveAt: Date.now(),
+              },
+            },
           };
         }
         if (!stillHere) return { sessions };
+      } else if (sessions[key]?.terminal) {
+        sessions = {
+          ...sessions,
+          [key]: {
+            ...sessions[key],
+            terminal: { ...sessions[key].terminal, lastActiveAt: Date.now() },
+          },
+        };
       }
       return {
         navigation: s.navigation + 1,
@@ -96,13 +112,20 @@ export const createSessionSlice: StateCreator<StudioState, [], [], SessionSlice>
         floating: false,
       };
       return patchSessionIn(s, null, {
-        terminal: { ...terminal, open: open ?? !current?.open, request },
+        terminal: {
+          ...terminal,
+          open: open ?? !current?.open,
+          lastActiveAt: Date.now(),
+          request,
+        },
       });
     }),
   updateTerminal: (id, patch) =>
     set((s) => {
       const terminal = sessionOf(s).terminal;
-      return terminal?.id === id ? patchSessionIn(s, null, { terminal: { ...terminal, ...patch } }) : s;
+      return terminal?.id === id
+        ? patchSessionIn(s, null, { terminal: { ...terminal, ...patch, lastActiveAt: Date.now() } })
+        : s;
     }),
   setDraft: (text, key) => set((s) => (sessionOf(s, key).draft === text ? s : patchSessionIn(s, key, { draft: text }))),
   setAttachments: (a, key) => set((s) => patchSessionIn(s, key, { attachments: a })),

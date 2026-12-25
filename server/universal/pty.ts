@@ -25,6 +25,7 @@ import type { WebSocket } from "ws";
 import { gatewayAuthHeaders } from "./security";
 import { parseWslCwd, ptySpawnForCwd } from "./wsl";
 import { resolveInteractiveShell } from "./platform/shell";
+import { applyAdaptiveBuildEnv } from "./resource-limits";
 import { errorMessage } from "./errors";
 
 export const PTY_PATH = "/api/universal/terminal/pty";
@@ -215,7 +216,7 @@ export function createPtySession(
     cols: size0.cols,
     rows: size0.rows,
     // 全量继承：Windows 丢 SystemRoot 会导致 PowerShell 启动失败（8009001d）。
-    env: { ...process.env, TERM: "xterm-256color", ...launch?.env, ...hooks?.env },
+    env: applyAdaptiveBuildEnv({ ...process.env, TERM: "xterm-256color", ...launch?.env, ...hooks?.env }),
   });
   let child: ReturnType<PtySpawner>;
   try {

@@ -19,11 +19,14 @@ function asRecord(value: unknown): JsonRecord | undefined {
     : undefined;
 }
 
+export const SHIKI_LIGHT_THEME = "github-light-high-contrast";
+export const SHIKI_DARK_THEME = "github-dark-default";
+
 /**
  * Short aliases / legacy ids -> canonical shiki language ids.
  * `guessLanguage()` already emits canonical ids; this covers direct callers.
  */
-function normalizeLang(raw: string): string {
+export function normalizeShikiLanguage(raw: string): string {
   const l = (raw || "").trim().toLowerCase();
   const map: Record<string, string> = {
     ts: "typescript",
@@ -34,13 +37,31 @@ function normalizeLang(raw: string): string {
     mjs: "javascript",
     jsx: "jsx",
     tsx: "tsx",
+    jsonc: "json",
+    json5: "json",
     md: "markdown",
     sh: "bash",
     shell: "bash",
+    shellscript: "bash",
     zsh: "bash",
     yml: "yaml",
     py: "python",
+    py3: "python",
     rs: "rust",
+    golang: "go",
+    patch: "diff",
+    ps1: "powershell",
+    pwsh: "powershell",
+    "c++": "cpp",
+    cc: "cpp",
+    cxx: "cpp",
+    hpp: "cpp",
+    h: "c",
+    cs: "csharp",
+    scss: "css",
+    less: "css",
+    htm: "html",
+    svg: "xml",
     text: "plaintext",
     txt: "plaintext",
     plain: "plaintext",
@@ -81,6 +102,13 @@ const LANG_LOADERS: Record<string, () => Promise<unknown>> = {
   vue: () => import("@shikijs/langs/vue"),
 };
 
+export const SHIKI_SUPPORTED_LANGUAGES: readonly string[] = Object.keys(LANG_LOADERS);
+
+export function isSupportedShikiLanguage(lang: string): boolean {
+  const normalized = normalizeShikiLanguage(lang);
+  return normalized in LANG_LOADERS;
+}
+
 const THEME_LOADERS: Record<string, () => Promise<unknown>> = {
   "github-dark-default": () => import("@shikijs/themes/github-dark-default"),
   "github-light-high-contrast": () => import("@shikijs/themes/github-light-high-contrast"),
@@ -116,6 +144,12 @@ export function patchLightThemeComments(theme: unknown): unknown {
 }
 
 let highlighterPromise: Promise<HighlighterCore> | null = null;
+let loadedHighlighter: HighlighterCore | null = null;
+
+/** Returns the singleton Shiki highlighter synchronously if already initialized. */
+export function getLoadedHighlighterSync(): HighlighterCore | null {
+  return loadedHighlighter;
+}
 
 export async function getHighlighter(): Promise<HighlighterCore> {
   if (!highlighterPromise) {
@@ -125,21 +159,24 @@ export async function getHighlighter(): Promise<HighlighterCore> {
         import("shiki/engine/javascript"),
       ]);
       const [darkMod, lightMod, tsMod] = await Promise.all([
-        THEME_LOADERS["github-dark-default"](),
-        THEME_LOADERS["github-light-high-contrast"](),
+        THEME_LOADERS[SHIKI_DARK_THEME](),
+        THEME_LOADERS[SHIKI_LIGHT_THEME](),
         LANG_LOADERS["typescript"](),
       ]);
-      return createHighlighterCore({
+      const hl = await createHighlighterCore({
         langs: [unwrapGrammar(tsMod) as LanguageRegistration],
         themes: [
           unwrapGrammar(darkMod) as ThemeRegistrationAny,
           patchLightThemeComments(unwrapGrammar(lightMod)) as ThemeRegistrationAny,
         ],
-        engine: createJavaScriptRegexEngine(),
+        engine: createJavaScriptRegexEngine({ forgiving: true }),
       });
+      loadedHighlighter = hl;
+      return hl;
     })().catch((err) => {
       console.error("[shiki-highlighter] init failed, falling back to plaintext:", err);
       highlighterPromise = null;
+      loadedHighlighter = null;
       throw err;
     });
   }
@@ -147,7 +184,7 @@ export async function getHighlighter(): Promise<HighlighterCore> {
 }
 
 export async function ensureLanguage(hl: HighlighterCore, lang: string): Promise<string> {
-  const normalized = normalizeLang(lang);
+  const normalized = normalizeShikiLanguage(lang);
   if (normalized === "plaintext") return "plaintext";
   try {
     const loaded: string[] =

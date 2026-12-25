@@ -20,8 +20,16 @@ export const LiveElapsed: React.FC<{ startedAt?: number; completedAt?: number }>
   const live = startedAt != null && completedAt == null;
   React.useEffect(() => {
     if (!live) return;
-    const t = setInterval(() => setTick((n) => n + 1), 500);
-    return () => clearInterval(t);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setTick((n) => n + 1);
+    };
+    const t = setInterval(tick, 500);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      clearInterval(t);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [live, startedAt]);
   if (startedAt == null) return null;
   const ms = (completedAt ?? Date.now()) - startedAt;

@@ -95,12 +95,17 @@ const ElapsedCapsuleTimer: React.FC<{ startedAt?: number; paused: boolean }> = R
     if (paused) return;
     const start = startedAt || Date.now();
     const update = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
       const next = Math.max(0, Math.floor((Date.now() - start) / 100) / 10);
       setElapsed((prev) => (prev === next ? prev : next));
     };
     update();
     const timer = setInterval(update, 250);
-    return () => clearInterval(timer);
+    document.addEventListener("visibilitychange", update);
+    return () => {
+      clearInterval(timer);
+      document.removeEventListener("visibilitychange", update);
+    };
   }, [startedAt, paused]);
 
   return (

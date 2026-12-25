@@ -60,6 +60,9 @@ interface Window {
       ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       selectTab: (tabId: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       closeTab: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      closeConversationTabs?: (
+        conversationId: number,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       setViewportPreset: (
         preset: import("../shared/browser-types").BrowserViewportPreset,
         tabId?: string,

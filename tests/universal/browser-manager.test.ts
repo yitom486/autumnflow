@@ -278,4 +278,85 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       manager.dispose();
     }
   });
+
+  it("attaches CDP domains lazily, evicts overflow/idle hidden tabs, and closes conversation tabs on delete", async () => {
+    let clock = 1_000_000;
+    const win = new MockBrowserWindow();
+    const manager = new DesktopBrowserManager(
+      {
+        getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+        broadcastState: () => {},
+        notifyAgentOpenedBrowser: () => {},
+      },
+      {
+        maxTabs: 3,
+        idleTabTtlMs: 60_000,
+        sweepIntervalMs: 0,
+        now: () => clock,
+      },
+    );
+
+    try {
+      // 1. User-opened tab should NOT eagerly attach CDP debugger or enable 5 domains.
+      await manager.uiOpen("http://127.0.0.1:3001/", { conversationId: 1 });
+      const userView = createdViews[0]!;
+      expect(userView.webContents.debugger.attach).not.toHaveBeenCalled();
+
+      // Opening console lazily attaches ONLY Runtime + Network.
+      manager.uiGetConsole("btab-1");
+      expect(userView.webContents.debugger.attach).toHaveBeenCalledTimes(1);
+      const userMethods = userView.webContents.debugger.sendCommand.mock.calls.map((c) => c[0]);
+      expect(userMethods).toEqual(["Runtime.enable", "Network.enable"]);
+
+      // 2. Agent-opened tab attaches ONLY Runtime + Network initially; Accessibility attaches on snapshot.
+      clock += 1_000;
+      await manager.executeCommand({
+        action: "open",
+        url: "http://127.0.0.1:3002/",
+        conversationId: 2,
+      });
+      const agentView = createdViews[1]!;
+      const initialAgentMethods = agentView.webContents.debugger.sendCommand.mock.calls.map((c) => c[0]);
+      expect(initialAgentMethods).toEqual(["Runtime.enable", "Network.enable"]);
+
+      await manager.executeCommand({
+        action: "snapshot",
+        tabId: "btab-2",
+        conversationId: 2,
+      });
+      const afterSnapMethods = agentView.webContents.debugger.sendCommand.mock.calls.map((c) => c[0]);
+      expect(afterSnapMethods).toContain("Accessibility.enable");
+      expect(afterSnapMethods).not.toContain("DOM.enable");
+
+      // 3. Dock btab-1 visible so it is protected; open btab-3 and btab-4 (exceeds maxTabs=3) -> btab-2 evicted!
+      const box: BrowserBounds = { x: 0, y: 0, width: 800, height: 600 };
+      manager.setDockedViewport(
+        win as unknown as import("electron").BrowserWindow,
+        box,
+        true,
+        { tabId: "btab-1", ownerId: "pane-1" },
+      );
+      clock += 1_000;
+      await manager.uiOpen("http://127.0.0.1:3003/", { conversationId: 3 });
+      clock += 1_000;
+      await manager.uiOpen("http://127.0.0.1:3004/", { conversationId: 4 });
+
+      const remainingIds = manager.getState().tabs.map((t) => t.tabId);
+      expect(remainingIds).toEqual(["btab-1", "btab-3", "btab-4"]);
+      expect(agentView.webContents.close).toHaveBeenCalledTimes(1);
+
+      // 4. Advance clock past idleTabTtlMs -> hidden btab-3 & btab-4 are reaped; visible btab-1 survives.
+      clock += 65_000;
+      const reaped = manager.reapIdleTabs(clock);
+      expect(reaped).toEqual(["btab-3", "btab-4"]);
+      expect(manager.getState().tabs.map((t) => t.tabId)).toEqual(["btab-1"]);
+
+      // 5. Deleting conversation 1 closes btab-1 even while docked.
+      manager.closeTabsForConversation(1);
+      expect(manager.getState().tabs).toEqual([]);
+      expect(userView.webContents.close).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.dispose();
+    }
+  });
 });

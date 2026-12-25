@@ -261,7 +261,7 @@ export const TerminalDrawer: React.FC<TerminalDrawerProps> = ({
         fontFamily: "'JetBrains Mono', 'Fira Code', Consolas, monospace",
         fontSize: 12,
         lineHeight: 1.25,
-        scrollback: 5000,
+        scrollback: 2500,
         theme: buildXtermTheme(vars, isLightTerminalTheme()),
         // term.unicode（下面的 Unicode11Addon 要用）在 xterm 6 里属于 proposed API，
         // 不开这个开关会直接抛错，整个界面掉进 ErrorBoundary。

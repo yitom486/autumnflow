@@ -183,12 +183,15 @@ export const BrowserPane: React.FC = () => {
     }
   }, [api, activeTab]);
 
+  const activeTabId = activeTab?.tabId ?? null;
+  const activeTabErrorSig = `${activeTab?.consoleErrorCount ?? 0}:${activeTab?.networkErrorCount ?? 0}:${activeTab?.url ?? ""}`;
+
   useEffect(() => {
-    if (!consoleOpen) return;
+    if (!consoleOpen || !activeTabId) return;
     void refreshConsole();
-    const timer = setInterval(() => void refreshConsole(), 1500);
+    const timer = setInterval(() => void refreshConsole(), 3000);
     return () => clearInterval(timer);
-  }, [consoleOpen, refreshConsole]);
+  }, [consoleOpen, activeTabId, activeTabErrorSig, refreshConsole]);
 
   // Keep Electron WebContentsView bounds glued to our viewport placeholder div,
   // scoped strictly to this conversation's resolved `activeTab` and this mount's `ownerId`.

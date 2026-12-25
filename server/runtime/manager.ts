@@ -136,6 +136,33 @@ interface ReplayEntryCollector {
   updates: Record<string, unknown>[];
 }
 
+export interface RuntimeManagerIdleOptions {
+  /** Auto-disconnect idle connected agent runtimes after this many ms (`0` disables). Default: 15 min. */
+  runtimeIdleTtlMs?: number;
+  /** Auto-close idle opened remote sessions after this many ms (`0` disables). Default: 20 min. */
+  sessionIdleTtlMs?: number;
+  /** Max simultaneously opened remote sessions per runtime (`0` disables cap). Default: 12. */
+  maxOpenSessionsPerRuntime?: number;
+  /** Periodic idle-reap interval in ms (`0` disables timer). Default: 60s. */
+  sweepIntervalMs?: number;
+}
+
+export interface IdleReapReport {
+  closedSessions: number[];
+  disconnectedRuntimes: string[];
+}
+
+const DEFAULT_RUNTIME_IDLE_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_SESSION_IDLE_TTL_MS = 20 * 60 * 1000;
+const DEFAULT_MAX_OPEN_SESSIONS_PER_RUNTIME = 4;
+const DEFAULT_IDLE_SWEEP_INTERVAL_MS = 60 * 1000;
+
+function readNonNegativeIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
 export class RuntimeManager {
   readonly kernel: AutumnFlowDurableKernel;
 
@@ -150,6 +177,10 @@ export class RuntimeManager {
   private readonly openedSessionAgents = new Map<number, string>();
   /** `conversationId` -> effective MCP servers fingerprint applied when opened */
   private readonly openedSessionMcpFingerprints = new Map<number, string>();
+  /** `conversationId` -> last activity timestamp (ms) for idle remote-session reaping */
+  private readonly sessionLastActiveAt = new Map<number, number>();
+  /** `agentId` -> last activity timestamp (ms) for idle runtime subprocess reaping */
+  private readonly runtimeLastActiveAt = new Map<string, number>();
   /** Conversations that already received `.agents/rules` injection in this runtime lifecycle */
   private readonly projectRulesDelivered = new Set<number>();
   private readonly attachedListeners = new Set<(ids: number[]) => void>();
@@ -167,6 +198,13 @@ export class RuntimeManager {
   readonly accountsStore: ManagedAccountsStore;
   readonly signInManager: HostSignInManager;
 
+  private readonly runtimeIdleTtlMs: number;
+  private readonly sessionIdleTtlMs: number;
+  private readonly maxOpenSessionsPerRuntime: number;
+  private readonly sweepIntervalMs: number;
+  private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
+  private idleSweepInFlight: Promise<IdleReapReport> | null = null;
+
   private capabilitiesSnapshot: CapabilitiesState = { tools: {}, skills: {} };
   private capabilitiesObs: Observation<Readonly<CapabilitiesState>> | null = null;
   private initialized = false;
@@ -174,8 +212,22 @@ export class RuntimeManager {
   private shuttingDown = false;
   private readonly drainWaiters = new Set<() => void>();
 
-  constructor(kernel: AutumnFlowDurableKernel) {
+  constructor(kernel: AutumnFlowDurableKernel, idleOptions: RuntimeManagerIdleOptions = {}) {
     this.kernel = kernel;
+    this.runtimeIdleTtlMs =
+      idleOptions.runtimeIdleTtlMs ??
+      readNonNegativeIntEnv(process.env.AUTUMNFLOW_RUNTIME_IDLE_TTL_MS, DEFAULT_RUNTIME_IDLE_TTL_MS);
+    this.sessionIdleTtlMs =
+      idleOptions.sessionIdleTtlMs ??
+      readNonNegativeIntEnv(process.env.AUTUMNFLOW_SESSION_IDLE_TTL_MS, DEFAULT_SESSION_IDLE_TTL_MS);
+    this.maxOpenSessionsPerRuntime =
+      idleOptions.maxOpenSessionsPerRuntime ??
+      readNonNegativeIntEnv(
+        process.env.AUTUMNFLOW_MAX_OPEN_SESSIONS,
+        DEFAULT_MAX_OPEN_SESSIONS_PER_RUNTIME,
+      );
+    this.sweepIntervalMs =
+      idleOptions.sweepIntervalMs ?? DEFAULT_IDLE_SWEEP_INTERVAL_MS;
     this.accountsStore = getManagedAccountsStore();
     this.signInManager = new HostSignInManager(this.accountsStore);
     this.backgroundTracker = new BackgroundTaskTracker({
@@ -266,6 +318,169 @@ export class RuntimeManager {
 
     // 4. Hydrate persisted BackgroundTasksDoc snapshots (including crash-interrupted tasks).
     await this.backgroundTracker.hydratePersistedTasks();
+
+    // 5. Start periodic idle resource reclamation (idle remote sessions & idle agent subprocesses).
+    this.startIdleSweeper();
+  }
+
+  private startIdleSweeper(): void {
+    if (this.idleSweepTimer || this.sweepIntervalMs <= 0) return;
+    if (
+      this.runtimeIdleTtlMs <= 0 &&
+      this.sessionIdleTtlMs <= 0 &&
+      this.maxOpenSessionsPerRuntime <= 0
+    ) {
+      return;
+    }
+    this.idleSweepTimer = setInterval(() => {
+      if (this.shuttingDown) return;
+      void this.reapIdleResources().catch((err) => {
+        console.warn("[RuntimeManager] Idle resource sweep failed:", err);
+      });
+    }, this.sweepIntervalMs);
+    this.idleSweepTimer.unref?.();
+  }
+
+  private touchRuntime(agentId: string, now = this.kernel.now()): void {
+    this.runtimeLastActiveAt.set(agentId, now);
+  }
+
+  private touchSession(conversationId: number, agentId?: string, now = this.kernel.now()): void {
+    this.sessionLastActiveAt.set(conversationId, now);
+    const resolvedAgent = agentId ?? this.openedSessionAgents.get(conversationId);
+    if (resolvedAgent) {
+      this.runtimeLastActiveAt.set(resolvedAgent, now);
+    }
+  }
+
+  private hasRunningBackgroundTasks(conversationId: number): boolean {
+    return this.backgroundTracker
+      .getState(conversationId)
+      .items.some((task) => task.status === "running");
+  }
+
+  private isConversationBusy(conversationId: number): boolean {
+    return (
+      this.activeTurns.has(conversationId) ||
+      this.interactions.hasPendingForConversation(conversationId) ||
+      this.hasRunningBackgroundTasks(conversationId)
+    );
+  }
+
+  private isRuntimeBusy(agentId: string): boolean {
+    for (const active of this.activeTurns.values()) {
+      if (active.agentId === agentId) return true;
+    }
+    if (this.interactions.hasPendingForAgent(agentId)) return true;
+    for (const [convId, ownerAgent] of this.openedSessionAgents.entries()) {
+      if (ownerAgent === agentId && this.hasRunningBackgroundTasks(convId)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Reclaim idle remote sessions (TTL + per-runtime LRU cap) and disconnect
+   * idle agent subprocesses with zero active turns, pending interactions, or
+   * running background tasks. Safe to invoke on demand or from tests.
+   */
+  async reapIdleResources(now = this.kernel.now()): Promise<IdleReapReport> {
+    if (this.shuttingDown) return { closedSessions: [], disconnectedRuntimes: [] };
+    if (this.idleSweepInFlight) return this.idleSweepInFlight;
+
+    this.idleSweepInFlight = (async (): Promise<IdleReapReport> => {
+      const closedSessions: number[] = [];
+      const disconnectedRuntimes: string[] = [];
+
+      // 1. Evict idle or over-cap opened remote sessions (per runtime).
+      const byRuntime = new Map<string, Array<{ convId: number; extSessionId: string; lastActive: number }>>();
+      for (const [convId, extSessionId] of this.openedSessions.entries()) {
+        const agentId = this.openedSessionAgents.get(convId);
+        if (!agentId) continue;
+        const lastActive = this.sessionLastActiveAt.get(convId) ?? now;
+        let list = byRuntime.get(agentId);
+        if (!list) {
+          list = [];
+          byRuntime.set(agentId, list);
+        }
+        list.push({ convId, extSessionId, lastActive });
+      }
+
+      const toEvict = new Map<number, { agentId: string; extSessionId: string }>();
+      for (const [agentId, list] of byRuntime.entries()) {
+        const survivors: typeof list = [];
+        for (const item of list) {
+          if (
+            this.sessionIdleTtlMs > 0 &&
+            now - item.lastActive >= this.sessionIdleTtlMs &&
+            !this.isConversationBusy(item.convId)
+          ) {
+            toEvict.set(item.convId, { agentId, extSessionId: item.extSessionId });
+          } else {
+            survivors.push(item);
+          }
+        }
+
+        if (this.maxOpenSessionsPerRuntime > 0 && survivors.length > this.maxOpenSessionsPerRuntime) {
+          const evictable = survivors
+            .filter((item) => !this.isConversationBusy(item.convId))
+            .sort((a, b) => a.lastActive - b.lastActive);
+          let excess = survivors.length - this.maxOpenSessionsPerRuntime;
+          for (const item of evictable) {
+            if (excess <= 0) break;
+            toEvict.set(item.convId, { agentId, extSessionId: item.extSessionId });
+            excess -= 1;
+          }
+        }
+      }
+
+      for (const [convId, { agentId, extSessionId }] of toEvict.entries()) {
+        if (this.isConversationBusy(convId)) continue;
+        const rt = this.runtimes.get(agentId);
+        if (rt?.connected) {
+          await rt.closeSession(extSessionId).catch(() => {});
+        }
+        this.openedSessions.delete(convId);
+        this.openedSessionAgents.delete(convId);
+        this.openedSessionMcpFingerprints.delete(convId);
+        this.sessionLastActiveAt.delete(convId);
+        this.sessionToConversation.delete(`${agentId}:${extSessionId}`);
+        revokeTerminalAccess(convId);
+        closedSessions.push(convId);
+      }
+      if (closedSessions.length > 0) {
+        this.emitAttachedSessions();
+      }
+
+      // 2. Disconnect idle connected agent runtimes to free subprocess + MCP RAM.
+      if (this.runtimeIdleTtlMs > 0) {
+        for (const rt of this.runtimes.values()) {
+          if (!rt.connected) continue;
+          if (this.isRuntimeBusy(rt.id)) continue;
+          let lastActive = this.runtimeLastActiveAt.get(rt.id) ?? 0;
+          for (const [convId, ownerAgent] of this.openedSessionAgents.entries()) {
+            if (ownerAgent === rt.id) {
+              const sAt = this.sessionLastActiveAt.get(convId) ?? 0;
+              if (sAt > lastActive) lastActive = sAt;
+            }
+          }
+          if (lastActive === 0) {
+            this.touchRuntime(rt.id, now);
+            continue;
+          }
+          if (now - lastActive >= this.runtimeIdleTtlMs) {
+            await rt.disconnect("Idle timeout (resource reclamation)").catch(() => {});
+            this.runtimeLastActiveAt.delete(rt.id);
+            disconnectedRuntimes.push(rt.id);
+          }
+        }
+      }
+
+      return { closedSessions, disconnectedRuntimes };
+    })().finally(() => {
+      this.idleSweepInFlight = null;
+    });
+
+    return this.idleSweepInFlight;
   }
 
   /** Wait for all in-flight BackgroundTasksDoc SQLite writes to settle. */
@@ -279,6 +494,7 @@ export class RuntimeManager {
         if (!status.connected) {
           this.handleRuntimeDisconnected(agentId);
         } else {
+          this.touchRuntime(agentId);
           this.emitAttachedSessions();
         }
         for (const listener of this.statusListeners) {
@@ -297,7 +513,10 @@ export class RuntimeManager {
         this.interactions.handleElicitationRequest(agentId, payload),
       onElicitationComplete: (agentId, params) =>
         this.interactions.handleElicitationComplete(agentId, params),
-      onTerminalEvent: (agentId, event) => this.backgroundTracker.handleTerminalEvent(agentId, event),
+      onTerminalEvent: (agentId, event) => {
+        this.touchRuntime(agentId);
+        this.backgroundTracker.handleTerminalEvent(agentId, event);
+      },
     });
     this.runtimes.set(profile.id, runtime);
     return runtime;
@@ -307,7 +526,17 @@ export class RuntimeManager {
     this.openedSessions.set(conversationId, externalSessionId);
     this.openedSessionAgents.set(conversationId, agentId);
     this.sessionToConversation.set(`${agentId}:${externalSessionId}`, conversationId);
+    this.touchSession(conversationId, agentId);
     this.emitAttachedSessions();
+    if (this.maxOpenSessionsPerRuntime > 0) {
+      let openCount = 0;
+      for (const owner of this.openedSessionAgents.values()) {
+        if (owner === agentId) openCount += 1;
+      }
+      if (openCount > this.maxOpenSessionsPerRuntime) {
+        void this.reapIdleResources().catch(() => {});
+      }
+    }
   }
 
   private emitAttachedSessions(): void {
@@ -344,6 +573,7 @@ export class RuntimeManager {
   }
 
   private handleRuntimeDisconnected(agentId: string): void {
+    this.runtimeLastActiveAt.delete(agentId);
     // Drop opened-session mappings for this disconnected agent so next turn re-opens/restores.
     for (const [key, convId] of [...this.sessionToConversation.entries()]) {
       if (key.startsWith(`${agentId}:`)) {
@@ -352,6 +582,7 @@ export class RuntimeManager {
         this.openedSessions.delete(convId);
         this.openedSessionAgents.delete(convId);
         this.openedSessionMcpFingerprints.delete(convId);
+        this.sessionLastActiveAt.delete(convId);
         if (this.shuttingDown) continue;
         this.backgroundTracker.cancelRunningForConversation(convId, "智能体连接已断开");
       }
@@ -514,6 +745,7 @@ export class RuntimeManager {
       });
       const appliedFingerprint = this.openedSessionMcpFingerprints.get(conversationId);
       if (!appliedFingerprint || appliedFingerprint === desiredPlan.fingerprint) {
+        this.touchSession(conversationId, meta.agentId);
         return { externalSessionId: alreadyOpen, restored: true };
       }
       // Effective MCP config drifted (e.g. `.agents/mcp.json` or global `mcp.json` changed on disk,
@@ -790,6 +1022,7 @@ export class RuntimeManager {
       this.openedSessions.delete(conversationId);
       this.openedSessionAgents.delete(conversationId);
       this.openedSessionMcpFingerprints.delete(conversationId);
+      this.sessionLastActiveAt.delete(conversationId);
       this.projectRulesDelivered.delete(conversationId);
       this.emitAttachedSessions();
     } finally {
@@ -965,6 +1198,7 @@ export class RuntimeManager {
     if (!meta) {
       throw new Error(`Conversation ${conversationId} does not exist`);
     }
+    this.touchSession(conversationId, meta.agentId);
 
     const blocks = normalizePromptBlocks(input);
     const images = input.images ?? [];
@@ -1308,6 +1542,7 @@ export class RuntimeManager {
       if (this.activeTurns.get(conversationId) === handle) {
         this.activeTurns.delete(conversationId);
       }
+      this.touchSession(conversationId, agentId);
       if (this.activeTurns.size === 0) {
         this.notifyDrainWaiters();
       }
@@ -1532,6 +1767,7 @@ export class RuntimeManager {
     const sessionId = "sessionId" in event && typeof event.sessionId === "string" ? event.sessionId : undefined;
     const convId = this.resolveConversationIdForSession(agentId, sessionId);
     if (convId === null) return;
+    this.touchSession(convId, agentId);
 
     const active = this.activeTurns.get(convId);
     if (event.type === "subagent_update") {
@@ -1581,6 +1817,7 @@ export class RuntimeManager {
 
     const convId = this.resolveConversationIdForSession(agentId, sessionId);
     if (convId === null) return;
+    this.touchSession(convId, agentId);
 
     const update =
       params.update && typeof params.update === "object"
@@ -1800,6 +2037,10 @@ export class RuntimeManager {
 
   async shutdown(): Promise<void> {
     this.shuttingDown = true;
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
     this.signInManager.dispose();
     await this.idleRouter.flushAllIdleBuffers();
     await this.flushBackgroundTaskWrites();
@@ -1817,6 +2058,9 @@ export class RuntimeManager {
     for (const id of this.openedSessions.keys()) revokeTerminalAccess(id);
     this.openedSessions.clear();
     this.openedSessionAgents.clear();
+    this.openedSessionMcpFingerprints.clear();
+    this.sessionLastActiveAt.clear();
+    this.runtimeLastActiveAt.clear();
     this.idleRouter.clearChildTracking();
     this.backgroundTracker.clearAll();
     this.emitAttachedSessions();

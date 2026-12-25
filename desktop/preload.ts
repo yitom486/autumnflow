@@ -88,6 +88,8 @@ contextBridge.exposeInMainWorld("autumnflow", {
       ipcRenderer.invoke("browser:navigate", direction, tabId),
     selectTab: (tabId: string): Promise<unknown> => ipcRenderer.invoke("browser:selectTab", tabId),
     closeTab: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:closeTab", tabId),
+    closeConversationTabs: (conversationId: number): Promise<unknown> =>
+      ipcRenderer.invoke("browser:closeConversationTabs", conversationId),
     setViewportPreset: (preset: "desktop" | "tablet" | "mobile", tabId?: string): Promise<unknown> =>
       ipcRenderer.invoke("browser:setViewportPreset", preset, tabId),
     togglePopout: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:togglePopout", tabId),

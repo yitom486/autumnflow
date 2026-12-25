@@ -175,10 +175,10 @@ function Ascii({
     // Reduced motion slows the cycle rather than stopping it — it's a glyph
     // swap, not on-screen movement.
     const step = ((reduce ? speed * 2.5 : speed) / frames.length) * 1000;
-    const id = setInterval(
-      () => setFrame((f) => (f + 1) % frames.length),
-      step,
-    );
+    const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setFrame((f) => (f + 1) % frames.length);
+    }, step);
     return () => clearInterval(id);
   }, [frames.length, speed, reduce]);
 
@@ -319,6 +319,7 @@ function Scramble({ size, speed, reduce }: PartProps) {
     const total = SCRAMBLE_TARGET.length + 4;
     const id = setInterval(
       () => {
+        if (typeof document !== "undefined" && document.hidden) return;
         const reveal = tick % total;
         let s = "";
         for (let i = 0; i < SCRAMBLE_TARGET.length; i++) {
@@ -484,6 +485,7 @@ function Percent({ size, speed, reduce }: PartProps) {
     const start = { t: 0 };
     const tickMs = 40;
     const id = setInterval(() => {
+      if (typeof document !== "undefined" && document.hidden) return;
       start.t += tickMs;
       const next = Math.min(100, Math.round((start.t / dur) * 100));
       setP(next);

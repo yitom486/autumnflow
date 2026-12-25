@@ -143,6 +143,8 @@ export {
   type TurnUsageSample,
 };
 
+const SPOOL_PRUNE_INTERVAL_MS = 6 * 60 * 60 * 1000;
+
 export class AutumnFlowDurableKernel {
   readonly db: NodeSqliteDatabase;
   readonly store: Store;
@@ -151,6 +153,7 @@ export class AutumnFlowDurableKernel {
   readonly spool: ToolOutputSpool;
   readonly now: () => number;
   private closed = false;
+  private spoolPruneTimer: ReturnType<typeof setInterval> | null = null;
 
   private constructor(
     db: NodeSqliteDatabase,
@@ -188,6 +191,7 @@ export class AutumnFlowDurableKernel {
       const spool = new ToolOutputSpool(toolOutputsDir);
       const kernel = new AutumnFlowDurableKernel(db, store, storage, session, spool, now);
       await kernel.ensureBaseDocs(ctx);
+      kernel.startSpoolPruning(dbPath !== ":memory:");
       return kernel;
     } catch (err) {
       await storage?.close(ctx).catch(() => {});
@@ -1307,9 +1311,27 @@ export class AutumnFlowDurableKernel {
     return this.session.observeCommits(observer);
   }
 
+  private startSpoolPruning(periodic: boolean): void {
+    void this.spool.prune(this.now()).catch((err) => {
+      console.warn("[DurableKernel] Tool output spool prune failed:", err);
+    });
+    if (!periodic || this.spoolPruneTimer) return;
+    this.spoolPruneTimer = setInterval(() => {
+      if (this.closed) return;
+      void this.spool.prune(this.now()).catch((err) => {
+        console.warn("[DurableKernel] Periodic tool output spool prune failed:", err);
+      });
+    }, SPOOL_PRUNE_INTERVAL_MS);
+    this.spoolPruneTimer.unref?.();
+  }
+
   async close(ctx: Context = BACKGROUND_CONTEXT): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    if (this.spoolPruneTimer) {
+      clearInterval(this.spoolPruneTimer);
+      this.spoolPruneTimer = null;
+    }
     try {
       await this.session.close(ctx);
     } finally {

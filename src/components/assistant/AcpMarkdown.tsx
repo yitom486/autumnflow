@@ -20,7 +20,12 @@ import { useSmoothStreamText } from "@/hooks/useSmoothStreamText";
 import { cn } from "@/lib/utils";
 import { AcpImageView, isSafeLinkHref, isSafeMediaSrc } from "@/components/assistant/AcpMedia";
 import { Citation } from "@/components/primitives/Citations";
-import { getHighlighter, ensureLanguage } from "@/lib/shiki-highlighter";
+import {
+  SHIKI_DARK_THEME,
+  SHIKI_LIGHT_THEME,
+  ensureLanguage,
+  getHighlighter,
+} from "@/lib/shiki-highlighter";
 import { useThemeStore } from "@/stores/useThemeStore";
 import { rehypeFileReferences, fileLike, resolveFileReference } from "@/lib/file-references";
 import { fsReadRaw } from "@/lib/fs-api";
@@ -656,8 +661,8 @@ async function loadStreamdownPlugin(key: StreamdownPluginKey): Promise<void> {
   if (!inflightStreamdownLoads[key]) {
     inflightStreamdownLoads[key] = (async () => {
       if (key === "code") {
-        const mod = await import("@streamdown/code");
-        cachedStreamdownPlugins.code = mod.code;
+        const mod = await import("@/lib/streamdown-code-plugin");
+        cachedStreamdownPlugins.code = mod.streamdownCodePlugin;
       } else if (key === "math") {
         const [mod] = await Promise.all([
           import("@streamdown/math"),
@@ -736,8 +741,8 @@ const STREAMDOWN_CONTROLS = {
 } as const;
 
 const STREAMDOWN_SHIKI_THEME: NonNullable<React.ComponentProps<typeof Streamdown>["shikiTheme"]> = [
-  "github-light",
-  "github-dark",
+  SHIKI_LIGHT_THEME,
+  SHIKI_DARK_THEME,
 ];
 
 function extractNodeText(children: React.ReactNode): string {

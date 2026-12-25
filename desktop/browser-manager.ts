@@ -39,6 +39,26 @@ import { BROWSER_BRIDGE_ROUTE } from "../server/browser/relay";
 const BROWSER_PARTITION = "persist:autumnflow-browser";
 const MAX_CONSOLE_ENTRIES = 200;
 const MAX_NETWORK_ERRORS = 100;
+const DEFAULT_MAX_BROWSER_TABS = 8;
+const DEFAULT_BROWSER_TAB_IDLE_TTL_MS = 15 * 60 * 1000;
+const DEFAULT_BROWSER_SWEEP_INTERVAL_MS = 60 * 1000;
+
+type CdpDomain = "Runtime" | "Network" | "Page" | "DOM" | "Accessibility";
+
+function readBrowserPositiveIntEnv(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+function requiredDomainsForCdpMethod(method: string): readonly CdpDomain[] {
+  if (method.startsWith("DOM.")) return ["DOM"];
+  if (method.startsWith("Accessibility.")) return ["Accessibility"];
+  if (method.startsWith("Page.")) return ["Page"];
+  if (method.startsWith("Runtime.")) return ["Runtime"];
+  if (method.startsWith("Network.")) return ["Network"];
+  return [];
+}
 
 interface ManagedTab {
   tabId: string;
@@ -60,6 +80,8 @@ interface ManagedTab {
   networkSeq: number;
   refMap: Record<string, AxRefTarget>;
   debuggerAttached: boolean;
+  enabledCdpDomains: Set<CdpDomain>;
+  lastUsedAt: number;
   agentControlled: boolean;
   agentActionLabel: string | null;
   ownerConversationId: number | null;
@@ -138,10 +160,24 @@ export interface BrowserManagerHost {
   notifyAgentOpenedBrowser: (event: BrowserAgentOpenEvent) => void;
 }
 
+export interface BrowserManagerOptions {
+  /** Maximum open WebContentsView tabs kept alive simultaneously (`0` disables cap). Default: 8. */
+  maxTabs?: number;
+  /** Auto-destroy hidden idle tabs after this many ms (`0` disables). Default: 15 min. */
+  idleTabTtlMs?: number;
+  /** Periodic idle tab sweep interval in ms (`0` disables timer). Default: 60s. */
+  sweepIntervalMs?: number;
+  /** Clock override for tests. */
+  now?: () => number;
+}
+
 export class DesktopBrowserManager {
   private readonly host: BrowserManagerHost;
   private readonly tabs = new Map<string, ManagedTab>();
   private readonly dockedPanes = new Map<BrowserWindow, DockedPaneState>();
+  private readonly maxTabs: number;
+  private readonly idleTabTtlMs: number;
+  private readonly now: () => number;
   private tabSeq = 0;
   private activeTabId: string | null = null;
   private pausedForHuman = false;
@@ -149,14 +185,32 @@ export class DesktopBrowserManager {
   private pauseTabId: string | null = null;
   private pauseConversationId: number | null = null;
   private disposed = false;
+  private idleSweepTimer: ReturnType<typeof setInterval> | null = null;
 
   // WebSocket bridge client to Studio MCP server
   private bridgeWs: WebSocket | null = null;
   private bridgeRetryTimer: ReturnType<typeof setTimeout> | null = null;
   private bridgeStopped = false;
 
-  constructor(host: BrowserManagerHost) {
+  constructor(host: BrowserManagerHost, options: BrowserManagerOptions = {}) {
     this.host = host;
+    this.maxTabs =
+      options.maxTabs ??
+      readBrowserPositiveIntEnv(process.env.AUTUMNFLOW_MAX_BROWSER_TABS, DEFAULT_MAX_BROWSER_TABS);
+    this.idleTabTtlMs =
+      options.idleTabTtlMs ??
+      readBrowserPositiveIntEnv(
+        process.env.AUTUMNFLOW_BROWSER_TAB_IDLE_TTL_MS,
+        DEFAULT_BROWSER_TAB_IDLE_TTL_MS,
+      );
+    this.now = options.now ?? (() => Date.now());
+    const sweepIntervalMs = options.sweepIntervalMs ?? DEFAULT_BROWSER_SWEEP_INTERVAL_MS;
+    if (this.idleTabTtlMs > 0 && sweepIntervalMs > 0) {
+      this.idleSweepTimer = setInterval(() => {
+        if (!this.disposed) this.reapIdleTabs();
+      }, sweepIntervalMs);
+      this.idleSweepTimer.unref?.();
+    }
   }
 
   // ── State & Broadcast ──
@@ -207,6 +261,7 @@ export class DesktopBrowserManager {
     initialUrl = "about:blank",
     viewport: BrowserViewportPreset = "desktop",
     scope?: BrowserScope,
+    options?: { attachDiagnostics?: boolean },
   ): ManagedTab {
     const tabId = `btab-${++this.tabSeq}`;
     const browserSession = session.fromPartition(BROWSER_PARTITION);
@@ -244,6 +299,8 @@ export class DesktopBrowserManager {
       networkSeq: 0,
       refMap: {},
       debuggerAttached: false,
+      enabledCdpDomains: new Set<CdpDomain>(),
+      lastUsedAt: this.now(),
       agentControlled: false,
       agentActionLabel: null,
       ownerConversationId: scope?.conversationId ?? null,
@@ -301,8 +358,66 @@ export class DesktopBrowserManager {
 
     this.tabs.set(tabId, tab);
     if (!this.activeTabId) this.activeTabId = tabId;
-    this.ensureDebuggerAttached(tab);
+    if (options?.attachDiagnostics) {
+      // Agent-automated tabs capture runtime/network errors from first load;
+      // DOM / Accessibility / Page domains still attach lazily on demand.
+      this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
+    }
+    this.evictOverflowTabs(tabId);
     return tab;
+  }
+
+  private isTabProtected(tab: ManagedTab): boolean {
+    if (tab.dockedVisible) return true;
+    if (tab.popoutWin && !tab.popoutWin.isDestroyed()) return true;
+    if (tab.agentControlled || tab.loading) return true;
+    if (this.pausedForHuman && this.pauseTabId === tab.tabId) return true;
+    return false;
+  }
+
+  private evictOverflowTabs(protectedTabId?: string): void {
+    if (this.maxTabs <= 0 || this.tabs.size <= this.maxTabs) return;
+    const candidates = [...this.tabs.values()]
+      .filter((tab) => tab.tabId !== protectedTabId && !this.isTabProtected(tab))
+      .sort((a, b) => a.lastUsedAt - b.lastUsedAt);
+    for (const candidate of candidates) {
+      if (this.tabs.size <= this.maxTabs) break;
+      this.destroyTab(candidate);
+    }
+  }
+
+  /** Reclaim hidden idle WebContentsView tabs that have exceeded `idleTabTtlMs`. */
+  reapIdleTabs(now = this.now()): string[] {
+    if (this.idleTabTtlMs <= 0 || this.tabs.size === 0) return [];
+    const evicted: string[] = [];
+    for (const tab of [...this.tabs.values()]) {
+      if (this.isTabProtected(tab)) continue;
+      if (now - tab.lastUsedAt >= this.idleTabTtlMs) {
+        this.destroyTab(tab);
+        evicted.push(tab.tabId);
+      }
+    }
+    if (evicted.length > 0) {
+      this.syncDockedAttachment();
+      this.emitState();
+    }
+    return evicted;
+  }
+
+  /** Close all browser tabs owned by a deleted conversation to release WebContentsView processes. */
+  closeTabsForConversation(conversationId: number): BrowserStateSnapshot {
+    let closed = 0;
+    for (const tab of [...this.tabs.values()]) {
+      if (tab.ownerConversationId === conversationId) {
+        this.destroyTab(tab);
+        closed += 1;
+      }
+    }
+    if (closed > 0) {
+      this.syncDockedAttachment();
+      this.emitState();
+    }
+    return this.getState();
   }
 
   private isTabAlive(tab: ManagedTab | undefined): tab is ManagedTab {
@@ -412,86 +527,94 @@ export class DesktopBrowserManager {
     throw new Error("当前没有打开的内置浏览器标签页，请先调用 browser_open 打开网址。");
   }
 
-  private ensureDebuggerAttached(tab: ManagedTab): void {
+  private ensureDebuggerAttached(
+    tab: ManagedTab,
+    domains: readonly CdpDomain[] = [],
+  ): void {
     const wc = tab.view.webContents;
-    if (tab.debuggerAttached || wc.isDestroyed()) return;
-    try {
-      wc.debugger.attach("1.3");
-      tab.debuggerAttached = true;
-    } catch {
-      return;
-    }
+    if (wc.isDestroyed()) return;
+    if (!tab.debuggerAttached) {
+      try {
+        wc.debugger.attach("1.3");
+        tab.debuggerAttached = true;
+      } catch {
+        return;
+      }
 
-    wc.debugger.on("detach", () => {
-      tab.debuggerAttached = false;
-    });
+      wc.debugger.on("detach", () => {
+        tab.debuggerAttached = false;
+        tab.enabledCdpDomains.clear();
+      });
 
-    wc.debugger.on("message", (_event, method, params: Record<string, unknown>) => {
-      if (method === "Runtime.consoleAPICalled") {
-        const args = Array.isArray(params.args) ? params.args : [];
-        const text = clampString(args.map(formatRemoteObject).join(" ").trim());
-        const level = normalizeConsoleLevel(params.type);
-        const stack = params.stackTrace as { callFrames?: Array<{ url?: string; lineNumber?: number }> } | undefined;
-        const frame = stack?.callFrames?.[0];
-        this.pushConsole(tab, {
-          id: ++tab.consoleSeq,
-          level,
-          text: text || `[${String(params.type || "log")}]`,
-          url: typeof frame?.url === "string" && frame.url ? frame.url : undefined,
-          line: typeof frame?.lineNumber === "number" ? frame.lineNumber + 1 : undefined,
-          timestamp: Date.now(),
-        });
-      } else if (method === "Runtime.exceptionThrown") {
-        const details = params.exceptionDetails as {
-          text?: string;
-          url?: string;
-          lineNumber?: number;
-          exception?: { description?: string };
-        } | undefined;
-        const text = clampString(
-          details?.exception?.description || details?.text || "Uncaught exception",
-        );
-        this.pushConsole(tab, {
-          id: ++tab.consoleSeq,
-          level: "error",
-          text,
-          url: typeof details?.url === "string" && details.url ? details.url : undefined,
-          line: typeof details?.lineNumber === "number" ? details.lineNumber + 1 : undefined,
-          timestamp: Date.now(),
-        });
-      } else if (method === "Network.responseReceived") {
-        const resp = params.response as { url?: string; status?: number; statusText?: string } | undefined;
-        if (resp && typeof resp.status === "number" && resp.status >= 400) {
+      wc.debugger.on("message", (_event, method, params: Record<string, unknown>) => {
+        if (method === "Runtime.consoleAPICalled") {
+          const args = Array.isArray(params.args) ? params.args : [];
+          const text = clampString(args.map(formatRemoteObject).join(" ").trim());
+          const level = normalizeConsoleLevel(params.type);
+          const stack = params.stackTrace as { callFrames?: Array<{ url?: string; lineNumber?: number }> } | undefined;
+          const frame = stack?.callFrames?.[0];
+          this.pushConsole(tab, {
+            id: ++tab.consoleSeq,
+            level,
+            text: text || `[${String(params.type || "log")}]`,
+            url: typeof frame?.url === "string" && frame.url ? frame.url : undefined,
+            line: typeof frame?.lineNumber === "number" ? frame.lineNumber + 1 : undefined,
+            timestamp: Date.now(),
+          });
+        } else if (method === "Runtime.exceptionThrown") {
+          const details = params.exceptionDetails as {
+            text?: string;
+            url?: string;
+            lineNumber?: number;
+            exception?: { description?: string };
+          } | undefined;
+          const text = clampString(
+            details?.exception?.description || details?.text || "Uncaught exception",
+          );
+          this.pushConsole(tab, {
+            id: ++tab.consoleSeq,
+            level: "error",
+            text,
+            url: typeof details?.url === "string" && details.url ? details.url : undefined,
+            line: typeof details?.lineNumber === "number" ? details.lineNumber + 1 : undefined,
+            timestamp: Date.now(),
+          });
+        } else if (method === "Network.responseReceived") {
+          const resp = params.response as { url?: string; status?: number; statusText?: string } | undefined;
+          if (resp && typeof resp.status === "number" && resp.status >= 400) {
+            this.pushNetworkError(tab, {
+              id: ++tab.networkSeq,
+              url: clampString(resp.url || "", 300),
+              method: "HTTP",
+              status: resp.status,
+              errorText: resp.statusText || `HTTP ${resp.status}`,
+              resourceType: typeof params.type === "string" ? params.type : undefined,
+              timestamp: Date.now(),
+            });
+          }
+        } else if (method === "Network.loadingFailed") {
+          const errText = typeof params.errorText === "string" ? params.errorText : "Network error";
+          if (errText === "net::ERR_ABORTED") return;
           this.pushNetworkError(tab, {
             id: ++tab.networkSeq,
-            url: clampString(resp.url || "", 300),
-            method: "HTTP",
-            status: resp.status,
-            errorText: resp.statusText || `HTTP ${resp.status}`,
+            url: clampString(typeof params.blockedReason === "string" ? params.blockedReason : tab.url, 300),
+            method: "FETCH",
+            status: null,
+            errorText: errText,
             resourceType: typeof params.type === "string" ? params.type : undefined,
             timestamp: Date.now(),
           });
         }
-      } else if (method === "Network.loadingFailed") {
-        const errText = typeof params.errorText === "string" ? params.errorText : "Network error";
-        if (errText === "net::ERR_ABORTED") return;
-        this.pushNetworkError(tab, {
-          id: ++tab.networkSeq,
-          url: clampString(typeof params.blockedReason === "string" ? params.blockedReason : tab.url, 300),
-          method: "FETCH",
-          status: null,
-          errorText: errText,
-          resourceType: typeof params.type === "string" ? params.type : undefined,
-          timestamp: Date.now(),
-        });
-      }
-    });
+      });
+    }
 
-    void wc.debugger.sendCommand("Runtime.enable").catch(() => {});
-    void wc.debugger.sendCommand("Network.enable").catch(() => {});
-    void wc.debugger.sendCommand("Page.enable").catch(() => {});
-    void wc.debugger.sendCommand("DOM.enable").catch(() => {});
-    void wc.debugger.sendCommand("Accessibility.enable").catch(() => {});
+    for (const domain of domains) {
+      if (tab.enabledCdpDomains.has(domain)) continue;
+      tab.enabledCdpDomains.add(domain);
+      void wc.debugger.sendCommand(`${domain}.enable`).catch(() => {
+        tab.enabledCdpDomains.delete(domain);
+      });
+    }
   }
 
   private pushConsole(tab: ManagedTab, entry: BrowserConsoleEntry): void {
@@ -669,6 +792,8 @@ export class DesktopBrowserManager {
     });
     if (visible && nextTabId && this.tabs.has(nextTabId)) {
       this.activeTabId = nextTabId;
+      const active = this.tabs.get(nextTabId);
+      if (active) active.lastUsedAt = this.now();
     }
     this.syncDockedAttachment();
   }
@@ -691,6 +816,7 @@ export class DesktopBrowserManager {
 
   async uiNavigate(direction: "back" | "forward" | "reload", tabId?: string): Promise<BrowserStateSnapshot> {
     const tab = this.resolveTab(tabId, false);
+    tab.lastUsedAt = this.now();
     const wc = tab.view.webContents;
     if (direction === "back" && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
     else if (direction === "forward" && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
@@ -700,7 +826,9 @@ export class DesktopBrowserManager {
   }
 
   uiSelectTab(tabId: string): BrowserStateSnapshot {
-    if (this.tabs.has(tabId)) {
+    const tab = this.tabs.get(tabId);
+    if (tab) {
+      tab.lastUsedAt = this.now();
       this.activeTabId = tabId;
       this.syncDockedAttachment();
       this.emitState();
@@ -804,6 +932,8 @@ export class DesktopBrowserManager {
 
   uiGetConsole(tabId?: string): BrowserConsoleResult {
     const tab = this.resolveTab(tabId, false);
+    tab.lastUsedAt = this.now();
+    this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
     return {
       tabId: tab.tabId,
       url: tab.url,
@@ -864,7 +994,8 @@ export class DesktopBrowserManager {
     method: string,
     params?: Record<string, unknown>,
   ): Promise<T> {
-    this.ensureDebuggerAttached(tab);
+    tab.lastUsedAt = this.now();
+    this.ensureDebuggerAttached(tab, requiredDomainsForCdpMethod(method));
     const wc = tab.view.webContents;
     if (wc.isDestroyed()) throw new Error("浏览器标签页已关闭");
     return (await wc.debugger.sendCommand(method, params)) as T;
@@ -998,6 +1129,7 @@ export class DesktopBrowserManager {
       request_human: "等待人工接管…",
     };
 
+    tab.lastUsedAt = this.now();
     tab.agentControlled = true;
     tab.agentActionLabel = labelMap[command.action];
     this.emitState();
@@ -1050,8 +1182,11 @@ export class DesktopBrowserManager {
     if (cmd.tabId) {
       tab = this.resolveTab(cmd.tabId, false, scope);
       if (cmd.viewport) tab.viewportPreset = cmd.viewport;
+      if (fromAgent) this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
     } else if (cmd.newTab) {
-      tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope);
+      tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope, {
+        attachDiagnostics: fromAgent,
+      });
     } else {
       // Reuse only a tab owned by this same conversation (or compatible unowned tab when unscoped).
       // Never hijack a tab belonging to a different conversation or workspace.
@@ -1060,10 +1195,14 @@ export class DesktopBrowserManager {
         tab = existing;
         this.adoptUnownedTab(tab, scope);
         if (cmd.viewport) tab.viewportPreset = cmd.viewport;
+        if (fromAgent) this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
       } else {
-        tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope);
+        tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope, {
+          attachDiagnostics: fromAgent,
+        });
       }
     }
+    tab.lastUsedAt = this.now();
 
     if (!fromAgent || this.activeTabId === null || !this.hasForeignDockedPane(tab.ownerConversationId)) {
       this.activeTabId = tab.tabId;
@@ -1327,6 +1466,7 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "console" }>,
   ): BrowserConsoleResult {
+    this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
     const limit = Math.max(1, Math.min(cmd.limit ?? 50, 200));
     const filtered = tab.consoleEntries.filter((entry) => {
       if (cmd.level === "error") return entry.level === "error";
@@ -1564,6 +1704,10 @@ export class DesktopBrowserManager {
   dispose(): void {
     this.disposed = true;
     this.bridgeStopped = true;
+    if (this.idleSweepTimer) {
+      clearInterval(this.idleSweepTimer);
+      this.idleSweepTimer = null;
+    }
     if (this.bridgeRetryTimer) {
       clearTimeout(this.bridgeRetryTimer);
       this.bridgeRetryTimer = null;

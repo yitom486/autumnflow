@@ -92,9 +92,17 @@ export const BackgroundTasksBar: React.FC<BackgroundTasksBarProps> = ({
 
   useEffect(() => {
     if (!hasRunning) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
+    const tick = () => {
+      if (typeof document !== "undefined" && document.hidden) return;
+      setNow(Date.now());
+    };
+    tick();
+    const timer = window.setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", tick);
+    };
   }, [hasRunning]);
 
   // Collapse automatically when all tasks disappear.

@@ -38,6 +38,7 @@ import {
   isPathAllowed,
   realPathLoose,
 } from "../universal/security";
+import { resolveAdaptiveCargoBuildJobs } from "../universal/resource-limits";
 
 export const sessionCwdStorage = new AsyncLocalStorage<string>();
 
@@ -339,12 +340,21 @@ export class StudioHostGuard {
     }
     this.emitActivity(sid, "terminal_create", { command, args: params.args, cwd });
     const args = params.args ?? [];
+    const envVars = params.env ? [...params.env] : [];
+    const envMap: Record<string, string | undefined> = { ...process.env };
+    for (const entry of envVars) {
+      envMap[entry.name] = entry.value;
+    }
+    const adaptiveJobs = resolveAdaptiveCargoBuildJobs(envMap);
+    if (adaptiveJobs) {
+      envVars.push({ name: "CARGO_BUILD_JOBS", value: adaptiveJobs });
+    }
     const created = this.terminals.create({
       command,
       args,
       cwd,
       workspaceRoot: sessionCwd || cwd,
-      env: params.env ?? undefined,
+      env: envVars.length > 0 ? envVars : undefined,
       outputByteLimit:
         typeof params.outputByteLimit === "number" ? params.outputByteLimit : undefined,
       sessionId: sid,

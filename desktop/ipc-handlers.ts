@@ -174,6 +174,13 @@ export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
     host.assertOurSender(e, "browser:closeTab");
     return browserManager.uiCloseTab(tabId);
   });
+  ipcMain.handle("browser:closeConversationTabs", (e, conversationId: number) => {
+    host.assertOurSender(e, "browser:closeConversationTabs");
+    if (typeof conversationId !== "number" || !Number.isInteger(conversationId)) {
+      return browserManager.getState();
+    }
+    return browserManager.closeTabsForConversation(conversationId);
+  });
   ipcMain.handle(
     "browser:setViewportPreset",
     (e, preset: BrowserViewportPreset, tabId?: string) => {

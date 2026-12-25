@@ -1,12 +1,42 @@
-import { lazy, Suspense, useLayoutEffect, type ReactNode } from "react";
+import { lazy, Suspense, useLayoutEffect, useMemo, type ReactNode } from "react";
 import { usePanelRef } from "react-resizable-panels";
 import { useShallow } from "zustand/react/shallow";
 import { ResizableHandle, ResizablePanel, ResizablePanelGroup } from "@/components/ui/resizable";
-import { useActiveSession, useStudioStore } from "@/stores/useStudioStore";
+import { useActiveSession, useStudioStore, type SessionTerminal } from "@/stores/useStudioStore";
 
 const TerminalWorkspace = lazy(() =>
   import("@/components/universal/TerminalWorkspace").then(({ TerminalWorkspace }) => ({ default: TerminalWorkspace })),
 );
+
+/**
+ * Maximum number of hidden background session terminals kept mounted simultaneously.
+ * Evicted hidden terminals cleanly close their WebSocket so the server enters its
+ * 3-minute PTY grace window (allowing seamless reconnect on quick return, and
+ * automatic OS shell cleanup if abandoned).
+ */
+export const MAX_MOUNTED_BACKGROUND_TERMINALS = 3;
+
+export function selectMountedTerminals(
+  terminals: readonly SessionTerminal[],
+  active: SessionTerminal | undefined,
+  maxBackground = MAX_MOUNTED_BACKGROUND_TERMINALS,
+): SessionTerminal[] {
+  const pinned: SessionTerminal[] = [];
+  const background: SessionTerminal[] = [];
+  for (const terminal of terminals) {
+    if (terminal === active || (terminal.open && terminal.floating)) {
+      pinned.push(terminal);
+    } else {
+      background.push(terminal);
+    }
+  }
+  background.sort(
+    (a, b) => (b.lastActiveAt ?? 0) - (a.lastActiveAt ?? 0) || b.id - a.id,
+  );
+  const kept = [...pinned, ...background.slice(0, Math.max(0, maxBackground))];
+  kept.sort((a, b) => a.id - b.id);
+  return kept;
+}
 
 interface Props {
   children: ReactNode;
@@ -18,9 +48,13 @@ export function SessionWorkspace({ children, cwd, tasks }: Props) {
   const panel = usePanelRef();
   const current = useActiveSession((s) => s.terminal);
   const update = useStudioStore((s) => s.updateTerminal);
-  // Keep mounted shells alive without subscribing to composer/scroll updates.
-  const terminals = useStudioStore(
+  // Keep recently used shells alive (bounded LRU) without subscribing to composer/scroll updates.
+  const allTerminals = useStudioStore(
     useShallow((s) => Object.values(s.sessions).flatMap((session) => (session.terminal ? [session.terminal] : []))),
+  );
+  const terminals = useMemo(
+    () => selectMountedTerminals(allTerminals, current),
+    [allTerminals, current],
   );
   const docked = current?.open && !current.floating;
 

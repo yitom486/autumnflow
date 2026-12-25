@@ -102,6 +102,7 @@ export function useStudioActions({
       if (ui.draft.trim().length > 0 || ui.attachments.length > 0) return;
 
       st.clearSessionUi(String(leavingConversationId));
+      void window.autumnflow?.browser?.closeConversationTabs?.(leavingConversationId).catch(() => {});
       void convList.deleteConversation(leavingConversationId, false).catch(() => {});
     },
     [convList],
@@ -358,6 +359,7 @@ export function useStudioActions({
   const handleDeleteSession = useCallback(
     async (conversationId: number, deleteRemote: boolean) => {
       await convList.deleteConversation(conversationId, deleteRemote);
+      void window.autumnflow?.browser?.closeConversationTabs?.(conversationId).catch(() => {});
       const studio = useStudioStore.getState();
       studio.clearSessionUi(String(conversationId));
       if (studio.activeConversationId === conversationId) {

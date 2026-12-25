@@ -65,6 +65,7 @@ import {
 } from "../universal/mcp-config";
 import { TerminalAuthentication } from "../universal/terminal-auth";
 import { whichCommand } from "../universal/platform/spawn";
+import { applyAdaptiveBuildEnv, deprioritizeSubprocess } from "../universal/resource-limits";
 import {
   toStrictJson,
   type DurablePromptBlock,
@@ -432,6 +433,10 @@ export class ManagedAgentRuntime {
       const codexHome = resolveNativeCodexHome({ ...process.env, ...env });
       if (codexHome) env.CODEX_HOME = codexHome;
     }
+    const merged = applyAdaptiveBuildEnv({ ...process.env, ...env });
+    if (merged.CARGO_BUILD_JOBS && !env.CARGO_BUILD_JOBS) {
+      env.CARGO_BUILD_JOBS = merged.CARGO_BUILD_JOBS;
+    }
     return env;
   }
 
@@ -483,10 +488,12 @@ export class ManagedAgentRuntime {
           const proc = baseLauncher.launch(request);
           const rawChild = proc.rawHandle as
             | {
+                pid?: number;
                 on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
                 stdin?: { on?: (event: string, listener: (...args: unknown[]) => void) => unknown };
               }
             | undefined;
+          deprioritizeSubprocess(rawChild?.pid);
           rawChild?.on?.("error", (spawnErr: unknown) => {
             const msg = spawnErr instanceof Error ? spawnErr.message : String(spawnErr);
             console.error(`[Runtime:${this.profile.id}] subprocess error: ${msg}`);
