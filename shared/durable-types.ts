@@ -275,6 +275,34 @@ export type ConversationOrigin = "created" | "imported" | "forked" | "subagent";
 
 export type HostApprovalMode = "auto_all" | "auto_readonly" | "ask";
 
+export type AgentModelVariantPref = {
+  family: string;
+  effort: string | null;
+};
+
+export type AgentPreferenceRecord = {
+  /** Persisted ACP configOptions values keyed by configId (model / reasoning / permission / toggles). */
+  configValues: Record<string, string | boolean>;
+  /** Persisted grouped model family + effort selection (e.g. Gemini Neon + Extra). */
+  modelVariant: AgentModelVariantPref | null;
+  /** Persisted native session modeId (e.g. auto / default / plan). */
+  modeId: string | null;
+  /** Persisted host-side approval policy (auto_all / auto_readonly / ask). */
+  approvalMode: HostApprovalMode | null;
+  updatedAt: number;
+};
+
+export type AgentPrefsState = {
+  byAgent: Record<string, AgentPreferenceRecord>;
+};
+
+export type AgentPreferencePatch = {
+  configValues?: Record<string, string | boolean>;
+  modelVariant?: AgentModelVariantPref | null;
+  modeId?: string | null;
+  approvalMode?: HostApprovalMode | null;
+};
+
 export type ConversationMetaState = {
   agentId: string;
   externalSessionId: string | null;
@@ -289,6 +317,10 @@ export type ConversationMetaState = {
   modeId: string | null;
   modes: JsonValue;
   configOptions: JsonValue[];
+  /** Desired config values explicitly selected or inherited for this conversation (replayed on open/reconnect). */
+  desiredConfigValues?: Record<string, string | boolean>;
+  /** Desired grouped model family + effort for this conversation (replayed on open/reconnect). */
+  desiredModelVariant?: AgentModelVariantPref | null;
   availableCommands: JsonValue[];
   trustedMcpTools: TrustedMcpRule[];
   mcpServers: JsonValue[];

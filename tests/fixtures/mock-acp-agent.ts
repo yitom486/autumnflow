@@ -21,22 +21,35 @@ const sessionMcpServers = new Map<string, unknown[]>();
 const sessionMeta = new Map<string, unknown>();
 const sessionAdditionalDirs = new Map<string, string[]>();
 const sessionModes = new Map<string, string>();
+const sessionModels = new Map<string, string>();
 const sessionThoughtLevels = new Map<string, string>();
 
 function buildMockConfigOptions(sessionId: string): acp.SessionConfigOption[] {
   const thoughtLevel = sessionThoughtLevels.get(sessionId) ?? "high";
   sessionThoughtLevels.set(sessionId, thoughtLevel);
+  const variantMode = process.env.MOCK_VARIANT_MODELS === "1";
+  const defaultModel = variantMode ? "gemini-neon:high" : "mock-default";
+  const currentModel = sessionModels.get(sessionId) ?? defaultModel;
+  sessionModels.set(sessionId, currentModel);
+  const modelOptions = variantMode
+    ? [
+        { value: "gemini-neon:low", name: "Gemini Neon (Low)" },
+        { value: "gemini-neon:high", name: "Gemini Neon (High)" },
+        { value: "gemini-neon:xhigh", name: "Gemini Neon (Extra)" },
+        { value: "gemini-carbon:medium", name: "Gemini Carbon (Medium)" },
+      ]
+    : [
+        { value: "mock-default", name: "Mock Default Model" },
+        { value: "mock-fast", name: "Mock Fast Model" },
+      ];
   return [
     {
       id: "model",
       name: "Model",
       category: "model",
       type: "select" as const,
-      currentValue: "mock-default",
-      options: [
-        { value: "mock-default", name: "Mock Default Model" },
-        { value: "mock-fast", name: "Mock Fast Model" },
-      ],
+      currentValue: currentModel,
+      options: modelOptions,
     },
     ...(process.env.MOCK_PERMISSION_MODES === "1"
       ? [
@@ -1058,6 +1071,8 @@ const app = acp
     };
     if (configId === "thought_level") {
       sessionThoughtLevels.set(sessionId, String(value));
+    } else if (configId === "model") {
+      sessionModels.set(sessionId, String(value));
     } else if (configId === "mode") {
       sessionModes.set(sessionId, String(value));
     }

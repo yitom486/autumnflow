@@ -33,6 +33,9 @@ import {
   emptyLiveTurnState,
   mergeDurableUsage,
   toStrictJson,
+  type AgentPreferencePatch,
+  type AgentPreferenceRecord,
+  type AgentPrefsState,
   type BackgroundTasksState,
   type CapabilitiesState,
   type CompactionEntryData,
@@ -56,6 +59,7 @@ import {
   type WorkspacesState,
 } from "../../shared/durable-types";
 import {
+  AgentPrefsDoc,
   BackgroundTasksDoc,
   CapabilitiesDoc,
   ConversationCatalogDoc,
@@ -199,12 +203,14 @@ export class AutumnFlowDurableKernel {
     const caps = await this.session.snapshot(CapabilitiesDoc, ctx);
     const workspaces = await this.session.snapshot(WorkspacesDoc, ctx);
     const customAgents = await this.session.snapshot(CustomAgentsDoc, ctx);
-    if (existing && caps && workspaces && customAgents) return;
+    const agentPrefs = await this.session.snapshot(AgentPrefsDoc, ctx);
+    if (existing && caps && workspaces && customAgents && agentPrefs) return;
     await this.session.commit(async (tx) => {
       await tx.doc(ConversationCatalogDoc);
       await tx.doc(CapabilitiesDoc);
       await tx.doc(WorkspacesDoc);
       await tx.doc(CustomAgentsDoc);
+      await tx.doc(AgentPrefsDoc);
     }, ctx);
   }
 
@@ -269,6 +275,20 @@ export class AutumnFlowDurableKernel {
       metaDraft.parentExternalSessionId = input.parentExternalSessionId ?? null;
       metaDraft.codeMode = Boolean(input.codeMode);
       metaDraft.approvalMode = input.approvalMode ?? "ask";
+      if (input.modeId?.trim()) {
+        metaDraft.modeId = input.modeId.trim();
+      }
+      if (input.desiredConfigValues && Object.keys(input.desiredConfigValues).length > 0) {
+        metaDraft.desiredConfigValues = { ...input.desiredConfigValues };
+      }
+      if (input.desiredModelVariant !== undefined) {
+        metaDraft.desiredModelVariant = input.desiredModelVariant
+          ? {
+              family: input.desiredModelVariant.family,
+              effort: input.desiredModelVariant.effort ?? null,
+            }
+          : null;
+      }
       metaDraft.mcpServers = (input.mcpServers ?? []).map((s) => toStrictJson(s));
       metaDraft.createdAt = ts;
       metaDraft.updatedAt = ts;
@@ -1035,6 +1055,71 @@ export class AutumnFlowDurableKernel {
     }, ctx);
   }
 
+  async snapshotAgentPrefs(ctx: Context = BACKGROUND_CONTEXT): Promise<AgentPrefsState> {
+    const snap = await this.session.snapshot(AgentPrefsDoc, ctx);
+    return snap ? (copyJson(snap) as AgentPrefsState) : { byAgent: {} };
+  }
+
+  async getAgentPref(
+    agentId: string,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<AgentPreferenceRecord | null> {
+    const id = agentId.trim();
+    if (!id) return null;
+    const snap = await this.session.snapshot(AgentPrefsDoc, ctx);
+    const entry = snap?.byAgent[id];
+    return entry ? (copyJson(entry) as AgentPreferenceRecord) : null;
+  }
+
+  async saveAgentPref(
+    agentId: string,
+    patch: AgentPreferencePatch,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<AgentPrefsState> {
+    const id = agentId.trim();
+    if (!id) return this.snapshotAgentPrefs(ctx);
+    return this.session.commit(async (tx) => {
+      const doc = await tx.doc(AgentPrefsDoc);
+      const prev = doc.byAgent[id];
+      const nextConfigValues: Record<string, string | boolean> = {
+        ...(prev?.configValues ?? {}),
+      };
+      if (patch.configValues) {
+        for (const [key, val] of Object.entries(patch.configValues)) {
+          if (typeof val === "string" || typeof val === "boolean") {
+            nextConfigValues[key] = val;
+          }
+        }
+      }
+      const nextModelVariant =
+        patch.modelVariant !== undefined
+          ? patch.modelVariant
+            ? {
+                family: patch.modelVariant.family,
+                effort: patch.modelVariant.effort ?? null,
+              }
+            : null
+          : (prev?.modelVariant ?? null);
+      const nextModeId =
+        patch.modeId !== undefined
+          ? (patch.modeId?.trim() || null)
+          : (prev?.modeId ?? null);
+      const nextApprovalMode =
+        patch.approvalMode !== undefined
+          ? (patch.approvalMode ?? null)
+          : (prev?.approvalMode ?? null);
+
+      doc.byAgent[id] = {
+        configValues: nextConfigValues,
+        modelVariant: nextModelVariant,
+        modeId: nextModeId,
+        approvalMode: nextApprovalMode,
+        updatedAt: this.now(),
+      };
+      return copyJson(doc) as AgentPrefsState;
+    }, ctx);
+  }
+
   // ── Transcript Window Reads (Fork-Aware) ──
 
   /**
@@ -1172,6 +1257,13 @@ export class AutumnFlowDurableKernel {
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<Observation<Readonly<CustomAgentsState>> | undefined> {
     return this.session.observeDoc(CustomAgentsDoc, observer, ctx);
+  }
+
+  observeAgentPrefs(
+    observer: Observer<Readonly<AgentPrefsState>>,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Observation<Readonly<AgentPrefsState>> | undefined> {
+    return this.session.observeDoc(AgentPrefsDoc, observer, ctx);
   }
 
   observeMeta(

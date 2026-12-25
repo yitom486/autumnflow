@@ -373,6 +373,7 @@ export class IdleUpdateRouter {
           origin: "subagent",
           parentConversationId,
           parentExternalSessionId: child.parentExternalId,
+          approvalMode: parentMeta?.approvalMode ?? "ask",
         });
         return created.conversationId;
       })();
@@ -465,6 +466,7 @@ export class IdleUpdateRouter {
           origin: "subagent",
           parentConversationId,
           parentExternalSessionId: child.parentExternalId,
+          approvalMode: parentMeta?.approvalMode ?? "ask",
         });
         childConvId = created.conversationId;
       }

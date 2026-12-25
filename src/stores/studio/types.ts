@@ -48,6 +48,8 @@ export interface RecentWorkspace {
 export interface AgentPrefs {
   /** configId -> value (model / thinking / permission / 其他透传项) */
   configValues?: Record<string, unknown>;
+  /** Grouped model family + effort selection (e.g. Gemini Neon + Extra) */
+  modelVariant?: { family: string; effort: string | null } | null;
   /** 无 model config 时的 fallback: models.currentModelId / catalog modelId */
   fallbackModelId?: string;
   /** modes.currentModeId */

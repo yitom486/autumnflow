@@ -97,6 +97,8 @@ export interface AcpComposerProps {
   connected?: boolean;
   fallbackModels?: ModelCatalogEntry[] | null;
   fallbackCurrentModel?: string;
+  /** Saved per-agent default model / effort label shown on blank drafts before session open. */
+  savedModelLabel?: string | null;
   onFallbackModel?: (modelId: string) => void;
   onEnsureSession?: () => void;
   /** session/new 在途：模型区显示加载态而非“点击加载”。 */
@@ -706,8 +708,18 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
         );
       }
       return (
-        <button type="button" onClick={() => p.onEnsureSession?.()} title="点击创建会话以加载可用模型" className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-primary transition-colors cursor-pointer">
-          <Cpu className="w-3.5 h-3.5" />点击加载模型
+        <button
+          type="button"
+          onClick={() => p.onEnsureSession?.()}
+          title={
+            p.savedModelLabel
+              ? `已记住默认模型：${p.savedModelLabel}（点击加载会话以切换其他模型）`
+              : "点击创建会话以加载可用模型"
+          }
+          className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-primary transition-colors cursor-pointer max-w-[180px] truncate"
+        >
+          <Cpu className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate">{p.savedModelLabel || "点击加载模型"}</span>
         </button>
       );
     }

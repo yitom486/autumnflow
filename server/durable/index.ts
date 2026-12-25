@@ -1,4 +1,5 @@
 export {
+  AgentPrefsDoc,
   BackgroundTasksDoc,
   CapabilitiesDoc,
   ConversationCatalogDoc,

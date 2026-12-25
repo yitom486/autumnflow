@@ -6,11 +6,16 @@ import {
   ChevronDown,
   LoaderCircle,
   FileDiff as FileDiffIcon,
-  History,
   Check,
   ExternalLink,
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
+import { Button } from "@/components/ui/button";
+import {
+  CollapsibleContent,
+  CollapsibleRoot,
+  CollapsibleTrigger,
+} from "@/components/ui/collapsible";
 import {
   FileDiff,
   createLinesFromText,
@@ -33,6 +38,10 @@ export interface TurnDiffViewerProps {
   running?: boolean;
   cwd?: string | null;
   className?: string;
+  /** Controlled expanded state for the file list (defaults to collapsed single-row bar). */
+  open?: boolean;
+  defaultOpen?: boolean;
+  onOpenChange?: (open: boolean) => void;
   onOpenChangesModal?: () => void;
 }
 
@@ -133,8 +142,22 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
   running = false,
   cwd,
   className,
+  open: controlledOpen,
+  defaultOpen = false,
+  onOpenChange,
   onOpenChangesModal,
 }) => {
+  const [uncontrolledOpen, setUncontrolledOpen] = useState(defaultOpen);
+  const isOpen = controlledOpen ?? uncontrolledOpen;
+  const setOpen = useCallback(
+    (next: boolean) => {
+      if (controlledOpen === undefined) {
+        setUncontrolledOpen(next);
+      }
+      onOpenChange?.(next);
+    },
+    [controlledOpen, onOpenChange],
+  );
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
   const [cache, setCache] = useState<Record<string, FileDiffState>>({});
   const [probedCounts, setProbedCounts] = useState<Record<string, FileLineCounts>>({});
@@ -289,226 +312,236 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
   return (
     <div
       data-slot="turn-diff-viewer"
-      className={cn(
-        "rounded-xl border border-border/70 bg-card/70 p-2.5 space-y-2 select-none text-xs",
-        className,
-      )}
+      className={cn("select-none text-xs", className)}
     >
-      {/* Summary Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
-        <div className="flex items-center gap-2 font-medium text-foreground text-[11px] min-w-0">
-          <FileDiffIcon
-            className={cn("size-3.5 shrink-0", running ? "text-signal" : "text-primary")}
-          />
-          <span className="truncate">
-            {running ? `已改动 ${files.length} 个文件` : `本轮改动了 ${files.length} 个文件`}
-          </span>
-          {totals.hasStats && (totals.additions > 0 || totals.deletions > 0) && (
-            <span
-              data-slot="turn-diff-totals"
-              className="inline-flex items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums font-semibold"
-            >
-              {totals.additions > 0 && (
-                <span className="text-success">+{totals.additions}</span>
-              )}
-              {totals.deletions > 0 && (
-                <span className="text-destructive">−{totals.deletions}</span>
-              )}
+      <CollapsibleRoot
+        open={isOpen}
+        onOpenChange={setOpen}
+        className="overflow-hidden rounded-xl border border-border/70 bg-card/85 shadow-xs"
+      >
+        {/* Compact single-row bubble review bar (collapsed by default) */}
+        <div className="flex items-center justify-between gap-2 px-3 py-1.5">
+          <CollapsibleTrigger
+            data-slot="turn-diff-trigger"
+            className="group/trigger flex min-w-0 flex-1 items-center gap-2 py-0.5 text-left outline-none cursor-pointer focus-visible:ring-1 focus-visible:ring-ring rounded-sm"
+          >
+            <FileDiffIcon
+              className={cn("size-3.5 shrink-0", running ? "text-signal" : "text-primary")}
+            />
+            <span className="font-medium text-foreground truncate">
+              {running ? `已修改 ${files.length} 个文件` : `${files.length} 个文件已修改`}
             </span>
-          )}
-        </div>
-        <div className="flex items-center gap-2 shrink-0">
+            {totals.hasStats && (totals.additions > 0 || totals.deletions > 0) && (
+              <span
+                data-slot="turn-diff-totals"
+                className="inline-flex shrink-0 items-center gap-1.5 font-mono text-[11px] font-semibold tabular-nums"
+              >
+                {totals.additions > 0 && (
+                  <span className="text-success">+{totals.additions}</span>
+                )}
+                {totals.deletions > 0 && (
+                  <span className="text-destructive">−{totals.deletions}</span>
+                )}
+              </span>
+            )}
+            <ChevronDown className="size-3.5 shrink-0 text-muted-foreground transition-transform duration-150 -rotate-90 group-aria-expanded/trigger:rotate-0 motion-reduce:transition-none" />
+          </CollapsibleTrigger>
+
           {!running && onOpenChangesModal && (
-            <button
+            <Button
               type="button"
+              size="xs"
+              variant="outline"
+              data-slot="turn-diff-review"
               onClick={onOpenChangesModal}
-              className="inline-flex items-center gap-1 text-[10.5px] text-muted-foreground hover:text-foreground transition-colors px-1.5 py-0.5 rounded hover:bg-muted cursor-pointer"
-              title="打开版本改动审查面板"
+              className="h-6 gap-1 px-2 text-[11px] shrink-0"
+              title="打开本轮改动审查与逐文件还原面板"
             >
-              <History className="size-3" />
-              <span>版本审查</span>
-            </button>
+              <FileDiffIcon className="size-3" />
+              <span>审查</span>
+            </Button>
           )}
-          <span className="text-[10px] font-mono text-muted-foreground/70 hidden sm:inline">
-            点击文件展开 Diff
-          </span>
         </div>
-      </div>
 
-      {/* Changed files list */}
-      <div className="space-y-1 pt-0.5">
-        {displayedFiles.map((file) => {
-          const isSelected = expandedFile === file;
-          const { name, relPath, dirPath, ext } = formatFilePath(file, cwd);
-          const diffData = cache[file];
-          const summary = summaryByPath.get(file);
-          const probed = probedCounts[file];
+        {/* Expanded per-file list + inline diff preview */}
+        <CollapsibleContent className="overflow-hidden outline-none">
+          {isOpen && (
+            <div className="border-t border-border/60 p-2 space-y-1">
+              {displayedFiles.map((file) => {
+                const isSelected = expandedFile === file;
+                const { name, relPath, dirPath, ext } = formatFilePath(file, cwd);
+                const diffData = cache[file];
+                const summary = summaryByPath.get(file);
+                const probed = probedCounts[file];
 
-          const addCount =
-            diffData && !diffData.loading && diffData.lines.length > 0
-              ? diffData.lines.filter((l) => l.type === "added").length
-              : summary?.additions != null
-                ? summary.additions
-                : probed?.additions ?? null;
-          const delCount =
-            diffData && !diffData.loading && diffData.lines.length > 0
-              ? diffData.lines.filter((l) => l.type === "removed").length
-              : summary?.deletions != null
-                ? summary.deletions
-                : probed?.deletions ?? null;
-          const statusMeta = statusBadgeMeta(summary?.status);
+                const addCount =
+                  diffData && !diffData.loading && diffData.lines.length > 0
+                    ? diffData.lines.filter((l) => l.type === "added").length
+                    : summary?.additions != null
+                      ? summary.additions
+                      : probed?.additions ?? null;
+                const delCount =
+                  diffData && !diffData.loading && diffData.lines.length > 0
+                    ? diffData.lines.filter((l) => l.type === "removed").length
+                    : summary?.deletions != null
+                      ? summary.deletions
+                      : probed?.deletions ?? null;
+                const statusMeta = statusBadgeMeta(summary?.status);
 
-          return (
-            <div key={file} className="space-y-1">
-              <div className="flex items-center gap-1">
-                <motion.button
-                  type="button"
-                  onClick={() => toggleFile(file)}
-                  whileTap={{ scale: 0.99 }}
-                  transition={SPRING_PRESS}
-                  title={relPath}
-                  className={cn(
-                    "min-w-0 flex-1 flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 font-mono text-xs transition-colors outline-none cursor-pointer text-left",
-                    isSelected
-                      ? "border-primary/50 bg-primary/10 text-foreground font-medium"
-                      : "border-border/60 bg-muted/25 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
-                  )}
-                >
-                  <div className="flex items-center gap-2 min-w-0 flex-1">
-                    <FileCode2 className="size-3.5 shrink-0 opacity-70" />
-                    {statusMeta ? (
-                      <span
+                return (
+                  <div key={file} className="space-y-1">
+                    <div className="flex items-center gap-1">
+                      <motion.button
+                        type="button"
+                        onClick={() => toggleFile(file)}
+                        whileTap={{ scale: 0.99 }}
+                        transition={SPRING_PRESS}
+                        title={relPath}
                         className={cn(
-                          "text-[9.5px] leading-none px-1 py-0.5 rounded border font-mono font-semibold shrink-0",
-                          statusMeta.className,
+                          "min-w-0 flex-1 flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 font-mono text-xs transition-colors outline-none cursor-pointer text-left",
+                          isSelected
+                            ? "border-primary/50 bg-primary/10 text-foreground font-medium"
+                            : "border-border/60 bg-muted/25 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
                         )}
                       >
-                        {statusMeta.label}
-                      </span>
-                    ) : ext ? (
-                      <span className="text-[9.5px] leading-none px-1 py-0.5 rounded border border-border/70 bg-muted/60 text-muted-foreground font-sans font-semibold shrink-0 uppercase">
-                        {ext}
-                      </span>
-                    ) : null}
-                    <span className="font-semibold text-foreground truncate max-w-[220px]">
-                      {name}
-                    </span>
-                    {dirPath && (
-                      <span className="text-[10px] text-muted-foreground/65 truncate min-w-0 hidden sm:inline">
-                        {dirPath}
-                      </span>
-                    )}
-                    {summary && summary.editCount > 1 && (
-                      <span className="text-[10px] text-muted-foreground/70 shrink-0 tabular-nums">
-                        ×{summary.editCount}
-                      </span>
-                    )}
-                  </div>
-                  <div className="flex items-center gap-2 shrink-0">
-                    {(addCount !== null || delCount !== null) &&
-                      ((addCount ?? 0) > 0 || (delCount ?? 0) > 0) && (
-                        <span
-                          data-slot="turn-diff-file-stats"
-                          className="font-mono text-[10.5px] tabular-nums font-semibold flex items-center gap-1"
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
+                          <FileCode2 className="size-3.5 shrink-0 opacity-70" />
+                          {statusMeta ? (
+                            <span
+                              className={cn(
+                                "text-[9.5px] leading-none px-1 py-0.5 rounded border font-mono font-semibold shrink-0",
+                                statusMeta.className,
+                              )}
+                            >
+                              {statusMeta.label}
+                            </span>
+                          ) : ext ? (
+                            <span className="text-[9.5px] leading-none px-1 py-0.5 rounded border border-border/70 bg-muted/60 text-muted-foreground font-sans font-semibold shrink-0 uppercase">
+                              {ext}
+                            </span>
+                          ) : null}
+                          <span className="font-semibold text-foreground truncate max-w-[220px]">
+                            {name}
+                          </span>
+                          {dirPath && (
+                            <span className="text-[10px] text-muted-foreground/65 truncate min-w-0 hidden sm:inline">
+                              {dirPath}
+                            </span>
+                          )}
+                          {summary && summary.editCount > 1 && (
+                            <span className="text-[10px] text-muted-foreground/70 shrink-0 tabular-nums">
+                              ×{summary.editCount}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {(addCount !== null || delCount !== null) &&
+                            ((addCount ?? 0) > 0 || (delCount ?? 0) > 0) && (
+                              <span
+                                data-slot="turn-diff-file-stats"
+                                className="font-mono text-[10.5px] tabular-nums font-semibold flex items-center gap-1"
+                              >
+                                {(addCount ?? 0) > 0 && (
+                                  <span className="text-success">+{addCount}</span>
+                                )}
+                                {(delCount ?? 0) > 0 && (
+                                  <span className="text-destructive">−{delCount}</span>
+                                )}
+                              </span>
+                            )}
+                          {diffData?.loading ? (
+                            <LoaderCircle className="size-3 animate-spin text-primary" />
+                          ) : (
+                            <motion.span
+                              animate={{ rotate: isSelected ? 180 : 0 }}
+                              transition={SPRING_SWAP}
+                            >
+                              <ChevronDown className="size-3.5 opacity-60" />
+                            </motion.span>
+                          )}
+                        </div>
+                      </motion.button>
+                      {cwd && (
+                        <button
+                          type="button"
+                          onClick={() => void openFile(cwd, relPath)}
+                          title={`在编辑器中打开 ${relPath}`}
+                          aria-label={`在编辑器中打开 ${name}`}
+                          className="shrink-0 rounded-md border border-transparent p-1.5 text-muted-foreground hover:border-border/60 hover:bg-muted/60 hover:text-foreground transition-colors cursor-pointer"
                         >
-                          {(addCount ?? 0) > 0 && (
-                            <span className="text-success">+{addCount}</span>
-                          )}
-                          {(delCount ?? 0) > 0 && (
-                            <span className="text-destructive">−{delCount}</span>
-                          )}
-                        </span>
+                          <ExternalLink className="size-3" />
+                        </button>
                       )}
-                    {diffData?.loading ? (
-                      <LoaderCircle className="size-3 animate-spin text-primary" />
-                    ) : (
-                      <motion.span
-                        animate={{ rotate: isSelected ? 180 : 0 }}
-                        transition={SPRING_SWAP}
-                      >
-                        <ChevronDown className="size-3.5 opacity-60" />
-                      </motion.span>
-                    )}
-                  </div>
-                </motion.button>
-                {cwd && (
-                  <button
-                    type="button"
-                    onClick={() => void openFile(cwd, relPath)}
-                    title={`在编辑器中打开 ${relPath}`}
-                    aria-label={`在编辑器中打开 ${name}`}
-                    className="shrink-0 rounded-md border border-transparent p-1.5 text-muted-foreground hover:border-border/60 hover:bg-muted/60 hover:text-foreground transition-colors cursor-pointer"
-                  >
-                    <ExternalLink className="size-3" />
-                  </button>
-                )}
-              </div>
+                    </div>
 
-              {/* Inline FileDiff view for this file */}
-              <AnimatePresence mode="wait">
-                {isSelected && (
-                  <motion.div
-                    key={`${file}-diff`}
-                    initial={{ opacity: 0, y: -4 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    exit={{ opacity: 0, y: -4 }}
-                    transition={{ duration: 0.18 }}
-                    className="pt-0.5"
-                  >
-                    {cache[file]?.loading ? (
-                      <div className="flex items-center justify-center p-4 text-xs text-muted-foreground gap-2 rounded-lg border border-border/50 bg-background/50">
-                        <LoaderCircle className="size-4 animate-spin text-primary" />
-                        <span>正在加载 {name} 的代码差异…</span>
-                      </div>
-                    ) : cache[file]?.error ? (
-                      <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
-                        {cache[file]?.error}
-                      </div>
-                    ) : cache[file]?.lines && cache[file]?.lines.length > 0 ? (
-                      <FileDiff
-                        file={relPath}
-                        lines={cache[file]?.lines || []}
-                        status="complete"
-                        defaultOpen={true}
-                        maxHeight={280}
-                      />
-                    ) : (
-                      <div className="flex items-center justify-center p-3 text-xs text-muted-foreground gap-2 rounded-lg border border-border/50 bg-background/50">
-                        <Check className="size-3.5 text-success" />
-                        <span>该文件无未暂存的代码改动（或改动已提交）</span>
-                      </div>
+                    {/* Inline FileDiff view for this file */}
+                    <AnimatePresence mode="wait">
+                      {isSelected && (
+                        <motion.div
+                          key={`${file}-diff`}
+                          initial={{ opacity: 0, y: -4 }}
+                          animate={{ opacity: 1, y: 0 }}
+                          exit={{ opacity: 0, y: -4 }}
+                          transition={{ duration: 0.18 }}
+                          className="pt-0.5"
+                        >
+                          {cache[file]?.loading ? (
+                            <div className="flex items-center justify-center p-4 text-xs text-muted-foreground gap-2 rounded-lg border border-border/50 bg-background/50">
+                              <LoaderCircle className="size-4 animate-spin text-primary" />
+                              <span>正在加载 {name} 的代码差异…</span>
+                            </div>
+                          ) : cache[file]?.error ? (
+                            <div className="rounded-lg border border-destructive/30 bg-destructive/10 p-3 text-xs text-destructive">
+                              {cache[file]?.error}
+                            </div>
+                          ) : cache[file]?.lines && cache[file]?.lines.length > 0 ? (
+                            <FileDiff
+                              file={relPath}
+                              lines={cache[file]?.lines || []}
+                              status="complete"
+                              defaultOpen={true}
+                              maxHeight={280}
+                            />
+                          ) : (
+                            <div className="flex items-center justify-center p-3 text-xs text-muted-foreground gap-2 rounded-lg border border-border/50 bg-background/50">
+                              <Check className="size-3.5 text-success" />
+                              <span>该文件无未暂存的代码改动（或改动已提交）</span>
+                            </div>
+                          )}
+                        </motion.div>
+                      )}
+                    </AnimatePresence>
+                  </div>
+                );
+              })}
+              {files.length > visibleCap && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllFiles((s) => !s)}
+                  className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/70 bg-muted/20 py-1.5 font-mono text-[11px] text-muted-foreground hover:bg-muted/50 hover:text-foreground transition-colors cursor-pointer select-none"
+                  title={
+                    showAllFiles
+                      ? `收拢为最新 ${visibleCap} 个文件`
+                      : `展开其余 ${files.length - visibleCap} 个修改文件`
+                  }
+                >
+                  <span>
+                    {showAllFiles
+                      ? `收拢为最新 ${visibleCap} 个`
+                      : `展开其余 ${files.length - visibleCap} 个修改文件`}
+                  </span>
+                  <ChevronDown
+                    className={cn(
+                      "size-3.5 transition-transform duration-200",
+                      showAllFiles && "rotate-180",
                     )}
-                  </motion.div>
-                )}
-              </AnimatePresence>
-            </div>
-          );
-        })}
-        {files.length > visibleCap && (
-          <button
-            type="button"
-            onClick={() => setShowAllFiles((s) => !s)}
-            className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/70 bg-muted/20 py-1.5 font-mono text-[11px] text-muted-foreground hover:bg-muted/50 hover:text-foreground transition-colors cursor-pointer select-none"
-            title={
-              showAllFiles
-                ? `收拢为最新 ${visibleCap} 个文件`
-                : `展开其余 ${files.length - visibleCap} 个修改文件`
-            }
-          >
-            <span>
-              {showAllFiles
-                ? `收拢为最新 ${visibleCap} 个`
-                : `展开其余 ${files.length - visibleCap} 个修改文件`}
-            </span>
-            <ChevronDown
-              className={cn(
-                "size-3.5 transition-transform duration-200",
-                showAllFiles && "rotate-180",
+                  />
+                </button>
               )}
-            />
-          </button>
-        )}
-      </div>
+            </div>
+          )}
+        </CollapsibleContent>
+      </CollapsibleRoot>
     </div>
   );
 };

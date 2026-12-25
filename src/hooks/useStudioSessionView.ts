@@ -18,7 +18,7 @@ import { normalizeAgentCommands, type SlashCommand } from "@/lib/slash-commands"
 import { findConfigOption, type ConfigOptionLike } from "@/lib/universal-api";
 import { isSessionUnread, useSessionReadStore } from "@/lib/session-read-state";
 import { useStudioStore, type StudioShallow } from "@/stores/useStudioStore";
-import type { JsonValue } from "../../shared/durable-types";
+import type { AgentPreferencePatch, AgentPreferenceRecord, JsonValue } from "../../shared/durable-types";
 
 function normalizeConfigOptions(raw: unknown): ConfigOptionLike[] | null {
   if (!Array.isArray(raw)) return null;
@@ -69,6 +69,72 @@ export function useStudioSessionView(s: StudioShallow) {
   // `<StudioChatPane>` subscribes directly via `useConversationStream(convView.ref)`.
   const convView = useConversationView(activeConversationId, { watchStream: false });
   const agentRuntime = useAgentRuntime(s.activeAgentId);
+
+  // One-time migration of legacy localStorage per-agent preferences into Durable SQLite.
+  const migratedLocalPrefsRef = useRef(false);
+  useEffect(() => {
+    if (migratedLocalPrefsRef.current || !studioCatalog.agentPrefsReady) return;
+    migratedLocalPrefsRef.current = true;
+    const serverByAgent = studioCatalog.agentPrefs.byAgent;
+    const localPrefs = useStudioStore.getState().agentPrefs;
+    for (const [agentId, local] of Object.entries(localPrefs ?? {})) {
+      if (!agentId || serverByAgent[agentId]) continue;
+      const configValues: Record<string, string | boolean> = {};
+      for (const [k, v] of Object.entries(local.configValues ?? {})) {
+        if (typeof v === "string" || typeof v === "boolean") {
+          configValues[k] = v;
+        }
+      }
+      const patch: AgentPreferencePatch = {};
+      if (Object.keys(configValues).length > 0) patch.configValues = configValues;
+      if (local.modelVariant) patch.modelVariant = local.modelVariant;
+      if (local.modeId) patch.modeId = local.modeId;
+      if (local.approvalMode) patch.approvalMode = local.approvalMode;
+      if (Object.keys(patch).length > 0) {
+        void studioCatalog.saveAgentPref(agentId, patch).catch(() => {});
+      }
+    }
+  }, [studioCatalog.agentPrefsReady, studioCatalog.agentPrefs, studioCatalog.saveAgentPref]);
+
+  const activeAgentPref = useMemo<AgentPreferenceRecord | null>(() => {
+    const serverEntry = studioCatalog.agentPrefs.byAgent[s.activeAgentId];
+    const localEntry = s.agentPrefs?.[s.activeAgentId];
+    if (serverEntry && (!localEntry || serverEntry.updatedAt >= localEntry.updatedAt)) {
+      return serverEntry;
+    }
+    if (localEntry) {
+      const configValues: Record<string, string | boolean> = {
+        ...(serverEntry?.configValues ?? {}),
+      };
+      for (const [k, v] of Object.entries(localEntry.configValues ?? {})) {
+        if (typeof v === "string" || typeof v === "boolean") {
+          configValues[k] = v;
+        }
+      }
+      return {
+        configValues,
+        modelVariant:
+          localEntry.modelVariant !== undefined
+            ? localEntry.modelVariant
+            : (serverEntry?.modelVariant ?? null),
+        modeId: localEntry.modeId ?? serverEntry?.modeId ?? null,
+        approvalMode: localEntry.approvalMode ?? serverEntry?.approvalMode ?? null,
+        updatedAt: Math.max(localEntry.updatedAt, serverEntry?.updatedAt ?? 0),
+      };
+    }
+    return null;
+  }, [studioCatalog.agentPrefs.byAgent, s.agentPrefs, s.activeAgentId]);
+
+  const savedModelLabel = useMemo<string | null>(() => {
+    if (!activeAgentPref) return null;
+    if (activeAgentPref.modelVariant?.family) {
+      return activeAgentPref.modelVariant.effort
+        ? `${activeAgentPref.modelVariant.family} · ${activeAgentPref.modelVariant.effort}`
+        : activeAgentPref.modelVariant.family;
+    }
+    const rawModel = activeAgentPref.configValues?.model;
+    return typeof rawModel === "string" && rawModel.trim() ? rawModel.trim() : null;
+  }, [activeAgentPref]);
 
   const agents = useMemo(
     () => studioCatalog.agents.map(runtimeDtoToAgentSummary),
@@ -338,6 +404,8 @@ export function useStudioSessionView(s: StudioShallow) {
     configOptions,
     modelOption,
     currentModelId,
+    activeAgentPref,
+    savedModelLabel,
     goalText,
     availableCommands,
     modes,

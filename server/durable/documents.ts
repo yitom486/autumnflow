@@ -8,6 +8,7 @@
 import { defineDoc } from "@earendil-works/pi-durable";
 import {
   emptyLiveTurnState,
+  type AgentPrefsState,
   type BackgroundTasksState,
   type CapabilitiesState,
   type ConversationCatalogState,
@@ -60,6 +61,15 @@ export const CustomAgentsDoc = defineDoc<CustomAgentsState>({
   version: 1,
   scope: "session",
   initial: () => ({ byId: {} }),
+  checkpointWhen: checkpointEvery16,
+});
+
+/** Per-agent persistent preferences (model variant, configOptions, modeId, host approval policy). */
+export const AgentPrefsDoc = defineDoc<AgentPrefsState>({
+  kind: "af.agent_prefs",
+  version: 1,
+  scope: "session",
+  initial: () => ({ byAgent: {} }),
   checkpointWhen: checkpointEvery16,
 });
 

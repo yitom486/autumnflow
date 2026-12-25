@@ -1023,18 +1023,21 @@ export class ManagedAgentRuntime {
     return engine.setSessionConfigOption(sessionId, configId, value);
   }
 
+  resolveModelVariant(
+    rawConfigOptions: unknown,
+    family: string,
+    effort?: string | null,
+  ): { configId: string; value: string } | null {
+    return resolveModelVariantSelection(this.runtimePlugin, rawConfigOptions, family, effort);
+  }
+
   async setSessionModelVariant(
     sessionId: string,
     rawConfigOptions: unknown,
     family: string,
     effort?: string | null,
   ): Promise<Result<unknown, AppError>> {
-    const resolved = resolveModelVariantSelection(
-      this.runtimePlugin,
-      rawConfigOptions,
-      family,
-      effort,
-    );
+    const resolved = this.resolveModelVariant(rawConfigOptions, family, effort);
     if (!resolved) {
       return {
         ok: false,

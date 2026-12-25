@@ -30,7 +30,8 @@ describe("TurnDiffViewer Component", () => {
     }
   });
 
-  it("renders changed files pills and count summary", async () => {
+  it("renders collapsed single-row bubble review bar by default and expands file list on click", async () => {
+    const onOpenChangesModal = vi.fn();
     const container = document.createElement("div");
     document.body.appendChild(container);
     const root = createRoot(container);
@@ -42,11 +43,33 @@ describe("TurnDiffViewer Component", () => {
         h(TurnDiffViewer, {
           files,
           cwd: "/workspace",
+          onOpenChangesModal,
         }),
       );
     });
 
-    expect(container.textContent).toContain("本轮改动了 2 个文件");
+    // Collapsed by default: summary and Review button visible, file rows hidden
+    expect(container.textContent).toContain("2 个文件已修改");
+    expect(container.textContent).toContain("审查");
+    expect(container.textContent).not.toContain("+0");
+    expect(container.textContent).not.toContain("−0");
+    expect(container.textContent).not.toContain("button.tsx");
+
+    // Clicking Review invokes the turn review modal callback
+    const reviewBtn = container.querySelector('[data-slot="turn-diff-review"]') as HTMLButtonElement;
+    expect(reviewBtn).not.toBeNull();
+    await act(async () => {
+      reviewBtn.click();
+    });
+    expect(onOpenChangesModal).toHaveBeenCalledTimes(1);
+
+    // Clicking trigger expands changed file rows
+    const trigger = container.querySelector('[data-slot="turn-diff-trigger"]') as HTMLButtonElement;
+    expect(trigger).not.toBeNull();
+    await act(async () => {
+      trigger.click();
+    });
+
     expect(container.textContent).toContain("button.tsx");
     expect(container.textContent).toContain("index.ts");
     expect(container.textContent).toContain("tsx");
@@ -58,7 +81,7 @@ describe("TurnDiffViewer Component", () => {
     container.remove();
   });
 
-  it("fetches diff and expands FileDiff when file pill is clicked", async () => {
+  it("fetches diff and expands FileDiff when file row is clicked", async () => {
     const gitFileSpy = vi.spyOn(universalApi, "gitFile").mockResolvedValue({
       ok: true,
       repo: "/workspace",
@@ -85,6 +108,7 @@ describe("TurnDiffViewer Component", () => {
         h(TurnDiffViewer, {
           files: ["src/button.tsx"],
           cwd: "/workspace",
+          defaultOpen: true,
         }),
       );
     });
@@ -114,7 +138,7 @@ describe("TurnDiffViewer Component", () => {
     container.remove();
   });
 
-  it("displays precomputed per-file +/- line counts and totals immediately without clicking, and falls back to inline diffs", async () => {
+  it("displays precomputed totals while collapsed, reveals per-file stats when expanded, and falls back to inline diffs", async () => {
     const gitFileSpy = vi.spyOn(universalApi, "gitFile").mockResolvedValue({
       ok: true,
       repo: "/workspace",
@@ -155,13 +179,20 @@ describe("TurnDiffViewer Component", () => {
       );
     });
 
-    // Immediate header totals and per-file stats without expanding
+    // Immediate header totals visible even while collapsed
     expect(container.querySelector('[data-slot="turn-diff-totals"]')?.textContent).toContain("+3");
     expect(container.querySelector('[data-slot="turn-diff-totals"]')?.textContent).toContain("−1");
+    expect(container.textContent).not.toContain("button.tsx");
+
+    // Expand bar to reveal per-file stats and edit multiplier
+    const trigger = container.querySelector('[data-slot="turn-diff-trigger"]') as HTMLButtonElement;
+    await act(async () => {
+      trigger.click();
+    });
     expect(container.querySelector('[data-slot="turn-diff-file-stats"]')?.textContent).toContain("+3");
     expect(container.textContent).toContain("×2");
 
-    // Clicking expands inline fallback diff even when gitFile returned empty (e.g. already committed)
+    // Clicking file expands inline fallback diff even when gitFile returned empty (e.g. already committed)
     const fileBtn = Array.from(container.querySelectorAll("button")).find((b) =>
       b.textContent?.includes("button.tsx"),
     );

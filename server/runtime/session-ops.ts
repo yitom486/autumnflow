@@ -5,6 +5,7 @@ import {
   extractModeFromConfigOptions,
   syncMetaModeId,
   toStrictJson,
+  type AgentModelVariantPref,
   type HostApprovalMode,
   type JsonValue,
   type TrustedMcpRule,
@@ -205,6 +206,7 @@ export class ConversationSessionOps {
     await this.host.kernel.updateMeta(conversationId, (draft) => {
       syncMetaModeId(draft, modeId);
     });
+    await this.host.kernel.saveAgentPref(meta.agentId, { modeId });
   }
 
   async setConversationApprovalMode(
@@ -216,6 +218,7 @@ export class ConversationSessionOps {
     await this.host.kernel.updateMeta(conversationId, (draft) => {
       draft.approvalMode = approvalMode;
     });
+    await this.host.kernel.saveAgentPref(meta.agentId, { approvalMode });
   }
 
   async dismissConversationPlanProposed(conversationId: number): Promise<void> {
@@ -243,32 +246,56 @@ export class ConversationSessionOps {
         ? parseAcpConfigOptions((res.value as { configOptions?: unknown }).configOptions)
         : [];
 
+    let derivedMode: string | null = null;
+    let derivedVariant: AgentModelVariantPref | null = null;
+
     await this.host.kernel.updateMeta(conversationId, (draft) => {
       if (updatedOptions.length > 0) {
         draft.configOptions = updatedOptions.map((c) => toStrictJson(c));
-        const derivedMode =
+        derivedMode =
           extractModeFromConfigOptions(draft.configOptions) ??
-          (configId === "mode" && typeof value === "string" ? value : null);
+          (configId === "mode" && typeof value === "string" && value.trim() ? value.trim() : null);
         if (derivedMode) {
           syncMetaModeId(draft, derivedMode);
         }
-        return;
-      }
-      draft.configOptions = draft.configOptions.map((item) => {
-        if (
-          item &&
-          typeof item === "object" &&
-          !Array.isArray(item) &&
-          ((item as Record<string, JsonValue>).configId === configId ||
-            (item as Record<string, JsonValue>).id === configId)
-        ) {
-          return { ...item, currentValue: value };
+      } else {
+        draft.configOptions = draft.configOptions.map((item) => {
+          if (
+            item &&
+            typeof item === "object" &&
+            !Array.isArray(item) &&
+            ((item as Record<string, JsonValue>).configId === configId ||
+              (item as Record<string, JsonValue>).id === configId)
+          ) {
+            return { ...item, currentValue: value };
+          }
+          return item;
+        });
+        if (configId === "mode" && typeof value === "string" && value.trim()) {
+          derivedMode = value.trim();
+          syncMetaModeId(draft, derivedMode);
         }
-        return item;
-      });
-      if (configId === "mode" && typeof value === "string" && value.trim()) {
-        syncMetaModeId(draft, value.trim());
       }
+
+      draft.desiredConfigValues = {
+        ...(draft.desiredConfigValues ?? {}),
+        [configId]: value,
+      };
+
+      const variants = runtime.computeModelVariants(draft.configOptions);
+      if (variants.supported && variants.configId === configId && variants.currentFamily) {
+        derivedVariant = {
+          family: variants.currentFamily,
+          effort: variants.currentEffort ?? null,
+        };
+        draft.desiredModelVariant = derivedVariant;
+      }
+    });
+
+    await this.host.kernel.saveAgentPref(meta.agentId, {
+      configValues: { [configId]: value },
+      ...(derivedMode ? { modeId: derivedMode } : {}),
+      ...(derivedVariant ? { modelVariant: derivedVariant } : {}),
     });
   }
 
@@ -281,6 +308,7 @@ export class ConversationSessionOps {
     if (!meta) throw new Error(`Conversation ${conversationId} does not exist`);
     const runtime = this.host.getRuntime(meta.agentId);
     const { externalSessionId } = await this.host.ensureSessionOpen(conversationId);
+    const resolved = runtime.resolveModelVariant(meta.configOptions, family, effort);
     const res = await runtime.setSessionModelVariant(
       externalSessionId,
       meta.configOptions,
@@ -293,11 +321,48 @@ export class ConversationSessionOps {
       res.value && typeof res.value === "object" && "configOptions" in (res.value as Record<string, unknown>)
         ? parseAcpConfigOptions((res.value as { configOptions?: unknown }).configOptions)
         : [];
-    if (updatedOptions.length > 0) {
-      await this.host.kernel.updateMeta(conversationId, (draft) => {
+    const nextVariant: AgentModelVariantPref = { family, effort: effort ?? null };
+    let resolvedConfigId = resolved?.configId ?? null;
+    let resolvedValue = resolved?.value ?? null;
+
+    await this.host.kernel.updateMeta(conversationId, (draft) => {
+      if (updatedOptions.length > 0) {
         draft.configOptions = updatedOptions.map((c) => toStrictJson(c));
-      });
-    }
+        const variants = runtime.computeModelVariants(draft.configOptions);
+        if (variants.configId && variants.currentRawValue) {
+          resolvedConfigId = variants.configId;
+          resolvedValue = variants.currentRawValue;
+        }
+      } else if (resolvedConfigId && resolvedValue != null) {
+        draft.configOptions = draft.configOptions.map((item) => {
+          if (
+            item &&
+            typeof item === "object" &&
+            !Array.isArray(item) &&
+            ((item as Record<string, JsonValue>).configId === resolvedConfigId ||
+              (item as Record<string, JsonValue>).id === resolvedConfigId)
+          ) {
+            return { ...item, currentValue: resolvedValue };
+          }
+          return item;
+        });
+      }
+
+      draft.desiredModelVariant = nextVariant;
+      if (resolvedConfigId && resolvedValue != null) {
+        draft.desiredConfigValues = {
+          ...(draft.desiredConfigValues ?? {}),
+          [resolvedConfigId]: resolvedValue,
+        };
+      }
+    });
+
+    await this.host.kernel.saveAgentPref(meta.agentId, {
+      modelVariant: nextVariant,
+      ...(resolvedConfigId && resolvedValue != null
+        ? { configValues: { [resolvedConfigId]: resolvedValue } }
+        : {}),
+    });
   }
 
   async getConversationModelVariants(conversationId: number): Promise<ModelVariantGroupView> {

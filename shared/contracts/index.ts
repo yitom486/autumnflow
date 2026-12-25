@@ -24,6 +24,7 @@ import {
   type Schema,
 } from "@earendil-works/chord";
 import type {
+  AgentPrefsState,
   BackgroundTasksState,
   CapabilitiesState,
   ConversationCatalogState,
@@ -383,6 +384,21 @@ const SubagentLiveStateSchema = obj({
 
 const ConversationOriginSchema = oneOf("created", "imported", "forked", "subagent");
 const HostApprovalModeSchema = oneOf("auto_all", "auto_readonly", "ask");
+const ConfigValueSchema = union([str(), bool()]);
+const AgentModelVariantPrefSchema = obj({
+  family: str(),
+  effort: nullableStr,
+});
+const AgentPreferenceRecordSchema = obj({
+  configValues: map(ConfigValueSchema),
+  modelVariant: union([AgentModelVariantPrefSchema, nul()]),
+  modeId: nullableStr,
+  approvalMode: union([HostApprovalModeSchema, nul()]),
+  updatedAt: num(),
+});
+const AgentPrefsSchema = obj({
+  byAgent: map(AgentPreferenceRecordSchema),
+}) as Schema<AgentPrefsState>;
 
 const ConversationCatalogRowSchema = obj({
   conversationId: int(),
@@ -420,6 +436,8 @@ const ConversationMetaSchema = obj({
   modeId: nullableStr,
   modes: jsonSchema,
   configOptions: arr(jsonSchema),
+  desiredConfigValues: opt(map(ConfigValueSchema)),
+  desiredModelVariant: opt(union([AgentModelVariantPrefSchema, nul()])),
   availableCommands: arr(jsonSchema),
   trustedMcpTools: arr(TrustedMcpRuleSchema),
   mcpServers: arr(jsonSchema),
@@ -647,6 +665,7 @@ export const StudioCatalog = remote("autumnflow.studio-catalog", {
     toolDescriptors: arr(ToolDescriptorSchema),
     skillDescriptors: arr(SkillDescriptorSchema),
     workspaces: WorkspacesSchema,
+    agentPrefs: AgentPrefsSchema,
     mcpHealth: McpHealthSchema,
   },
   methods: {
@@ -666,6 +685,16 @@ export const StudioCatalog = remote("autumnflow.studio-catalog", {
         label: opt(nullableStr),
       }),
       WorkspacesSchema,
+    ),
+    saveAgentPref: method(
+      obj({
+        agentId: str(),
+        configValues: opt(map(ConfigValueSchema)),
+        modelVariant: opt(union([AgentModelVariantPrefSchema, nul()])),
+        modeId: opt(nullableStr),
+        approvalMode: opt(union([HostApprovalModeSchema, nul()])),
+      }),
+      AgentPrefsSchema,
     ),
     discoverLocalRuntimes: method(undefined, jsonSchema),
     fetchOfficialRegistry: method(undefined, jsonSchema),
@@ -693,6 +722,8 @@ export const ConversationList = remote("autumnflow.conversation-list", {
         codeMode: opt(bool()),
         approvalMode: opt(HostApprovalModeSchema),
         modeId: opt(nullableStr),
+        configValues: opt(map(ConfigValueSchema)),
+        modelVariant: opt(union([AgentModelVariantPrefSchema, nul()])),
         openImmediately: opt(bool()),
       }),
       obj({

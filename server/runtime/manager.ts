@@ -25,6 +25,7 @@ import { randomUUID } from "node:crypto";
 import {
   mergeTopLevelModelsIntoConfigOptions,
   parseAcpConfigOptions,
+  type AcpConfigOption,
   type AcpElicitationResponse,
   type AcpListSessionsOptions,
   type AcpPermissionOutcome,
@@ -45,6 +46,7 @@ import {
   queuedSteerRequestId,
   syncMetaModeId,
   toStrictJson,
+  type AgentModelVariantPref,
   type BackgroundTasksState,
   type CapabilitiesState,
   type CustomAgentRecord,
@@ -436,6 +438,8 @@ export class RuntimeManager {
     codeMode?: boolean;
     approvalMode?: HostApprovalMode;
     modeId?: string | null;
+    configValues?: Record<string, string | boolean>;
+    modelVariant?: AgentModelVariantPref | null;
     openImmediately?: boolean;
   }): Promise<{ conversationId: number; externalSessionId: string | null }> {
     const runtime = this.getRuntime(input.agentId);
@@ -450,6 +454,17 @@ export class RuntimeManager {
         ? normalizeAcpMcpServers(input.mcpServers, { source: "session", allowReserved: false }).servers
         : [];
 
+    const savedPref = await this.kernel.getAgentPref(runtime.id);
+    const effectiveApprovalMode: HostApprovalMode =
+      input.approvalMode ?? savedPref?.approvalMode ?? "ask";
+    const effectiveModeId = input.modeId?.trim() || savedPref?.modeId || null;
+    const effectiveConfigValues: Record<string, string | boolean> = {
+      ...(savedPref?.configValues ?? {}),
+      ...(input.configValues ?? {}),
+    };
+    const effectiveModelVariant =
+      input.modelVariant !== undefined ? input.modelVariant : (savedPref?.modelVariant ?? null);
+
     const { conversationId } = await this.kernel.createConversation({
       agentId: runtime.id,
       cwd: input.cwd ?? null,
@@ -458,15 +473,12 @@ export class RuntimeManager {
       title: input.title ?? null,
       origin: "created",
       codeMode: Boolean(input.codeMode),
-      approvalMode: input.approvalMode ?? "ask",
+      approvalMode: effectiveApprovalMode,
+      modeId: effectiveModeId,
+      desiredConfigValues:
+        Object.keys(effectiveConfigValues).length > 0 ? effectiveConfigValues : undefined,
+      desiredModelVariant: effectiveModelVariant,
     });
-
-    if (input.modeId?.trim()) {
-      const desiredMode = input.modeId.trim();
-      await this.kernel.updateMeta(conversationId, (draft) => {
-        draft.modeId = desiredMode;
-      });
-    }
 
     if (input.openImmediately) {
       const opened = await this.ensureSessionOpen(conversationId);
@@ -562,7 +574,33 @@ export class RuntimeManager {
       opened.configOptions,
       opened as unknown as Record<string, unknown>,
     );
-    const parsedConfigs = parseAcpConfigOptions(mergedConfigs);
+    let parsedConfigs = parseAcpConfigOptions(mergedConfigs);
+    const desiredConfigMap: Record<string, string | boolean> = {
+      ...(meta.desiredConfigValues ?? {}),
+    };
+    if (desiredModeId && effectiveModeId !== desiredModeId && !("mode" in desiredConfigMap)) {
+      desiredConfigMap.mode = desiredModeId;
+    }
+    if (
+      parsedConfigs.length > 0 &&
+      (meta.desiredModelVariant || Object.keys(desiredConfigMap).length > 0)
+    ) {
+      parsedConfigs = await this.replayDesiredConfigOptions(
+        runtime,
+        meta.agentId,
+        sessionId,
+        parsedConfigs,
+        meta.desiredModelVariant ?? null,
+        desiredConfigMap,
+        effectiveModeId === desiredModeId ? new Set(["mode"]) : new Set(),
+      );
+      const modeFromConfigs = extractModeFromConfigOptions(
+        parsedConfigs.map((c) => toStrictJson(c)),
+      );
+      if (modeFromConfigs) {
+        effectiveModeId = modeFromConfigs;
+      }
+    }
     const rolledOver =
       Boolean(meta.externalSessionId) &&
       opened.openReport.requestedSessionId === meta.externalSessionId &&
@@ -604,6 +642,112 @@ export class RuntimeManager {
     }
 
     return { externalSessionId: sessionId, restored: opened.openReport.sessionRestored };
+  }
+
+  /**
+   * Re-apply a conversation's persisted model variant and configOptions onto a
+   * newly opened or reconnected remote ACP session, validating each option
+   * against the session's live schema so retired models never break open.
+   */
+  private async replayDesiredConfigOptions(
+    runtime: ManagedAgentRuntime,
+    agentId: string,
+    sessionId: string,
+    initialConfigs: AcpConfigOption[],
+    desiredVariant: AgentModelVariantPref | null,
+    desiredConfigValues: Record<string, string | boolean>,
+    skipConfigIds: Set<string> = new Set(),
+  ): Promise<AcpConfigOption[]> {
+    let currentConfigs = initialConfigs;
+    const appliedConfigIds = new Set<string>(skipConfigIds);
+
+    const applyUpdatedConfigs = (
+      resValue: unknown,
+      fallbackConfigId: string,
+      fallbackValue: string | boolean,
+    ) => {
+      const updated =
+        resValue && typeof resValue === "object" && "configOptions" in (resValue as Record<string, unknown>)
+          ? parseAcpConfigOptions((resValue as { configOptions?: unknown }).configOptions)
+          : [];
+      if (updated.length > 0) {
+        currentConfigs = updated;
+      } else {
+        currentConfigs = currentConfigs.map((opt) =>
+          opt.configId === fallbackConfigId ? { ...opt, currentValue: fallbackValue } : opt,
+        );
+      }
+    };
+
+    // 1. Replay grouped model family + reasoning effort variant first (e.g. Gemini Neon + Extra).
+    if (desiredVariant) {
+      const variants = runtime.computeModelVariants(currentConfigs);
+      if (variants.supported && variants.configId) {
+        const family = variants.families.find((f) => f.id === desiredVariant.family);
+        if (family) {
+          const desiredEffort =
+            desiredVariant.effort && family.efforts.some((e) => e.value === desiredVariant.effort)
+              ? desiredVariant.effort
+              : family.efforts.length === 0
+                ? null
+                : family.defaultEffort;
+          const alreadySelected =
+            variants.currentFamily === family.id &&
+            (desiredEffort == null || variants.currentEffort === desiredEffort);
+          if (alreadySelected) {
+            appliedConfigIds.add(variants.configId);
+          } else {
+            const resolved = runtime.resolveModelVariant(currentConfigs, family.id, desiredEffort);
+            const applied = await runtime.setSessionModelVariant(
+              sessionId,
+              currentConfigs,
+              family.id,
+              desiredEffort,
+            );
+            if (applied.ok) {
+              appliedConfigIds.add(variants.configId);
+              if (resolved) {
+                applyUpdatedConfigs(applied.value, resolved.configId, resolved.value);
+              }
+            } else {
+              console.warn(
+                `[RuntimeManager] Re-applying model variant "${family.id}/${desiredEffort ?? "default"}" on ${agentId}:${sessionId} failed: ${applied.error.message}`,
+              );
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Replay remaining explicit configValues (standalone model, thinking, permission, toggles).
+    for (const [configId, desiredValue] of Object.entries(desiredConfigValues)) {
+      if (appliedConfigIds.has(configId)) continue;
+      const opt = currentConfigs.find((c) => c.configId === configId);
+      if (!opt) continue;
+      if (opt.type === "boolean") {
+        if (typeof desiredValue !== "boolean") continue;
+      } else if (opt.type === "select") {
+        if (typeof desiredValue !== "string") continue;
+        if (opt.options && opt.options.length > 0 && !opt.options.some((o) => o.value === desiredValue)) {
+          continue;
+        }
+      }
+      if (opt.currentValue === desiredValue) {
+        appliedConfigIds.add(configId);
+        continue;
+      }
+      const applied = await runtime.setSessionConfigOption(sessionId, configId, desiredValue);
+      if (applied.ok) {
+        appliedConfigIds.add(configId);
+        applyUpdatedConfigs(applied.value, configId, desiredValue);
+      } else {
+        console.warn(
+          `[RuntimeManager] Re-applying config "${configId}" on ${agentId}:${sessionId} failed: ${applied.error.message}`,
+        );
+      }
+    }
+
+    return currentConfigs;
   }
 
   async deleteConversation(conversationId: number, deleteRemote = false): Promise<void> {
@@ -753,12 +897,14 @@ export class RuntimeManager {
         suppressReplayUpdates: false,
       });
 
+      const savedPref = await this.kernel.getAgentPref(agentId);
       const { conversationId } = await this.kernel.createConversation({
         agentId,
         externalSessionId: opened.sessionId,
         cwd: options.cwd ?? null,
         title: options.title ?? null,
         origin: "imported",
+        approvalMode: savedPref?.approvalMode ?? "ask",
       });
 
       access.bind(conversationId, options.cwd ?? null);

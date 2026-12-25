@@ -1,5 +1,6 @@
 import { cn } from "@/lib/utils";
-import React, { Suspense, lazy, useState, useRef, useEffect, useCallback } from "react";
+import React, { Suspense, lazy, useState, useRef, useEffect, useCallback, useContext } from "react";
+import { QueryClientContext, useQueryClient } from "@tanstack/react-query";
 import {
   Bot,
   Activity,
@@ -44,6 +45,7 @@ import type { RecentWorkspace } from "@/stores/useStudioStore";
 import { QuotaCard, QuotaRing } from "./QuotaCard";
 import { SubagentMenu } from "./SessionHistoryTools";
 import { BROWSER_TAB_ID, useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { invalidateGit, useGitNumstatQuery } from "@/lib/acp-queries";
 
 export interface StudioHeaderProps {
   /** 编辑器打开时聊天栏变窄：隐藏中间的会话标题，避免挤压重叠 */
@@ -70,6 +72,8 @@ export interface StudioHeaderProps {
   onToggleTerminal: () => void;
 
   hasChangesCwd: boolean;
+  /** Optional effective workspace cwd used to display a lightweight repo-wide git change badge on the header Changes button. */
+  changesCwd?: string | null;
   supportsFork: boolean;
   supportsCompaction?: boolean;
   supportsCompactionInstructions?: boolean;
@@ -98,6 +102,108 @@ const MenuItem: React.FC<{ icon: React.ComponentType<{ className?: string }>; la
     <span>{label}</span>
   </button>
 );
+
+function formatChangesTitle(
+  hasChangesCwd: boolean,
+  summary?: { totalFiles: number; totalAdditions: number; totalDeletions: number } | null,
+): string {
+  if (!hasChangesCwd) return "未选择工作区";
+  if (!summary || summary.totalFiles === 0) return "查看本地代码变更 (Ctrl+Shift+D)";
+  if (summary.totalAdditions > 0 || summary.totalDeletions > 0) {
+    const parts: string[] = [];
+    if (summary.totalAdditions > 0) parts.push(`+${summary.totalAdditions}`);
+    if (summary.totalDeletions > 0) parts.push(`−${summary.totalDeletions}`);
+    return `查看本地代码变更（${summary.totalFiles} 个文件，${parts.join(" ")}）(Ctrl+Shift+D)`;
+  }
+  return `查看本地代码变更（${summary.totalFiles} 个文件）(Ctrl+Shift+D)`;
+}
+
+const HeaderChangesButtonView: React.FC<{
+  disabled: boolean;
+  hasChangesCwd: boolean;
+  onOpenChanges: () => void;
+  summary?: { totalFiles: number; totalAdditions: number; totalDeletions: number } | null;
+}> = ({ disabled, hasChangesCwd, onOpenChanges, summary }) => {
+  const count = summary && summary.totalFiles > 0 ? summary.totalFiles : 0;
+  return (
+    <button
+      type="button"
+      data-slot="header-changes-button"
+      onClick={onOpenChanges}
+      disabled={disabled}
+      title={formatChangesTitle(hasChangesCwd, summary)}
+      className={cn(
+        "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs transition-colors cursor-pointer disabled:opacity-45 disabled:pointer-events-none",
+        "text-muted-foreground hover:text-foreground hover:bg-background/70",
+      )}
+    >
+      <FileDiff className="w-3.5 h-3.5" />
+      <span className="hidden @2xl:inline">变更</span>
+      {count > 0 && (
+        <span
+          data-slot="header-changes-count"
+          className="rounded-full bg-muted px-1.5 py-px font-mono text-[10px] font-semibold leading-tight text-foreground tabular-nums"
+        >
+          {count > 99 ? "99+" : count}
+        </span>
+      )}
+    </button>
+  );
+};
+
+const HeaderChangesButtonLive: React.FC<{
+  cwd: string;
+  isStreaming: boolean;
+  disabled: boolean;
+  onOpenChanges: () => void;
+}> = ({ cwd, isStreaming, disabled, onOpenChanges }) => {
+  const qc = useQueryClient();
+  const prevStreamingRef = useRef(isStreaming);
+  const query = useGitNumstatQuery(cwd, true);
+
+  useEffect(() => {
+    if (prevStreamingRef.current && !isStreaming) {
+      invalidateGit(qc);
+    }
+    prevStreamingRef.current = isStreaming;
+  }, [isStreaming, qc]);
+
+  return (
+    <HeaderChangesButtonView
+      disabled={disabled}
+      hasChangesCwd={true}
+      onOpenChanges={onOpenChanges}
+      summary={query.data ?? null}
+    />
+  );
+};
+
+const HeaderChangesButton: React.FC<{
+  cwd: string | null | undefined;
+  hasChangesCwd: boolean;
+  isStreaming: boolean;
+  disabled: boolean;
+  onOpenChanges: () => void;
+}> = ({ cwd, hasChangesCwd, isStreaming, disabled, onOpenChanges }) => {
+  const queryClient = useContext(QueryClientContext);
+  if (queryClient && cwd) {
+    return (
+      <HeaderChangesButtonLive
+        cwd={cwd}
+        isStreaming={isStreaming}
+        disabled={disabled}
+        onOpenChanges={onOpenChanges}
+      />
+    );
+  }
+  return (
+    <HeaderChangesButtonView
+      disabled={disabled}
+      hasChangesCwd={hasChangesCwd}
+      onOpenChanges={onOpenChanges}
+    />
+  );
+};
 
 /**
  * Compact agent chip: dot + agent name (+ shield). Click → popover with agent
@@ -451,6 +557,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   terminalOpen,
   onToggleTerminal,
   hasChangesCwd,
+  changesCwd = null,
   supportsFork,
   supportsCompaction = false,
   supportsCompactionInstructions = false,
@@ -608,19 +715,13 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           className="hidden @lg:inline-flex items-center gap-0.5 rounded-md border border-border bg-muted/35 p-0.5"
         >
           {/* Code Changes / Diff */}
-          <button
-            type="button"
-            onClick={onOpenChanges}
+          <HeaderChangesButton
+            cwd={changesCwd}
+            hasChangesCwd={hasChangesCwd}
+            isStreaming={isStreaming}
             disabled={busy || !hasChangesCwd}
-            title={hasChangesCwd ? "查看本地代码变更 (Ctrl+Shift+D)" : "未选择工作区"}
-            className={cn(
-              "inline-flex h-6 items-center gap-1.5 rounded-[5px] px-2 text-xs transition-colors cursor-pointer disabled:opacity-45 disabled:pointer-events-none",
-              "text-muted-foreground hover:text-foreground hover:bg-background/70",
-            )}
-          >
-            <FileDiff className="w-3.5 h-3.5" />
-            <span className="hidden @2xl:inline">变更</span>
-          </button>
+            onOpenChanges={onOpenChanges}
+          />
 
           {/* Integrated Terminal Drawer */}
           <button

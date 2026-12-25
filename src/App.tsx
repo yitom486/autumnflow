@@ -16,11 +16,6 @@ import { Sidebar } from "@/components/universal/Sidebar";
 const InteractionPanel = lazy(() =>
   import("@/components/universal/InteractionPanel").then((m) => ({ default: m.InteractionPanel })),
 );
-const WorkspaceChangesDock = lazy(() =>
-  import("@/components/universal/WorkspaceChangesDock").then((m) => ({
-    default: m.WorkspaceChangesDock,
-  })),
-);
 import { BackgroundTasksBar } from "@/components/universal/BackgroundTasksBar";
 import { SessionWorkspace } from "@/components/workbench/SessionWorkspace";
 import { StudioModals } from "@/components/universal/StudioModals";
@@ -418,6 +413,7 @@ export default function App() {
               terminalOpen={s.terminalOpen}
               onToggleTerminal={() => s.setTerminalOpen(!s.terminalOpen)}
               hasChangesCwd={Boolean(view.effectiveCwd)}
+              changesCwd={view.effectiveCwd}
               supportsFork={view.supportsFork}
               supportsCompaction={view.supportsCompaction}
               supportsCompactionInstructions={view.supportsCompactionInstructions}
@@ -494,16 +490,6 @@ export default function App() {
                     </Suspense>
                   )}
 
-                  {view.effectiveCwd && (
-                    <Suspense fallback={null}>
-                      <WorkspaceChangesDock
-                        cwd={view.effectiveCwd}
-                        isStreaming={view.isStreaming}
-                        onOpenReview={(file) => s.setGitChangesOpen(true, file)}
-                      />
-                    </Suspense>
-                  )}
-
                   {backgroundTasks}
 
                   <AcpComposer
@@ -540,7 +526,7 @@ export default function App() {
                     onSetMode={(modeId) => void actions.handleSetMode(modeId)}
                     approvalMode={
                       view.convView.meta?.approvalMode ??
-                      s.agentPrefs?.[s.activeAgentId]?.approvalMode ??
+                      view.activeAgentPref?.approvalMode ??
                       "ask"
                     }
                     onSetApprovalMode={(mode) => void actions.handleSetApprovalMode(mode)}
@@ -552,6 +538,7 @@ export default function App() {
                     connected={view.connected}
                     fallbackModels={null}
                     fallbackCurrentModel={view.currentModelId || ""}
+                    savedModelLabel={view.savedModelLabel}
                     onFallbackModel={(modelId) => void actions.handleApplyModel(modelId)}
                     onEnsureSession={() => void actions.handleEnsureSession()}
                     sessionLoading={sessionLoading}

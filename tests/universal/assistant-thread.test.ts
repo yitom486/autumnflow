@@ -336,7 +336,10 @@ describe("assistant-ui ACP thread (client smoke)", () => {
         },
       ],
     });
-    expect(first.el.innerHTML).toContain("改动 1");
+    await vi.waitFor(() => {
+      expect(first.el.innerHTML).toContain("1 个文件已修改");
+    });
+    expect(first.el.innerHTML).toContain("审查");
     await first.unmount();
 
     const second = await mountView({
@@ -350,7 +353,7 @@ describe("assistant-ui ACP thread (client smoke)", () => {
         },
       ],
     });
-    expect(second.el.innerHTML).not.toContain("改动");
+    expect(second.el.innerHTML).not.toContain("个文件已修改");
   });
 
   it("paginates long histories with a load-earlier button", async () => {

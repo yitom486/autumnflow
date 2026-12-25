@@ -16,7 +16,6 @@ import {
   ChevronLeft,
   ChevronRight,
   Copy,
-  History,
   Pencil,
   Play,
   RefreshCw,
@@ -514,6 +513,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
   const [reasoningOpen, setReasoningOpen] = useOptionalSessionDisclosure(`${messageId}:reasoning`);
   const [activityOpen, setActivityOpen] = useOptionalSessionDisclosure(`${messageId}:activity`);
   const [citationsOpen, setCitationsOpen] = useSessionDisclosure(`${messageId}:citations`);
+  const [changesOpen, setChangesOpen] = useSessionDisclosure(`${messageId}:changes`);
 
   const { progress, conclusion } = React.useMemo(
     () => partitionTurnContent(acp?.content || "", acp?.progressContent, (acp?.toolCalls?.length ?? 0) > 0),
@@ -875,19 +875,6 @@ const AssistantMessageView: React.FC = React.memo(() => {
               onUserOpenChange={setActivityOpen}
             />
           )}
-          {editedFiles.length > 0 && (
-            <React.Suspense fallback={null}>
-              <TurnDiffViewerLazy
-                edits={edits}
-                files={editedFiles}
-                fileSummaries={fileSummaries}
-                running={running}
-                cwd={cwd}
-                className="my-2"
-                onOpenChangesModal={() => setTurnChangesOpen(true)}
-              />
-            </React.Suspense>
-          )}
           <AssistantMessageBody />
           {running && acp.retryNotice && <RetryNoticeBanner notice={acp.retryNotice} />}
           <AcpContentBlocks blocks={acp.contentBlocks} />
@@ -945,6 +932,21 @@ const AssistantMessageView: React.FC = React.memo(() => {
             </div>
           )}
           {citations.length > 0 && <Citations citations={citations} idPrefix={`msg-${messageId}`} open={citationsOpen} onOpenChange={setCitationsOpen} />}
+          {editedFiles.length > 0 && (
+            <React.Suspense fallback={null}>
+              <TurnDiffViewerLazy
+                edits={edits}
+                files={editedFiles}
+                fileSummaries={fileSummaries}
+                running={running}
+                cwd={cwd}
+                open={changesOpen}
+                onOpenChange={setChangesOpen}
+                className="mt-2.5"
+                onOpenChangesModal={() => setTurnChangesOpen(true)}
+              />
+            </React.Suspense>
+          )}
           {acp?.content && /Reasoning Cache Expired|referenced reasoning item .* expired/i.test(acp.content) && (
             <div className="mt-2.5 p-3 rounded-lg border border-warning/40 bg-warning/10 flex items-center justify-between gap-3 text-xs">
               <span className="text-foreground">上游服务端思考缓存已超时失效，请开启新会话继续。</span>
@@ -966,17 +968,6 @@ const AssistantMessageView: React.FC = React.memo(() => {
             hover 时官方 Floating 模式以 data-floating 浮层盖在卡内 */}
         <div className="flex items-center gap-1 h-7 text-muted-foreground select-none">
           <BranchPickerView />
-          {editedFiles.length > 0 && !running && (
-            <button
-              type="button"
-              onClick={() => setTurnChangesOpen(true)}
-              className="flex items-center gap-1 px-1.5 py-1 rounded-lg hover:text-foreground hover:bg-muted/80 transition-colors text-[11px]"
-              title={`本轮改动了 ${editedFiles.length} 个文件，点击查看/还原`}
-            >
-              <History className="w-3.5 h-3.5" />
-              <span className="tabular-nums">改动 {editedFiles.length}</span>
-            </button>
-          )}
           <ActionBarPrimitive.Root
             hideWhenRunning
             autohide="not-last"

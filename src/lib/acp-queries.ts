@@ -68,7 +68,7 @@ export function useGitStatusQuery(cwd: string | null, enabled: boolean) {
   });
 }
 
-/** Git working-tree aggregated +/- line counts for the bottom WorkspaceChangesDock. */
+/** Git working-tree aggregated +/- line counts for the StudioHeader Changes badge. */
 export function useGitNumstatQuery(cwd: string | null, enabled: boolean) {
   return useQuery({
     queryKey: acpKeys.gitNumstat(cwd ?? ""),

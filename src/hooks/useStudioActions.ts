@@ -206,6 +206,41 @@ export function useStudioActions({
     [handleSelectWorkspace, autoSelectedRef, setSessionError, pruneEmptyConversationIfNeeded],
   );
 
+  const preferredAgentInit = useCallback(
+    (agentId: string) => {
+      const serverPref = studioCatalog.agentPrefs.byAgent[agentId];
+      const localPref = useStudioStore.getState().agentPrefs?.[agentId];
+      const useLocal = Boolean(localPref && (!serverPref || localPref.updatedAt > serverPref.updatedAt));
+      const configValues: Record<string, string | boolean> = {
+        ...(serverPref?.configValues ?? {}),
+      };
+      if (useLocal && localPref?.configValues) {
+        for (const [k, v] of Object.entries(localPref.configValues)) {
+          if (typeof v === "string" || typeof v === "boolean") {
+            configValues[k] = v;
+          }
+        }
+      }
+      const modeId = (useLocal ? localPref?.modeId : undefined) ?? serverPref?.modeId ?? localPref?.modeId ?? null;
+      const approvalMode =
+        (useLocal ? localPref?.approvalMode : undefined) ??
+        serverPref?.approvalMode ??
+        localPref?.approvalMode ??
+        undefined;
+      const modelVariant =
+        useLocal && localPref?.modelVariant !== undefined
+          ? localPref.modelVariant
+          : (serverPref?.modelVariant ?? localPref?.modelVariant ?? undefined);
+      return {
+        modeId,
+        approvalMode,
+        ...(Object.keys(configValues).length > 0 ? { configValues } : {}),
+        ...(modelVariant !== undefined ? { modelVariant } : {}),
+      };
+    },
+    [studioCatalog.agentPrefs.byAgent],
+  );
+
   const handleCreateSession = useCallback(
     async (settings: SessionSettings) => {
       const st = useStudioStore.getState();
@@ -216,16 +251,14 @@ export function useStudioActions({
         const cwd = settings.cwd?.trim() || effectiveCwd || null;
         if (cwd) handleSelectWorkspace(cwd);
         const origin = useStudioStore.getState();
-        const preferredModeId = st.agentPrefs?.[targetAgentId]?.modeId ?? null;
-        const preferredApprovalMode = st.agentPrefs?.[targetAgentId]?.approvalMode;
+        const pref = preferredAgentInit(targetAgentId);
         const created = await convList.createConversation({
           agentId: targetAgentId,
           cwd,
           additionalDirectories: settings.additionalDirectories,
           mcpServers: settings.mcpServers.map((s) => toStrictJson(s)),
           codeMode: draftCodeMode,
-          approvalMode: preferredApprovalMode,
-          modeId: preferredModeId,
+          ...pref,
           openImmediately: true,
         });
         autoSelectedRef.current = true;
@@ -248,7 +281,7 @@ export function useStudioActions({
         useStudioStore.getState().setBusy(false);
       }
     },
-    [convList, draftCodeMode, effectiveCwd, handleSelectWorkspace, autoSelectedRef, setSessionError],
+    [convList, draftCodeMode, effectiveCwd, handleSelectWorkspace, autoSelectedRef, setSessionError, preferredAgentInit],
   );
 
   const handleEnsureSession = useCallback(async () => {
@@ -259,14 +292,12 @@ export function useStudioActions({
       if (st.activeConversationId != null) {
         await convView.ensureOpen();
       } else {
-        const preferredModeId = st.agentPrefs?.[st.activeAgentId]?.modeId ?? null;
-        const preferredApprovalMode = st.agentPrefs?.[st.activeAgentId]?.approvalMode;
+        const pref = preferredAgentInit(st.activeAgentId);
         const created = await convList.createConversation({
           agentId: st.activeAgentId,
           cwd: effectiveCwd,
           codeMode: draftCodeMode,
-          approvalMode: preferredApprovalMode,
-          modeId: preferredModeId,
+          ...pref,
           openImmediately: true,
         });
         autoSelectedRef.current = true;
@@ -288,7 +319,7 @@ export function useStudioActions({
     } finally {
       setSessionLoading(false);
     }
-  }, [convList, convView, draftCodeMode, effectiveCwd, autoSelectedRef, setSessionError, setSessionLoading]);
+  }, [convList, convView, draftCodeMode, effectiveCwd, autoSelectedRef, setSessionError, setSessionLoading, preferredAgentInit]);
 
   const handleOpenSession = useCallback(
     async (item: SessionItem) => {
@@ -457,14 +488,12 @@ export function useStudioActions({
           if (activeConversationId == null && cur.activeAgentId !== st.activeAgentId)
             throw new Error("会话已切换，消息已保存到草稿");
           if (targetConvId == null) {
-            const preferredModeId = cur.agentPrefs?.[cur.activeAgentId]?.modeId ?? null;
-            const preferredApprovalMode = cur.agentPrefs?.[cur.activeAgentId]?.approvalMode;
+            const pref = preferredAgentInit(cur.activeAgentId);
             const created = await convList.createConversation({
               agentId: cur.activeAgentId,
               cwd: effectiveCwd,
               codeMode: draftCodeMode,
-              approvalMode: preferredApprovalMode,
-              modeId: preferredModeId,
+              ...pref,
               openImmediately: true,
             });
             targetConvId = created.conversationId;
@@ -518,7 +547,7 @@ export function useStudioActions({
       sendChainRef.current = run.catch(() => {});
       await run;
     },
-    [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError, beginSteer],
+    [activeConversationId, convList, convView, draftCodeMode, effectiveCwd, attachments, autoSelectedRef, setSessionError, beginSteer, preferredAgentInit],
   );
 
   const handleStop = useCallback(async () => {
@@ -706,33 +735,57 @@ export function useStudioActions({
 
   const handleSetConfig = useCallback(
     async (configId: string, value: unknown) => {
-      if (configId === "mode" && typeof value === "string" && value.trim()) {
-        const agentId = useStudioStore.getState().activeAgentId;
-        useStudioStore.getState().saveAgentPref(agentId, { modeId: value.trim() });
+      const agentId = useStudioStore.getState().activeAgentId;
+      const normalizedValue: string | boolean =
+        typeof value === "boolean" ? value : String(value ?? "");
+      const modePatch =
+        configId === "mode" && typeof normalizedValue === "string" && normalizedValue.trim()
+          ? normalizedValue.trim()
+          : undefined;
+      useStudioStore.getState().saveAgentPref(agentId, {
+        configValues: { [configId]: normalizedValue },
+        ...(modePatch ? { modeId: modePatch } : {}),
+      });
+      if (activeConversationId == null) {
+        try {
+          await studioCatalog.saveAgentPref(agentId, {
+            configValues: { [configId]: normalizedValue },
+            ...(modePatch ? { modeId: modePatch } : {}),
+          });
+        } catch (err) {
+          reportError("SaveAgentPref", err);
+        }
+        return;
       }
-      if (activeConversationId == null) return;
       try {
-        await convView.setConfigOption(
-          configId,
-          typeof value === "boolean" ? value : String(value ?? ""),
-        );
+        await convView.setConfigOption(configId, normalizedValue);
       } catch (err) {
         reportError("SetConfigOption", err);
       }
     },
-    [activeConversationId, convView],
+    [activeConversationId, convView, studioCatalog],
   );
 
   const handleSelectModelVariant = useCallback(
     async (family: string, effort?: string | null) => {
-      if (activeConversationId == null) return;
+      const agentId = useStudioStore.getState().activeAgentId;
+      const modelVariant = { family, effort: effort ?? null };
+      useStudioStore.getState().saveAgentPref(agentId, { modelVariant });
+      if (activeConversationId == null) {
+        try {
+          await studioCatalog.saveAgentPref(agentId, { modelVariant });
+        } catch (err) {
+          reportError("SaveAgentPref", err);
+        }
+        return;
+      }
       try {
         await convView.setModelVariant(family, effort ?? null);
       } catch (err) {
         reportError("SetModelVariant", err);
       }
     },
-    [activeConversationId, convView],
+    [activeConversationId, convView, studioCatalog],
   );
 
   const handleApplyModel = useCallback(
@@ -749,28 +802,42 @@ export function useStudioActions({
     async (modeId: string) => {
       const agentId = useStudioStore.getState().activeAgentId;
       useStudioStore.getState().saveAgentPref(agentId, { modeId });
-      if (activeConversationId == null) return;
+      if (activeConversationId == null) {
+        try {
+          await studioCatalog.saveAgentPref(agentId, { modeId });
+        } catch (err) {
+          reportError("SaveAgentPref", err);
+        }
+        return;
+      }
       try {
         await convView.setMode(modeId);
       } catch (err) {
         reportError("SetMode", err);
       }
     },
-    [activeConversationId, convView],
+    [activeConversationId, convView, studioCatalog],
   );
 
   const handleSetApprovalMode = useCallback(
     async (approvalMode: HostApprovalMode) => {
       const agentId = useStudioStore.getState().activeAgentId;
       useStudioStore.getState().saveAgentPref(agentId, { approvalMode });
-      if (activeConversationId == null) return;
+      if (activeConversationId == null) {
+        try {
+          await studioCatalog.saveAgentPref(agentId, { approvalMode });
+        } catch (err) {
+          reportError("SaveAgentPref", err);
+        }
+        return;
+      }
       try {
         await convView.setApprovalMode(approvalMode);
       } catch (err) {
         reportError("SetApprovalMode", err);
       }
     },
-    [activeConversationId, convView],
+    [activeConversationId, convView, studioCatalog],
   );
 
   const handleDismissPlanProposed = useCallback(async () => {

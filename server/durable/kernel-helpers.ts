@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { ConversationId, EntryId, SubmissionId } from "@earendil-works/pi-durable";
 import type {
+  AgentModelVariantPref,
   ConversationCatalogRow,
   ConversationMetaState,
   ConversationOrigin,
@@ -36,6 +37,9 @@ export interface CreateConversationInput {
   parentExternalSessionId?: string | null;
   codeMode?: boolean;
   approvalMode?: HostApprovalMode;
+  modeId?: string | null;
+  desiredConfigValues?: Record<string, string | boolean>;
+  desiredModelVariant?: AgentModelVariantPref | null;
   mcpServers?: unknown[];
 }
 

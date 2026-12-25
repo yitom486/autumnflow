@@ -8,7 +8,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseNumstatZ } from "../../server/universal/git";
 import { gitRouter } from "../../server/universal/http/git";
-import { WorkspaceChangesDock } from "../../src/components/universal/WorkspaceChangesDock";
+import { StudioHeader } from "../../src/components/universal/StudioHeader";
 import { rmTempDir } from "../helpers/tmp-cleanup";
 
 const { gitNumstatMock } = vi.hoisted(() => ({
@@ -20,7 +20,7 @@ vi.mock("../../src/lib/universal-api", async (original) => ({
   gitNumstat: gitNumstatMock,
 }));
 
-describe("git/numstat backend and WorkspaceChangesDock UI", () => {
+describe("git/numstat backend and StudioHeader changes badge", () => {
   let tmpRepo = "";
 
   beforeEach(() => {
@@ -112,7 +112,7 @@ describe("git/numstat backend and WorkspaceChangesDock UI", () => {
     });
   });
 
-  it("renders collapsed by default, expands changed files on click, and opens review", async () => {
+  it("shows repo change count badge and tooltip on StudioHeader Changes button without misleading +0 -0", async () => {
     gitNumstatMock.mockResolvedValue({
       ok: true,
       repo: "/repo",
@@ -127,45 +127,81 @@ describe("git/numstat backend and WorkspaceChangesDock UI", () => {
       ],
     });
 
-    const onOpenReview = vi.fn();
+    const onOpenChanges = vi.fn();
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
+    const renderHeader = (cwd: string) => (
+      <QueryClientProvider client={qc}>
+        <StudioHeader
+          agents={[]}
+          activeAgentId="codex"
+          onSelectAgent={() => {}}
+          onConnect={() => {}}
+          connecting={false}
+          onOpenAuth={() => {}}
+          onLogout={() => {}}
+          sessionId="sess-1"
+          currentWorkspace={cwd}
+          recentWorkspaces={[]}
+          onSelectWorkspace={() => {}}
+          terminalOpen={false}
+          onToggleTerminal={() => {}}
+          hasChangesCwd={true}
+          changesCwd={cwd}
+          supportsFork={false}
+          supportsProviders={false}
+          busy={false}
+          isStreaming={false}
+          onNewSession={() => {}}
+          onForkSession={() => {}}
+          onOpenProviders={() => {}}
+          onOpenChanges={onOpenChanges}
+          onCloseSession={() => {}}
+          onDeleteSession={() => {}}
+          onClearMessages={() => {}}
+        />
+      </QueryClientProvider>
+    );
+
     await act(async () => {
-      root.render(
-        <QueryClientProvider client={qc}>
-          <WorkspaceChangesDock cwd="/repo" isStreaming={false} onOpenReview={onOpenReview} />
-        </QueryClientProvider>,
-      );
+      root.render(renderHeader("/repo"));
     });
     await vi.waitFor(() => {
-      expect(host.textContent).toContain("2 个文件已修改");
+      expect(host.querySelector('[data-slot="header-changes-count"]')?.textContent).toBe("2");
     });
-    expect(host.textContent).toContain("+97");
-    expect(host.textContent).toContain("−12");
-    expect(host.textContent).not.toContain("projector.ts");
 
-    // Review button opens overall review
-    const reviewBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("审查"),
-    )!;
-    await act(async () => reviewBtn.click());
-    expect(onOpenReview).toHaveBeenCalledWith();
+    const changesBtn = host.querySelector('[data-slot="header-changes-button"]') as HTMLButtonElement;
+    expect(changesBtn.title).toContain("2 个文件");
+    expect(changesBtn.title).toContain("+97");
+    expect(changesBtn.title).toContain("−12");
 
-    // Clicking trigger expands list, clicking file opens file-scoped review
-    const trigger = host.querySelector('[data-slot="workspace-changes-trigger"]') as HTMLButtonElement;
-    await act(async () => trigger.click());
-    expect(host.textContent).toContain("projector.ts");
-    expect(host.textContent).toContain("server/durable");
-    expect(host.textContent).toContain("+95");
+    await act(async () => changesBtn.click());
+    expect(onOpenChanges).toHaveBeenCalledTimes(1);
 
-    const fileBtn = Array.from(host.querySelectorAll("button")).find((b) =>
-      b.textContent?.includes("projector.ts"),
-    )!;
-    await act(async () => fileBtn.click());
-    expect(onOpenReview).toHaveBeenCalledWith("server/durable/projector.ts");
+    // Binary / zero-line changes still show file count but never show "+0" / "−0"
+    gitNumstatMock.mockResolvedValueOnce({
+      ok: true,
+      repo: "/repo-bin",
+      branch: "master",
+      totalFiles: 12,
+      totalAdditions: 0,
+      totalDeletions: 0,
+      truncated: false,
+      files: [],
+    });
+    await act(async () => {
+      root.render(renderHeader("/repo-bin"));
+    });
+    await vi.waitFor(() => {
+      expect(host.querySelector('[data-slot="header-changes-count"]')?.textContent).toBe("12");
+    });
+    const updatedBtn = host.querySelector('[data-slot="header-changes-button"]') as HTMLButtonElement;
+    expect(updatedBtn.title).toContain("12 个文件");
+    expect(updatedBtn.title).not.toContain("+0");
+    expect(updatedBtn.title).not.toContain("−0");
 
     await act(async () => root.unmount());
     host.remove();

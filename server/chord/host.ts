@@ -29,6 +29,7 @@ import type { AcpElicitationResponse, AcpPermissionOutcome } from "@yitom/acp-cl
 import { STUDIO_UI_TOOLS } from "../universal/studio-tools";
 import { listStudioSkills } from "../universal/studio-skills";
 import type {
+  AgentPrefsState,
   BackgroundTasksState,
   CapabilitiesState,
   ConversationCatalogState,
@@ -126,6 +127,10 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           kernel.observeWorkspaces(observer, ctx),
         );
 
+        const agentPrefs = followDurable<AgentPrefsState>(self, (observer, ctx) =>
+          kernel.observeAgentPrefs(observer, ctx),
+        );
+
         const toolDescriptors = self.follow(async () => ({
           value: STUDIO_UI_TOOLS.map((t) => ({
             name: t.name,
@@ -163,6 +168,7 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           toolDescriptors,
           skillDescriptors,
           workspaces,
+          agentPrefs,
           mcpHealth,
 
           upsertCustomAgent: async (record) => {
@@ -177,6 +183,14 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
           },
           recordWorkspace: async ({ path, label }) => {
             return kernel.recordWorkspace(path, label ?? null);
+          },
+          saveAgentPref: async ({ agentId, configValues, modelVariant, modeId, approvalMode }) => {
+            return kernel.saveAgentPref(agentId, {
+              ...(configValues !== undefined ? { configValues } : {}),
+              ...(modelVariant !== undefined ? { modelVariant } : {}),
+              ...(modeId !== undefined ? { modeId } : {}),
+              ...(approvalMode !== undefined ? { approvalMode } : {}),
+            });
           },
           discoverLocalRuntimes: async () => {
             const snapshot = await runtimeManager.discoverLocalRuntimes();
@@ -218,6 +232,8 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
               codeMode: args.codeMode,
               approvalMode: args.approvalMode,
               modeId: args.modeId ?? null,
+              configValues: args.configValues,
+              modelVariant: args.modelVariant,
               openImmediately: args.openImmediately,
             });
           },

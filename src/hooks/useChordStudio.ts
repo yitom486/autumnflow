@@ -22,6 +22,8 @@ import {
   type AgentRuntimeStatusDto,
 } from "../../shared/contracts";
 import type {
+  AgentModelVariantPref,
+  AgentPreferencePatch,
   CustomAgentRecord,
   DurableImage,
   DurablePromptBlock,
@@ -54,6 +56,7 @@ export function useStudioCatalog() {
   const toolDescriptors = useWatch(ref?.toolDescriptors);
   const skillDescriptors = useWatch(ref?.skillDescriptors);
   const workspaces = useWatch(ref?.workspaces);
+  const agentPrefs = useWatch(ref?.agentPrefs);
   const mcpHealth = useWatch(ref?.mcpHealth);
 
   const upsertCustomAgent = useCallback(
@@ -89,6 +92,23 @@ export function useStudioCatalog() {
     [ref],
   );
 
+  const saveAgentPref = useCallback(
+    async (agentId: string, patch: AgentPreferencePatch) => {
+      if (!ref) throw new Error("StudioCatalog reference not ready");
+      return ref.saveAgentPref(
+        {
+          agentId,
+          ...(patch.configValues !== undefined ? { configValues: patch.configValues } : {}),
+          ...(patch.modelVariant !== undefined ? { modelVariant: patch.modelVariant } : {}),
+          ...(patch.modeId !== undefined ? { modeId: patch.modeId } : {}),
+          ...(patch.approvalMode !== undefined ? { approvalMode: patch.approvalMode } : {}),
+        },
+        BACKGROUND_CONTEXT,
+      );
+    },
+    [ref],
+  );
+
   const discoverLocalRuntimes = useCallback(async () => {
     if (!ref) throw new Error("StudioCatalog reference not ready");
     return ref.discoverLocalRuntimes(BACKGROUND_CONTEXT);
@@ -107,6 +127,8 @@ export function useStudioCatalog() {
     toolDescriptors: toolDescriptors ?? [],
     skillDescriptors: skillDescriptors ?? [],
     workspaces: workspaces ?? { recent: [] },
+    agentPrefs: agentPrefs ?? { byAgent: {} },
+    agentPrefsReady: agentPrefs !== undefined,
     mcpHealth: mcpHealth ?? {
       discoveries: 0,
       disconnects: 0,
@@ -122,6 +144,7 @@ export function useStudioCatalog() {
     removeCustomAgent,
     setCapability,
     recordWorkspace,
+    saveAgentPref,
     discoverLocalRuntimes,
     fetchOfficialRegistry,
   };
@@ -178,6 +201,8 @@ export function useConversationList() {
       codeMode?: boolean;
       approvalMode?: HostApprovalMode;
       modeId?: string | null;
+      configValues?: Record<string, string | boolean>;
+      modelVariant?: AgentModelVariantPref | null;
       openImmediately?: boolean;
     }) => {
       if (!ref) throw new Error("ConversationList reference not ready");
