@@ -138,6 +138,8 @@ function TodoStatusIcon({
   const normalizedProgress =
     progress === undefined ? 0.68 : Math.min(100, Math.max(0, progress)) / 100;
 
+  const isIndeterminate = status === "in-progress" && progress === undefined;
+
   return (
     <motion.svg
       aria-hidden="true"
@@ -145,7 +147,8 @@ function TodoStatusIcon({
       initial={false}
       className={cn(
         "mx-0.5 size-5 shrink-0 overflow-visible text-muted-foreground",
-        status === "in-progress" && "text-foreground",
+        status === "in-progress" && "text-signal",
+        status === "completed" && "text-success",
         status === "cancelled" && "text-destructive",
       )}
     >
@@ -159,37 +162,48 @@ function TodoStatusIcon({
         strokeDasharray={status === "pending" ? "2 3" : undefined}
         strokeLinecap="round"
         initial={false}
-        animate={{ fillOpacity: status === "completed" ? 0.06 : 0 }}
+        animate={{ fillOpacity: status === "completed" ? 0.08 : 0 }}
         transition={reduce ? { duration: 0 } : { duration: 0.18, ease: EASE_OUT }}
-        className={cn(status === "in-progress" && "opacity-20")}
+        className={cn(status === "in-progress" && "opacity-25")}
       />
-      <motion.circle
-        cx="12"
-        cy="12"
-        r="9"
-        pathLength="1"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="2"
-        strokeLinecap="round"
-        initial={false}
-        animate={{
-          pathLength: status === "in-progress" ? normalizedProgress : 0,
-          opacity: status === "in-progress" ? 1 : 0,
-          rotate:
-            status === "in-progress" && progress === undefined && !reduce
-              ? 360
-              : -90,
-        }}
-        transition={
-          status === "in-progress" && progress === undefined && !reduce
-            ? { rotate: { duration: 1.1, repeat: Infinity, ease: "linear" } }
-            : reduce
-              ? { duration: 0 }
-              : SPRING_LAYOUT
-        }
-        style={{ transformOrigin: "12px 12px" }}
-      />
+      {isIndeterminate ? (
+        <g
+          data-slot="todo-status-spinner"
+          className={cn(!reduce && "animate-spin [animation-duration:1.05s] motion-reduce:animate-none")}
+          style={{ transformOrigin: "12px 12px" }}
+        >
+          <circle
+            cx="12"
+            cy="12"
+            r="9"
+            pathLength="1"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeDasharray="0.34 0.66"
+          />
+        </g>
+      ) : (
+        <motion.circle
+          cx="12"
+          cy="12"
+          r="9"
+          pathLength="1"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+          initial={false}
+          animate={{
+            pathLength: status === "in-progress" ? normalizedProgress : 0,
+            opacity: status === "in-progress" ? 1 : 0,
+            rotate: -90,
+          }}
+          transition={reduce ? { duration: 0 } : SPRING_LAYOUT}
+          style={{ transformOrigin: "12px 12px" }}
+        />
+      )}
       <motion.path
         d="M7.5 12.25 10.5 15.25 16.75 8.75"
         fill="none"
@@ -370,12 +384,18 @@ export function TodoList({
                       className={cn(
                         "min-w-0 flex-1 truncate text-sm leading-5",
                         status === "pending" && "text-muted-foreground/65",
-                        status === "in-progress" && "text-foreground",
+                        status === "in-progress" && "font-medium text-foreground",
                         status === "completed" && "text-muted-foreground/60",
                         status === "cancelled" && "text-muted-foreground/55",
                       )}
                     >
-                      <span className="relative inline-block max-w-full">
+                      <span
+                        className={cn(
+                          "relative inline-block max-w-full",
+                          status === "in-progress" &&
+                            "shimmer shimmer-speed-140 motion-reduce:animate-none",
+                        )}
+                      >
                         {item.title}
                         <motion.span
                           aria-hidden="true"

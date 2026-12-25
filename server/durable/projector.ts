@@ -554,7 +554,12 @@ export class TurnEventProjector {
               live.toolCalls.splice(stubIdx, 1);
             }
             if (metaSignals.focusSummary) {
-              if (!metaSignals.focusSummaryIsFallback || !live.focusSummary) {
+              const focusCameFromPlan = Boolean(
+                live.focusSummary &&
+                  (live.plan.some((p) => p.content === live.focusSummary) ||
+                    metaSignals.planEntries?.some((p) => p.content === live.focusSummary)),
+              );
+              if (!metaSignals.focusSummaryIsFallback || !live.focusSummary || focusCameFromPlan) {
                 live.focusSummary = metaSignals.focusSummary;
                 live.statusHint = metaSignals.focusSummary;
               }

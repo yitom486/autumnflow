@@ -104,9 +104,15 @@ export function registerProgressTools(registerStudioTool: RegisterStudioToolFn):
           conversationId,
           (live) => {
             if (!live.active) return;
+            const focusCameFromPlan = Boolean(
+              live.focusSummary &&
+                (live.plan.some((p) => p.content === live.focusSummary) ||
+                  entries.some((p) => p.content === live.focusSummary)),
+            );
             live.plan = entries;
-            if (activeStep && !live.focusSummary) {
+            if (activeStep && (!live.focusSummary || focusCameFromPlan)) {
               live.focusSummary = activeStep.content;
+              live.statusHint = activeStep.content;
             }
           },
           "immediate",

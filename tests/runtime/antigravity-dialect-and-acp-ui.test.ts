@@ -208,6 +208,57 @@ describe("Enhanced Antigravity dialect & ACP live focus / plan / diff projection
       // Meta tools must NOT pollute toolCalls
       expect(liveMsg.toolCalls?.map((t) => t.id)).toEqual(["tc-edit"]);
 
+      // Verify sequential update_steps without explicit update_focus advances fallback focusSummary
+      const { conversationId: stepConvId } = await kernel.createConversation({
+        agentId: "antigravity",
+        cwd: tmpRoot,
+        title: "Step Focus Progression",
+      });
+      await kernel.beginTurn(stepConvId, {
+        turnId: "turn-step-prog",
+        requestId: "req-step-prog",
+        text: "Run multi-step plan",
+        blocks: [{ type: "text", text: "Run multi-step plan" }],
+        images: [],
+      });
+      const stepProjector = new TurnEventProjector({
+        kernel,
+        conversationId: stepConvId,
+        turnId: "turn-step-prog",
+      });
+      stepProjector.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-s1",
+          name: "update_steps",
+          rawInput: {
+            steps: [
+              { title: "Step 1: Commit spike", status: "in_progress" },
+              { title: "Step 2: Rebase master", status: "pending" },
+            ],
+          },
+        },
+      });
+      await stepProjector.flush();
+      expect((await kernel.snapshotLive(stepConvId))?.focusSummary).toBe("Step 1: Commit spike");
+
+      stepProjector.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-s2",
+          name: "update_steps",
+          rawInput: {
+            steps: [
+              { title: "Step 1: Commit spike", status: "done" },
+              { title: "Step 2: Rebase master", status: "in_progress" },
+            ],
+          },
+        },
+      });
+      await stepProjector.flush();
+      expect((await kernel.snapshotLive(stepConvId))?.focusSummary).toBe("Step 2: Rebase master");
+      await stepProjector.dispose();
+
       // Accurate Myers diff handles duplicate `<div />` line (+1, -0 instead of Set-based +0/-0!)
       const summaries = summarizeTurnFileChanges(liveMsg.toolCalls ?? [], "d:\\repo");
       expect(summaries).toHaveLength(1);
