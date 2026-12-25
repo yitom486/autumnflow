@@ -224,6 +224,30 @@ describe("Per-agent preferences durable persistence and replay", () => {
     expect(meta3?.approvalMode).toBe("auto_all");
   }, 25000);
 
+  it("preserves thought_level=xhigh on legacy pre-upgrade conversations across runtime restart", async () => {
+    // Simulate a legacy conversation created before `desiredConfigValues` existed,
+    // whose `configOptions` already recorded `thought_level: "xhigh"` and `model: "mock-fast"`.
+    const legacy = await kernel.createConversation({
+      agentId: "agent-isolated",
+      cwd: workspace,
+      origin: "created",
+      approvalMode: "auto_all",
+    });
+    await kernel.updateMeta(legacy.conversationId, (draft) => {
+      draft.configOptions = [
+        { configId: "model", name: "Model", category: "model", type: "select", currentValue: "mock-fast" },
+        { configId: "thought_level", name: "Thinking Level", category: "thought_level", type: "select", currentValue: "xhigh" },
+      ];
+    });
+
+    // When reopened after a restart, ensureSessionOpen replays the legacy snapshot
+    // instead of letting the agent's default ("high") overwrite it.
+    await manager.ensureSessionOpen(legacy.conversationId);
+    const metaAfter = await kernel.snapshotMeta(legacy.conversationId);
+    expect(readConfigValue(metaAfter?.configOptions, "model")).toBe("mock-fast");
+    expect(readConfigValue(metaAfter?.configOptions, "thought_level")).toBe("xhigh");
+  }, 20000);
+
   it("syncs StudioCatalog.agentPrefs across Chord clients and survives SQLite kernel reopen", async () => {
     const chordHost = await StudioChordHost.start({ kernel, runtimeManager: manager });
     const clientA = createHost<StudioPrincipal>({

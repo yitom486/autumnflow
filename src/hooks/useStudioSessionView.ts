@@ -127,13 +127,28 @@ export function useStudioSessionView(s: StudioShallow) {
 
   const savedModelLabel = useMemo<string | null>(() => {
     if (!activeAgentPref) return null;
+    const formatEffort = (raw: string): string => {
+      const lower = raw.trim().toLowerCase();
+      if (lower === "xhigh" || lower === "extra") return "Extra";
+      if (lower === "high") return "High";
+      if (lower === "medium") return "Medium";
+      if (lower === "low") return "Low";
+      return raw.trim();
+    };
     if (activeAgentPref.modelVariant?.family) {
       return activeAgentPref.modelVariant.effort
-        ? `${activeAgentPref.modelVariant.family} · ${activeAgentPref.modelVariant.effort}`
+        ? `${activeAgentPref.modelVariant.family} · ${formatEffort(activeAgentPref.modelVariant.effort)}`
         : activeAgentPref.modelVariant.family;
     }
     const rawModel = activeAgentPref.configValues?.model;
-    return typeof rawModel === "string" && rawModel.trim() ? rawModel.trim() : null;
+    const modelStr = typeof rawModel === "string" && rawModel.trim() ? rawModel.trim() : null;
+    const rawThink =
+      activeAgentPref.configValues?.thought_level ??
+      activeAgentPref.configValues?.reasoning_effort ??
+      activeAgentPref.configValues?.thinking_level;
+    const thinkStr = typeof rawThink === "string" && rawThink.trim() ? formatEffort(rawThink) : null;
+    if (modelStr && thinkStr) return `${modelStr} · ${thinkStr}`;
+    return modelStr ?? thinkStr;
   }, [activeAgentPref]);
 
   const agents = useMemo(

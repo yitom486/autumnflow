@@ -575,9 +575,22 @@ export class RuntimeManager {
       opened as unknown as Record<string, unknown>,
     );
     let parsedConfigs = parseAcpConfigOptions(mergedConfigs);
-    const desiredConfigMap: Record<string, string | boolean> = {
-      ...(meta.desiredConfigValues ?? {}),
-    };
+    const desiredConfigMap: Record<string, string | boolean> = {};
+    if (meta.desiredConfigValues) {
+      Object.assign(desiredConfigMap, meta.desiredConfigValues);
+    } else if (Array.isArray(meta.configOptions) && meta.configOptions.length > 0) {
+      // Legacy pre-upgrade conversations have no `desiredConfigValues` yet, but
+      // already persisted their previous `configOptions` snapshot. Preserve those
+      // selections across CLI/gateway restarts instead of letting defaults overwrite them.
+      for (const prevOpt of parseAcpConfigOptions(meta.configOptions)) {
+        if (
+          prevOpt.configId &&
+          (typeof prevOpt.currentValue === "string" || typeof prevOpt.currentValue === "boolean")
+        ) {
+          desiredConfigMap[prevOpt.configId] = prevOpt.currentValue;
+        }
+      }
+    }
     if (desiredModeId && effectiveModeId !== desiredModeId && !("mode" in desiredConfigMap)) {
       desiredConfigMap.mode = desiredModeId;
     }
@@ -1626,7 +1639,8 @@ export class RuntimeManager {
         })
         .catch(() => {});
     } else if (kind === "config_option_update" && Array.isArray(update.configOptions)) {
-      const options = update.configOptions.map((o) => toStrictJson(o));
+      const parsed = parseAcpConfigOptions(update.configOptions);
+      const options = (parsed.length > 0 ? parsed : update.configOptions).map((o) => toStrictJson(o));
       const derivedMode = extractModeFromConfigOptions(options);
       void this.kernel
         .updateMeta(convId, (draft) => {
