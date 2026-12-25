@@ -213,6 +213,7 @@ function createStudioFacet(kernel: AutumnFlowDurableKernel, runtimeManager: Runt
               agentId: args.agentId,
               cwd: args.cwd ?? null,
               additionalDirectories: args.additionalDirectories,
+              mcpServers: args.mcpServers,
               title: args.title ?? null,
               codeMode: args.codeMode,
               approvalMode: args.approvalMode,

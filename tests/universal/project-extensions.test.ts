@@ -262,4 +262,52 @@ describe("project-level .agents / .agent extensions engine", () => {
     expect(snap.mcpServers).toEqual([]);
     expect(snap.warnings.some((w) => w.includes("软链接"))).toBe(true);
   });
+
+  it("discovers .agents/mcp_config.json with lower precedence than .agents/mcp.json and parses multiline YAML skill descriptions", () => {
+    fs.mkdirSync(path.join(workspace, ".agents", "skills", "tanstack-ai"), { recursive: true });
+    fs.writeFileSync(
+      path.join(workspace, ".agents", "mcp_config.json"),
+      JSON.stringify({
+        mcpServers: {
+          beui: { serverUrl: "https://mcp.beui.dev/mcp" },
+          shadcn: { command: "npx", args: ["shadcn@latest", "mcp"] },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(workspace, ".agents", "mcp.json"),
+      JSON.stringify({
+        mcpServers: {
+          shadcn: { command: "bunx", args: ["shadcn@latest", "mcp"] },
+        },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(workspace, ".agents", "skills", "tanstack-ai", "SKILL.md"),
+      [
+        "---",
+        "name: tanstack-ai",
+        "description: >",
+        "  Build AI features in a TypeScript app",
+        "  with TanStack AI streaming and tools.",
+        "---",
+        "# TanStack AI",
+        "",
+        "Body content.",
+      ].join("\n"),
+    );
+
+    const snap = inspectProjectExtensions(workspace)!;
+    expect(snap.mcpServers.map((s) => s.name)).toEqual(["beui", "shadcn"]);
+    // .agents/mcp.json overrides .agents/mcp_config.json on collision
+    expect(snap.mcpServers.find((s) => s.name === "shadcn")?.command).toBe("bunx");
+    expect(snap.mcpServers.find((s) => s.name === "beui")?.url).toBe("https://mcp.beui.dev/mcp");
+    expect(snap.trustStatus).toBe("untrusted");
+
+    const skill = snap.skills.find((s) => s.name === "tanstack-ai");
+    expect(skill?.description).toBe(
+      "Build AI features in a TypeScript app with TanStack AI streaming and tools.",
+    );
+    expect(skill?.description).not.toBe(">");
+  });
 });

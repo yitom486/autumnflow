@@ -321,6 +321,11 @@ export class AutumnFlowDurableKernel {
       if (!resolvedAt) {
         // Empty parent: copy metadata explicitly.
         Object.assign(metaDraft, copyJson(parentMeta));
+      } else {
+        metaDraft.mcpServers = copyJson(parentMeta.mcpServers) as ConversationMetaState["mcpServers"];
+        metaDraft.trustedMcpTools = copyJson(
+          parentMeta.trustedMcpTools,
+        ) as ConversationMetaState["trustedMcpTools"];
       }
       metaDraft.agentId = parentMeta.agentId;
       metaDraft.externalSessionId = options.externalSessionId ?? null;
@@ -758,6 +763,7 @@ export class AutumnFlowDurableKernel {
         errorNextAction: input.errorNextAction ?? null,
         text: resolvedText,
         progressText: resolvedProgress,
+        focusSummary: liveDraft.focusSummary ?? null,
         thought: liveDraft.thought || null,
         thoughtTiming: liveDraft.thoughtTiming
           ? {

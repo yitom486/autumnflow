@@ -1,5 +1,5 @@
 import { useQuery, type QueryClient } from "@tanstack/react-query";
-import { getWorkspaceDefault, providersRpc, gitStatus, gitFile } from "@/lib/universal-api";
+import { getWorkspaceDefault, providersRpc, gitStatus, gitNumstat, gitFile } from "@/lib/universal-api";
 import {
   getObservabilityOverview,
   getObservabilityTrace,
@@ -12,6 +12,7 @@ export const acpKeys = {
   workspaceDefault: ["universal", "workspace", "default"] as const,
   providers: (agentId: string) => ["universal", "providers", agentId] as const,
   gitStatus: (cwd: string) => ["universal", "git", "status", cwd] as const,
+  gitNumstat: (cwd: string) => ["universal", "git", "numstat", cwd] as const,
   gitFile: (cwd: string, file: string) => ["universal", "git", "file", cwd, file] as const,
   observabilityOverview: (windowMs: number) =>
     ["universal", "observability", "overview", windowMs] as const,
@@ -64,6 +65,18 @@ export function useGitStatusQuery(cwd: string | null, enabled: boolean) {
     queryFn: () => gitStatus(cwd as string),
     enabled: enabled && !!cwd,
     staleTime: 5000,
+  });
+}
+
+/** Git working-tree aggregated +/- line counts for the bottom WorkspaceChangesDock. */
+export function useGitNumstatQuery(cwd: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: acpKeys.gitNumstat(cwd ?? ""),
+    queryFn: () => gitNumstat(cwd as string),
+    enabled: enabled && !!cwd,
+    staleTime: 3000,
+    retry: false,
+    refetchOnWindowFocus: true,
   });
 }
 

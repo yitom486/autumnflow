@@ -56,7 +56,6 @@ const ALLOWLIST_BASELINE: Readonly<Record<string, AuditBaselineEntry>> = {
   },
 
   // Ratcheted legacy files (must strictly decrease over time, never increase)
-  "src/components/assistant/TurnDiffViewer.tsx": { max: 17, reason: "legacy diff colors" },
   "src/components/atoms/Button.tsx": { max: 2, reason: "legacy baseline" },
   "src/components/primitives/ApprovalCard.tsx": { max: 1, reason: "legacy baseline" },
   "src/components/primitives/FileDiff.tsx": { max: 8, reason: "legacy diff syntax highlight" },

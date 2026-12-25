@@ -1,17 +1,36 @@
 "use client";
 
-import React, { useState, useCallback } from "react";
-import { FileCode2, ChevronDown, LoaderCircle, Sparkles, History, Check } from "lucide-react";
+import React, { useState, useCallback, useEffect, useMemo } from "react";
+import {
+  FileCode2,
+  ChevronDown,
+  LoaderCircle,
+  FileDiff as FileDiffIcon,
+  History,
+  Check,
+  ExternalLink,
+} from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
-import { FileDiff, createLinesFromText, parseUnifiedDiff, type FileDiffLine } from "@/components/primitives/FileDiff";
+import {
+  FileDiff,
+  createLinesFromText,
+  parseUnifiedDiff,
+  type FileDiffLine,
+} from "@/components/primitives/FileDiff";
 import { previewTurnEdit, type turnEdits } from "@/lib/turn-edits";
+import type { TurnFileChangeSummary } from "@/lib/turn-edits-summary";
 import { gitFile } from "@/lib/universal-api";
+import { openFile } from "@/lib/workbench-actions";
 import { SPRING_PRESS, SPRING_SWAP } from "@/lib/motion-primitives";
 import { cn } from "@/lib/utils";
 
 export interface TurnDiffViewerProps {
   edits?: ReturnType<typeof turnEdits>;
   files: string[];
+  /** Optional precomputed per-file summaries with instant +/- line counts and inline diff fallbacks. */
+  fileSummaries?: TurnFileChangeSummary[];
+  /** True while the turn is still streaming tool calls. */
+  running?: boolean;
   cwd?: string | null;
   className?: string;
   onOpenChangesModal?: () => void;
@@ -23,52 +42,151 @@ interface FileDiffState {
   error?: string;
 }
 
-/** Helper to format file path relative to cwd if possible */
-function formatFilePath(file: string, cwd?: string | null): { name: string; relPath: string; ext: string } {
-  let rel = file;
-  if (cwd && file.startsWith(cwd)) {
-    rel = file.slice(cwd.length).replace(/^[/\\]/, "");
-  }
-  rel = rel.replace(/\\/g, "/");
-  const parts = rel.split("/");
-  const name = parts[parts.length - 1] || rel;
-  const extMatch = name.match(/\.([a-zA-Z0-9]+)$/);
-  const ext = extMatch ? extMatch[1].toLowerCase() : "";
-  return { name, relPath: rel, ext };
+interface FileLineCounts {
+  additions: number;
+  deletions: number;
 }
 
-/** Get badge color based on file extension */
-function getExtColor(ext: string): string {
-  switch (ext) {
-    case "ts":
-    case "tsx":
-      return "text-sky-500 bg-sky-500/10 border-sky-500/20";
-    case "js":
-    case "jsx":
-      return "text-amber-500 bg-amber-500/10 border-amber-500/20";
-    case "css":
-    case "scss":
-      return "text-pink-500 bg-pink-500/10 border-pink-500/20";
-    case "json":
-      return "text-emerald-500 bg-emerald-500/10 border-emerald-500/20";
-    case "py":
-      return "text-yellow-500 bg-yellow-500/10 border-yellow-500/20";
-    case "md":
-      return "text-blue-500 bg-blue-500/10 border-blue-500/20";
-    default:
-      return "text-muted-foreground bg-muted/40 border-border/60";
+/** Helper to format file path relative to cwd if possible */
+function formatFilePath(
+  file: string,
+  cwd?: string | null,
+): { name: string; relPath: string; dirPath: string; ext: string } {
+  let rel = file.replace(/\\/g, "/");
+  if (cwd) {
+    const normCwd = cwd.replace(/\\/g, "/").replace(/\/$/, "");
+    if (rel.startsWith(`${normCwd}/`)) {
+      rel = rel.slice(normCwd.length + 1);
+    } else if (/^[a-zA-Z]:\//.test(normCwd) && rel.toLowerCase().startsWith(`${normCwd.toLowerCase()}/`)) {
+      rel = rel.slice(normCwd.length + 1);
+    }
   }
+  const parts = rel.split("/");
+  const name = parts[parts.length - 1] || rel;
+  const dirPath = parts.length > 1 ? parts.slice(0, -1).join("/") : "";
+  const extMatch = name.match(/\.([a-zA-Z0-9]+)$/);
+  const ext = extMatch ? extMatch[1].toLowerCase() : "";
+  return { name, relPath: rel, dirPath, ext };
+}
+
+function buildFallbackLines(summary: TurnFileChangeSummary | undefined): FileDiffLine[] {
+  if (!summary) return [];
+  if (summary.unifiedPatches.length > 0) {
+    return summary.unifiedPatches.flatMap((patch, idx) =>
+      parseUnifiedDiff(patch).lines.map((line) => ({
+        ...line,
+        id: `p${idx}-${line.id}`,
+      })),
+    );
+  }
+  if (summary.inlineDiffs.length > 0) {
+    return summary.inlineDiffs.flatMap((chunk, idx) => {
+      const chunkLines = createLinesFromText(chunk.oldText ?? "", chunk.newText);
+      const tagged = chunkLines.map((line) => ({
+        ...line,
+        id: `c${idx}-${line.id}`,
+      }));
+      if (summary.inlineDiffs.length > 1) {
+        return [
+          {
+            id: `hunk-${idx}`,
+            type: "hunk" as const,
+            content: `@@ 编辑片段 ${idx + 1} / ${summary.inlineDiffs.length} @@`,
+          },
+          ...tagged,
+        ];
+      }
+      return tagged;
+    });
+  }
+  return [];
+}
+
+function statusBadgeMeta(
+  status: TurnFileChangeSummary["status"] | undefined,
+): { label: string; className: string } | null {
+  if (status === "added") {
+    return {
+      label: "A",
+      className: "border-success/35 bg-success/10 text-success",
+    };
+  }
+  if (status === "deleted") {
+    return {
+      label: "D",
+      className: "border-destructive/35 bg-destructive/10 text-destructive",
+    };
+  }
+  if (status === "modified") {
+    return {
+      label: "M",
+      className: "border-warning/35 bg-warning/10 text-warning",
+    };
+  }
+  return null;
 }
 
 export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
   files,
   edits,
+  fileSummaries,
+  running = false,
   cwd,
   className,
   onOpenChangesModal,
 }) => {
   const [expandedFile, setExpandedFile] = useState<string | null>(null);
   const [cache, setCache] = useState<Record<string, FileDiffState>>({});
+  const [probedCounts, setProbedCounts] = useState<Record<string, FileLineCounts>>({});
+  const [showAllFiles, setShowAllFiles] = useState(false);
+
+  const summaryByPath = useMemo(() => {
+    const map = new Map<string, TurnFileChangeSummary>();
+    for (const s of fileSummaries ?? []) {
+      map.set(s.path, s);
+    }
+    return map;
+  }, [fileSummaries]);
+
+  // For files whose tool call carried no inline diff blocks (`additions === null`),
+  // lazily probe `gitFile` once the turn settles so per-file +N/-M counts appear automatically
+  // and expanding the row reuses the cached lines without a duplicate request.
+  useEffect(() => {
+    if (running || !cwd || !fileSummaries || files.length === 0) return;
+    const missing = files.filter((file) => {
+      const s = summaryByPath.get(file);
+      if (!s || s.additions !== null || s.deletions !== null) return false;
+      if (cache[file] || probedCounts[file]) return false;
+      return true;
+    });
+    if (missing.length === 0) return;
+    let cancelled = false;
+    // Cap automatic background probes to 8 files so huge refactors stay snappy.
+    void Promise.all(
+      missing.slice(0, 8).map(async (file) => {
+        try {
+          const steps = edits?.get(file);
+          const res = steps ? await previewTurnEdit(cwd, file, steps) : await gitFile(cwd, file);
+          let parsedLines: FileDiffLine[] = [];
+          if (res.unified) {
+            parsedLines = parseUnifiedDiff(res.unified).lines;
+          } else if (res.after != null || res.before != null) {
+            parsedLines = createLinesFromText(res.before ?? "", res.after ?? "");
+          }
+          if (cancelled) return;
+          const additions = parsedLines.filter((l) => l.type === "added").length;
+          const deletions = parsedLines.filter((l) => l.type === "removed").length;
+          setProbedCounts((prev) => ({ ...prev, [file]: { additions, deletions } }));
+          setCache((prev) => (prev[file] ? prev : { ...prev, [file]: { lines: parsedLines, loading: false } }));
+        } catch {
+          // Non-git workspace or deleted file: stay quiet until user explicitly expands.
+        }
+      }),
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [running, cwd, fileSummaries, files, summaryByPath, edits, cache, probedCounts]);
 
   const loadFileDiff = useCallback(
     async (file: string) => {
@@ -76,24 +194,34 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
         return;
       }
 
+      const summary = summaryByPath.get(file);
       setCache((prev) => ({
         ...prev,
         [file]: { lines: [], loading: true },
       }));
 
       try {
-        if (!cwd) {
-          throw new Error("无可用工作区路径");
-        }
-        const steps = edits?.get(file);
-        const res = steps ? await previewTurnEdit(cwd, file, steps) : await gitFile(cwd, file);
         let parsedLines: FileDiffLine[] = [];
-
-        if (res.unified) {
-          const parsed = parseUnifiedDiff(res.unified);
-          parsedLines = parsed.lines;
-        } else if (res.after != null || res.before != null) {
-          parsedLines = createLinesFromText(res.before ?? "", res.after ?? "");
+        if (cwd) {
+          const steps = edits?.get(file);
+          try {
+            const res = steps ? await previewTurnEdit(cwd, file, steps) : await gitFile(cwd, file);
+            if (res.unified) {
+              parsedLines = parseUnifiedDiff(res.unified).lines;
+            } else if (res.after != null || res.before != null) {
+              parsedLines = createLinesFromText(res.before ?? "", res.after ?? "");
+            }
+          } catch (fetchErr) {
+            const fallback = buildFallbackLines(summary);
+            if (fallback.length > 0) {
+              parsedLines = fallback;
+            } else {
+              throw fetchErr;
+            }
+          }
+        }
+        if (parsedLines.length === 0) {
+          parsedLines = buildFallbackLines(summary);
         }
 
         setCache((prev) => ({
@@ -111,10 +239,8 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
         }));
       }
     },
-    [cache, cwd,edits],
+    [cache, cwd, edits, summaryByPath],
   );
-
-  const [showAllFiles, setShowAllFiles] = useState(false);
 
   const toggleFile = (file: string) => {
     if (expandedFile === file) {
@@ -125,30 +251,78 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
     }
   };
 
+  const totals = useMemo(() => {
+    let additions = 0;
+    let deletions = 0;
+    let hasStats = false;
+    for (const file of files) {
+      const cached = cache[file];
+      if (cached && !cached.loading && cached.lines.length > 0) {
+        additions += cached.lines.filter((l) => l.type === "added").length;
+        deletions += cached.lines.filter((l) => l.type === "removed").length;
+        hasStats = true;
+        continue;
+      }
+      const s = summaryByPath.get(file);
+      if (s && (s.additions !== null || s.deletions !== null)) {
+        additions += s.additions ?? 0;
+        deletions += s.deletions ?? 0;
+        hasStats = true;
+        continue;
+      }
+      const probed = probedCounts[file];
+      if (probed) {
+        additions += probed.additions;
+        deletions += probed.deletions;
+        hasStats = true;
+      }
+    }
+    return { additions, deletions, hasStats };
+  }, [files, cache, summaryByPath, probedCounts]);
+
   if (!files || files.length === 0) return null;
 
-  const displayedFiles = files.length <= 3 || showAllFiles ? files : files.slice(-3);
+  const visibleCap = 4;
+  const displayedFiles =
+    files.length <= visibleCap || showAllFiles ? files : files.slice(-visibleCap);
 
   return (
     <div
       data-slot="turn-diff-viewer"
       className={cn(
-        "rounded-xl border border-border/70 bg-card/60 p-2.5 space-y-2 select-none text-xs",
+        "rounded-xl border border-border/70 bg-card/70 p-2.5 space-y-2 select-none text-xs",
         className,
       )}
     >
       {/* Summary Header */}
-      <div className="flex items-center justify-between text-muted-foreground gap-2">
-        <div className="flex items-center gap-1.5 font-medium text-foreground text-[11px]">
-          <Sparkles className="size-3.5 text-primary" />
-          <span>本轮改动了 {files.length} 个文件</span>
+      <div className="flex flex-wrap items-center justify-between gap-2 text-muted-foreground">
+        <div className="flex items-center gap-2 font-medium text-foreground text-[11px] min-w-0">
+          <FileDiffIcon
+            className={cn("size-3.5 shrink-0", running ? "text-signal" : "text-primary")}
+          />
+          <span className="truncate">
+            {running ? `已改动 ${files.length} 个文件` : `本轮改动了 ${files.length} 个文件`}
+          </span>
+          {totals.hasStats && (totals.additions > 0 || totals.deletions > 0) && (
+            <span
+              data-slot="turn-diff-totals"
+              className="inline-flex items-center gap-1.5 rounded-md border border-border/60 bg-muted/40 px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums font-semibold"
+            >
+              {totals.additions > 0 && (
+                <span className="text-success">+{totals.additions}</span>
+              )}
+              {totals.deletions > 0 && (
+                <span className="text-destructive">−{totals.deletions}</span>
+              )}
+            </span>
+          )}
         </div>
-        <div className="flex items-center gap-2">
-          {onOpenChangesModal && (
+        <div className="flex items-center gap-2 shrink-0">
+          {!running && onOpenChangesModal && (
             <button
               type="button"
               onClick={onOpenChangesModal}
-              className="inline-flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground transition-colors px-1.5 py-0.5 rounded hover:bg-muted"
+              className="inline-flex items-center gap-1 text-[10.5px] text-muted-foreground hover:text-foreground transition-colors px-1.5 py-0.5 rounded hover:bg-muted cursor-pointer"
               title="打开版本改动审查面板"
             >
               <History className="size-3" />
@@ -156,67 +330,119 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
             </button>
           )}
           <span className="text-[10px] font-mono text-muted-foreground/70 hidden sm:inline">
-            点击文件展开代码 Diff
+            点击文件展开 Diff
           </span>
         </div>
       </div>
 
-      {/* VSCode-style Changes Table / List: 默认展示最新 3 个文件，其余收拢 */}
-      <div className="space-y-1.5 pt-0.5">
+      {/* Changed files list */}
+      <div className="space-y-1 pt-0.5">
         {displayedFiles.map((file) => {
           const isSelected = expandedFile === file;
-          const { name, relPath, ext } = formatFilePath(file, cwd);
-          const extCls = getExtColor(ext);
+          const { name, relPath, dirPath, ext } = formatFilePath(file, cwd);
           const diffData = cache[file];
-          const addCount = diffData?.lines ? diffData.lines.filter((l) => l.type === "added").length : 0;
-          const delCount = diffData?.lines ? diffData.lines.filter((l) => l.type === "removed").length : 0;
+          const summary = summaryByPath.get(file);
+          const probed = probedCounts[file];
+
+          const addCount =
+            diffData && !diffData.loading && diffData.lines.length > 0
+              ? diffData.lines.filter((l) => l.type === "added").length
+              : summary?.additions != null
+                ? summary.additions
+                : probed?.additions ?? null;
+          const delCount =
+            diffData && !diffData.loading && diffData.lines.length > 0
+              ? diffData.lines.filter((l) => l.type === "removed").length
+              : summary?.deletions != null
+                ? summary.deletions
+                : probed?.deletions ?? null;
+          const statusMeta = statusBadgeMeta(summary?.status);
 
           return (
             <div key={file} className="space-y-1">
-              <motion.button
-                type="button"
-                onClick={() => toggleFile(file)}
-                whileTap={{ scale: 0.98 }}
-                transition={SPRING_PRESS}
-                title={relPath}
-                className={cn(
-                  "w-full flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 font-mono text-xs transition-colors outline-none cursor-pointer text-left",
-                  isSelected
-                    ? "border-primary/50 bg-primary/10 text-primary font-medium shadow-xs"
-                    : "border-border/60 bg-muted/30 text-muted-foreground hover:bg-muted/70 hover:text-foreground",
+              <div className="flex items-center gap-1">
+                <motion.button
+                  type="button"
+                  onClick={() => toggleFile(file)}
+                  whileTap={{ scale: 0.99 }}
+                  transition={SPRING_PRESS}
+                  title={relPath}
+                  className={cn(
+                    "min-w-0 flex-1 flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 font-mono text-xs transition-colors outline-none cursor-pointer text-left",
+                    isSelected
+                      ? "border-primary/50 bg-primary/10 text-foreground font-medium"
+                      : "border-border/60 bg-muted/25 text-muted-foreground hover:bg-muted/60 hover:text-foreground",
+                  )}
+                >
+                  <div className="flex items-center gap-2 min-w-0 flex-1">
+                    <FileCode2 className="size-3.5 shrink-0 opacity-70" />
+                    {statusMeta ? (
+                      <span
+                        className={cn(
+                          "text-[9.5px] leading-none px-1 py-0.5 rounded border font-mono font-semibold shrink-0",
+                          statusMeta.className,
+                        )}
+                      >
+                        {statusMeta.label}
+                      </span>
+                    ) : ext ? (
+                      <span className="text-[9.5px] leading-none px-1 py-0.5 rounded border border-border/70 bg-muted/60 text-muted-foreground font-sans font-semibold shrink-0 uppercase">
+                        {ext}
+                      </span>
+                    ) : null}
+                    <span className="font-semibold text-foreground truncate max-w-[220px]">
+                      {name}
+                    </span>
+                    {dirPath && (
+                      <span className="text-[10px] text-muted-foreground/65 truncate min-w-0 hidden sm:inline">
+                        {dirPath}
+                      </span>
+                    )}
+                    {summary && summary.editCount > 1 && (
+                      <span className="text-[10px] text-muted-foreground/70 shrink-0 tabular-nums">
+                        ×{summary.editCount}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    {(addCount !== null || delCount !== null) &&
+                      ((addCount ?? 0) > 0 || (delCount ?? 0) > 0) && (
+                        <span
+                          data-slot="turn-diff-file-stats"
+                          className="font-mono text-[10.5px] tabular-nums font-semibold flex items-center gap-1"
+                        >
+                          {(addCount ?? 0) > 0 && (
+                            <span className="text-success">+{addCount}</span>
+                          )}
+                          {(delCount ?? 0) > 0 && (
+                            <span className="text-destructive">−{delCount}</span>
+                          )}
+                        </span>
+                      )}
+                    {diffData?.loading ? (
+                      <LoaderCircle className="size-3 animate-spin text-primary" />
+                    ) : (
+                      <motion.span
+                        animate={{ rotate: isSelected ? 180 : 0 }}
+                        transition={SPRING_SWAP}
+                      >
+                        <ChevronDown className="size-3.5 opacity-60" />
+                      </motion.span>
+                    )}
+                  </div>
+                </motion.button>
+                {cwd && (
+                  <button
+                    type="button"
+                    onClick={() => void openFile(cwd, relPath)}
+                    title={`在编辑器中打开 ${relPath}`}
+                    aria-label={`在编辑器中打开 ${name}`}
+                    className="shrink-0 rounded-md border border-transparent p-1.5 text-muted-foreground hover:border-border/60 hover:bg-muted/60 hover:text-foreground transition-colors cursor-pointer"
+                  >
+                    <ExternalLink className="size-3" />
+                  </button>
                 )}
-              >
-                <div className="flex items-center gap-2 min-w-0 flex-1">
-                  <FileCode2 className="size-3.5 shrink-0 opacity-70" />
-                  {ext && (
-                    <span className={cn("text-[9px] px-1 py-0.2 rounded border font-sans font-semibold shrink-0 uppercase", extCls)}>
-                      {ext}
-                    </span>
-                  )}
-                  <span className="font-semibold text-foreground truncate max-w-[200px]">{name}</span>
-                  <span className="text-[10px] text-muted-foreground/60 truncate min-w-0 hidden sm:inline">
-                    {relPath}
-                  </span>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  {diffData && !diffData.loading && (addCount > 0 || delCount > 0) && (
-                    <span className="font-mono text-[10.5px] tabular-nums font-semibold flex items-center gap-1">
-                      {addCount > 0 && <span className="text-emerald-500 font-bold">+{addCount}</span>}
-                      {delCount > 0 && <span className="text-rose-500 font-bold">-{delCount}</span>}
-                    </span>
-                  )}
-                  {diffData?.loading ? (
-                    <LoaderCircle className="size-3 animate-spin text-primary" />
-                  ) : (
-                    <motion.span
-                      animate={{ rotate: isSelected ? 180 : 0 }}
-                      transition={SPRING_SWAP}
-                    >
-                      <ChevronDown className="size-3.5 opacity-60" />
-                    </motion.span>
-                  )}
-                </div>
-              </motion.button>
+              </div>
 
               {/* Inline FileDiff view for this file */}
               <AnimatePresence mode="wait">
@@ -258,15 +484,28 @@ export const TurnDiffViewer: React.FC<TurnDiffViewerProps> = ({
             </div>
           );
         })}
-        {files.length > 3 && (
+        {files.length > visibleCap && (
           <button
             type="button"
             onClick={() => setShowAllFiles((s) => !s)}
             className="w-full flex items-center justify-center gap-1.5 rounded-lg border border-dashed border-border/70 bg-muted/20 py-1.5 font-mono text-[11px] text-muted-foreground hover:bg-muted/50 hover:text-foreground transition-colors cursor-pointer select-none"
-            title={showAllFiles ? "收拢为最新 3 个文件" : `展开其余 ${files.length - 3} 个修改文件`}
+            title={
+              showAllFiles
+                ? `收拢为最新 ${visibleCap} 个文件`
+                : `展开其余 ${files.length - visibleCap} 个修改文件`
+            }
           >
-            <span>{showAllFiles ? "收拢为最新 3 个" : `展开其余 ${files.length - 3} 个修改文件`}</span>
-            <ChevronDown className={cn("size-3.5 transition-transform duration-200", showAllFiles && "rotate-180")} />
+            <span>
+              {showAllFiles
+                ? `收拢为最新 ${visibleCap} 个`
+                : `展开其余 ${files.length - visibleCap} 个修改文件`}
+            </span>
+            <ChevronDown
+              className={cn(
+                "size-3.5 transition-transform duration-200",
+                showAllFiles && "rotate-180",
+              )}
+            />
           </button>
         )}
       </div>

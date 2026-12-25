@@ -479,6 +479,26 @@ export interface GitFileResult {
   unified: string | null;
 }
 
+export interface GitNumstatFile {
+  path: string;
+  status: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+export interface GitNumstatResult {
+  ok: true;
+  isGitRepo?: boolean;
+  repo: string | null;
+  branch: string;
+  totalFiles: number;
+  totalAdditions: number;
+  totalDeletions: number;
+  truncated: boolean;
+  files: GitNumstatFile[];
+}
+
 export async function gitStatus(
   cwd: string,
   options?: { mode?: "all" | "tree" },
@@ -487,6 +507,13 @@ export async function gitStatus(
   const res = await apiFetch(`/api/universal/git/status?cwd=${encodeURIComponent(cwd)}${modeParam}`);
   const data = await res.json();
   if (!data.ok) throw new Error(data.error || "git status 失败");
+  return data;
+}
+
+export async function gitNumstat(cwd: string): Promise<GitNumstatResult> {
+  const res = await apiFetch(`/api/universal/git/numstat?cwd=${encodeURIComponent(cwd)}`);
+  const data = await res.json();
+  if (!data.ok) throw new Error(data.error || "git numstat 失败");
   return data;
 }
 
@@ -1118,6 +1145,157 @@ export interface ProjectExtensionsSnapshotView {
   commands: ProjectCommandView[];
   rules: ProjectRuleView[];
   warnings: string[];
+}
+
+export type McpServerDiagnosticStateView =
+  | "unconfigured"
+  | "untrusted"
+  | "changed"
+  | "disabled"
+  | "filtered"
+  | "configured_not_injected"
+  | "starting"
+  | "init_failed"
+  | "discovery_failed"
+  | "connected"
+  | "injected_unverified";
+
+export interface McpServerDiagnosticEntryView {
+  name: string;
+  source: "builtin" | "global" | "project" | "session" | "runtime-native";
+  transport: "stdio" | "http" | "sse" | "unknown";
+  command: string | null;
+  args: string[];
+  envKeys: string[];
+  url: string | null;
+  headerKeys: string[];
+  state: McpServerDiagnosticStateView;
+  stateLabel: string;
+  reason: string | null;
+  injectedIntoSession: boolean;
+  runtimeStatus: string | null;
+  tools: string[];
+  toolsError: string | null;
+}
+
+export interface McpDiagnosticsSnapshotView {
+  generatedAt: string;
+  agentId: string | null;
+  cwd: string | null;
+  runtimeEnv: {
+    runtimeId: string;
+    command: string;
+    resolvedCommand: string | null;
+    args: string[];
+    codexHome: string | null;
+    accountProvider: string | null;
+    activeAccountId: string | null;
+    connected: boolean;
+    agentInfo: unknown;
+  } | null;
+  globalConfig: {
+    path: string;
+    exists: boolean;
+    serverCount: number;
+    error: string | null;
+    warnings: string[];
+  };
+  projectConfig: {
+    cwd: string;
+    sourcesFound: string[];
+    trustStatus: "none" | "untrusted" | "changed" | "trusted";
+    mcpTrusted: boolean;
+    serverCount: number;
+    activeCount: number;
+    warnings: string[];
+  } | null;
+  session: {
+    conversationId: number | null;
+    externalSessionId: string | null;
+    attached: boolean;
+    sessionConfiguredCount: number;
+    mcpStatus: "none" | "accepted" | "not_accepted" | "not_opened";
+    restoreMethod: "new" | "resume" | "load" | null;
+    openedAt: string | null;
+    driftDetected: boolean;
+  };
+  runtimeProbe: {
+    supported: boolean;
+    probedAt: string | null;
+    error: string | null;
+    servers: Array<{
+      name: string;
+      runtimeStatus: string;
+      tools: string[];
+      toolsError: string | null;
+      authStatus: string | null;
+      serverInfo: { name: string; version: string } | null;
+    }>;
+  };
+  servers: McpServerDiagnosticEntryView[];
+  filtered: Array<{ name: string; source: string; reason: string }>;
+  warnings: string[];
+}
+
+export async function getMcpDiagnostics(query: {
+  agentId?: string | null;
+  cwd?: string | null;
+  conversationId?: number | null;
+}): Promise<McpDiagnosticsSnapshotView | null> {
+  try {
+    const params = new URLSearchParams();
+    if (query.agentId) params.set("agentId", query.agentId);
+    if (query.cwd) params.set("cwd", query.cwd);
+    if (query.conversationId != null && Number.isInteger(query.conversationId) && query.conversationId > 0) {
+      params.set("conversationId", String(query.conversationId));
+    }
+    const qs = params.toString();
+    const res = await apiFetch(`/api/universal/capabilities/diagnostics${qs ? `?${qs}` : ""}`);
+    const data = (await res.json()) as { ok?: boolean; diagnostics?: McpDiagnosticsSnapshotView };
+    return res.ok && data.ok && data.diagnostics ? data.diagnostics : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function reloadMcpServersApi(query: {
+  agentId?: string | null;
+  cwd?: string | null;
+  conversationId?: number | null;
+}): Promise<{
+  reloaded: boolean;
+  detachedSessions: number;
+  diagnostics: McpDiagnosticsSnapshotView;
+}> {
+  const res = await apiFetch("/api/universal/capabilities/reload", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      agentId: query.agentId ?? null,
+      cwd: query.cwd ?? null,
+      conversationId:
+        query.conversationId != null &&
+        Number.isInteger(query.conversationId) &&
+        query.conversationId > 0
+          ? query.conversationId
+          : null,
+    }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    error?: string;
+    reloaded?: boolean;
+    detachedSessions?: number;
+    diagnostics?: McpDiagnosticsSnapshotView;
+  };
+  if (!res.ok || !data.ok || !data.diagnostics) {
+    throw new Error(data.error || "重载 MCP 服务失败");
+  }
+  return {
+    reloaded: Boolean(data.reloaded),
+    detachedSessions: data.detachedSessions ?? 0,
+    diagnostics: data.diagnostics,
+  };
 }
 
 export async function getProjectCapabilities(cwd: string): Promise<ProjectExtensionsSnapshotView | null> {

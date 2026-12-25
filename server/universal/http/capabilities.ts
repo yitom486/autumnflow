@@ -94,6 +94,50 @@ capabilitiesRouter.post("/skill", jsonBody(toggleBody), async (c) => {
   return json({ ok: true, name, enabled: body.enabled });
 });
 
+capabilitiesRouter.get("/diagnostics", async (c) => {
+  const core = await startStudioCore();
+  const agentId = (c.req.query("agentId") || "").trim() || null;
+  const cwd = (c.req.query("cwd") || "").trim() || null;
+  const rawConvId = (c.req.query("conversationId") || "").trim();
+  const parsedConvId = rawConvId && /^\d+$/.test(rawConvId) ? Number.parseInt(rawConvId, 10) : null;
+  const diagnostics = await core.runtimeManager.inspectMcpDiagnostics({
+    agentId,
+    cwd,
+    conversationId: parsedConvId,
+  });
+  return json({ ok: true, diagnostics });
+});
+
+const reloadMcpBody = z.object({
+  conversationId: z.number().int().positive().nullable().optional(),
+  agentId: z.string().nullable().optional(),
+  cwd: z.string().nullable().optional(),
+});
+
+capabilitiesRouter.post("/reload", jsonBody(reloadMcpBody), async (c) => {
+  const body = c.get("body") as z.infer<typeof reloadMcpBody>;
+  try {
+    const core = await startStudioCore();
+    if (body.conversationId != null) {
+      const diagnostics = await core.runtimeManager.reloadConversationMcp(body.conversationId);
+      return json({ ok: true, reloaded: true, detachedSessions: 1, diagnostics });
+    }
+    const cwd = (body.cwd || "").trim() || null;
+    const agentId = (body.agentId || "").trim() || null;
+    const detachedSessions = cwd
+      ? await core.runtimeManager.detachIdleSessionsForWorkspace(cwd)
+      : 0;
+    const diagnostics = await core.runtimeManager.inspectMcpDiagnostics({
+      agentId,
+      cwd,
+      conversationId: null,
+    });
+    return json({ ok: true, reloaded: detachedSessions > 0, detachedSessions, diagnostics });
+  } catch (err) {
+    return json({ ok: false, error: err instanceof Error ? err.message : String(err) }, 400);
+  }
+});
+
 capabilitiesRouter.get("/project", (c) => {
   const cwd = (c.req.query("cwd") || "").trim();
   if (!cwd) {

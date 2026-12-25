@@ -161,6 +161,67 @@ export async function readTextFile(repo: string, file: string): Promise<string |
   }
 }
 
+export interface GitNumstatEntry {
+  path: string;
+  additions: number;
+  deletions: number;
+  binary: boolean;
+}
+
+/**
+ * Parse `git diff --numstat -z` output accurately, including filenames with
+ * spaces and NUL-delimited rename entries (`<add>\t<del>\t\0<old>\0<new>\0`).
+ */
+export function parseNumstatZ(out: string): Map<string, GitNumstatEntry> {
+  const map = new Map<string, GitNumstatEntry>();
+  if (!out) return map;
+  const tokens = out.split("\0");
+  for (let i = 0; i < tokens.length; i += 1) {
+    const token = tokens[i];
+    if (!token) continue;
+    const firstTab = token.indexOf("\t");
+    if (firstTab < 0) continue;
+    const secondTab = token.indexOf("\t", firstTab + 1);
+    if (secondTab < 0) continue;
+    const rawAdd = token.slice(0, firstTab);
+    const rawDel = token.slice(firstTab + 1, secondTab);
+    let filePath = token.slice(secondTab + 1);
+    if (filePath === "") {
+      // Rename entry: next two NUL-delimited tokens are oldPath and newPath.
+      const _oldPath = tokens[i + 1];
+      const newPath = tokens[i + 2];
+      i += 2;
+      if (!newPath) continue;
+      filePath = newPath;
+    }
+    const binary = rawAdd === "-" || rawDel === "-";
+    const additions = binary ? 0 : Number.parseInt(rawAdd, 10) || 0;
+    const deletions = binary ? 0 : Number.parseInt(rawDel, 10) || 0;
+    const existing = map.get(filePath);
+    if (existing) {
+      existing.additions += additions;
+      existing.deletions += deletions;
+      existing.binary = existing.binary || binary;
+    } else {
+      map.set(filePath, { path: filePath, additions, deletions, binary });
+    }
+  }
+  return map;
+}
+
+/** Count lines of an untracked text file inside `repo`; returns `binary: true` if binary or over cap. */
+export async function countUntrackedFileLines(
+  repo: string,
+  file: string,
+): Promise<{ additions: number; binary: boolean }> {
+  const text = await readTextFile(repo, file);
+  if (text === null) return { additions: 0, binary: true };
+  if (!text) return { additions: 0, binary: false };
+  const norm = text.replace(/\r\n/g, "\n");
+  const trimmed = norm.endsWith("\n") ? norm.slice(0, -1) : norm;
+  return { additions: trimmed ? trimmed.split("\n").length : 1, binary: false };
+}
+
 /** Resolve `file` inside `repo`; null when it escapes the repo. */
 export function repoRelative(repo: string, file: string): { abs: string; rel: string } | null {
   const abs = path.normalize(path.resolve(repo, file));

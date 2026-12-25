@@ -91,6 +91,7 @@ export async function recoverKernelAfterRestart(
           errorNextAction: "retry",
           text: liveDraft.text,
           progressText: liveDraft.progressText || null,
+          focusSummary: liveDraft.focusSummary ?? null,
           thought: liveDraft.thought || null,
           thoughtTiming: liveDraft.thoughtTiming
             ? {

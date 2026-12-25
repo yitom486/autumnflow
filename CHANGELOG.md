@@ -11,6 +11,11 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **Antigravity 方言完整适配与通用 ACP 进展/变更 UI 升级**：
+  - 新增 `antigravity-dialect` 增强适配器：将 Antigravity 大写参数（`Path` / `TargetFile` / `StartLine` / `toolSummary` / `Target`+`Replacement` / `Edits` / `ReplacementChunks` / `Content`）归一化为标准 ACP `locations`、`kind` 与结构化 `diff` 块，并提升 `task_boundary`、计划产物（`implementation_plan.md` / `RequestFeedback`）及 `update_focus` / `update_steps` 语义事件。
+  - 内置 `studio-ui` 新增 `report_focus` 与 `report_steps` MCP 工具，直接经会话凭据写入 Durable `LiveTurnDoc`，让全部 ACP 智能体均可驱动单行实时阶段摘要与顶部步骤清单；当本轮存在焦点摘要或步骤清单时，工具流默认安静收拢为单行摘要与计时。
+  - 新增 `GET /api/universal/git/numstat` 与输入框上方懒加载工作区改动汇总卡（`WorkspaceChangesDock`）：默认单行显示 `N 个文件已修改 +A −D` 与「审查」按钮，点击展开文件清单并直达 Git 审查；同时重构 `TurnDiffViewer` 与 `turn-edits-summary`（Myers `diffLines` 精确预计算每文件 `+N −M` 行数并清零全部硬编码色值）。
+  - 完善 MCP 诊断、重载、配置规范化与项目级 `.agents/mcp_config.json` 扫描，修复 `CapabilityPanel` 窄弹窗裁切、多行 YAML 技能描述解析与 `fsWatch` 4xx 报错去重止损。
 
 ## [0.3.14] - 2026-12-24
 

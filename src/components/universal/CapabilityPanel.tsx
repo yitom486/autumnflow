@@ -24,10 +24,14 @@ import {
 } from "@/components/ui/dialog";
 import { useStudioCatalog } from "@/hooks/useChordStudio";
 import {
+  getMcpDiagnostics,
   getMcpInfo,
   getProjectCapabilities,
+  reloadMcpServersApi,
   setProjectExtensionEnabledApi,
   setProjectMcpTrustApi,
+  type McpDiagnosticsSnapshotView,
+  type McpServerDiagnosticStateView,
   type McpServerInfoView,
   type ProjectExtensionsSnapshotView,
 } from "@/lib/universal-api";
@@ -37,6 +41,31 @@ export interface CapabilityPanelProps {
   onClose: () => void;
   agentId: string;
   cwd?: string | null;
+  conversationId?: number | null;
+}
+
+const DIAGNOSTIC_SOURCE_LABEL: Record<string, string> = {
+  builtin: "内置",
+  global: "全局",
+  project: "项目",
+  session: "会话",
+  "runtime-native": "运行时原生",
+};
+
+function diagnosticBadgeClass(state: McpServerDiagnosticStateView): string {
+  if (state === "connected") return "border-success/40 bg-success/10 text-success";
+  if (state === "init_failed" || state === "discovery_failed" || state === "filtered") {
+    return "border-destructive/40 bg-destructive/10 text-destructive";
+  }
+  if (
+    state === "untrusted" ||
+    state === "changed" ||
+    state === "configured_not_injected" ||
+    state === "starting"
+  ) {
+    return "border-warning/40 bg-warning/10 text-warning";
+  }
+  return "border-border bg-muted text-muted-foreground";
 }
 
 /**
@@ -48,16 +77,25 @@ export const CapabilityPanel: React.FC<CapabilityPanelProps> = ({
   onClose,
   agentId,
   cwd = null,
+  conversationId = null,
 }) => {
   if (!isOpen) return null;
-  return <CapabilityPanelDialog onClose={onClose} agentId={agentId} cwd={cwd} />;
+  return (
+    <CapabilityPanelDialog
+      onClose={onClose}
+      agentId={agentId}
+      cwd={cwd}
+      conversationId={conversationId}
+    />
+  );
 };
 
 const CapabilityPanelDialog: React.FC<{
   onClose: () => void;
   agentId: string;
   cwd: string | null;
-}> = ({ onClose, agentId, cwd }) => {
+  conversationId: number | null;
+}> = ({ onClose, agentId, cwd, conversationId }) => {
   const {
     agents,
     capabilities,
@@ -69,10 +107,20 @@ const CapabilityPanelDialog: React.FC<{
 
   const [serverInfo, setServerInfo] = useState<McpServerInfoView | null>(null);
   const [project, setProject] = useState<ProjectExtensionsSnapshotView | null>(null);
+  const [diagnostics, setDiagnostics] = useState<McpDiagnosticsSnapshotView | null>(null);
   const [projectLoading, setProjectLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [pending, setPending] = useState<string | null>(null);
+
+  const loadDiagnostics = useCallback(async () => {
+    try {
+      const snap = await getMcpDiagnostics({ agentId, cwd, conversationId });
+      setDiagnostics(snap);
+    } catch {
+      setDiagnostics(null);
+    }
+  }, [agentId, cwd, conversationId]);
 
   const loadProject = useCallback(async () => {
     if (!cwd) {
@@ -97,6 +145,10 @@ const CapabilityPanelDialog: React.FC<{
   useEffect(() => {
     void loadProject();
   }, [loadProject]);
+
+  useEffect(() => {
+    void loadDiagnostics();
+  }, [loadDiagnostics]);
 
   const activeAgent = agents.find((a) => a.id === agentId);
   const httpSupported = Boolean(activeAgent?.capabilities?.mcpHttp);
@@ -142,6 +194,7 @@ const CapabilityPanelDialog: React.FC<{
         trusted ? (project.mcpFingerprint ?? undefined) : undefined,
       );
       setProject(res.project);
+      void loadDiagnostics();
       setNotice(
         trusted
           ? res.detachedSessions > 0
@@ -168,9 +221,31 @@ const CapabilityPanelDialog: React.FC<{
     try {
       const res = await setProjectExtensionEnabledApi(cwd, kind, name, enabled);
       setProject(res.project);
+      void loadDiagnostics();
       if ((kind === "server" || kind === "plugin") && res.detachedSessions > 0) {
         setNotice(`已更新项目扩展开关，${res.detachedSessions} 个空闲会话将在下一轮自动重新注入生效。`);
       }
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setPending(null);
+    }
+  };
+
+  const handleReloadMcp = async () => {
+    setPending("mcp:reload");
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await reloadMcpServersApi({ agentId, cwd, conversationId });
+      setDiagnostics(res.diagnostics);
+      setNotice(
+        conversationId != null
+          ? "已重新加载当前会话的 MCP 服务并刷新工具目录。"
+          : res.detachedSessions > 0
+            ? `已分离 ${res.detachedSessions} 个空闲会话，将在下轮对话自动重连 MCP 服务。`
+            : "已刷新 MCP 诊断状态；打开会话后将按最新配置自动注入。",
+      );
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -190,15 +265,17 @@ const CapabilityPanelDialog: React.FC<{
 
   return (
     <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent className="max-w-[min(880px,calc(100vw-32px))] max-h-[88vh] overflow-y-auto border-border bg-card p-5">
-        <DialogHeader className="text-left">
+      <DialogContent className="flex max-h-[88vh] w-full max-w-[min(880px,calc(100vw-32px))] sm:max-w-[min(880px,calc(100vw-32px))] flex-col gap-0 overflow-hidden border-border bg-card p-0">
+        <DialogHeader className="shrink-0 border-b border-border/60 px-5 py-4 pr-12 text-left">
           <DialogTitle className="flex items-center gap-2 text-base">
-            <PlugZap className="w-5 h-5 text-primary" /> MCP 与技能
+            <PlugZap className="w-5 h-5 text-primary shrink-0" /> MCP 与技能
           </DialogTitle>
           <DialogDescription className="text-xs text-muted-foreground">
             管理内置 studio-ui MCP 工具、全局技能，以及当前工作区 .agents / .agent 目录下的项目级 MCP、技能、插件与命令。
           </DialogDescription>
         </DialogHeader>
+
+        <div className="min-h-0 min-w-0 flex-1 overflow-y-auto overflow-x-hidden px-5 py-4 space-y-4">
 
         {error && (
           <div role="alert" className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive">
@@ -295,9 +372,10 @@ const CapabilityPanelDialog: React.FC<{
               )}
 
               {!hasAnyProjectExt ? (
-                <p className="text-[11px] text-muted-foreground">
+                <p className="text-[11px] text-muted-foreground leading-relaxed">
                   当前项目尚未配置扩展。可在项目根目录创建{" "}
                   <code className="font-mono text-foreground">.agents/mcp.json</code>（或{" "}
+                  <code className="font-mono text-foreground">.agents/mcp_config.json</code>、
                   <code className="font-mono text-foreground">.agent/mcp.json</code>、
                   <code className="font-mono text-foreground">.mcp.json</code>）、
                   <code className="font-mono text-foreground">.agents/skills/&lt;name&gt;/SKILL.md</code>、
@@ -319,16 +397,16 @@ const CapabilityPanelDialog: React.FC<{
                       </div>
                       <ul className="divide-y divide-border/40">
                         {project.plugins.map((pl) => (
-                          <li key={pl.name} className="flex items-start justify-between gap-3 px-2.5 py-2">
-                            <div className="min-w-0">
+                          <li key={pl.name} className="flex items-start justify-between gap-3 px-2.5 py-2 min-w-0">
+                            <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5 text-xs font-medium text-foreground">
-                                <span>{pl.title}</span>
+                                <span className="truncate">{pl.title}</span>
                                 {pl.version && (
-                                  <span className="font-mono text-[10px] text-muted-foreground">v{pl.version}</span>
+                                  <span className="font-mono text-[10px] text-muted-foreground shrink-0">v{pl.version}</span>
                                 )}
                               </div>
                               {pl.description && (
-                                <div className="text-[11px] text-muted-foreground">{pl.description}</div>
+                                <div className="text-[11px] text-muted-foreground break-words">{pl.description}</div>
                               )}
                               <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[10px] text-muted-foreground/80">
                                 <span>{pl.source}</span>
@@ -343,6 +421,7 @@ const CapabilityPanelDialog: React.FC<{
                               disabled={pending === `project:plugin:${pl.name}`}
                               onCheckedChange={(checked) => void handleProjectToggle("plugin", pl.name, checked)}
                               ariaLabel={`项目插件 ${pl.title} 开关`}
+                              className="shrink-0"
                             />
                           </li>
                         ))}
@@ -375,8 +454,8 @@ const CapabilityPanelDialog: React.FC<{
                       </div>
                       <ul className="divide-y divide-border/40">
                         {project.mcpServers.map((srv) => (
-                          <li key={srv.name} className="flex items-start justify-between gap-3 px-2.5 py-2">
-                            <div className="min-w-0 space-y-0.5">
+                          <li key={srv.name} className="flex items-start justify-between gap-3 px-2.5 py-2 min-w-0">
+                            <div className="min-w-0 flex-1 space-y-0.5">
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-mono text-xs font-medium text-foreground">{srv.name}</span>
                                 <span className="rounded border border-border px-1 py-px font-mono text-[10px] uppercase text-muted-foreground">
@@ -405,6 +484,7 @@ const CapabilityPanelDialog: React.FC<{
                               disabled={pending === `project:server:${srv.name}`}
                               onCheckedChange={(checked) => void handleProjectToggle("server", srv.name, checked)}
                               ariaLabel={`项目 MCP ${srv.name} 开关`}
+                              className="shrink-0"
                             />
                           </li>
                         ))}
@@ -424,13 +504,13 @@ const CapabilityPanelDialog: React.FC<{
                       </div>
                       <ul className="divide-y divide-border/40">
                         {project.skills.map((sk) => (
-                          <li key={sk.name} className="flex items-start justify-between gap-3 px-2.5 py-2">
-                            <div className="min-w-0">
-                              <div className="text-xs font-medium text-foreground">{sk.title || sk.name}</div>
+                          <li key={sk.name} className="flex items-start justify-between gap-3 px-2.5 py-2 min-w-0">
+                            <div className="min-w-0 flex-1 space-y-0.5">
+                              <div className="text-xs font-medium text-foreground break-words">{sk.title || sk.name}</div>
                               {sk.description && (
-                                <div className="text-[11px] text-muted-foreground">{sk.description}</div>
+                                <div className="text-[11px] text-muted-foreground line-clamp-2 break-words">{sk.description}</div>
                               )}
-                              <div className="truncate font-mono text-[10px] text-muted-foreground/80">
+                              <div className="truncate font-mono text-[10px] text-muted-foreground/80" title={`${sk.name} · ${sk.source}`}>
                                 {sk.name} · {sk.source}
                               </div>
                             </div>
@@ -439,6 +519,7 @@ const CapabilityPanelDialog: React.FC<{
                               disabled={pending === `project:skill:${sk.name}`}
                               onCheckedChange={(checked) => void handleProjectToggle("skill", sk.name, checked)}
                               ariaLabel={`项目技能 ${sk.title || sk.name} 开关`}
+                              className="shrink-0"
                             />
                           </li>
                         ))}
@@ -449,9 +530,9 @@ const CapabilityPanelDialog: React.FC<{
                   {project && (project.commands.length > 0 || project.rules.length > 0) && (
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       {project.commands.length > 0 && (
-                        <div className="rounded-md border border-border/50 px-2.5 py-2 space-y-1">
+                        <div className="min-w-0 rounded-md border border-border/50 px-2.5 py-2 space-y-1">
                           <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                            <TerminalSquare className="w-3.5 h-3.5" /> 项目斜杠命令（{project.commands.length}）
+                            <TerminalSquare className="w-3.5 h-3.5 shrink-0" /> 项目斜杠命令（{project.commands.length}）
                           </div>
                           <ul className="space-y-1">
                             {project.commands.map((cmd) => (
@@ -466,9 +547,9 @@ const CapabilityPanelDialog: React.FC<{
                         </div>
                       )}
                       {project.rules.length > 0 && (
-                        <div className="rounded-md border border-border/50 px-2.5 py-2 space-y-1">
+                        <div className="min-w-0 rounded-md border border-border/50 px-2.5 py-2 space-y-1">
                           <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground">
-                            <FileCode2 className="w-3.5 h-3.5" /> 项目规则（{project.rules.length}）
+                            <FileCode2 className="w-3.5 h-3.5 shrink-0" /> 项目规则（{project.rules.length}）
                           </div>
                           <ul className="space-y-1">
                             {project.rules.map((r) => (
@@ -483,6 +564,126 @@ const CapabilityPanelDialog: React.FC<{
                     </div>
                   )}
                 </div>
+              )}
+            </div>
+          </section>
+        )}
+
+        {diagnostics && (
+          <section className="rounded-lg border border-border/60" data-testid="mcp-diagnostics-section">
+            <header className="flex items-center justify-between gap-2 border-b border-border/60 px-3 py-2 text-xs font-medium">
+              <span className="flex items-center gap-2 min-w-0">
+                <PlugZap className="w-3.5 h-3.5 text-primary shrink-0" />
+                <span>MCP 注入与运行时诊断</span>
+              </span>
+              <div className="flex items-center gap-2 shrink-0">
+                {diagnostics.session.driftDetected && (
+                  <span className="rounded-full border border-warning/40 bg-warning/10 px-2 py-0.5 text-[10px] text-warning">
+                    配置已变更 · 下轮自动重载
+                  </span>
+                )}
+                {(conversationId != null || Boolean(cwd)) && (
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={pending === "mcp:reload"}
+                    onClick={() => void handleReloadMcp()}
+                    className="h-6 px-2 text-[11px] gap-1"
+                    title="重连异常或已更新的 MCP 服务并刷新工具列表"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${pending === "mcp:reload" ? "animate-spin" : ""}`} />
+                    <span>{pending === "mcp:reload" ? "重载中…" : "重载 MCP"}</span>
+                  </Button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void loadDiagnostics()}
+                  title="刷新 MCP 诊断"
+                  aria-label="刷新 MCP 诊断"
+                  className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </header>
+            <div className="px-3 py-2.5 space-y-2.5 text-xs">
+              <dl className="grid grid-cols-[7rem_1fr] gap-x-4 gap-y-1 text-[11px]">
+                <dt className="text-muted-foreground">会话注入</dt>
+                <dd className="flex flex-wrap items-center gap-2 font-mono text-foreground">
+                  <span>{diagnostics.session.mcpStatus}</span>
+                  {diagnostics.session.restoreMethod && (
+                    <span className="text-muted-foreground">({diagnostics.session.restoreMethod})</span>
+                  )}
+                  <span className="text-muted-foreground">
+                    全局 {diagnostics.globalConfig.serverCount} · 项目 {diagnostics.projectConfig?.activeCount ?? 0}/{diagnostics.projectConfig?.serverCount ?? 0} · 会话 {diagnostics.session.sessionConfiguredCount}
+                  </span>
+                </dd>
+                {diagnostics.runtimeEnv?.codexHome && (
+                  <>
+                    <dt className="text-muted-foreground">CODEX_HOME</dt>
+                    <dd className="truncate font-mono text-muted-foreground" title={diagnostics.runtimeEnv.codexHome}>
+                      {diagnostics.runtimeEnv.codexHome}
+                    </dd>
+                  </>
+                )}
+                {diagnostics.runtimeEnv?.resolvedCommand && (
+                  <>
+                    <dt className="text-muted-foreground">可执行文件</dt>
+                    <dd className="truncate font-mono text-muted-foreground" title={diagnostics.runtimeEnv.resolvedCommand}>
+                      {diagnostics.runtimeEnv.resolvedCommand}
+                    </dd>
+                  </>
+                )}
+              </dl>
+
+              {diagnostics.warnings.length > 0 && (
+                <div className="rounded-md border border-warning/40 bg-warning/10 px-2.5 py-1.5 space-y-1 text-[11px] text-foreground">
+                  {diagnostics.warnings.map((w, idx) => (
+                    <div key={idx} className="flex items-start gap-1.5">
+                      <TriangleAlert className="w-3.5 h-3.5 mt-px shrink-0 text-warning" />
+                      <span>{w}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {diagnostics.servers.length === 0 ? (
+                <p className="text-[11px] text-muted-foreground">当前未检测到已配置或已注入的 MCP 服务。</p>
+              ) : (
+                <ul className="divide-y divide-border/40 rounded-md border border-border/50">
+                  {diagnostics.servers.map((srv) => (
+                    <li key={srv.name} className="px-2.5 py-2 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                          <span className="font-mono text-xs font-medium text-foreground">{srv.name}</span>
+                          <span className="rounded border border-border px-1 py-px text-[10px] text-muted-foreground">
+                            {DIAGNOSTIC_SOURCE_LABEL[srv.source] ?? srv.source}
+                          </span>
+                          {srv.transport !== "unknown" && (
+                            <span className="rounded border border-border px-1 py-px font-mono text-[10px] uppercase text-muted-foreground">
+                              {srv.transport}
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[10px] ${diagnosticBadgeClass(srv.state)}`}
+                        >
+                          {srv.stateLabel}
+                        </span>
+                      </div>
+                      {srv.tools.length > 0 && (
+                        <div className="font-mono text-[10px] text-muted-foreground break-all">
+                          已发现工具 ({srv.tools.length}): {srv.tools.join(", ")}
+                        </div>
+                      )}
+                      {(srv.toolsError || srv.reason) && (
+                        <div className="text-[11px] text-muted-foreground break-words">
+                          {srv.toolsError || srv.reason}
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
               )}
             </div>
           </section>
@@ -609,7 +810,8 @@ const CapabilityPanelDialog: React.FC<{
         <p className="text-[11px] text-muted-foreground">
           内置工具开关经 Chord 同步到所有窗口；项目级 MCP 在信任后会自动原生注入各 ACP 智能体会话。
         </p>
-        <DialogFooter>
+        </div>
+        <DialogFooter className="m-0 shrink-0 rounded-b-xl border-t border-border/60 bg-muted/30 px-5 py-3">
           <Button size="sm" variant="outline" onClick={onClose}>完成</Button>
         </DialogFooter>
       </DialogContent>

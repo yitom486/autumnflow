@@ -218,6 +218,7 @@ export type TurnEntryData = {
   errorNextAction: string | null;
   text: string;
   progressText: string | null;
+  focusSummary?: string | null;
   thought: string | null;
   thoughtTiming: DurableThoughtTiming | null;
   toolCalls: DurableToolCall[];
@@ -357,6 +358,7 @@ export type LiveTurnState = {
   thought: string;
   thoughtTiming: DurableThoughtTiming | null;
   statusHint: string | null;
+  focusSummary?: string | null;
   retryNotice?: DurableRetryNotice | null;
   toolCalls: DurableToolCall[];
   plan: DurablePlanEntry[];
@@ -559,6 +561,7 @@ export function emptyLiveTurnState(): LiveTurnState {
     thought: "",
     thoughtTiming: null,
     statusHint: null,
+    focusSummary: null,
     retryNotice: null,
     toolCalls: [],
     plan: [],
