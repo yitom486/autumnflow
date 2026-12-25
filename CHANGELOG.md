@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.16] - 2026-12-25
+
+### Fixed
+- **流式回答期气泡一键复制**：移除助手操作栏的 `hideWhenRunning` 并将复制按钮独立于 `ActionBarPrimitive.Copy`，Agent 回答期间即可一键复制当前已生成正文，且不再误隐藏同会话历史助手气泡的复制入口；同时仅在运行期隐藏重新生成、分支与回溯等改写类操作。
+### Changed
+- **全链路资源管理与体积治理**：
+  - **统一单实例 Shiki 高亮引擎**：以共享的 `shiki/core` + JS 正则引擎与有界增量缓存替代 `@streamdown/code` 全量 Shiki/WASM，`dist/` 静态产物体积从 25MB 降至 16MB（-36%），消除重复高亮器与多份语法包。
+  - **后端空闲资源与磁盘溢写自动回收**：`RuntimeManager` 新增空闲远端会话 LRU/TTL 自动关闭（默认单运行时最多保留 4 个活跃会话、空闲 20 分钟关闭）及空闲 Agent 子进程自动断开（默认 15 分钟），同时保护活跃轮次、待确认交互与运行中后台任务；`AutumnFlowDurableKernel` 接入启动与定期 `ToolOutputSpool.prune()` 清理过期日志。
+  - **内置原生浏览器按需 CDP 与标签生命周期治理**：用户打开标签默认零 CDP 调试域，Agent 打开仅挂轻量 `Runtime` + `Network` 并按命令懒启 `DOM` / `Accessibility` / `Page`；新增默认 8 标签上限、15 分钟空闲隐藏标签自动销毁、删除会话联动关闭关联标签，并降低控制台轮询频率。
+  - **后台终端与工作区监听收敛**：跨会话隐藏终端挂载限制为最近 3 个（配合服务端 3 分钟 PTY 宽限期续接/回收）并将 xterm `scrollback` 调整为 `2500`；`chokidar` 工作区监听改为按目录引用计数共享，降低 `awaitWriteFinish` 轮询频率与递归深度。
+  - **自适应构建保护与前端休眠**：在 ≤ 24 GiB 内存的多核主机上（且未显式配置 `CARGO_BUILD_JOBS` / `~/.cargo/config.toml` 时）自动注入安全 `CARGO_BUILD_JOBS` 并将 Agent/终端子进程降至 `PRIORITY_BELOW_NORMAL`，避免 Rust 等重型编译把桌面顶进 Swap；非最新已结束助手气泡启用 `content-visibility: auto`，后台隐藏窗口暂停前端高频计时器重绘。
+
 ## [0.3.15] - 2026-12-25
 
 ### Added
@@ -760,7 +772,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.14...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.16...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -802,3 +814,4 @@
 [0.3.12]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.12
 [0.3.13]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.13
 [0.3.14]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.14
+[0.3.16]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.16
