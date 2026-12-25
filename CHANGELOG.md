@@ -11,11 +11,21 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
-- **Antigravity 方言完整适配与通用 ACP 进展/变更 UI 升级**：
+
+## [0.3.15] - 2026-12-25
+
+### Added
+- **按智能体独立持久化配置闭环（Durable SQLite + Chord 实时同步）**：
+  - 新增服务端会话级 `af.agent_prefs` Durable 文档并接入 `StudioCatalog` 实时契约同步，按智能体独立持久化模型族与思考档位（如 `Gemini Neon + Extra`）、通用 `configOptions`、原生模式与「全自动 / 只读自动 / 人工审批」宿主审批策略，启动时自动迁移历史 `localStorage` 偏好。
+  - 草稿页修改即时写入服务端并展示已记住的默认模型/思考档位；新建会话、导入会话、派生子会话及重启/重连（包含升级前已有旧会话）均自动校验并回放对应配置，避免回落至默认 `High` 或 `ask`。
+- **Antigravity 方言完整适配与通用 ACP 进展/审查体验升级**：
   - 新增 `antigravity-dialect` 增强适配器：将 Antigravity 大写参数（`Path` / `TargetFile` / `StartLine` / `toolSummary` / `Target`+`Replacement` / `Edits` / `ReplacementChunks` / `Content`）归一化为标准 ACP `locations`、`kind` 与结构化 `diff` 块，并提升 `task_boundary`、计划产物（`implementation_plan.md` / `RequestFeedback`）及 `update_focus` / `update_steps` 语义事件。
-  - 内置 `studio-ui` 新增 `report_focus` 与 `report_steps` MCP 工具，直接经会话凭据写入 Durable `LiveTurnDoc`，让全部 ACP 智能体均可驱动单行实时阶段摘要与顶部步骤清单；当本轮存在焦点摘要或步骤清单时，工具流默认安静收拢为单行摘要与计时。
-  - 新增 `GET /api/universal/git/numstat` 与输入框上方懒加载工作区改动汇总卡（`WorkspaceChangesDock`）：默认单行显示 `N 个文件已修改 +A −D` 与「审查」按钮，点击展开文件清单并直达 Git 审查；同时重构 `TurnDiffViewer` 与 `turn-edits-summary`（Myers `diffLines` 精确预计算每文件 `+N −M` 行数并清零全部硬编码色值）。
+  - 内置 `studio-ui` 新增 `report_focus` 与 `report_steps` MCP 工具，直接经会话凭据写入 Durable `LiveTurnDoc`，让全部 ACP 智能体均可驱动单行实时阶段摘要与顶部步骤清单；工具流存在焦点摘要或步骤清单时默认安静收拢为单行摘要与计时。
+  - 气泡级代码改动审查条（`TurnDiffViewer`）移至助手回复正文底部、操作栏正上方，默认单行折叠显示 `N 个文件已修改 +A −D > [审查]`（Myers `diffLines` 精确统计增删行、消除 `+0 −0` 误导显示并清零硬编码色值），点击展开逐文件内联 Diff；全仓库未提交文件数收拢到顶栏「变更」按钮轻量角标（`GET /api/universal/git/numstat`）。
   - 完善 MCP 诊断、重载、配置规范化与项目级 `.agents/mcp_config.json` 扫描，修复 `CapabilityPanel` 窄弹窗裁切、多行 YAML 技能描述解析与 `fsWatch` 4xx 报错去重止损。
+
+### Fixed
+- 修复 `@beui/todo-list` 不定态进行中步骤圆环因单值 `rotate: 360` 静止不转的问题，升级为 GPU 持续旋转与微光提示；同步修复连续 `update_steps` / `report_steps` 推进步骤时下方工具栏 `focusSummary` 停留在第一步未跟随更新的问题。
 
 ## [0.3.14] - 2026-12-24
 
