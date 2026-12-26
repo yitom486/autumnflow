@@ -12,6 +12,15 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.18] - 2026-12-26
+
+### Added
+- **按需外部 MCP Hub（`lazy: true` + Code Mode 折叠 + 5 分钟空闲回收）**：
+  - `mcp.json` 新增 `lazy: true` / `onDemand: true` 标记，按需外部 MCP 不再随会话启动注入给 Codex/Claude，平时零进程零内存占用；通过内置 `studio-ui` 暴露 `mcp_lazy_list` 与 `mcp_lazy_call`（开启 Code Mode 时自动折叠进 `search_tools` / `execute_code`），跨所有会话共享单一子进程实例并在空闲 5 分钟后自动回收（可通过 `AUTUMNFLOW_LAZY_MCP_IDLE_TTL_MS` 调整）。
+### Fixed
+- **Linux 子进程独立 systemd scope 隔离（防 `systemd-oomd` 连坐主界面）**：
+  - Linux 桌面环境下，通过 `systemd-run --user --scope` 自动将 Agent（Codex / Claude / OpenCode / Pi）、ACP 终端、网关终端及按需 stdio MCP 子进程隔离到独立的瞬态 systemd scope cgroup，避免重型编译/链接（如 `cargo` / `ld.lld`）触发 `systemd-oomd` 时连锅端杀掉主 Electron UI；同时将 ≤ 16 GiB 内存主机的自适应默认 `CARGO_BUILD_JOBS` 收紧为 `2`。
+
 ## [0.3.17] - 2026-12-26
 
 ### Added
@@ -786,7 +795,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.17...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.18...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -830,3 +839,4 @@
 [0.3.14]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.14
 [0.3.16]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.16
 [0.3.17]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.17
+[0.3.18]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.18
