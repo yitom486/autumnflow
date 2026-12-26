@@ -25,7 +25,7 @@ import type { WebSocket } from "ws";
 import { gatewayAuthHeaders } from "./security";
 import { parseWslCwd, ptySpawnForCwd } from "./wsl";
 import { resolveInteractiveShell } from "./platform/shell";
-import { applyAdaptiveBuildEnv } from "./resource-limits";
+import { applyAdaptiveBuildEnv, wrapCommandForLinuxScope } from "./resource-limits";
 import { errorMessage } from "./errors";
 
 export const PTY_PATH = "/api/universal/terminal/pty";
@@ -207,7 +207,13 @@ export function createPtySession(
   const plan = launch ? { shell: launch.command, args: launch.args, spawnCwd: cwd } : ptySpawnForCwd(process.platform, cwd, process.cwd());
   const size0 = clampPtySize(size.cols, size.rows);
   const hooks = integrate && !launch && !id.startsWith("acp-auth-") ? prepareShellIntegration(plan.shell) : undefined;
-  const start = () => spawn(plan.shell, hooks?.args ?? plan.args, {
+  const rawArgs = hooks?.args ?? plan.args;
+  const scoped = spawnFn
+    ? { command: plan.shell, args: rawArgs, isolated: false }
+    : wrapCommandForLinuxScope(plan.shell, rawArgs, {
+        label: `AutumnFlow PTY (${path.basename(plan.shell)})`,
+      });
+  const start = () => spawn(scoped.command, scoped.args, {
     // Use the OS ConPTY implementation; release packages omit node-pty's
     // opt-in experimental conpty.dll/OpenConsole.exe pair.
     useConptyDll: false,

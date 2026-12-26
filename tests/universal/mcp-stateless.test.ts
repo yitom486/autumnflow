@@ -423,11 +423,15 @@ describe("Studio MCP 2026 stateless transport", () => {
         "browser_console",
         "browser_screenshot",
       ]);
+      const openWorldExternalTools = new Set(["mcp_lazy_call"]);
       for (const tool of listed.tools) {
         expect(tool.annotations?.destructiveHint).toBe(false);
         if (tool.name.startsWith("browser_")) {
           expect(tool.annotations?.openWorldHint).toBe(true);
           expect(tool.annotations?.readOnlyHint).toBe(readOnlyBrowserTools.has(tool.name));
+        } else if (openWorldExternalTools.has(tool.name)) {
+          expect(tool.annotations?.openWorldHint).toBe(true);
+          expect(tool.annotations?.readOnlyHint).toBe(false);
         } else {
           expect(tool.annotations?.readOnlyHint).toBe(true);
           expect(tool.annotations?.openWorldHint).toBe(false);

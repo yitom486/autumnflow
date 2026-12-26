@@ -92,7 +92,11 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
 
     const { spawn } = await import("node:child_process");
     const { execSpawnForCwd } = await import("../wsl");
-    const { applyAdaptiveBuildEnv, deprioritizeSubprocess } = await import("../resource-limits");
+    const {
+      applyAdaptiveBuildEnv,
+      deprioritizeSubprocess,
+      wrapCommandForLinuxScope,
+    } = await import("../resource-limits");
     // cwd 必须显式给出且存在：不再悄悄回落到 process.cwd()（no-silent-fallbacks.md）。
     if (!cwd) return json({ ok: false, error: "cwd is required" }, 400);
     const targetCwd = path.resolve(cwd);
@@ -108,7 +112,10 @@ terminalRouter.post("/exec", jsonBody(execBody), async (c) => {
     const id = body.id;
     if (id && commands.has(id)) return json({ ok: false, error: "命令正在执行" }, 409);
     const capture = body.results ? new CommandCapture() : null;
-    const proc = spawn(plan.shell, plan.args, {
+    const scoped = wrapCommandForLinuxScope(plan.shell, plan.args, {
+      label: "AutumnFlow Terminal Exec",
+    });
+    const proc = spawn(scoped.command, scoped.args, {
       detached: process.platform !== "win32",
       cwd: plan.spawnCwd,
       env: applyAdaptiveBuildEnv({ ...process.env, TERM: "xterm-256color" }),

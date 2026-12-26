@@ -41,6 +41,7 @@ import {
   toNodeHandler,
 } from "./mcp-node-adapter";
 import { registerBrowserTools } from "./mcp-ui-browser-tools";
+import { registerLazyMcpTools } from "./mcp-ui-lazy-mcp-tools";
 import { registerPresentationTools } from "./mcp-ui-presentations";
 import { registerProgressTools } from "./mcp-ui-progress";
 import { registerTerminalAndSkillTools } from "./mcp-ui-terminal-skills";
@@ -240,6 +241,7 @@ export function createMcpUiServer(
   registerTerminalAndSkillTools(registerStudioTool, { isSkillEnabled });
   registerPresentationTools(registerStudioTool);
   registerBrowserTools(registerStudioTool);
+  registerLazyMcpTools(registerStudioTool);
 
   if (mode === "codemode") {
     const enabledDefs = collectedDefs.filter((def) => isToolEnabled(def.name));

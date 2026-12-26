@@ -14,7 +14,13 @@ import {
   applyAdaptiveBuildEnv,
   computeSafeCargoBuildJobs,
   hasUserCargoJobsConfig,
+  wrapCommandForLinuxScope,
 } from "../../server/universal/resource-limits";
+import { normalizeAcpMcpServers } from "../../server/universal/mcp-config";
+import {
+  LazyMcpManager,
+  type LazyMcpConnectionHandle,
+} from "../../server/universal/mcp-lazy-manager";
 import { selectMountedTerminals } from "../../src/components/workbench/SessionWorkspace";
 import type { SessionTerminal } from "../../src/stores/studio/types";
 
@@ -196,8 +202,10 @@ describe("resource management & lifecycle reclamation", () => {
 
   it("computes adaptive CARGO_BUILD_JOBS for memory-constrained hosts while respecting explicit user config", async () => {
     const gib = 1024 * 1024 * 1024;
-    // 12-core / 14 GiB host -> caps at 4 jobs to protect desktop from swap thrashing.
-    expect(computeSafeCargoBuildJobs(12, 14 * gib)).toBe(4);
+    // 12-core / 14 GiB host (<= 16 GiB) -> caps at 2 jobs so Rust + linker stays under systemd-oomd threshold.
+    expect(computeSafeCargoBuildJobs(12, 14 * gib)).toBe(2);
+    // 12-core / 20 GiB host (16..24 GiB) -> caps at 5 jobs.
+    expect(computeSafeCargoBuildJobs(12, 20 * gib)).toBe(5);
     // 16-core / 64 GiB workstation -> untouched (null).
     expect(computeSafeCargoBuildJobs(16, 64 * gib)).toBeNull();
     // 4-core / 8 GiB low-core host -> untouched (null).
@@ -210,7 +218,7 @@ describe("resource management & lifecycle reclamation", () => {
       {},
       { cpuCount: 12, totalMemBytes: 14 * gib, cargoHome: emptyCargoHome },
     );
-    expect(injected.CARGO_BUILD_JOBS).toBe("4");
+    expect(injected.CARGO_BUILD_JOBS).toBe("2");
 
     // Explicit env var wins.
     const explicit = applyAdaptiveBuildEnv(
@@ -232,5 +240,127 @@ describe("resource management & lifecycle reclamation", () => {
       { cpuCount: 12, totalMemBytes: 14 * gib, cargoHome: configuredCargoHome },
     );
     expect(respected.CARGO_BUILD_JOBS).toBeUndefined();
+  });
+
+  it("wraps Linux child commands into transient systemd user scopes when available and bypasses cleanly when disabled", () => {
+    const wrapped = wrapCommandForLinuxScope("/usr/bin/codex", ["app-server"], {
+      platform: "linux",
+      available: true,
+      label: "AutumnFlow Agent (codex)",
+      env: {},
+    });
+    expect(wrapped.isolated).toBe(true);
+    expect(wrapped.command).toBe("systemd-run");
+    expect(wrapped.args).toEqual([
+      "--user",
+      "--scope",
+      "--quiet",
+      "--slice=app.slice",
+      "--description=AutumnFlow Agent (codex)",
+      "--",
+      "/usr/bin/codex",
+      "app-server",
+    ]);
+
+    // Never double-wraps systemd-run, respects opt-out env, and skips non-Linux.
+    expect(
+      wrapCommandForLinuxScope("systemd-run", ["--user"], {
+        platform: "linux",
+        available: true,
+        env: {},
+      }).isolated,
+    ).toBe(false);
+    expect(
+      wrapCommandForLinuxScope("/usr/bin/codex", ["app-server"], {
+        platform: "linux",
+        available: true,
+        env: { AUTUMNFLOW_DISABLE_CGROUP_ISOLATION: "1" },
+      }).isolated,
+    ).toBe(false);
+    expect(
+      wrapCommandForLinuxScope("codex.exe", ["app-server"], {
+        platform: "win32",
+        available: true,
+        env: {},
+      }).isolated,
+    ).toBe(false);
+  });
+
+  it("separates lazy MCP servers from eager injection, starts a single shared instance on demand, and reaps idle servers", async () => {
+    const dir = await makeTempDir("af-lazy-mcp-");
+    await fsp.writeFile(
+      path.join(dir, "mcp.json"),
+      JSON.stringify({
+        mcpServers: [
+          { name: "beui", type: "http", url: "https://mcp.beui.dev/mcp" },
+          { name: "shadcn", command: "bunx", args: ["shadcn@latest", "mcp"], lazy: true },
+          { name: "magicui", command: "bunx", args: ["@magicuidesign/mcp@latest"], onDemand: true },
+        ],
+      }),
+      "utf8",
+    );
+
+    const parsed = normalizeAcpMcpServers(
+      JSON.parse(await fsp.readFile(path.join(dir, "mcp.json"), "utf8")),
+    );
+    expect(parsed.servers.map((s) => s.name)).toEqual(["beui"]);
+    expect(parsed.lazyServers.map((s) => s.name)).toEqual(["shadcn", "magicui"]);
+
+    let clock = 1_000_000;
+    let connectCalls = 0;
+    let closeCalls = 0;
+    const manager = new LazyMcpManager({
+      resourcesDir: () => dir,
+      idleTtlMs: 60_000,
+      sweepIntervalMs: 0,
+      now: () => clock,
+      connectFactory: async (entry): Promise<LazyMcpConnectionHandle> => {
+        connectCalls += 1;
+        return {
+          listTools: async () => [
+            { name: `${entry.name}_search`, description: "Search components", inputSchema: { type: "object" } },
+          ],
+          callTool: async (tool, args) => ({
+            content: [{ type: "text", text: `${entry.name}:${tool}:${JSON.stringify(args)}` }],
+          }),
+          close: async () => {
+            closeCalls += 1;
+          },
+        };
+      },
+    });
+
+    try {
+      // 1. Listing servers spawns 0 processes.
+      const before = await manager.listServers();
+      expect(before.map((s) => [s.name, s.status])).toEqual([
+        ["shadcn", "idle"],
+        ["magicui", "idle"],
+      ]);
+      expect(connectCalls).toBe(0);
+
+      // 2. Concurrent inspect + call share ONE singleton connection.
+      const [inspected, called] = await Promise.all([
+        manager.inspectServer("shadcn"),
+        manager.callTool("shadcn", "shadcn_search", { q: "button" }),
+      ]);
+      expect(connectCalls).toBe(1);
+      expect(inspected.tools.map((t) => t.name)).toEqual(["shadcn_search"]);
+      expect(called.content[0]).toEqual({
+        type: "text",
+        text: 'shadcn:shadcn_search:{"q":"button"}',
+      });
+
+      // 3. Advancing past idle TTL reaps shadcn while magicui was never even started.
+      clock += 65_000;
+      const reaped = await manager.reapIdle(clock);
+      expect(reaped).toEqual(["shadcn"]);
+      expect(closeCalls).toBe(1);
+
+      const after = await manager.listServers();
+      expect(after.find((s) => s.name === "shadcn")?.status).toBe("idle");
+    } finally {
+      await manager.disposeAll();
+    }
   });
 });

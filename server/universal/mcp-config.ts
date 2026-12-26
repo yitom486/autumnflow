@@ -50,6 +50,8 @@ export interface FilteredMcpServerEntry {
 
 export interface NormalizedMcpServersResult {
   servers: AcpMcpServerEntry[];
+  /** On-demand MCP servers (`lazy: true` / `onDemand: true`) bridged via `studio-ui` instead of eagerly spawned per session. */
+  lazyServers: AcpMcpServerEntry[];
   warnings: string[];
   filtered: FilteredMcpServerEntry[];
 }
@@ -94,6 +96,11 @@ export function normalizeNameValueList(
   return pairs;
 }
 
+interface ParsedNormalizedServer {
+  entry: AcpMcpServerEntry;
+  lazy: boolean;
+}
+
 function parseSingleNormalizedServer(
   fallbackName: string | null,
   rawEntry: unknown,
@@ -102,7 +109,7 @@ function parseSingleNormalizedServer(
   expand: (raw: string) => string,
   warnings: string[],
   filtered: FilteredMcpServerEntry[],
-): AcpMcpServerEntry | null {
+): ParsedNormalizedServer | null {
   if (!isRecord(rawEntry)) {
     warnings.push(`${source} 中存在非对象格式的 MCP 配置项，已跳过`);
     return null;
@@ -121,6 +128,8 @@ function parseSingleNormalizedServer(
     filtered.push({ name, source, reason: "配置中显式标记为已禁用 (disabled/enabled=false)" });
     return null;
   }
+
+  const lazy = rawEntry.lazy === true || rawEntry.onDemand === true;
 
   if (!allowReserved && RESERVED_MCP_SERVER_NAMES.has(name)) {
     const reason = "与内置 studio-ui 服务重名，禁止覆盖";
@@ -157,10 +166,13 @@ function parseSingleNormalizedServer(
     }
     const headers = normalizeNameValueList(rawEntry.headers, expand);
     return {
-      name,
-      type: transport,
-      url: resolvedUrl,
-      headers,
+      lazy,
+      entry: {
+        name,
+        type: transport,
+        url: resolvedUrl,
+        headers,
+      },
     };
   }
 
@@ -171,10 +183,13 @@ function parseSingleNormalizedServer(
       : [];
     const env = normalizeNameValueList(rawEntry.env, expand);
     return {
-      name,
-      command,
-      args,
-      env,
+      lazy,
+      entry: {
+        name,
+        command,
+        args,
+        env,
+      },
     };
   }
 
@@ -212,31 +227,44 @@ export function normalizeAcpMcpServers(
   }
 
   const byName = new Map<string, AcpMcpServerEntry>();
+  const lazyByName = new Map<string, AcpMcpServerEntry>();
+  const recordParsed = (parsed: ParsedNormalizedServer | null) => {
+    if (!parsed) return;
+    if (parsed.lazy) {
+      byName.delete(parsed.entry.name);
+      lazyByName.set(parsed.entry.name, parsed.entry);
+    } else {
+      lazyByName.delete(parsed.entry.name);
+      byName.set(parsed.entry.name, parsed.entry);
+    }
+  };
   if (Array.isArray(rawServers)) {
     for (const item of rawServers) {
-      const entry = parseSingleNormalizedServer(
-        null,
-        item,
-        source,
-        allowReserved,
-        expand,
-        warnings,
-        filtered,
+      recordParsed(
+        parseSingleNormalizedServer(
+          null,
+          item,
+          source,
+          allowReserved,
+          expand,
+          warnings,
+          filtered,
+        ),
       );
-      if (entry) byName.set(entry.name, entry);
     }
   } else if (isRecord(rawServers)) {
     for (const [key, item] of Object.entries(rawServers)) {
-      const entry = parseSingleNormalizedServer(
-        key,
-        item,
-        source,
-        allowReserved,
-        expand,
-        warnings,
-        filtered,
+      recordParsed(
+        parseSingleNormalizedServer(
+          key,
+          item,
+          source,
+          allowReserved,
+          expand,
+          warnings,
+          filtered,
+        ),
       );
-      if (entry) byName.set(entry.name, entry);
     }
   } else if (rawServers !== undefined && rawServers !== null) {
     warnings.push(`${source} 的 mcpServers 字段格式无效（应为数组或对象映射）`);
@@ -244,6 +272,7 @@ export function normalizeAcpMcpServers(
 
   return {
     servers: [...byName.values()],
+    lazyServers: [...lazyByName.values()],
     warnings,
     filtered,
   };
@@ -337,11 +366,27 @@ export async function readGlobalMcpServers(resourcesDir: string): Promise<Global
     raw = await fsp.readFile(filePath, "utf8");
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      return { path: filePath, exists: false, servers: [], warnings: [], filtered: [], error: null };
+      return {
+        path: filePath,
+        exists: false,
+        servers: [],
+        lazyServers: [],
+        warnings: [],
+        filtered: [],
+        error: null,
+      };
     }
     const msg = err instanceof Error ? err.message : String(err);
     console.warn(`[MCP] 读取全局 mcp.json 失败 (${filePath}): ${msg}`);
-    return { path: filePath, exists: true, servers: [], warnings: [], filtered: [], error: msg };
+    return {
+      path: filePath,
+      exists: true,
+      servers: [],
+      lazyServers: [],
+      warnings: [],
+      filtered: [],
+      error: msg,
+    };
   }
 
   try {
@@ -363,6 +408,7 @@ export async function readGlobalMcpServers(resourcesDir: string): Promise<Global
       path: filePath,
       exists: true,
       servers: [],
+      lazyServers: [],
       warnings: [`解析全局 mcp.json 失败：${msg}`],
       filtered: [],
       error: msg,

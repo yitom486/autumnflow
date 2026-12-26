@@ -233,7 +233,7 @@ export function buildStudioDiscoveryCatalog(defs: readonly StudioCodemodeToolDef
         name: "studio-ui",
         aliases: ["studio"],
         description:
-          "AutumnFlow 内置交互视图（present_gen_ui/patch_gen_ui/show_interactive_card/render_editorial_diagram/render_react_sandbox/prompt_form）、技能文档与会话终端只读查询",
+          "AutumnFlow 内置交互视图（present_gen_ui/patch_gen_ui/show_interactive_card/render_editorial_diagram/render_react_sandbox/prompt_form）、内置浏览器、按需外部 MCP（mcp_lazy_list/mcp_lazy_call）、技能文档与会话终端只读查询",
         instructions: STUDIO_CODEMODE_INSTRUCTIONS,
       },
     ],

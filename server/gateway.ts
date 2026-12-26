@@ -14,6 +14,7 @@ import * as path from "node:path";
 import * as fs from "node:fs";
 import { staticFileResponse } from "./static-files";
 import { stopMcpUiServer } from "./universal/mcp-ui-server";
+import { disposeLazyMcpManager } from "./universal/mcp-lazy-manager";
 import { closeAllWorkspaceWatchers } from "./universal/http/files";
 import { getObservability } from "./observability";
 import { errorMessage } from "./universal/errors";
@@ -139,6 +140,9 @@ export async function shutdownBridges() {
   });
   await stopMcpUiServer().catch((err) => {
     console.warn(`[Server] 关闭 MCP UI 服务失败: ${(err as Error)?.message || err}`);
+  });
+  await disposeLazyMcpManager().catch((err) => {
+    console.warn(`[Server] 关闭按需外部 MCP 进程失败: ${(err as Error)?.message || err}`);
   });
   await getObservability().close().catch((err) => {
     console.warn(`[Server] 关闭本地遥测失败: ${(err as Error)?.message || err}`);

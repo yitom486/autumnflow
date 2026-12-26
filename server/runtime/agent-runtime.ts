@@ -65,7 +65,11 @@ import {
 } from "../universal/mcp-config";
 import { TerminalAuthentication } from "../universal/terminal-auth";
 import { whichCommand } from "../universal/platform/spawn";
-import { applyAdaptiveBuildEnv, deprioritizeSubprocess } from "../universal/resource-limits";
+import {
+  applyAdaptiveBuildEnv,
+  deprioritizeSubprocess,
+  wrapCommandForLinuxScope,
+} from "../universal/resource-limits";
 import {
   toStrictJson,
   type DurablePromptBlock,
@@ -539,11 +543,31 @@ export class ManagedAgentRuntime {
         launch: (request) => {
           const mergedPath = request.env?.PATH ?? effectiveEnv.PATH;
           const cmd = request.runtime?.command?.trim();
-          if (cmd && !whichCommand(cmd, mergedPath)) {
+          const resolvedCmd = cmd ? whichCommand(cmd, mergedPath) : null;
+          if (cmd && !resolvedCmd) {
             const hint = this.profile.installHint ? `（${this.profile.installHint}）` : "";
             throw new Error(`未找到可执行命令 "${cmd}"${hint}`);
           }
-          const proc = baseLauncher.launch(request);
+          const launchReq =
+            cmd && request.runtime
+              ? (() => {
+                  const wrapped = wrapCommandForLinuxScope(
+                    resolvedCmd ?? cmd,
+                    request.runtime.args ?? [],
+                    { label: `AutumnFlow Agent (${this.profile.id})` },
+                  );
+                  if (!wrapped.isolated) return request;
+                  return {
+                    ...request,
+                    runtime: {
+                      ...request.runtime,
+                      command: wrapped.command,
+                      args: wrapped.args,
+                    },
+                  };
+                })()
+              : request;
+          const proc = baseLauncher.launch(launchReq);
           const rawChild = proc.rawHandle as
             | {
                 pid?: number;
@@ -740,7 +764,7 @@ export class ManagedAgentRuntime {
           source: "project",
           allowReserved: false,
         })
-      : { servers: [], warnings: [], filtered: [] };
+      : { servers: [], lazyServers: [], warnings: [], filtered: [] };
     const rawSessionLayer = options.mcpLayers?.session ?? options.mcpServers ?? [];
     const sessionNorm = normalizeAcpMcpServers(rawSessionLayer, {
       source: "session",

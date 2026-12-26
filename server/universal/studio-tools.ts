@@ -199,6 +199,20 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
     description:
       "【人工接管】遇到网站登录、2FA、验证码（CAPTCHA）或敏感外部提交时调用。会高亮并展开工作台浏览器提示用户直接手动操作，严禁绕过验证码。",
   },
+  {
+    name: "mcp_lazy_list",
+    title: "按需外部 MCP 目录与工具",
+    summary: "列出 lazy 外部 MCP 服务或按需启动单个服务查看其工具",
+    description:
+      "【按需外部 MCP】列出 `~/.autumnflow/resources/mcp.json` 中配置为 `lazy: true` 的外部 MCP（如 shadcn、magicui，空闲时零进程零内存）；传入 `server` 参数时仅按需启动该单个服务并返回其工具签名。",
+  },
+  {
+    name: "mcp_lazy_call",
+    title: "调用按需外部 MCP 工具",
+    summary: "按需启动并调用单个共享外部 MCP 工具，空闲 5 分钟自动回收",
+    description:
+      "【按需外部 MCP 执行】懒启动（或复用全局单实例）指定 `lazy: true` 外部 MCP 服务并调用其工具，所有会话共享同一进程且空闲 5 分钟后自动关闭释放内存。",
+  },
 ];
 
 const BY_NAME = new Map(STUDIO_UI_TOOLS.map((tool) => [tool.name, tool]));

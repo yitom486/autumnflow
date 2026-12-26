@@ -38,7 +38,10 @@ import {
   isPathAllowed,
   realPathLoose,
 } from "../universal/security";
-import { resolveAdaptiveCargoBuildJobs } from "../universal/resource-limits";
+import {
+  resolveAdaptiveCargoBuildJobs,
+  wrapCommandForLinuxScope,
+} from "../universal/resource-limits";
 
 export const sessionCwdStorage = new AsyncLocalStorage<string>();
 
@@ -349,9 +352,12 @@ export class StudioHostGuard {
     if (adaptiveJobs) {
       envVars.push({ name: "CARGO_BUILD_JOBS", value: adaptiveJobs });
     }
+    const scoped = wrapCommandForLinuxScope(command, args, {
+      label: `AutumnFlow ACP Terminal (${this.agentId})`,
+    });
     const created = this.terminals.create({
-      command,
-      args,
+      command: scoped.command,
+      args: scoped.args,
       cwd,
       workspaceRoot: sessionCwd || cwd,
       env: envVars.length > 0 ? envVars : undefined,
