@@ -4,6 +4,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@/compone
 import { Activity, ChevronDown, Columns2, GitBranch, PanelBottom, Pencil, Plus } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useStudioStore, type SessionTerminal } from "@/stores/useStudioStore";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import { Input } from "@/components/ui/input";
 import { parseWslDistro } from "@/lib/wsl-distro";
 import { getGatewayBase } from "@/lib/gateway-auth";
@@ -85,6 +86,7 @@ export const TerminalWorkspace: React.FC<TerminalWorkspaceProps> = ({ isOpen, te
   }, [isOpen, windows.length]);
   const [renaming, rename] = useState<{ id: string; title: string } | null>(null);
   const docked = !terminal.floating;
+  useBrowserOcclusion(isOpen && terminal.floating);
   const [showTasks, setShowTasks] = useState(false);
   const [override, setOverride] = useState<string | null>(null);
   const request = terminal.request;

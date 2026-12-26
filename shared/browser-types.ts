@@ -5,6 +5,26 @@
 
 export type BrowserViewportPreset = "desktop" | "tablet" | "mobile";
 
+export type BrowserNavigateDirection = "back" | "forward" | "reload" | "stop";
+
+export interface BrowserLoadError {
+  code: number;
+  description: string;
+  url: string;
+}
+
+export interface BrowserCrashInfo {
+  reason: string;
+  exitCode: number;
+}
+
+export interface BrowserFindResult {
+  tabId: string;
+  activeMatchOrdinal: number;
+  matches: number;
+  finalUpdate: boolean;
+}
+
 export interface BrowserBounds {
   x: number;
   y: number;
@@ -59,6 +79,10 @@ export interface BrowserTabInfo {
   agentActionLabel: string | null;
   ownerConversationId?: number | null;
   ownerCwd?: string | null;
+  zoomFactor?: number;
+  devtoolsOpen?: boolean;
+  loadError?: BrowserLoadError | null;
+  crashed?: BrowserCrashInfo | null;
 }
 
 export interface BrowserStateSnapshot {
@@ -148,6 +172,20 @@ export type BrowserCommandPayload =
       selector?: string;
       tabId?: string;
       doubleClick?: boolean;
+    }
+  | {
+      action: "hover";
+      ref?: string;
+      selector?: string;
+      tabId?: string;
+    }
+  | {
+      action: "wait_for";
+      text?: string;
+      selector?: string;
+      state?: "visible" | "hidden";
+      timeoutMs?: number;
+      tabId?: string;
     }
   | {
       action: "type";

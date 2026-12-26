@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { Check, Copy, KeyRound, Loader2, RefreshCw, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import {
   getAgentCredentials,
   reconnectAgent,
@@ -42,6 +43,7 @@ export const DeepSeekCredentialsDialog: React.FC<DeepSeekCredentialsDialogProps>
   const [msg, setMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  useBrowserOcclusion(isOpen);
 
   const load = useCallback(async () => {
     setLoading(true);

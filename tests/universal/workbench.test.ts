@@ -176,6 +176,19 @@ describe("workbench tabs", () => {
     expect(useWorkbenchStore.getState().activeId).toBe(BROWSER_TAB_ID);
     expect(useWorkbenchStore.getState().pendingBrowserByConversation["44"]).toBeUndefined();
   });
+
+  it("ref-counts browser occlusion overlays without dropping below zero", () => {
+    const store = useWorkbenchStore.getState();
+    expect(store.browserOcclusionCount).toBe(0);
+    store.pushBrowserOcclusion();
+    store.pushBrowserOcclusion();
+    expect(useWorkbenchStore.getState().browserOcclusionCount).toBe(2);
+    store.popBrowserOcclusion();
+    expect(useWorkbenchStore.getState().browserOcclusionCount).toBe(1);
+    store.popBrowserOcclusion();
+    store.popBrowserOcclusion();
+    expect(useWorkbenchStore.getState().browserOcclusionCount).toBe(0);
+  });
 });
 
 describe("git badges", () => {

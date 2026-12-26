@@ -11,6 +11,7 @@ import {
   Sparkles,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import { useThemeStore } from "@/stores/useThemeStore";
 import { compileReactArtifactSource } from "../../../shared/react-artifact-compiler";
 import tailwindUrl from "@tailwindcss/browser?url";
@@ -348,6 +349,7 @@ export const ReactArtifactCard: React.FC<ReactArtifactCardProps> = React.memo(({
   };
 
   const activeError = compilation.error || runtimeError;
+  useBrowserOcclusion(expanded);
 
   return (
     <div

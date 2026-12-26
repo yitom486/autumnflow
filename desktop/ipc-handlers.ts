@@ -2,6 +2,7 @@ import { BrowserWindow, clipboard, dialog, ipcMain, shell } from "electron";
 import * as fs from "node:fs";
 import { ensureGatewayToken } from "../server/universal/security";
 import type {
+  BrowserNavigateDirection,
   BrowserOpenOptions,
   BrowserViewportPayload,
   BrowserViewportPreset,
@@ -161,11 +162,34 @@ export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
   );
   ipcMain.handle(
     "browser:navigate",
-    (e, direction: "back" | "forward" | "reload", tabId?: string) => {
+    (e, direction: BrowserNavigateDirection, tabId?: string) => {
       host.assertOurSender(e, "browser:navigate");
       return browserManager.uiNavigate(direction, tabId);
     },
   );
+  ipcMain.handle("browser:toggleDevTools", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:toggleDevTools");
+    return browserManager.uiToggleDevTools(tabId);
+  });
+  ipcMain.handle("browser:setZoom", (e, zoomFactor: number, tabId?: string) => {
+    host.assertOurSender(e, "browser:setZoom");
+    return browserManager.uiSetZoom(Number(zoomFactor), tabId);
+  });
+  ipcMain.handle("browser:openExternal", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:openExternal");
+    return browserManager.uiOpenExternal(tabId);
+  });
+  ipcMain.handle(
+    "browser:findInPage",
+    (e, text: string, opts?: { forward?: boolean; findNext?: boolean; tabId?: string }) => {
+      host.assertOurSender(e, "browser:findInPage");
+      browserManager.uiFindInPage(String(text ?? ""), opts);
+    },
+  );
+  ipcMain.handle("browser:stopFindInPage", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:stopFindInPage");
+    browserManager.uiStopFindInPage(tabId);
+  });
   ipcMain.handle("browser:selectTab", (e, tabId: string) => {
     host.assertOurSender(e, "browser:selectTab");
     return browserManager.uiSelectTab(String(tabId || ""));

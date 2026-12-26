@@ -2,13 +2,16 @@
  * Workbench Native Browser Pane.
  *
  * Hosts Electron's native `WebContentsView` docked inside the right workbench tab,
- * with URL navigation, multi-tab strip, responsive viewport presets, live Console/Network
- * diagnostics drawer, 1-click Popout/Dock window toggle, and Agent human-takeover banner.
+ * with URL navigation, multi-tab strip, responsive viewport presets, per-page zoom,
+ * in-page find (Ctrl+F), DevTools toggle, crash/load-error recovery, live Console/Network
+ * diagnostics drawer (with 1-click send-to-chat), 1-click Popout/Dock window toggle,
+ * and Agent human-takeover banner.
  */
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowRight,
+  ArrowUpRight,
   RotateCw,
   Globe,
   Monitor,
@@ -23,12 +26,23 @@ import {
   Bot,
   CheckCircle2,
   Trash2,
+  Search,
+  ChevronUp,
+  ChevronDown,
+  Code2,
+  Copy,
+  Check,
+  Minus,
+  MessageSquareShare,
+  Square,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { sendDropToComposer } from "@/lib/composer-bridge";
 import { toBrowserConversationKey, useWorkbenchStore } from "@/stores/useWorkbenchStore";
 import { useStudioStore } from "@/stores/useStudioStore";
 import type {
   BrowserConsoleEntry,
+  BrowserFindResult,
   BrowserNetworkError,
   BrowserStateSnapshot,
   BrowserViewportPreset,
@@ -46,6 +60,47 @@ const EMPTY_STATE: BrowserStateSnapshot = {
   pauseConversationId: null,
 };
 
+const RECENT_URLS_KEY = "af_browser_recent_urls_v1";
+const MAX_RECENT_URLS = 6;
+const ZOOM_STEPS = [0.5, 0.67, 0.75, 0.8, 0.9, 1, 1.1, 1.25, 1.5, 1.75, 2] as const;
+
+type ConsoleFilter = "all" | "error" | "warn" | "network";
+
+function loadRecentUrls(): string[] {
+  try {
+    const raw = JSON.parse(localStorage.getItem(RECENT_URLS_KEY) || "[]") as unknown;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((u): u is string => typeof u === "string" && /^https?:\/\//i.test(u))
+      .slice(0, MAX_RECENT_URLS);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentUrl(url: string): string[] {
+  const trimmed = url.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return loadRecentUrls();
+  const next = [trimmed, ...loadRecentUrls().filter((item) => item !== trimmed)].slice(0, MAX_RECENT_URLS);
+  try {
+    localStorage.setItem(RECENT_URLS_KEY, JSON.stringify(next));
+  } catch {
+    // ignore storage quota errors
+  }
+  return next;
+}
+
+function nextZoomStep(current: number, direction: "in" | "out"): number {
+  const safe = Number.isFinite(current) ? current : 1;
+  if (direction === "in") {
+    return ZOOM_STEPS.find((step) => step > safe + 0.01) ?? ZOOM_STEPS[ZOOM_STEPS.length - 1];
+  }
+  for (let i = ZOOM_STEPS.length - 1; i >= 0; i--) {
+    if (ZOOM_STEPS[i] < safe - 0.01) return ZOOM_STEPS[i];
+  }
+  return ZOOM_STEPS[0];
+}
+
 function makePaneOwnerId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
@@ -59,18 +114,32 @@ export const BrowserPane: React.FC = () => {
   const [urlInput, setUrlInput] = useState("http://localhost:5173");
   const [urlFocused, setUrlFocused] = useState(false);
   const [consoleOpen, setConsoleOpen] = useState(false);
+  const [consoleFilter, setConsoleFilter] = useState<ConsoleFilter>("all");
   const [consoleEntries, setConsoleEntries] = useState<BrowserConsoleEntry[]>([]);
   const [networkErrors, setNetworkErrors] = useState<BrowserNetworkError[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showAllTabs, setShowAllTabs] = useState(false);
+  const [copiedUrl, setCopiedUrl] = useState(false);
+  const [sentDiagnostics, setSentDiagnostics] = useState(false);
+  const [recentUrls, setRecentUrls] = useState<string[]>(() => loadRecentUrls());
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [findResult, setFindResult] = useState<BrowserFindResult | null>(null);
+
   const hostRef = useRef<HTMLDivElement>(null);
+  const urlInputRef = useRef<HTMLInputElement>(null);
+  const findInputRef = useRef<HTMLInputElement>(null);
   const mountOwnerIdRef = useRef<string>(makePaneOwnerId());
   const lastViewportSigRef = useRef<string | null>(null);
 
-  // Hide native WebContentsView whenever a full-screen overlay modal is open in React
-  // so native Chromium never draws over dialogs or command palettes.
+  // Hide native WebContentsView whenever any full-screen overlay modal, lightbox,
+  // or floating terminal is active so OS-composited Chromium never draws over dialogs.
   const modalOccluded = useWorkbenchStore(
-    (s) => s.settingsOpen || s.paletteOpen || s.workspacePickerOpen,
+    (s) =>
+      s.settingsOpen ||
+      s.paletteOpen ||
+      s.workspacePickerOpen ||
+      s.browserOcclusionCount > 0,
   );
   const studioOccluded = useStudioStore(
     (s) => s.settingsOpen || s.authOpen || s.gitChangesOpen,
@@ -108,6 +177,10 @@ export const BrowserPane: React.FC = () => {
     [visibleTabs, activeConversationId, preferredTabId, state.activeTabId],
   );
 
+  const activeTabId = activeTab?.tabId ?? null;
+  const isCrashed = Boolean(activeTab?.crashed);
+  const hasLoadError = Boolean(activeTab?.loadError && !activeTab.crashed);
+
   const showHumanBanner = Boolean(
     state.pausedForHuman &&
       (state.pauseTabId == null ||
@@ -131,9 +204,14 @@ export const BrowserPane: React.FC = () => {
       if (!alive) return;
       setState(snap);
     });
+    const offFind = api.onFindResult?.((result) => {
+      if (!alive) return;
+      setFindResult(result);
+    });
     return () => {
       alive = false;
       off();
+      offFind?.();
       lastViewportSigRef.current = null;
       void api.setViewport({ visible: false, tabId: null, ownerId }).catch(() => {});
     };
@@ -147,7 +225,41 @@ export const BrowserPane: React.FC = () => {
         setUrlInput("http://localhost:5173");
       }
     }
+    if (activeTab?.url && /^https?:\/\//i.test(activeTab.url)) {
+      setRecentUrls(saveRecentUrl(activeTab.url));
+    }
   }, [activeTab?.tabId, activeTab?.url, urlFocused]);
+
+  useEffect(() => {
+    setFindResult(null);
+  }, [activeTabId]);
+
+  const closeFindBar = useCallback(() => {
+    setFindOpen(false);
+    setFindResult(null);
+    if (api && activeTabId) {
+      void api.stopFindInPage?.(activeTabId).catch(() => {});
+    }
+  }, [api, activeTabId]);
+
+  const triggerFind = useCallback(
+    (query: string, opts?: { forward?: boolean; findNext?: boolean }) => {
+      if (!api || !activeTabId) return;
+      if (!query) {
+        setFindResult(null);
+        void api.stopFindInPage?.(activeTabId).catch(() => {});
+        return;
+      }
+      void api
+        .findInPage?.(query, {
+          forward: opts?.forward !== false,
+          findNext: opts?.findNext === true,
+          tabId: activeTabId,
+        })
+        .catch(() => {});
+    },
+    [api, activeTabId],
+  );
 
   const refreshConsole = useCallback(async () => {
     if (!api || !activeTab) return;
@@ -183,7 +295,6 @@ export const BrowserPane: React.FC = () => {
     }
   }, [api, activeTab]);
 
-  const activeTabId = activeTab?.tabId ?? null;
   const activeTabErrorSig = `${activeTab?.consoleErrorCount ?? 0}:${activeTab?.networkErrorCount ?? 0}:${activeTab?.url ?? ""}`;
 
   useEffect(() => {
@@ -201,7 +312,9 @@ export const BrowserPane: React.FC = () => {
       const ownerId = mountOwnerIdRef.current;
       const el = hostRef.current;
       const targetTabId = activeTab?.tabId ?? null;
-      const shouldShow = Boolean(el && activeTab && !activeTab.poppedOut && !occluded);
+      const shouldShow = Boolean(
+        el && activeTab && !activeTab.poppedOut && !activeTab.crashed && !occluded,
+      );
       if (!shouldShow || !el || !targetTabId) {
         const sig = `hidden:${targetTabId ?? ""}`;
         if (!force && lastViewportSigRef.current === sig) return;
@@ -261,18 +374,20 @@ export const BrowserPane: React.FC = () => {
       // without changing `hostRef`'s own width/height.
       if (typeof document !== "undefined" && document.body) ro.observe(document.body);
     }
-    const onResize = () => schedule(false);
+    const onResize = () => schedule(true);
     const onFocus = () => schedule(true);
     const onVisibility = () => {
       if (typeof document !== "undefined" && !document.hidden) schedule(true);
     };
     window.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("resize", onResize);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       if (raf) cancelAnimationFrame(raf);
       ro?.disconnect();
       window.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("resize", onResize);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
     };
@@ -280,6 +395,10 @@ export const BrowserPane: React.FC = () => {
     api,
     syncBounds,
     consoleOpen,
+    findOpen,
+    hasLoadError,
+    isCrashed,
+    errorMsg,
     sidebarOpen,
     fileTreeOpen,
     convKey,
@@ -319,6 +438,10 @@ export const BrowserPane: React.FC = () => {
           .getState()
           .setConversationBrowserTab(activeConversationId, next.activeTabId, activeWorkspaceKey);
       }
+      const opened = next.tabs.find((t) => t.tabId === next.activeTabId);
+      if (opened?.url && /^https?:\/\//i.test(opened.url)) {
+        setRecentUrls(saveRecentUrl(opened.url));
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
     }
@@ -330,6 +453,101 @@ export const BrowserPane: React.FC = () => {
       const next = await api.setViewportPreset(preset, activeTab.tabId);
       setState(next);
     } catch {}
+  };
+
+  const handleZoom = async (factor: number) => {
+    if (!api?.setZoom || !activeTab) return;
+    try {
+      const next = await api.setZoom(factor, activeTab.tabId);
+      setState(next);
+    } catch {}
+  };
+
+  const handleCopyUrl = async () => {
+    const targetUrl = activeTab?.url;
+    if (!targetUrl || targetUrl === "about:blank") return;
+    try {
+      if (window.autumnflow?.workbench?.copyText) {
+        await window.autumnflow.workbench.copyText(targetUrl);
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(targetUrl);
+      }
+      setCopiedUrl(true);
+      setTimeout(() => setCopiedUrl(false), 1600);
+    } catch {}
+  };
+
+  const handleOpenExternal = async () => {
+    if (!api?.openExternal || !activeTab) return;
+    try {
+      await api.openExternal(activeTab.tabId);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleDevTools = async () => {
+    if (!api?.toggleDevTools || !activeTab) return;
+    try {
+      const next = await api.toggleDevTools(activeTab.tabId);
+      setState(next);
+    } catch {}
+  };
+
+  const filteredConsoleEntries = useMemo(() => {
+    if (consoleFilter === "network") return [];
+    if (consoleFilter === "error") return consoleEntries.filter((e) => e.level === "error");
+    if (consoleFilter === "warn") {
+      return consoleEntries.filter((e) => e.level === "error" || e.level === "warn");
+    }
+    return consoleEntries;
+  }, [consoleEntries, consoleFilter]);
+
+  const filteredNetworkErrors = useMemo(() => {
+    if (consoleFilter === "error" || consoleFilter === "warn") return [];
+    return networkErrors;
+  }, [networkErrors, consoleFilter]);
+
+  const handleSendDiagnosticsToChat = () => {
+    if (!activeTab) return;
+    const lines: string[] = [
+      `请帮我排查内置浏览器页面的以下报错（${activeTab.url}）：`,
+    ];
+    if (filteredNetworkErrors.length > 0) {
+      lines.push("", "Network Errors:");
+      for (const n of filteredNetworkErrors.slice(-15)) {
+        lines.push(`- [${n.status ?? "NET"}] ${n.url} — ${n.errorText}`);
+      }
+    }
+    if (filteredConsoleEntries.length > 0) {
+      lines.push("", "Console Logs:");
+      for (const e of filteredConsoleEntries.slice(-25)) {
+        const loc = e.url ? ` (${e.url}${e.line ? `:${e.line}` : ""})` : "";
+        lines.push(`- [${e.level.toUpperCase()}] ${e.text}${loc}`);
+      }
+    }
+    sendDropToComposer({ text: lines.join("\n") });
+    setSentDiagnostics(true);
+    setTimeout(() => setSentDiagnostics(false), 1800);
+  };
+
+  const handlePaneKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.key.toLowerCase() === "f" && activeTab && api?.findInPage) {
+      e.preventDefault();
+      setFindOpen(true);
+      requestAnimationFrame(() => {
+        findInputRef.current?.focus();
+        findInputRef.current?.select();
+      });
+    } else if (mod && e.key.toLowerCase() === "l") {
+      e.preventDefault();
+      urlInputRef.current?.focus();
+      urlInputRef.current?.select();
+    } else if (e.key === "Escape" && findOpen) {
+      e.preventDefault();
+      closeFindBar();
+    }
   };
 
   if (!api) {
@@ -347,9 +565,19 @@ export const BrowserPane: React.FC = () => {
   }
 
   const totalErrors = (activeTab?.consoleErrorCount ?? 0) + (activeTab?.networkErrorCount ?? 0);
+  const currentZoom = activeTab?.zoomFactor ?? 1;
+  const hasRealUrl = Boolean(activeTab?.url && activeTab.url !== "about:blank");
+  const activeFindMatches =
+    findResult && findResult.tabId === activeTabId ? findResult : null;
+  const quickLaunchUrls = Array.from(
+    new Set([...recentUrls, "http://localhost:5173", "http://localhost:3000"]),
+  ).slice(0, 6);
 
   return (
-    <div className="flex h-full flex-col bg-background text-foreground select-none">
+    <div
+      className="flex h-full flex-col bg-background text-foreground select-none outline-none"
+      onKeyDown={handlePaneKeyDown}
+    >
       {/* Sub-tabs strip when >= 1 tab in scope or other sessions have open tabs */}
       {(visibleTabs.length > 0 || otherTabs.length > 0) && (
         <div className="flex h-7 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-muted/30 px-1.5 text-[11px]">
@@ -376,7 +604,11 @@ export const BrowserPane: React.FC = () => {
                 )}
                 title={tab.ownerCwd ? `${tab.url} (${tab.ownerCwd})` : tab.url}
               >
-                <Globe className={cn("h-3 w-3 shrink-0", tab.loading && "animate-spin text-primary")} />
+                {tab.crashed || tab.loadError ? (
+                  <AlertTriangle className="h-3 w-3 shrink-0 text-destructive" />
+                ) : (
+                  <Globe className={cn("h-3 w-3 shrink-0", tab.loading && "animate-spin text-primary")} />
+                )}
                 <span className="truncate">{tab.title || tab.url || "新标签页"}</span>
                 {showAllTabs && isForeign && (
                   <span className="shrink-0 rounded bg-muted px-1 font-mono text-[9px] text-muted-foreground">
@@ -426,8 +658,8 @@ export const BrowserPane: React.FC = () => {
         </div>
       )}
 
-      {/* Navigation + Viewport + Diagnostics Toolbar */}
-      <div className="flex h-9 shrink-0 items-center gap-1.5 border-b border-border px-2">
+      {/* Navigation + Viewport + Zoom + Diagnostics Toolbar */}
+      <div className="flex h-9 shrink-0 items-center gap-1 border-b border-border px-2">
         <div className="flex items-center gap-0.5">
           <button
             type="button"
@@ -450,22 +682,32 @@ export const BrowserPane: React.FC = () => {
           <button
             type="button"
             disabled={!activeTab}
-            onClick={() => activeTab && void api.navigate("reload", activeTab.tabId).then(setState)}
-            title="刷新"
+            onClick={() =>
+              activeTab &&
+              void api
+                .navigate(activeTab.loading ? "stop" : "reload", activeTab.tabId)
+                .then(setState)
+            }
+            title={activeTab?.loading ? "停止加载" : "刷新"}
             className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
           >
-            <RotateCw className={cn("h-3.5 w-3.5", activeTab?.loading && "animate-spin")} />
+            {activeTab?.loading ? (
+              <Square className="h-3 w-3 fill-current" />
+            ) : (
+              <RotateCw className="h-3.5 w-3.5" />
+            )}
           </button>
         </div>
 
         <form
-          className="flex-1 min-w-0"
+          className="relative flex-1 min-w-0"
           onSubmit={(e) => {
             e.preventDefault();
             void handleOpenUrl();
           }}
         >
           <input
+            ref={urlInputRef}
             type="text"
             value={urlInput}
             onFocus={() => setUrlFocused(true)}
@@ -474,13 +716,30 @@ export const BrowserPane: React.FC = () => {
             placeholder="输入网址（如 http://localhost:5173 或 https://...）后按回车"
             spellCheck={false}
             aria-label="内置浏览器地址栏"
-            className="h-7 w-full rounded-md border border-border bg-muted/40 px-2.5 font-mono text-xs text-foreground outline-none focus:border-ring focus:bg-background"
+            className={cn(
+              "h-7 w-full rounded-md border border-border bg-muted/40 pl-2.5 font-mono text-xs text-foreground outline-none focus:border-ring focus:bg-background",
+              hasRealUrl ? "pr-7" : "pr-2.5",
+            )}
           />
+          {hasRealUrl && (
+            <button
+              type="button"
+              onClick={() => void handleCopyUrl()}
+              title={copiedUrl ? "已复制网址" : "复制当前网址"}
+              className="absolute right-1.5 top-1/2 -translate-y-1/2 rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              {copiedUrl ? (
+                <Check className="h-3 w-3 text-success" />
+              ) : (
+                <Copy className="h-3 w-3" />
+              )}
+            </button>
+          )}
         </form>
 
         {/* Viewport Presets */}
         {activeTab && (
-          <div className="flex items-center rounded-md border border-border p-0.5 text-muted-foreground">
+          <div className="hidden sm:flex items-center rounded-md border border-border p-0.5 text-muted-foreground">
             {(
               [
                 { id: "desktop", label: "桌面视口", icon: Monitor },
@@ -506,6 +765,80 @@ export const BrowserPane: React.FC = () => {
           </div>
         )}
 
+        {/* Per-page Zoom Controls */}
+        {activeTab && api.setZoom && (
+          <div className="hidden lg:flex items-center rounded-md border border-border p-0.5 text-muted-foreground">
+            <button
+              type="button"
+              onClick={() => void handleZoom(nextZoomStep(currentZoom, "out"))}
+              disabled={currentZoom <= ZOOM_STEPS[0]}
+              title="缩小页面"
+              className="rounded p-1 hover:bg-accent hover:text-foreground disabled:opacity-35"
+            >
+              <Minus className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleZoom(1)}
+              title="重置页面缩放为 100%"
+              className="min-w-9 rounded px-1 py-0.5 font-mono text-[10px] tabular-nums hover:bg-accent hover:text-foreground"
+            >
+              {Math.round(currentZoom * 100)}%
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleZoom(nextZoomStep(currentZoom, "in"))}
+              disabled={currentZoom >= ZOOM_STEPS[ZOOM_STEPS.length - 1]}
+              title="放大页面"
+              className="rounded p-1 hover:bg-accent hover:text-foreground disabled:opacity-35"
+            >
+              <Plus className="h-3 w-3" />
+            </button>
+          </div>
+        )}
+
+        {/* Find in Page */}
+        {activeTab && api.findInPage && (
+          <button
+            type="button"
+            onClick={() => {
+              if (findOpen) {
+                closeFindBar();
+              } else {
+                setFindOpen(true);
+                requestAnimationFrame(() => {
+                  findInputRef.current?.focus();
+                  findInputRef.current?.select();
+                });
+              }
+            }}
+            title="页内查找 (Ctrl+F)"
+            className={cn(
+              "rounded-md border border-border p-1.5 text-muted-foreground transition-colors",
+              findOpen ? "bg-accent text-foreground" : "hover:bg-accent hover:text-foreground",
+            )}
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+        )}
+
+        {/* DevTools Toggle */}
+        {activeTab && api.toggleDevTools && (
+          <button
+            type="button"
+            onClick={() => void handleToggleDevTools()}
+            title={activeTab.devtoolsOpen ? "关闭开发者工具" : "打开开发者工具 (DevTools)"}
+            className={cn(
+              "rounded-md border border-border p-1.5 transition-colors",
+              activeTab.devtoolsOpen
+                ? "border-primary/30 bg-primary/15 text-primary"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            <Code2 className="h-3.5 w-3.5" />
+          </button>
+        )}
+
         {/* Console / Network Diagnostics Toggle */}
         {activeTab && (
           <button
@@ -523,6 +856,18 @@ export const BrowserPane: React.FC = () => {
           >
             <Terminal className="h-3.5 w-3.5" />
             <span className="tabular-nums">{totalErrors > 0 ? totalErrors : "日志"}</span>
+          </button>
+        )}
+
+        {/* Open in System Browser */}
+        {activeTab && api.openExternal && hasRealUrl && (
+          <button
+            type="button"
+            onClick={() => void handleOpenExternal()}
+            title="在系统默认浏览器中打开"
+            className="rounded-md border border-border p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+          >
+            <ArrowUpRight className="h-3.5 w-3.5" />
           </button>
         )}
 
@@ -554,6 +899,68 @@ export const BrowserPane: React.FC = () => {
         )}
       </div>
 
+      {/* In-page Find Bar */}
+      {findOpen && activeTab && (
+        <div className="flex h-8 shrink-0 items-center gap-1.5 border-b border-border bg-muted/30 px-2.5 text-xs">
+          <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          <input
+            ref={findInputRef}
+            type="text"
+            value={findQuery}
+            onChange={(e) => {
+              const next = e.target.value;
+              setFindQuery(next);
+              triggerFind(next, { forward: true, findNext: false });
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                triggerFind(findQuery, { forward: !e.shiftKey, findNext: true });
+              } else if (e.key === "Escape") {
+                e.preventDefault();
+                closeFindBar();
+              }
+            }}
+            placeholder="在当前页面中查找…"
+            aria-label="页内查找"
+            className="h-6 flex-1 min-w-0 rounded border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
+          />
+          {findQuery && (
+            <span className="shrink-0 font-mono text-[11px] text-muted-foreground tabular-nums">
+              {activeFindMatches
+                ? `${activeFindMatches.matches > 0 ? activeFindMatches.activeMatchOrdinal : 0}/${activeFindMatches.matches}`
+                : "…"}
+            </span>
+          )}
+          <button
+            type="button"
+            disabled={!findQuery}
+            onClick={() => triggerFind(findQuery, { forward: false, findNext: true })}
+            title="上一个匹配 (Shift+Enter)"
+            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            disabled={!findQuery}
+            onClick={() => triggerFind(findQuery, { forward: true, findNext: true })}
+            title="下一个匹配 (Enter)"
+            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={closeFindBar}
+            title="关闭查找 (Esc)"
+            className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
+
       {/* Human Takeover Banner */}
       {showHumanBanner && (
         <div className="flex shrink-0 items-center gap-2 border-b border-warning/30 bg-warning/10 px-3 py-1.5 text-xs text-foreground">
@@ -580,6 +987,32 @@ export const BrowserPane: React.FC = () => {
         </div>
       )}
 
+      {/* Persistent Main-frame Load Error Banner */}
+      {hasLoadError && activeTab?.loadError && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-destructive/30 bg-destructive/10 px-3 py-1.5 text-[11px] text-destructive">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span className="flex-1 truncate">
+            页面加载失败 ({activeTab.loadError.code})：{activeTab.loadError.description}
+          </span>
+          <button
+            type="button"
+            onClick={() => void api.navigate("reload", activeTab.tabId).then(setState)}
+            className="shrink-0 rounded border border-destructive/40 bg-background/80 px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+          >
+            重试
+          </button>
+          {api.openExternal && hasRealUrl && (
+            <button
+              type="button"
+              onClick={() => void handleOpenExternal()}
+              className="shrink-0 rounded border border-border bg-background/80 px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+            >
+              系统浏览器打开
+            </button>
+          )}
+        </div>
+      )}
+
       {errorMsg && (
         <div className="flex shrink-0 items-center justify-between border-b border-destructive/30 bg-destructive/10 px-3 py-1 text-[11px] text-destructive">
           <span className="truncate">{errorMsg}</span>
@@ -603,21 +1036,21 @@ export const BrowserPane: React.FC = () => {
                 输入本地开发地址或任意网页即可浏览；同时所有接入的 Agent（Codex / Claude / OpenCode / Pi）均可低成本直接操作当前页面。
               </p>
             </div>
-            <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-              <button
-                type="button"
-                onClick={() => void handleOpenUrl("http://localhost:5173")}
-                className="rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs text-foreground hover:bg-accent"
-              >
-                localhost:5173
-              </button>
-              <button
-                type="button"
-                onClick={() => void handleOpenUrl("http://localhost:3000")}
-                className="rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs text-foreground hover:bg-accent"
-              >
-                localhost:3000
-              </button>
+            <div className="flex flex-wrap items-center justify-center gap-2 pt-1 max-w-lg">
+              {quickLaunchUrls.map((url) => {
+                const label = url.replace(/^https?:\/\//i, "").replace(/\/$/, "");
+                return (
+                  <button
+                    key={url}
+                    type="button"
+                    onClick={() => void handleOpenUrl(url)}
+                    title={url}
+                    className="max-w-56 truncate rounded-md border border-border bg-background px-2.5 py-1 font-mono text-xs text-foreground hover:bg-accent"
+                  >
+                    {label}
+                  </button>
+                );
+              })}
               {otherTabs.length > 0 && !showAllTabs && (
                 <button
                   type="button"
@@ -625,6 +1058,37 @@ export const BrowserPane: React.FC = () => {
                   className="rounded-md border border-border bg-muted/50 px-2.5 py-1 text-xs text-foreground hover:bg-accent"
                 >
                   查看其他会话的 {otherTabs.length} 个标签页
+                </button>
+              )}
+            </div>
+          </div>
+        ) : activeTab.crashed ? (
+          <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center">
+            <AlertTriangle className="h-8 w-8 text-destructive/80" />
+            <div className="space-y-1">
+              <p className="text-sm font-medium text-foreground">当前网页渲染进程异常退出</p>
+              <p className="font-mono text-xs text-muted-foreground">
+                reason: {activeTab.crashed.reason} (exitCode={activeTab.crashed.exitCode})
+              </p>
+              <p className="font-mono text-[11px] text-muted-foreground/80 max-w-md truncate">
+                {activeTab.url}
+              </p>
+            </div>
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => void api.navigate("reload", activeTab.tabId).then(setState)}
+                className="rounded-md bg-primary px-3 py-1.5 text-xs font-medium text-primary-foreground hover:bg-primary/90"
+              >
+                重新加载页面
+              </button>
+              {api.openExternal && hasRealUrl && (
+                <button
+                  type="button"
+                  onClick={() => void handleOpenExternal()}
+                  className="rounded-md border border-border bg-background px-3 py-1.5 text-xs text-foreground hover:bg-accent"
+                >
+                  在系统浏览器打开
                 </button>
               )}
             </div>
@@ -653,12 +1117,59 @@ export const BrowserPane: React.FC = () => {
 
       {/* Collapsible Console & Network Diagnostics Drawer */}
       {consoleOpen && activeTab && (
-        <div className="flex h-44 shrink-0 flex-col border-t border-border bg-background select-text">
-          <div className="flex h-7 shrink-0 items-center justify-between border-b border-border px-2.5 text-[11px] text-muted-foreground">
-            <span>
-              Console ({consoleEntries.length}) · Network Errors ({networkErrors.length})
-            </span>
-            <div className="flex items-center gap-1.5">
+        <div className="flex h-48 shrink-0 flex-col border-t border-border bg-background select-text">
+          <div className="flex h-7 shrink-0 items-center justify-between gap-2 border-b border-border px-2.5 text-[11px] text-muted-foreground">
+            <div className="flex items-center gap-1">
+              {(
+                [
+                  { id: "all", label: `全部 (${consoleEntries.length + networkErrors.length})` },
+                  {
+                    id: "error",
+                    label: `错误 (${consoleEntries.filter((e) => e.level === "error").length})`,
+                  },
+                  {
+                    id: "warn",
+                    label: `警告 (${consoleEntries.filter((e) => e.level === "error" || e.level === "warn").length})`,
+                  },
+                  { id: "network", label: `网络 (${networkErrors.length})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setConsoleFilter(tab.id)}
+                  className={cn(
+                    "rounded px-1.5 py-0.5 text-[10px] transition-colors",
+                    consoleFilter === tab.id
+                      ? "bg-accent text-foreground font-medium"
+                      : "hover:bg-accent/60 hover:text-foreground",
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+            <div className="flex items-center gap-1">
+              {(filteredConsoleEntries.length > 0 || filteredNetworkErrors.length > 0) && (
+                <button
+                  type="button"
+                  onClick={handleSendDiagnosticsToChat}
+                  title="将当前筛选的浏览器报错发送到对话框让 Agent 排查"
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] hover:bg-accent hover:text-foreground transition-colors"
+                >
+                  {sentDiagnostics ? (
+                    <>
+                      <Check className="h-3 w-3 text-success" />
+                      <span className="text-success">已发送</span>
+                    </>
+                  ) : (
+                    <>
+                      <MessageSquareShare className="h-3 w-3" />
+                      <span>发给对话</span>
+                    </>
+                  )}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => {
@@ -682,15 +1193,15 @@ export const BrowserPane: React.FC = () => {
             </div>
           </div>
           <div className="flex-1 overflow-y-auto p-2 font-mono text-[11px] space-y-1">
-            {consoleEntries.length === 0 && networkErrors.length === 0 && (
-              <div className="text-muted-foreground/70">暂无控制台日志或网络报错。</div>
+            {filteredConsoleEntries.length === 0 && filteredNetworkErrors.length === 0 && (
+              <div className="text-muted-foreground/70">当前筛选条件下暂无控制台日志或网络报错。</div>
             )}
-            {networkErrors.map((n) => (
+            {filteredNetworkErrors.map((n) => (
               <div key={`net-${n.id}`} className="rounded bg-destructive/10 px-2 py-1 text-destructive">
                 <span className="font-semibold">[{n.status ?? "NET"}]</span> {n.url} — {n.errorText}
               </div>
             ))}
-            {consoleEntries.map((entry) => (
+            {filteredConsoleEntries.map((entry) => (
               <div
                 key={`con-${entry.id}`}
                 className={cn(

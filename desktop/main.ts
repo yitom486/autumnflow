@@ -105,6 +105,7 @@ function repaintWindow(targetWin: BrowserWindow): void {
 
 function repaintAllWindows(): void {
   for (const w of windows) repaintWindow(w);
+  browserManager.repaintAllViews();
 }
 
 const rendererConsole = new RendererConsoleTail();
@@ -692,6 +693,15 @@ const browserManager = new DesktopBrowserManager({
       if (!w.isDestroyed()) {
         try {
           w.webContents.send("browser:state", snapshot);
+        } catch {}
+      }
+    }
+  },
+  broadcastFindResult: (result) => {
+    for (const w of windows) {
+      if (!w.isDestroyed()) {
+        try {
+          w.webContents.send("browser:findResult", result);
         } catch {}
       }
     }

@@ -84,8 +84,20 @@ contextBridge.exposeInMainWorld("autumnflow", {
         cwd?: string | null;
       },
     ): Promise<unknown> => ipcRenderer.invoke("browser:open", url, opts),
-    navigate: (direction: "back" | "forward" | "reload", tabId?: string): Promise<unknown> =>
+    navigate: (direction: "back" | "forward" | "reload" | "stop", tabId?: string): Promise<unknown> =>
       ipcRenderer.invoke("browser:navigate", direction, tabId),
+    toggleDevTools: (tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:toggleDevTools", tabId),
+    setZoom: (zoomFactor: number, tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:setZoom", zoomFactor, tabId),
+    openExternal: (tabId?: string): Promise<void> =>
+      ipcRenderer.invoke("browser:openExternal", tabId),
+    findInPage: (
+      text: string,
+      opts?: { forward?: boolean; findNext?: boolean; tabId?: string },
+    ): Promise<void> => ipcRenderer.invoke("browser:findInPage", text, opts),
+    stopFindInPage: (tabId?: string): Promise<void> =>
+      ipcRenderer.invoke("browser:stopFindInPage", tabId),
     selectTab: (tabId: string): Promise<unknown> => ipcRenderer.invoke("browser:selectTab", tabId),
     closeTab: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:closeTab", tabId),
     closeConversationTabs: (conversationId: number): Promise<unknown> =>
@@ -100,6 +112,11 @@ contextBridge.exposeInMainWorld("autumnflow", {
       const h = (_: unknown, snapshot: unknown) => cb(snapshot);
       ipcRenderer.on("browser:state", h);
       return () => ipcRenderer.removeListener("browser:state", h);
+    },
+    onFindResult: (cb: (result: unknown) => void): (() => void) => {
+      const h = (_: unknown, result: unknown) => cb(result);
+      ipcRenderer.on("browser:findResult", h);
+      return () => ipcRenderer.removeListener("browser:findResult", h);
     },
   },
 });

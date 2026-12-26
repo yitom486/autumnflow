@@ -1,6 +1,7 @@
 import React, { useState } from "react";
 import { X, Plus, Trash2, Pencil } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import { upsertAgentProfile, deleteAgentProfile, type AgentSummary, type CustomAgentInput } from "@/lib/universal-api";
 
 function errorMessage(err: unknown): string {
@@ -23,6 +24,7 @@ export const CustomAgentModal: React.FC<CustomAgentModalProps> = ({ isOpen, onCl
   const [editingId, setEditingId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<string | null>(null);
+  useBrowserOcclusion(isOpen);
 
   if (!isOpen) return null;
   const customs = agents.filter((a) => !a.builtin);

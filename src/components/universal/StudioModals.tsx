@@ -1,6 +1,7 @@
 import React, { Suspense, lazy } from "react";
 import { MountOnFirstOpen } from "@/components/MountOnFirstOpen";
 import { Skeleton } from "@/components/ui/skeleton";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import type { SessionSettings } from "@/components/universal/SessionSettingsModal";
 import type { AgentSummary, ConfigOptionLike, PendingElicitation } from "@/lib/universal-api";
 
@@ -47,6 +48,7 @@ const ObservabilityDashboard = lazyModal(
 );
 
 function LazyModalFallback() {
+  useBrowserOcclusion(true);
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-background/60 backdrop-blur-sm">
       <div className="w-full max-w-md space-y-2 rounded-2xl border border-border bg-card p-4">

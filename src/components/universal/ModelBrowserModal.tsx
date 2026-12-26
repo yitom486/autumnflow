@@ -2,6 +2,7 @@ import React, { useState } from "react";
 import { X, RefreshCw, Check, Search, Cpu } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import { parseModelId, flattenConfigOptions, type ModelCatalog, type ConfigOptionLike } from "@/lib/universal-api";
 
 export interface ModelBrowserModalProps {
@@ -41,6 +42,7 @@ function allModels(catalog: ModelCatalog | null, modelOption?: ConfigOptionLike 
 
 export const ModelBrowserModal: React.FC<ModelBrowserModalProps> = (p) => {
   const [query, setQuery] = useState("");
+  useBrowserOcclusion(p.isOpen);
   if (!p.isOpen) return null;
 
   const models = allModels(p.catalog, p.modelOption);

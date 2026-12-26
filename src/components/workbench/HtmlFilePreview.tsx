@@ -392,12 +392,27 @@ export const HtmlFilePreview: React.FC<HtmlFilePreviewProps> = ({
               onClick={() => {
                 const fullUrl = new URL(fsPreviewUrl(resolvedMountToken, path), window.location.origin).toString();
                 const studioState = useStudioStore.getState();
-                useWorkbenchStore.getState().openBrowserTab();
+                const wb = useWorkbenchStore.getState();
+                wb.openBrowserTab({
+                  cwd: cwd ?? studioState.currentWorkspace,
+                  conversationId: studioState.activeConversationId,
+                  activeConversationId: studioState.activeConversationId,
+                });
                 void window.autumnflow?.browser
                   ?.open(fullUrl, {
                     newTab: true,
                     conversationId: studioState.activeConversationId,
                     cwd: cwd ?? studioState.currentWorkspace,
+                  })
+                  .then((snap) => {
+                    if (snap?.activeTabId) {
+                      const latestWb = useWorkbenchStore.getState();
+                      latestWb.setConversationBrowserTab(
+                        studioState.activeConversationId,
+                        snap.activeTabId,
+                        latestWb.activeWorkspaceKey,
+                      );
+                    }
                   })
                   .catch(() => {});
               }}

@@ -6,8 +6,8 @@
  * 2. Low-token Studio MCP `browser_*` automation via native `webContents.debugger`
  *    (Accessibility Tree + short `ref` IDs, Console/Network capture, on-demand JPEG screenshots).
  */
-import { BrowserWindow, WebContentsView, nativeImage, session } from "electron";
-import type { WebContents } from "electron";
+import { BrowserWindow, Menu, WebContentsView, clipboard, nativeImage, session, shell } from "electron";
+import type { MenuItemConstructorOptions, WebContents } from "electron";
 import WebSocket from "ws";
 import {
   BROWSER_VIEWPORT_WIDTHS,
@@ -18,6 +18,10 @@ import {
   type BrowserCommandResult,
   type BrowserConsoleEntry,
   type BrowserConsoleResult,
+  type BrowserCrashInfo,
+  type BrowserFindResult,
+  type BrowserLoadError,
+  type BrowserNavigateDirection,
   type BrowserNetworkError,
   type BrowserOpenOptions,
   type BrowserScope,
@@ -70,10 +74,17 @@ interface ManagedTab {
   dockedVisible: boolean;
   /** Last bounds applied while docked (used to detect unchanged-bounds repaint nudges). */
   lastDockedBounds: BrowserBounds | null;
+  /** Deferred Wayland/Ozone repaint timers cleared on hide/detach/destroy. */
+  repaintTimer: ReturnType<typeof setTimeout> | null;
+  repaintRestoreTimer: ReturnType<typeof setTimeout> | null;
   url: string;
   title: string;
   loading: boolean;
   viewportPreset: BrowserViewportPreset;
+  zoomFactor: number;
+  devtoolsOpen: boolean;
+  loadError: BrowserLoadError | null;
+  crashed: BrowserCrashInfo | null;
   consoleEntries: BrowserConsoleEntry[];
   networkErrors: BrowserNetworkError[];
   consoleSeq: number;
@@ -158,6 +169,7 @@ export interface BrowserManagerHost {
   getHostWindow: () => BrowserWindow | null;
   broadcastState: (snapshot: BrowserStateSnapshot) => void;
   notifyAgentOpenedBrowser: (event: BrowserAgentOpenEvent) => void;
+  broadcastFindResult?: (result: BrowserFindResult) => void;
 }
 
 export interface BrowserManagerOptions {
@@ -236,6 +248,10 @@ export class DesktopBrowserManager {
         agentActionLabel: tab.agentActionLabel,
         ownerConversationId: tab.ownerConversationId,
         ownerCwd: tab.ownerCwd,
+        zoomFactor: tab.zoomFactor,
+        devtoolsOpen: tab.devtoolsOpen,
+        loadError: tab.loadError,
+        crashed: tab.crashed,
       });
     }
     return {
@@ -289,10 +305,16 @@ export class DesktopBrowserManager {
       attachedWin: null,
       dockedVisible: false,
       lastDockedBounds: null,
+      repaintTimer: null,
+      repaintRestoreTimer: null,
       url: initialUrl,
       title: "新标签页",
       loading: false,
       viewportPreset: viewport,
+      zoomFactor: 1,
+      devtoolsOpen: false,
+      loadError: null,
+      crashed: null,
       consoleEntries: [],
       networkErrors: [],
       consoleSeq: 0,
@@ -327,6 +349,22 @@ export class DesktopBrowserManager {
 
     wc.on("did-start-loading", () => {
       tab.loading = true;
+      tab.crashed = null;
+      this.emitState();
+    });
+    wc.on("did-start-navigation", (_e, _url, _isInPlace, isMainFrame) => {
+      if (isMainFrame) {
+        tab.loadError = null;
+      }
+    });
+    wc.on("did-finish-load", () => {
+      tab.loadError = null;
+      tab.crashed = null;
+      tab.url = wc.getURL() || tab.url;
+      tab.title = wc.getTitle() || tab.url || "新标签页";
+      if (tab.dockedVisible) {
+        this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: 40 });
+      }
       this.emitState();
     });
     wc.on("did-stop-loading", () => {
@@ -337,6 +375,44 @@ export class DesktopBrowserManager {
         tab.popoutWin.setTitle(`AutumnFlow Browser — ${tab.title}`);
       }
       this.emitState();
+    });
+    wc.on("did-fail-load", (_e, errorCode, errorDescription, validatedURL, isMainFrame) => {
+      if (!isMainFrame || errorCode === -3) return;
+      tab.loading = false;
+      tab.loadError = {
+        code: errorCode,
+        description: errorDescription || "页面加载失败",
+        url: validatedURL || tab.url,
+      };
+      this.emitState();
+    });
+    wc.on("render-process-gone", (_e, details) => {
+      if (details.reason === "clean-exit") return;
+      tab.loading = false;
+      tab.crashed = {
+        reason: details.reason,
+        exitCode: details.exitCode,
+      };
+      this.emitState();
+    });
+    wc.on("devtools-opened", () => {
+      tab.devtoolsOpen = true;
+      this.emitState();
+    });
+    wc.on("devtools-closed", () => {
+      tab.devtoolsOpen = false;
+      this.emitState();
+    });
+    wc.on("found-in-page", (_e, result) => {
+      this.host.broadcastFindResult?.({
+        tabId: tab.tabId,
+        activeMatchOrdinal: result.activeMatchOrdinal,
+        matches: result.matches,
+        finalUpdate: result.finalUpdate,
+      });
+    });
+    wc.on("context-menu", (_e, params) => {
+      this.showContextMenu(tab, params);
     });
     wc.on("did-navigate", (_e, url) => {
       tab.url = url;
@@ -653,7 +729,197 @@ export class DesktopBrowserManager {
     );
   }
 
+  private clearRepaintTimers(tab: ManagedTab): void {
+    if (tab.repaintTimer) {
+      clearTimeout(tab.repaintTimer);
+      tab.repaintTimer = null;
+    }
+    if (tab.repaintRestoreTimer) {
+      clearTimeout(tab.repaintRestoreTimer);
+      tab.repaintRestoreTimer = null;
+    }
+  }
+
+  private scheduleCompositorRepaint(
+    tab: ManagedTab,
+    opts?: { nudge?: boolean; delayMs?: number },
+  ): void {
+    this.clearRepaintTimers(tab);
+    const delayMs = opts?.delayMs ?? 32;
+    const shouldNudge = opts?.nudge === true;
+    const timer = setTimeout(() => {
+      tab.repaintTimer = null;
+      if (this.disposed) return;
+      const wc = tab.view.webContents;
+      if (wc.isDestroyed()) return;
+
+      const popoutAlive = tab.popoutWin !== null && !tab.popoutWin.isDestroyed();
+      if (popoutAlive) {
+        const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
+        wcWithInvalidate.invalidate?.();
+        return;
+      }
+
+      if (!tab.dockedVisible || !tab.attachedWin || tab.attachedWin.isDestroyed()) return;
+      const target = tab.lastDockedBounds;
+      const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
+      if (shouldNudge && target && target.width > 40) {
+        // Asynchronous 1px nudge across separate frames prevents Linux Wayland/Ozone from
+        // coalescing same-tick bounds mutations before a Viz compositor frame commits.
+        try {
+          tab.view.setBounds({ ...target, width: target.width - 1 });
+        } catch {
+          return;
+        }
+        const restoreTimer = setTimeout(() => {
+          tab.repaintRestoreTimer = null;
+          if (this.disposed || wc.isDestroyed() || !tab.dockedVisible) return;
+          const latest = tab.lastDockedBounds;
+          if (!latest || !this.boundsEqual(latest, target)) return;
+          try {
+            tab.view.setBounds(latest);
+            wcWithInvalidate.invalidate?.();
+          } catch {
+            // ignore window transition errors
+          }
+        }, 16);
+        restoreTimer.unref?.();
+        tab.repaintRestoreTimer = restoreTimer;
+      } else {
+        wcWithInvalidate.invalidate?.();
+      }
+    }, delayMs);
+    timer.unref?.();
+    tab.repaintTimer = timer;
+  }
+
+  /** Force a deferred compositor repaint on all currently visible browser views (e.g. after GPU restart or system wake). */
+  repaintAllViews(): void {
+    for (const tab of this.tabs.values()) {
+      const wc = tab.view.webContents;
+      if (wc.isDestroyed()) continue;
+      if (tab.dockedVisible || (tab.popoutWin && !tab.popoutWin.isDestroyed())) {
+        const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
+        wcWithInvalidate.invalidate?.();
+        this.scheduleCompositorRepaint(tab, { nudge: tab.dockedVisible, delayMs: 48 });
+      }
+    }
+  }
+
+  private showContextMenu(tab: ManagedTab, params: Electron.ContextMenuParams): void {
+    if (typeof Menu?.buildFromTemplate !== "function") return;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return;
+    const ownerWin =
+      (tab.popoutWin && !tab.popoutWin.isDestroyed() ? tab.popoutWin : null) ??
+      (tab.attachedWin && !tab.attachedWin.isDestroyed() ? tab.attachedWin : null) ??
+      this.host.getHostWindow();
+    if (!ownerWin || ownerWin.isDestroyed()) return;
+
+    const template: MenuItemConstructorOptions[] = [
+      {
+        label: "后退",
+        enabled: wc.navigationHistory.canGoBack(),
+        click: () => wc.navigationHistory.goBack(),
+      },
+      {
+        label: "前进",
+        enabled: wc.navigationHistory.canGoForward(),
+        click: () => wc.navigationHistory.goForward(),
+      },
+      tab.loading
+        ? { label: "停止加载", click: () => wc.stop() }
+        : { label: "重新加载", click: () => wc.reload() },
+    ];
+
+    if (params.isEditable) {
+      template.push(
+        { type: "separator" },
+        { label: "撤销", enabled: params.editFlags.canUndo, click: () => wc.undo() },
+        { label: "重做", enabled: params.editFlags.canRedo, click: () => wc.redo() },
+        { type: "separator" },
+        { label: "剪切", enabled: params.editFlags.canCut, click: () => wc.cut() },
+        { label: "复制", enabled: params.editFlags.canCopy, click: () => wc.copy() },
+        { label: "粘贴", enabled: params.editFlags.canPaste, click: () => wc.paste() },
+        { label: "全选", enabled: params.editFlags.canSelectAll, click: () => wc.selectAll() },
+      );
+    } else if (params.selectionText.trim().length > 0) {
+      template.push(
+        { type: "separator" },
+        { label: "复制", click: () => wc.copy() },
+        { label: "全选", click: () => wc.selectAll() },
+      );
+    }
+
+    if (params.linkURL) {
+      const checkedLink = validateBrowserUrl(params.linkURL);
+      if (checkedLink.ok && checkedLink.url !== "about:blank") {
+        template.push(
+          { type: "separator" },
+          {
+            label: "在新标签页打开链接",
+            click: () => {
+              const child = this.createTab(checkedLink.url, tab.viewportPreset, {
+                conversationId: tab.ownerConversationId,
+                cwd: tab.ownerCwd,
+              });
+              if (!this.hasForeignDockedPane(child.ownerConversationId)) {
+                this.activeTabId = child.tabId;
+              }
+              this.syncDockedAttachment();
+              void child.view.webContents.loadURL(checkedLink.url).catch(() => {});
+              this.emitState();
+            },
+          },
+          {
+            label: "复制链接地址",
+            click: () => clipboard.writeText(checkedLink.url),
+          },
+          {
+            label: "在系统浏览器中打开链接",
+            click: () => void shell.openExternal(checkedLink.url),
+          },
+        );
+      }
+    }
+
+    const pageUrl = wc.getURL() || tab.url;
+    const checkedPage = validateBrowserUrl(pageUrl);
+    template.push(
+      { type: "separator" },
+      {
+        label: "复制当前网址",
+        enabled: checkedPage.ok && checkedPage.url !== "about:blank",
+        click: () => {
+          if (checkedPage.ok) clipboard.writeText(checkedPage.url);
+        },
+      },
+      {
+        label: "在系统浏览器中打开",
+        enabled: checkedPage.ok && checkedPage.url !== "about:blank",
+        click: () => {
+          if (checkedPage.ok) void shell.openExternal(checkedPage.url);
+        },
+      },
+      { type: "separator" },
+      {
+        label: "检查元素",
+        click: () => wc.inspectElement(params.x, params.y),
+      },
+      {
+        label: tab.devtoolsOpen ? "关闭开发者工具" : "打开开发者工具",
+        click: () => {
+          if (wc.isDevToolsOpened()) wc.closeDevTools();
+          else wc.openDevTools({ mode: "detach" });
+        },
+      },
+    );
+
+    Menu.buildFromTemplate(template).popup({ window: ownerWin });
+  }
+
   private detachFromDockedWindow(tab: ManagedTab): void {
+    this.clearRepaintTimers(tab);
     const win = tab.attachedWin;
     tab.attachedWin = null;
     tab.dockedVisible = false;
@@ -666,22 +932,27 @@ export class DesktopBrowserManager {
     }
   }
 
-  private computeTargetBounds(tab: ManagedTab, container: BrowserBounds): BrowserBounds {
+  private computeTargetBounds(tab: ManagedTab, container: BrowserBounds, zoomFactor = 1): BrowserBounds {
+    const scale = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
+    const scaledX = Math.round(container.x * scale);
+    const scaledY = Math.round(container.y * scale);
+    const scaledW = Math.max(0, Math.round(container.width * scale));
+    const scaledH = Math.max(0, Math.round(container.height * scale));
     const presetWidth = BROWSER_VIEWPORT_WIDTHS[tab.viewportPreset];
-    if (!presetWidth || container.width <= presetWidth) {
+    if (!presetWidth || scaledW <= presetWidth) {
       return {
-        x: Math.round(container.x),
-        y: Math.round(container.y),
-        width: Math.max(0, Math.round(container.width)),
-        height: Math.max(0, Math.round(container.height)),
+        x: scaledX,
+        y: scaledY,
+        width: scaledW,
+        height: scaledH,
       };
     }
-    const offsetX = Math.floor((container.width - presetWidth) / 2);
+    const offsetX = Math.floor((scaledW - presetWidth) / 2);
     return {
-      x: Math.round(container.x + offsetX),
-      y: Math.round(container.y),
+      x: scaledX + offsetX,
+      y: scaledY,
       width: presetWidth,
-      height: Math.max(0, Math.round(container.height)),
+      height: scaledH,
     };
   }
 
@@ -715,12 +986,16 @@ export class DesktopBrowserManager {
           if (tab.attachedWin && tab.attachedWin !== desired.win) {
             this.detachFromDockedWindow(tab);
           }
-          if (!desired.win.contentView.children.includes(tab.view)) {
+          const justAttached = !desired.win.contentView.children.includes(tab.view);
+          if (justAttached) {
             desired.win.contentView.addChildView(tab.view);
           }
           tab.attachedWin = desired.win;
 
-          const targetBounds = this.computeTargetBounds(tab, desired.bounds);
+          const winZoom =
+            (desired.win as BrowserWindow & { webContents?: { getZoomFactor?: () => number } })
+              .webContents?.getZoomFactor?.() ?? 1;
+          const targetBounds = this.computeTargetBounds(tab, desired.bounds, winZoom);
           const wasHidden = !tab.dockedVisible;
           const sameBounds = this.boundsEqual(tab.lastDockedBounds, targetBounds);
 
@@ -735,15 +1010,18 @@ export class DesktopBrowserManager {
             tab.view.setBounds(targetBounds);
           }
 
-          if (wasHidden && !tab.view.webContents.isDestroyed()) {
+          tab.dockedVisible = true;
+          tab.lastDockedBounds = targetBounds;
+
+          if ((wasHidden || justAttached) && !tab.view.webContents.isDestroyed()) {
             const wcWithInvalidate = tab.view.webContents as WebContents & {
               invalidate?: () => void;
             };
             wcWithInvalidate.invalidate?.();
+            // Schedule a deferred cross-frame repaint nudge for Linux Wayland/Ozone where
+            // first-attach or same-tick bounds changes can be coalesced before Viz commits.
+            this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: 32 });
           }
-
-          tab.dockedVisible = true;
-          tab.lastDockedBounds = targetBounds;
         } catch {
           // ignore window transition errors
         }
@@ -752,6 +1030,7 @@ export class DesktopBrowserManager {
         // hidden (`setVisible(false)`) instead of calling `removeChildView`:
         // 1. Avoids Linux Electron compositor blank-surface regressions on rapid re-attach.
         // 2. Preserves real layout geometry so background CDP snapshot/click/screenshot work.
+        this.clearRepaintTimers(tab);
         try {
           tab.view.setVisible(false);
           tab.dockedVisible = false;
@@ -814,15 +1093,94 @@ export class DesktopBrowserManager {
     return this.getState();
   }
 
-  async uiNavigate(direction: "back" | "forward" | "reload", tabId?: string): Promise<BrowserStateSnapshot> {
+  async uiNavigate(direction: BrowserNavigateDirection, tabId?: string): Promise<BrowserStateSnapshot> {
     const tab = this.resolveTab(tabId, false);
     tab.lastUsedAt = this.now();
     const wc = tab.view.webContents;
-    if (direction === "back" && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
-    else if (direction === "forward" && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
-    else if (direction === "reload") wc.reload();
+    if (direction === "back" && wc.navigationHistory.canGoBack()) {
+      tab.loadError = null;
+      wc.navigationHistory.goBack();
+    } else if (direction === "forward" && wc.navigationHistory.canGoForward()) {
+      tab.loadError = null;
+      wc.navigationHistory.goForward();
+    } else if (direction === "stop") {
+      wc.stop();
+      tab.loading = false;
+    } else if (direction === "reload") {
+      const wasCrashed = tab.crashed !== null;
+      tab.loadError = null;
+      tab.crashed = null;
+      if (wasCrashed && tab.url && tab.url !== "about:blank") {
+        void wc.loadURL(tab.url).catch(() => {});
+      } else {
+        wc.reload();
+      }
+    }
     this.emitState();
     return this.getState();
+  }
+
+  uiToggleDevTools(tabId?: string): BrowserStateSnapshot {
+    const tab = this.resolveTab(tabId, false);
+    tab.lastUsedAt = this.now();
+    const wc = tab.view.webContents;
+    if (wc.isDevToolsOpened()) {
+      wc.closeDevTools();
+      tab.devtoolsOpen = false;
+    } else {
+      wc.openDevTools({ mode: "detach" });
+      tab.devtoolsOpen = true;
+    }
+    this.emitState();
+    return this.getState();
+  }
+
+  uiSetZoom(zoomFactor: number, tabId?: string): BrowserStateSnapshot {
+    const tab = this.resolveTab(tabId, false);
+    tab.lastUsedAt = this.now();
+    const safeZoom = Number.isFinite(zoomFactor)
+      ? Math.round(Math.max(0.5, Math.min(2, zoomFactor)) * 100) / 100
+      : 1;
+    tab.zoomFactor = safeZoom;
+    try {
+      tab.view.webContents.setZoomFactor(safeZoom);
+    } catch {
+      // ignore if view is transitioning
+    }
+    this.emitState();
+    return this.getState();
+  }
+
+  async uiOpenExternal(tabId?: string): Promise<void> {
+    const tab = this.resolveTab(tabId, false);
+    const rawUrl = tab.view.webContents.getURL() || tab.url;
+    const checked = validateBrowserUrl(rawUrl);
+    if (!checked.ok || checked.url === "about:blank") {
+      throw new Error("当前标签页没有可在系统浏览器打开的有效网址。");
+    }
+    await shell.openExternal(checked.url);
+  }
+
+  uiFindInPage(
+    text: string,
+    opts?: { forward?: boolean; findNext?: boolean; tabId?: string },
+  ): void {
+    const tab = this.resolveTab(opts?.tabId, false);
+    tab.lastUsedAt = this.now();
+    const wc = tab.view.webContents;
+    if (!text) {
+      wc.stopFindInPage("clearSelection");
+      return;
+    }
+    wc.findInPage(text, {
+      forward: opts?.forward !== false,
+      findNext: opts?.findNext === true,
+    });
+  }
+
+  uiStopFindInPage(tabId?: string): void {
+    const tab = this.resolveTab(tabId, false);
+    tab.view.webContents.stopFindInPage("clearSelection");
   }
 
   uiSelectTab(tabId: string): BrowserStateSnapshot {
@@ -1118,6 +1476,8 @@ export class DesktopBrowserManager {
       open: "正在打开页面…",
       snapshot: "正在读取页面结构…",
       click: "正在点击元素…",
+      hover: "正在悬停元素…",
+      wait_for: "正在等待页面条件…",
       type: "正在输入内容…",
       press: "正在发送按键…",
       scroll: "正在滚动页面…",
@@ -1140,6 +1500,10 @@ export class DesktopBrowserManager {
           return await this.cmdSnapshot(tab, command);
         case "click":
           return await this.cmdClick(tab, command);
+        case "hover":
+          return await this.cmdHover(tab, command);
+        case "wait_for":
+          return await this.cmdWaitFor(tab, command);
         case "type":
           return await this.cmdType(tab, command);
         case "press":
@@ -1336,6 +1700,97 @@ export class DesktopBrowserManager {
       title: tab.title,
       detail: `已点击 (${pos.x}, ${pos.y})`,
     };
+  }
+
+  private async cmdHover(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "hover" }>,
+  ): Promise<BrowserActionResult> {
+    const pos = await this.resolveElementCenter(tab, { ref: cmd.ref, selector: cmd.selector });
+    await this.sendCdp(tab, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: pos.x,
+      y: pos.y,
+    });
+    await new Promise((r) => setTimeout(r, 140));
+    tab.url = tab.view.webContents.getURL() || tab.url;
+    tab.title = tab.view.webContents.getTitle() || tab.title;
+    return {
+      ok: true,
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      detail: `已悬停 (${pos.x}, ${pos.y})`,
+    };
+  }
+
+  private async cmdWaitFor(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "wait_for" }>,
+  ): Promise<BrowserActionResult> {
+    const text = cmd.text?.trim() || "";
+    const selector = cmd.selector?.trim() || "";
+    if (!text && !selector) {
+      throw new Error("browser_wait_for 必须至少提供 text 或 selector 之一。");
+    }
+    const desiredState = cmd.state === "hidden" ? "hidden" : "visible";
+    const timeoutMs = Math.max(200, Math.min(cmd.timeoutMs ?? 5_000, 15_000));
+    const startedAt = this.now();
+
+    const checkExpr = `(() => {
+      const sel = ${JSON.stringify(selector)};
+      const needle = ${JSON.stringify(text)};
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || style.opacity === "0") return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 0 && r.height > 0;
+      };
+      let matched = true;
+      if (sel) {
+        const nodes = Array.from(document.querySelectorAll(sel));
+        const visibleNodes = nodes.filter(isVisible);
+        if (visibleNodes.length === 0) {
+          matched = false;
+        } else if (needle) {
+          matched = visibleNodes.some((n) => (n.textContent || "").includes(needle));
+        }
+      } else if (needle) {
+        const bodyText = document.body ? (document.body.innerText || document.body.textContent || "") : "";
+        matched = bodyText.includes(needle);
+      }
+      return matched;
+    })()`;
+
+    while (true) {
+      const evalRes = await this.sendCdp<{ result?: { value?: unknown } }>(
+        tab,
+        "Runtime.evaluate",
+        { expression: checkExpr, returnByValue: true },
+      );
+      const isPresent = evalRes.result?.value === true;
+      const satisfied = desiredState === "visible" ? isPresent : !isPresent;
+      if (satisfied) {
+        const elapsed = Math.max(0, this.now() - startedAt);
+        tab.url = tab.view.webContents.getURL() || tab.url;
+        tab.title = tab.view.webContents.getTitle() || tab.title;
+        return {
+          ok: true,
+          tabId: tab.tabId,
+          url: tab.url,
+          title: tab.title,
+          detail: `条件已满足（${desiredState}，耗时 ${elapsed}ms）`,
+        };
+      }
+      if (this.now() - startedAt >= timeoutMs) {
+        const targetDesc = [selector ? `selector="${selector}"` : "", text ? `text="${text}"` : ""]
+          .filter(Boolean)
+          .join(" 且 ");
+        throw new Error(`等待超时 (${timeoutMs}ms)：${targetDesc} 未达到 ${desiredState} 状态。`);
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
   }
 
   private async cmdType(

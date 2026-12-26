@@ -13,6 +13,20 @@ class MockWebContents extends EventEmitter {
     queueMicrotask(() => this.emit("did-finish-load"));
   });
   readonly reload = vi.fn();
+  readonly stop = vi.fn();
+  private devtoolsOpen = false;
+  readonly isDevToolsOpened = vi.fn(() => this.devtoolsOpen);
+  readonly openDevTools = vi.fn(() => {
+    this.devtoolsOpen = true;
+    this.emit("devtools-opened");
+  });
+  readonly closeDevTools = vi.fn(() => {
+    this.devtoolsOpen = false;
+    this.emit("devtools-closed");
+  });
+  readonly setZoomFactor = vi.fn();
+  readonly findInPage = vi.fn();
+  readonly stopFindInPage = vi.fn();
   readonly close = vi.fn(() => {
     this.destroyed = true;
   });
@@ -26,7 +40,7 @@ class MockWebContents extends EventEmitter {
   readonly debugger = Object.assign(new EventEmitter(), {
     attach: vi.fn(),
     detach: vi.fn(),
-    sendCommand: vi.fn(async (method: string) => {
+    sendCommand: vi.fn(async (method: string): Promise<Record<string, unknown>> => {
       if (method === "Runtime.evaluate") {
         return { result: { value: this.currentUrl } };
       }
@@ -80,6 +94,10 @@ class MockBrowserWindow extends EventEmitter {
     addChildView: (view: MockWebContentsView) => this.addChildView(view),
     removeChildView: (view: MockWebContentsView) => this.removeChildView(view),
   };
+  zoomFactor = 1;
+  readonly webContents = {
+    getZoomFactor: () => this.zoomFactor,
+  };
   setTitle = vi.fn();
   getContentSize = vi.fn(() => [1200, 800] as [number, number]);
   setContentSize = vi.fn();
@@ -95,6 +113,8 @@ class MockBrowserWindow extends EventEmitter {
 }
 
 const createdViews: MockWebContentsView[] = [];
+const mockOpenExternal = vi.fn(async () => {});
+const mockClipboardWriteText = vi.fn();
 
 vi.mock("electron", () => ({
   BrowserWindow: MockBrowserWindow,
@@ -103,6 +123,15 @@ vi.mock("electron", () => ({
       super();
       createdViews.push(this);
     }
+  },
+  Menu: {
+    buildFromTemplate: vi.fn(() => ({ popup: vi.fn() })),
+  },
+  clipboard: {
+    writeText: mockClipboardWriteText,
+  },
+  shell: {
+    openExternal: mockOpenExternal,
   },
   session: {
     fromPartition: vi.fn(() => ({})),
@@ -355,6 +384,168 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       manager.closeTabsForConversation(1);
       expect(manager.getState().tabs).toEqual([]);
       expect(userView.webContents.close).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("scales docked bounds by window zoomFactor, runs deferred Wayland repaint nudge, and recovers from load errors/crashes", async () => {
+    vi.useFakeTimers();
+    try {
+      const win = new MockBrowserWindow();
+      win.zoomFactor = 1.25;
+      const findResults: Array<{ tabId: string; matches: number }> = [];
+      const manager = new DesktopBrowserManager(
+        {
+          getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+          broadcastState: () => {},
+          notifyAgentOpenedBrowser: () => {},
+          broadcastFindResult: (res) => findResults.push({ tabId: res.tabId, matches: res.matches }),
+        },
+        { sweepIntervalMs: 0 },
+      );
+
+      try {
+        const openPromise = manager.uiOpen("http://127.0.0.1:4100/app", { conversationId: 7 });
+        await vi.advanceTimersByTimeAsync(0);
+        await openPromise;
+        const view = createdViews[0]!;
+
+        // 1. First attach scales CSS pixels by window zoomFactor (1.25x) and runs deferred Wayland 1px nudge
+        view.boundsHistory.length = 0;
+        view.webContents.invalidate.mockClear();
+        manager.setDockedViewport(
+          win as unknown as import("electron").BrowserWindow,
+          { x: 400, y: 80, width: 640, height: 600 },
+          true,
+          { tabId: "btab-1", ownerId: "pane-zoom" },
+        );
+        expect(view.getBounds()).toEqual({ x: 500, y: 100, width: 800, height: 750 });
+        expect(view.webContents.invalidate).toHaveBeenCalledTimes(1);
+
+        // Advance past deferred 32ms nudge + 16ms restore -> forces cross-frame commit on Wayland
+        await vi.advanceTimersByTimeAsync(60);
+        expect(view.boundsHistory).toEqual([
+          { x: 500, y: 100, width: 800, height: 750 },
+          { x: 500, y: 100, width: 799, height: 750 },
+          { x: 500, y: 100, width: 800, height: 750 },
+        ]);
+        expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
+
+        // 2. repaintAllViews() also triggers repaint on visible docked tabs
+        view.webContents.invalidate.mockClear();
+        manager.repaintAllViews();
+        expect(view.webContents.invalidate).toHaveBeenCalledTimes(1);
+        await vi.advanceTimersByTimeAsync(80);
+        expect(view.webContents.invalidate).toHaveBeenCalledTimes(2);
+
+        // 3. Load error & renderer crash state + stop/reload recovery
+        view.webContents.emit("did-fail-load", {}, -102, "ERR_CONNECTION_REFUSED", "http://127.0.0.1:4100/app", true);
+        expect(manager.getState().tabs[0]?.loadError).toEqual({
+          code: -102,
+          description: "ERR_CONNECTION_REFUSED",
+          url: "http://127.0.0.1:4100/app",
+        });
+
+        await manager.uiNavigate("stop", "btab-1");
+        expect(view.webContents.stop).toHaveBeenCalledTimes(1);
+
+        view.webContents.emit("render-process-gone", {}, { reason: "oom", exitCode: 137 });
+        expect(manager.getState().tabs[0]?.crashed).toEqual({ reason: "oom", exitCode: 137 });
+
+        // Reloading a crashed tab clears error/crash and navigates back via loadURL
+        view.webContents.loadURL.mockClear();
+        await manager.uiNavigate("reload", "btab-1");
+        expect(manager.getState().tabs[0]?.crashed).toBeNull();
+        expect(manager.getState().tabs[0]?.loadError).toBeNull();
+        expect(view.webContents.loadURL).toHaveBeenCalledWith("http://127.0.0.1:4100/app");
+
+        // 4. DevTools, per-page zoom clamping, find-in-page, and external open
+        manager.uiToggleDevTools("btab-1");
+        expect(manager.getState().tabs[0]?.devtoolsOpen).toBe(true);
+        manager.uiToggleDevTools("btab-1");
+        expect(manager.getState().tabs[0]?.devtoolsOpen).toBe(false);
+
+        manager.uiSetZoom(0.2, "btab-1");
+        expect(manager.getState().tabs[0]?.zoomFactor).toBe(0.5);
+        expect(view.webContents.setZoomFactor).toHaveBeenLastCalledWith(0.5);
+        manager.uiSetZoom(0.85, "btab-1");
+        expect(manager.getState().tabs[0]?.zoomFactor).toBe(0.85);
+
+        manager.uiFindInPage("subtitle", { tabId: "btab-1" });
+        expect(view.webContents.findInPage).toHaveBeenCalledWith("subtitle", { forward: true, findNext: false });
+        view.webContents.emit("found-in-page", {}, { activeMatchOrdinal: 1, matches: 3, finalUpdate: true });
+        expect(findResults).toEqual([{ tabId: "btab-1", matches: 3 }]);
+        manager.uiStopFindInPage("btab-1");
+        expect(view.webContents.stopFindInPage).toHaveBeenCalledWith("clearSelection");
+
+        mockOpenExternal.mockClear();
+        await manager.uiOpenExternal("btab-1");
+        expect(mockOpenExternal).toHaveBeenCalledWith("http://127.0.0.1:4100/app");
+      } finally {
+        manager.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("executes agent browser_hover and browser_wait_for commands via CDP", async () => {
+    const win = new MockBrowserWindow();
+    const manager = new DesktopBrowserManager(
+      {
+        getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+        broadcastState: () => {},
+        notifyAgentOpenedBrowser: () => {},
+      },
+      { sweepIntervalMs: 0 },
+    );
+
+    try {
+      await manager.executeCommand({
+        action: "open",
+        url: "http://127.0.0.1:4200/",
+        conversationId: 11,
+      });
+      const view = createdViews[0]!;
+      let evalCalls = 0;
+      view.webContents.debugger.sendCommand.mockImplementation(async (method: string) => {
+        if (method === "Runtime.evaluate") {
+          evalCalls += 1;
+          // Hover selector center query returns rect on call 1; wait_for becomes true on call 3
+          if (evalCalls === 1) return { result: { value: { x: 120, y: 64, w: 80, h: 32 } } };
+          return { result: { value: evalCalls >= 3 } };
+        }
+        return {};
+      });
+
+      const hoverRes = await manager.executeCommand({
+        action: "hover",
+        selector: "#subtitle-btn",
+        conversationId: 11,
+      });
+      expect(hoverRes).toMatchObject({ ok: true, detail: "已悬停 (120, 64)" });
+      expect(view.webContents.debugger.sendCommand).toHaveBeenCalledWith("Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: 120,
+        y: 64,
+      });
+
+      const waitRes = await manager.executeCommand({
+        action: "wait_for",
+        text: "繁体中文",
+        timeoutMs: 2_000,
+        conversationId: 11,
+      });
+      expect(waitRes).toMatchObject({ ok: true });
+      expect("detail" in waitRes && waitRes.detail).toContain("visible");
+
+      await expect(
+        manager.executeCommand({
+          action: "wait_for",
+          conversationId: 11,
+        }),
+      ).rejects.toThrow("必须至少提供 text 或 selector");
     } finally {
       manager.dispose();
     }

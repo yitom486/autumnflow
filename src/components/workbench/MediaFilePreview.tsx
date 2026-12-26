@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 import { ExternalLink, FileText, Film, Volume2, ZoomIn, ZoomOut } from "lucide-react";
 import type { EditorTab } from "@/stores/useWorkbenchStore";
 import { isAudioFile, isPdfFile, isSvgFile, isVideoFile } from "@/lib/file-kinds";
@@ -35,6 +35,15 @@ export const MediaFilePreview: React.FC<MediaFilePreviewProps> = ({ tab, cwd }) 
   const [zoom, setZoom] = useState<number | "fit">("fit");
   const [backdrop, setBackdrop] = useState<BackdropMode>("checker");
   const [dimensions, setDimensions] = useState<{ w: number; h: number } | null>(null);
+  const [dragging, setDragging] = useState(false);
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const panRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    scrollLeft: number;
+    scrollTop: number;
+  } | null>(null);
 
   useEffect(() => {
     if (!svg) {
@@ -55,7 +64,27 @@ export const MediaFilePreview: React.FC<MediaFilePreviewProps> = ({ tab, cwd }) 
   useEffect(() => {
     setDimensions(null);
     setZoom("fit");
+    panRef.current = null;
+    setDragging(false);
   }, [tab.id]);
+
+  useEffect(() => {
+    if (video || audio || pdf) return;
+    const container = viewportRef.current;
+    if (!container) return;
+    const onWheel = (e: WheelEvent) => {
+      if (!e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      if (e.deltaY === 0) return;
+      const step = e.deltaY < 0 ? 15 : -15;
+      setZoom((prev) => {
+        const base = prev === "fit" ? 100 : prev;
+        return Math.max(25, Math.min(400, base + step));
+      });
+    };
+    container.addEventListener("wheel", onWheel, { passive: false });
+    return () => container.removeEventListener("wheel", onWheel);
+  }, [video, audio, pdf, tab.id]);
 
   const effectiveUrl = svg ? svgUrl : (tab.mediaUrl ?? "");
   const canOpenDesktop = Boolean(cwd && window.autumnflow?.openPath);
@@ -238,13 +267,52 @@ export const MediaFilePreview: React.FC<MediaFilePreviewProps> = ({ tab, cwd }) 
       </div>
 
       <div
+        ref={viewportRef}
         style={
           backdrop === "checker"
             ? undefined
             : { colorScheme: backdrop, backgroundColor: "Canvas" }
         }
+        onPointerDown={(e) => {
+          if (zoom === "fit" || e.button !== 0) return;
+          const el = viewportRef.current;
+          if (!el) return;
+          panRef.current = {
+            pointerId: e.pointerId,
+            startX: e.clientX,
+            startY: e.clientY,
+            scrollLeft: el.scrollLeft,
+            scrollTop: el.scrollTop,
+          };
+          el.setPointerCapture(e.pointerId);
+          setDragging(true);
+        }}
+        onPointerMove={(e) => {
+          const pan = panRef.current;
+          const el = viewportRef.current;
+          if (!pan || !el || pan.pointerId !== e.pointerId) return;
+          el.scrollLeft = pan.scrollLeft - (e.clientX - pan.startX);
+          el.scrollTop = pan.scrollTop - (e.clientY - pan.startY);
+        }}
+        onPointerUp={(e) => {
+          const pan = panRef.current;
+          const el = viewportRef.current;
+          if (!pan || pan.pointerId !== e.pointerId) return;
+          panRef.current = null;
+          setDragging(false);
+          if (el?.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+        }}
+        onPointerCancel={(e) => {
+          const pan = panRef.current;
+          const el = viewportRef.current;
+          if (!pan || pan.pointerId !== e.pointerId) return;
+          panRef.current = null;
+          setDragging(false);
+          if (el?.hasPointerCapture(e.pointerId)) el.releasePointerCapture(e.pointerId);
+        }}
         className={cn(
-          "flex-1 overflow-auto flex items-center justify-center p-6",
+          "flex-1 overflow-auto flex items-center justify-center p-6 select-none",
+          zoom !== "fit" && (dragging ? "cursor-grabbing" : "cursor-grab"),
           backdrop === "checker" &&
             "bg-[linear-gradient(45deg,rgba(128,128,128,0.08)_25%,transparent_25%,transparent_75%,rgba(128,128,128,0.08)_75%),linear-gradient(45deg,rgba(128,128,128,0.08)_25%,transparent_25%,transparent_75%,rgba(128,128,128,0.08)_75%)] bg-[length:20px_20px] bg-[position:0_0,10px_10px]",
         )}
@@ -253,6 +321,8 @@ export const MediaFilePreview: React.FC<MediaFilePreviewProps> = ({ tab, cwd }) 
           <img
             src={effectiveUrl}
             alt={tab.path}
+            draggable={false}
+            onDoubleClick={() => setZoom((prev) => (prev === "fit" ? 100 : "fit"))}
             onLoad={(e) => {
               const img = e.currentTarget;
               if (img.naturalWidth > 0 && img.naturalHeight > 0) {

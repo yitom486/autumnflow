@@ -130,6 +130,52 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
   );
 
   registerStudioTool(
+    "browser_hover",
+    {
+      title: "悬停网页元素",
+      description: descFor("browser_hover"),
+      inputSchema: {
+        ref: z.string().optional().describe("来自 browser_snapshot 的元素短引用（如 e4，优先使用）"),
+        selector: z.string().optional().describe("备用 CSS 选择器"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ ref, selector, tabId }) =>
+      runBrowserTool({ action: "hover", ref, selector, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || "已悬停"} · 当前页面: ${res.title} (${res.url})` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_wait_for",
+    {
+      title: "等待页面条件",
+      description: descFor("browser_wait_for"),
+      inputSchema: {
+        text: z.string().optional().describe("要等待出现或消失的页面文本"),
+        selector: z.string().optional().describe("要等待出现或消失的 CSS 选择器"),
+        state: z.enum(["visible", "hidden"]).optional().describe("目标状态：visible（默认）或 hidden"),
+        timeoutMs: z.number().int().min(200).max(15000).optional().describe("最长等待毫秒数（默认 5000，上限 15000）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
+    },
+    async ({ text, selector, state, timeoutMs, tabId }) =>
+      runBrowserTool({ action: "wait_for", text, selector, state, timeoutMs, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || "等待条件已满足"} · 当前页面: ${res.title} (${res.url})` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
     "browser_type",
     {
       title: "输入网页文本",

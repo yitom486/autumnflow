@@ -153,11 +153,17 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
     const snapRes = await rpc("browser_snapshot", {});
     expect(snapRes.result?.content?.[0]?.text).toContain('- button "Run" [ref=e1]');
 
+    const hoverRes = await rpc("browser_hover", { ref: "e1" });
+    expect(hoverRes.result?.isError).not.toBe(true);
+
+    const waitRes = await rpc("browser_wait_for", { text: "Loaded", timeoutMs: 1000 });
+    expect(waitRes.result?.isError).not.toBe(true);
+
     const shotRes = await rpc("browser_screenshot", {});
     expect(shotRes.result?.content?.[0]?.type).toBe("image");
     expect(shotRes.result?.content?.[0]?.data).toBe("AAAA");
 
-    expect(calls).toEqual(["open", "snapshot", "screenshot"]);
+    expect(calls).toEqual(["open", "snapshot", "hover", "wait_for", "screenshot"]);
   });
 
   it("authenticates /browser-bridge WebSocket relay and forwards commands end-to-end", async () => {

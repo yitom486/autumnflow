@@ -12,7 +12,8 @@ AutumnFlow 在桌面端内置了基于 Chromium 的工作台浏览器，支持**
 
 1. **永远优先用 `browser_snapshot` 而非 `browser_screenshot`**
    - `browser_snapshot` 返回压缩后的无障碍树（AXTree）与短编号引用（如 `[ref=e4]`），单次仅消耗约 300–1200 Token，比每步截大图便宜 10~20 倍。
-   - 拿到 `ref` 后，直接用 `browser_click({ ref: "e6" })`、`browser_type({ ref: "e4", text: "...", submit: true })` 精确操作，无需猜测 CSS 选择器。
+   - 拿到 `ref` 后，直接用 `browser_click({ ref: "e6" })`、`browser_hover({ ref: "e5" })`、`browser_type({ ref: "e4", text: "...", submit: true })` 精确操作，无需猜测 CSS 选择器。
+   - 需要等待异步渲染或弹窗出现/消失时，优先用 `browser_wait_for({ text: "..." })` 或 `browser_wait_for({ selector: "...", state: "hidden" })`，不要反复空刷 `browser_snapshot`。
    - 页面跳转或 DOM 大幅变化后，重新调一次 `browser_snapshot` 刷新 `ref`。
 2. **仅在需要视觉核验时才调用 `browser_screenshot`**
    - 适用场景：检查排版错位、主题配色、图表/Canvas 渲染效果、或用户明确要求截图确认。

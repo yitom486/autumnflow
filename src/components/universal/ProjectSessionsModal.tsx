@@ -6,6 +6,7 @@ import {
   X,
 } from "lucide-react";
 import { SessionRow, type SessionItem } from "./SessionRow";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 
 export interface ProjectSessionsModalProps {
   isOpen: boolean;
@@ -33,6 +34,7 @@ export const ProjectSessionsModal: React.FC<ProjectSessionsModalProps> = ({
   onDeleteSession,
 }) => {
   const [filter, setFilter] = useState("");
+  useBrowserOcclusion(isOpen);
 
   if (!isOpen) return null;
 

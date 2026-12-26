@@ -101,6 +101,8 @@ interface WorkbenchState {
   browserTabByConversation: Record<string, string>;
   /** Background conversations in the same workspace waiting to surface the browser tab when focused. */
   pendingBrowserByConversation: Record<string, boolean>;
+  /** Reference count of active overlays/modals/floating terminals occluding the native WebContentsView. */
+  browserOcclusionCount: number;
   settingsOpen: boolean;
   settingsTab: SettingsTab;
   paletteOpen: boolean;
@@ -116,6 +118,8 @@ interface WorkbenchState {
   setActiveWorkspace: (cwd?: string | null) => void;
   setSidebarOpen: (v: boolean) => void;
   setFileTreeOpen: (v: boolean) => void;
+  pushBrowserOcclusion: () => void;
+  popBrowserOcclusion: () => void;
   openSettings: (tab?: SettingsTab) => void;
   closeSettings: () => void;
   setPaletteOpen: (v: boolean, query?: string) => void;
@@ -229,6 +233,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   workspaceTabs: {},
   browserTabByConversation: {},
   pendingBrowserByConversation: {},
+  browserOcclusionCount: 0,
   settingsOpen: false,
   settingsTab: "general",
   paletteOpen: false,
@@ -290,6 +295,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       fileTreeByWorkspace,
     });
   },
+  pushBrowserOcclusion: () =>
+    set((s) => ({ browserOcclusionCount: s.browserOcclusionCount + 1 })),
+  popBrowserOcclusion: () =>
+    set((s) => ({ browserOcclusionCount: Math.max(0, s.browserOcclusionCount - 1) })),
   openSettings: (tab = "general") => set({ settingsOpen: true, settingsTab: tab }),
   closeSettings: () => set({ settingsOpen: false }),
   setPaletteOpen: (v, query = "") => set({ paletteOpen: v, paletteQuery: query }),

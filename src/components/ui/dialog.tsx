@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { cn } from "@/lib/utils"
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion"
 
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
@@ -27,6 +28,7 @@ function DialogOverlay({
   className,
   ...props
 }: DialogPrimitive.Backdrop.Props) {
+  useBrowserOcclusion(true)
   return (
     <DialogPrimitive.Backdrop
       data-slot="dialog-overlay"

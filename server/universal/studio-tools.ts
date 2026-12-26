@@ -123,6 +123,20 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
       "【点击元素】使用 browser_snapshot 返回的 ref（推荐）或 CSS selector 触发真实鼠标点击（支持 doubleClick）。",
   },
   {
+    name: "browser_hover",
+    title: "悬停网页元素",
+    summary: "移动鼠标悬停到指定 ref 或选择器元素上",
+    description:
+      "【悬停元素】将鼠标移动到 browser_snapshot 返回的 ref（推荐）或 CSS selector 元素中心，用于触发下拉菜单、Tooltip 或悬浮控件。",
+  },
+  {
+    name: "browser_wait_for",
+    title: "等待页面条件",
+    summary: "等待指定文字或选择器变为可见或隐藏",
+    description:
+      "【条件等待】轮询等待页面中指定 text 或 CSS selector 达到 visible（默认）或 hidden 状态（最长 15s），避免无意义的反复 snapshot 或硬编码 sleep。",
+  },
+  {
     name: "browser_type",
     title: "输入网页文本",
     summary: "向输入框填入文本，可选清空与回车提交",

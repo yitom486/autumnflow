@@ -55,9 +55,20 @@ interface Window {
         opts?: import("../shared/browser-types").BrowserOpenOptions,
       ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       navigate: (
-        direction: "back" | "forward" | "reload",
+        direction: import("../shared/browser-types").BrowserNavigateDirection,
         tabId?: string,
       ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      toggleDevTools?: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      setZoom?: (
+        zoomFactor: number,
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      openExternal?: (tabId?: string) => Promise<void>;
+      findInPage?: (
+        text: string,
+        opts?: { forward?: boolean; findNext?: boolean; tabId?: string },
+      ) => Promise<void>;
+      stopFindInPage?: (tabId?: string) => Promise<void>;
       selectTab: (tabId: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       closeTab: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       closeConversationTabs?: (
@@ -72,6 +83,7 @@ interface Window {
       getConsole: (tabId?: string) => Promise<import("../shared/browser-types").BrowserConsoleResult>;
       clearConsole: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       onState: (cb: (snapshot: import("../shared/browser-types").BrowserStateSnapshot) => void) => () => void;
+      onFindResult?: (cb: (result: import("../shared/browser-types").BrowserFindResult) => void) => () => void;
     };
   };
 }

@@ -2,6 +2,7 @@ import React, { useState, useEffect } from "react";
 import { X, FolderGit2, Network, Boxes, FolderOpen, AlertTriangle, Terminal, Bot } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import { isAppInstallPath } from "@/stores/useStudioStore";
 import type { AgentSummary } from "@/lib/universal-api";
 
@@ -34,6 +35,7 @@ const MCP_EXAMPLE = `[
 ]`;
 
 export const SessionSettingsModal: React.FC<SessionSettingsModalProps> = (p) => {
+  useBrowserOcclusion(p.isOpen);
   const isWslNative = typeof localStorage !== "undefined" && Boolean(localStorage.getItem("acp_wsl_native_distro"));
   const wslDistro = typeof localStorage !== "undefined" ? localStorage.getItem("acp_wsl_native_distro") : null;
   // 过滤掉应用安装目录与 WSL /mnt/... 挂载路径

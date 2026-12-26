@@ -3,6 +3,7 @@ import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { X, Cpu, RefreshCw, Ban } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import { providersRpc } from "@/lib/universal-api";
 import { useProvidersQuery, invalidateProviders } from "@/lib/acp-queries";
 
@@ -24,6 +25,7 @@ interface ProviderRow {
 }
 
 export const ProvidersModal: React.FC<ProvidersModalProps> = ({ isOpen, onClose, agentId }) => {
+  useBrowserOcclusion(isOpen);
   const qc = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
   const [editing, setEditing] = useState<Record<string, { apiType: string; baseUrl: string; headers: string }>>({});

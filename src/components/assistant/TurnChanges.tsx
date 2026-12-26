@@ -14,6 +14,7 @@ import { previewTurnEdit, undoTurnEdit, type turnEdits } from "@/lib/turn-edits"
 import { gitFile } from "@/lib/universal-api";
 import { useGitStatusQuery, invalidateGit } from "@/lib/acp-queries";
 import { useStudioStore } from "@/stores/useStudioStore";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import { FileDiff, parseUnifiedDiff, type FileDiffLine } from "@/components/primitives/FileDiff";
 
 function errorMessage(err: unknown): string {
@@ -94,6 +95,7 @@ export const TurnChanges: React.FC<TurnChangesProps> = (props) => {
 };
 
 const TurnChangesBody: React.FC<TurnChangesProps> = ({ open, onClose, cwd, files, edits }) => {
+  useBrowserOcclusion(open);
   const qc = useQueryClient();
   const [msg, setMsg] = useState<string | null>(null);
   const [expandedFile, setExpandedFile] = useState<string | null>(null);

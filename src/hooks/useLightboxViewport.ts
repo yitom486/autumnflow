@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { PointerEvent as ReactPointerEvent } from "react";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 
 /** Shared canvas controls for image and Mermaid previews. */
 export function useLightboxViewport(onClose: () => void) {
+  useBrowserOcclusion(true);
   const canvasRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   const [scale, setScale] = useState(1);
