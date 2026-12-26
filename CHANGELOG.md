@@ -11,7 +11,20 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.3.17] - 2026-12-26
+
+### Added
 - **外部 MCP 冷启动有界就绪等待**：在支持会话级实时 MCP 状态探测的运行时（`codex-native` / `claude-sdk`）上，`ManagedAgentRuntime.openSession()` 会在注入全局/项目/会话级外部 MCP 后轮询等待其离开 `starting`/`pending`/`connecting`/`initializing` 并完成注册（默认上限 5 秒，可通过 `AUTUMNFLOW_MCP_READY_TIMEOUT_MS` 调整或置 `0` 关闭），超时仅记录告警不阻塞对话，纯内置 `studio-ui` 会话零额外开销，消除冷启动首轮工具目录尚未收敛的竞态。
+- **内置浏览器高频交互与 Agent 动作补齐**：
+  - 为 `WebContentsView` 注册原生右键菜单（导航、剪贴板、新标签打开/复制链接、系统浏览器打开、检查元素与开关 DevTools）；工具栏新增 DevTools 开关、页面独立缩放（50%–200%）、页内查找条（`Ctrl/Cmd+F`）、加载中停止按钮、一键复制网址、系统浏览器打开及空状态最近访问地址快捷入口。
+  - 控制台抽屉新增「全部 / 错误 / 警告 / 网络」级别筛选与「发给对话」按钮，一键将页面报错注入当前 Agent 输入框排查。
+  - Studio MCP 浏览器工具新增 `browser_hover`（悬停触发悬浮菜单/Tooltip）与 `browser_wait_for`（等待文本/选择器出现或隐藏）。
+### Fixed
+- **内置浏览器 Linux Wayland 防空白、弹窗遮挡与缩放对齐**：
+  - `DesktopBrowserManager` 在首次挂载、显隐切换、`did-finish-load` 及 GPU 重启/系统唤醒重绘时执行跨帧异步重绘与 `invalidate()`，缓解 Linux Wayland/Ozone 下 `WebContentsView` 首帧或重显空白；同步按主窗口 `webContents.getZoomFactor()` 换算停靠视口坐标，修正窗口缩放后的视图错位。
+  - 新增统一的浏览器遮挡引用计数（`useBrowserOcclusion`），覆盖所有 shadcn `Dialog`、全屏模态框、图片/Mermaid 灯箱、展开态 Artifact 与浮动终端，彻底避免原生 Chromium 穿透盖住浮层；监听 `did-fail-load` 与 `render-process-gone`，提供可见报错横幅与崩溃恢复页。
+  - 同步优化邻近预览体验：HTML 文件预览跳内置浏览器时自动将新标签绑定至当前会话；图片/SVG 预览支持 `Ctrl/Cmd+滚轮` 缩放、放大后拖拽平移与双击切换适应/100%。
 
 ## [0.3.16] - 2026-12-25
 
@@ -773,7 +786,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.16...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.17...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -816,3 +829,4 @@
 [0.3.13]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.13
 [0.3.14]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.14
 [0.3.16]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.16
+[0.3.17]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.17
