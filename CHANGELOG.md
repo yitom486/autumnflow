@@ -12,6 +12,17 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.19] - 2026-12-28
+
+### Changed
+- **GenUI 启发式提示词与 MCP Schema 对等可见性升级**：
+  - 将 `CLIENT_GENERATIVE_UI_HINT`、`STUDIO_MCP_INSTRUCTIONS`、`studio-tools` 及内置 `generative-ui` 技能全面改写为「形式服从内容结构」的启发式引导，移除单一 `Slider + Metric` 示例锚定与流程图惯性，保持开放性与自由组合空间；同步补齐内置浏览器 `browser_hover` / `browser_wait_for` 指引。
+  - `present_gen_ui` 的 `spec` schema 放宽为 `object | array | string` 并内联五大原语族（对比/表格、图表/热力图、分层导览、信息/视觉、0ms 本地交互控件）紧凑速查表，让模型在 `tools/list` 即可直观看到全部 34 种声明式 GenUI 原语。
+### Added
+- **GenUI 顶层数组与无显式 `root` 流式简写支持**：
+  - `normalizeGenUiSpec` 新增支持顶层组件数组 `[ { type, ... }, ... ]` 及 `{ title, state?, spec: [...] }` 外层数组写法并自动包入 `Stack`。
+  - `parseGenUiStream` 支持顶层 JSON 数组流，且在无显式 `root` 的多行 JSONL 中自动收敛或包裹同级顶层元素，不再静默丢弃第 2..N 个组件。
+
 ## [0.3.18] - 2026-12-26
 
 ### Added
