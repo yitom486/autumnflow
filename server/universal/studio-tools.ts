@@ -48,9 +48,9 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
     name: "present_gen_ui",
     title: "声明式 GenUI 视图",
-    summary: "34 种组件 + 0ms 本地计算 + 图表/热力图/对比/测验/滑块交互视图",
+    summary: "34 种主题自适应原语自由组合：对比 / 图表 / 热力图 / 分层导览 / 0ms 交互控件",
     description:
-      "【声明式 GenUI】用于交互式参数模拟器（0ms 本地 computed，查表优先用数组下标或 pick()）、图表/热力图分析面板、多维对比矩阵或测验（普通文本/简单列表请直接用 Markdown）。spec 传扁平 `{ root, elements, state?, computed?, sharedScope? }`，常用组件：Stack/Grid/Card/Tabs/Metric/Compare/Table/Heatmap/Chart/Timeline/Tree/Slider/Switch/Select/Checklist/Quiz/ActionChips/SvgVisual；也可直接在正文输出 ```gen-ui JSONL 代码块边流边画。",
+      "【开放式声明式 GenUI】34 种主题自适应原语可自由组合表达对比、数据图表、分层导览、知识拆解或 0ms 本地交互体验（纯文本最清晰时直接写 Markdown）。支持单组件 `{ type, ... }`、组件数组/嵌套树或扁平 `{ root, elements, state?, computed?, sharedScope? }`，也可在正文流式输出 ```gen-ui 代码块。",
   },
   {
     name: "patch_gen_ui",
@@ -62,9 +62,9 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
     name: "show_interactive_card",
     title: "富交互卡片",
-    summary: "决策 / 清单 / 指标 / 表单四类结构化卡片",
+    summary: "决策 / 清单 / 指标 / 表单四类轻量结构化卡片",
     description:
-      "【轻量结构化卡片】用于已准备好完整数据的 4 类固定场景：>=2 个 options 的方案决策(decision)、>=1 个 items 的核对清单(checklist)、>=1 个 metrics 的指标看板，或 >=1 个 fields 的表单(form)。严禁用它做权限审批或空数据调用。",
+      "【轻量结构化卡片】用于快速呈现已备齐数据的四类固定卡片：方案抉择(decision, >=2 options)、核对清单(checklist, >=1 items)、指标看板(metrics, >=1 metrics)或轻量表单(form, >=1 fields)；权限审批始终走原生 ACP request_permission。",
   },
   {
     name: "render_editorial_diagram",
@@ -76,9 +76,9 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
     name: "render_react_sandbox",
     title: "组件沙箱",
-    summary: "React / HTML 交互原型隔离预览",
+    summary: "React / HTML 自由交互原型与定制动态可视化",
     description:
-      "【动态组件沙箱原型】仅当声明式组件不足以表达定制交互动画、复杂前端原型或独立小工具时调用，服务端预编译 TSX 并自动注入宿主深浅主题变量。",
+      "【自由交互沙箱】当需要高度定制的动态可视化、交互演示、画布实验或独立微工具时使用，服务端预编译 TSX/HTML 并自动注入宿主深浅主题变量。",
   },
   {
     name: "prompt_form",

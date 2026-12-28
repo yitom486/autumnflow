@@ -476,11 +476,28 @@ export function normalizeGenUiSpec(raw: unknown): GenUiNormalizeResult {
   const diagnostics: GenUiDiagnostic[] = [];
   const warnings: GenUiDiagnostic[] = [];
 
+  if (Array.isArray(raw)) {
+    if (raw.length === 0) {
+      return {
+        ok: false,
+        error: "GenUI spec 数组为空",
+        diagnostics: [{ path: "$", message: "期望至少包含 1 个组件节点" }],
+      };
+    }
+    return normalizeGenUiSpec({ elements: raw });
+  }
+
   if (!isPlainGenUiObject(raw)) {
     return {
       ok: false,
-      error: "GenUI spec 必须是 JSON 对象",
-      diagnostics: [{ path: "$", message: "期望对象 { root, elements }", hint: "传入包含 root 和 elements 的对象" }],
+      error: "GenUI spec 必须是 JSON 对象或组件数组",
+      diagnostics: [
+        {
+          path: "$",
+          message: "期望对象 { root, elements }、单个组件 { type, ... } 或组件数组 [...]",
+          hint: "可直接传入单个组件对象、组件数组，或包含 root 和 elements 的对象",
+        },
+      ],
     };
   }
 
@@ -508,7 +525,22 @@ export function normalizeGenUiSpec(raw: unknown): GenUiNormalizeResult {
     };
   }
 
-  // Unwrap `{ spec: { ... } }` if caller passed outer envelope directly
+  // Unwrap `{ spec: { ... } }` or `{ spec: [...] }` if caller passed outer envelope directly
+  if (Array.isArray(raw.spec)) {
+    if (raw.spec.length === 0) {
+      return {
+        ok: false,
+        error: "GenUI spec 数组为空",
+        diagnostics: [{ path: "spec", message: "期望至少包含 1 个组件节点" }],
+      };
+    }
+    return normalizeGenUiSpec({
+      elements: raw.spec,
+      state: raw.state ?? raw.initialState,
+      computed: raw.computed,
+      sharedScope: raw.sharedScope ?? raw.shared_scope,
+    });
+  }
   const source = isPlainGenUiObject(raw.spec) ? raw.spec : raw;
   const elements: Record<string, GenUiElement> = {};
   const counter = { next: 1 };

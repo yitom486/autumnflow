@@ -112,6 +112,24 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
+function tryParseJsonArray(raw: string): unknown[] | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith("[")) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return Array.isArray(parsed) ? parsed : null;
+  } catch {
+    const fixed = escapeControlCharsInJsonStrings(trimmed);
+    if (fixed === trimmed) return null;
+    try {
+      const parsed: unknown = JSON.parse(fixed);
+      return Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  }
+}
+
 /** Extract top-level balanced `{ ... }` objects from a potentially multi-line JSONL stream. */
 function extractJsonObjects(raw: string): Record<string, unknown>[] {
   const objects: Record<string, unknown>[] = [];
@@ -182,6 +200,30 @@ export function parseGenUiStream(
     };
   }
 
+  // Fast path: top-level JSON array of components `[ { type: ... }, ... ]`
+  const wholeArray = tryParseJsonArray(trimmed);
+  if (wholeArray) {
+    const norm = normalizeGenUiSpec(wholeArray);
+    if (norm.ok) {
+      return {
+        spec: norm.value,
+        title: defaultTitle,
+        elementCount: Object.keys(norm.value.elements).length,
+        appliedLines: 1,
+        diagnostics: norm.warnings ?? [],
+        failed: false,
+      };
+    }
+    return {
+      spec: null,
+      title: defaultTitle,
+      elementCount: 0,
+      appliedLines: 0,
+      diagnostics: norm.diagnostics,
+      failed: closed,
+    };
+  }
+
   // Fast path: single complete JSON spec/envelope
   const whole = tryParseJsonObject(trimmed);
   if (whole && (whole.spec !== undefined || whole.elements !== undefined || whole.type !== undefined)) {
@@ -235,8 +277,10 @@ export function parseGenUiStream(
   let chrome: GenUiChrome | undefined;
   let submitLabel: string | undefined;
   let rootId: string | undefined;
+  let explicitRootDeclared = false;
   let sharedScope: string | undefined;
   const elements: Record<string, GenUiElement> = {};
+  const topLevelStreamIds: string[] = [];
   const state: Record<string, unknown> = {};
   const computed: Record<string, string> = {};
   const diagnostics: GenUiDiagnostic[] = [];
@@ -262,6 +306,7 @@ export function parseGenUiStream(
     }
     if (typeof obj.root === "string" && obj.root.trim() && obj.root.length <= GEN_UI_MAX_ID_CHARS) {
       rootId = obj.root.trim();
+      explicitRootDeclared = true;
     }
     const maybeScope = normalizeGenUiSharedScope(obj.sharedScope ?? obj.shared_scope);
     if (maybeScope) sharedScope = maybeScope;
@@ -293,7 +338,10 @@ export function parseGenUiStream(
         `line[${idx}]`,
         0,
       );
-      if (assigned && !rootId) rootId = assigned;
+      if (assigned) {
+        topLevelStreamIds.push(assigned);
+        if (!rootId) rootId = assigned;
+      }
     }
   }
 
@@ -310,6 +358,29 @@ export function parseGenUiStream(
       diagnostics,
       failed: closed,
     };
+  }
+
+  // When a model streams multiple standalone top-level elements without an explicit
+  // `root` container (e.g. a Metric row followed by a Chart), auto-wrap the unreferenced
+  // top-level elements in a Stack so none are silently dropped.
+  if (!explicitRootDeclared && topLevelStreamIds.length > 1) {
+    const referenced = new Set<string>();
+    for (const el of Object.values(elements)) {
+      if (Array.isArray(el.children)) {
+        for (const cid of el.children) referenced.add(cid);
+      }
+    }
+    const orphanRoots = topLevelStreamIds.filter((id) => !referenced.has(id));
+    if (orphanRoots.length > 1) {
+      let autoRoot = "__stream_root";
+      while (Object.prototype.hasOwnProperty.call(elements, autoRoot)) {
+        autoRoot = `__stream_root_${counter.next++}`;
+      }
+      elements[autoRoot] = { type: "Stack", props: { gap: "md" }, children: orphanRoots };
+      rootId = autoRoot;
+    } else if (orphanRoots.length === 1) {
+      rootId = orphanRoots[0]!;
+    }
   }
 
   const effectiveRoot =

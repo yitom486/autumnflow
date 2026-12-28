@@ -184,4 +184,57 @@ describe("Studio MCP and ACP tool messages", () => {
       await client.close();
     }
   });
+
+  it("accepts array and shorthand specs in present_gen_ui and exposes primitive families in tool schema", async () => {
+    const info = await startMcpUiServer(0);
+    const transport = new StreamableHTTPClientTransport(new URL(info.url));
+    const client = new Client({ name: "genui-shorthand-test", version: "1.0.0" });
+    try {
+      await client.connect(transport);
+
+      const tools = await client.listTools();
+      const genUiTool = tools.tools.find((t) => t.name === "present_gen_ui");
+      expect(genUiTool).toBeDefined();
+      const specProp = (
+        genUiTool?.inputSchema as { properties?: Record<string, { description?: string }> }
+      )?.properties?.spec;
+      expect(specProp?.description).toContain("Compare");
+      expect(specProp?.description).toContain("Chart");
+      expect(specProp?.description).toContain("Tabs");
+      expect(specProp?.description).toContain("Heatmap");
+
+      const arrayRes = await client.callTool({
+        name: "present_gen_ui",
+        arguments: {
+          title: "多维对比视图",
+          spec: [
+            {
+              type: "Compare",
+              items: [
+                { title: "方案 A", pros: ["简洁"] },
+                { title: "方案 B", pros: ["扩展强"] },
+              ],
+            },
+            {
+              type: "Chart",
+              chartType: "bar",
+              categories: ["吞吐", "延迟"],
+              series: [{ name: "A", data: [80, 12] }],
+            },
+          ],
+        },
+      });
+      expect(arrayRes.isError).not.toBe(true);
+      const structured = arrayRes.structuredContent as {
+        kind?: string;
+        spec?: { root?: string; elements?: Record<string, { type: string; children?: string[] }> };
+      };
+      expect(structured.kind).toBe("gen-ui");
+      const root = structured.spec?.root ? structured.spec.elements?.[structured.spec.root] : undefined;
+      expect(root?.type).toBe("Stack");
+      expect(root?.children).toHaveLength(2);
+    } finally {
+      await client.close();
+    }
+  });
 });

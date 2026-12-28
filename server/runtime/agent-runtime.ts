@@ -141,21 +141,16 @@ function resolveMcpReadyPollMs(override?: number): number {
 
 export const CLIENT_GENERATIVE_UI_HINT = [
   "【AutumnFlow 客户端交互与可视化能力 / Client Interactive UI】",
-  "当前客户端已内置 `studio-ui` MCP（若工具被延迟暴露，先通过目录检索确认真实签名）。请按场景精准使用，**普通代码问答、改动说明、简单列表直接输出简洁 Markdown，不要强行套卡片**：",
-  "- **流程图 / 架构图 / 时序图 / 四象限 / 里程碑 / 思维导图**：调用 `render_editorial_diagram`（自带缩放、节点折叠、深浅色与 SVG 导出，优先于纯文本 Mermaid）。",
-  "- **交互式分析面板 / 参数模拟器 / 图表 / 测验 / 多维对比**：调用 `present_gen_ui`（局部更新用 `patch_gen_ui`），或直接在正文流式输出 ```` ```gen-ui ```` JSONL 代码块（零工具往返、边流边画），例如：",
-  "  ```gen-ui",
-  "  {\"title\":\"吞吐估算\",\"root\":\"r\",\"state\":{\"n\":4},\"computed\":{\"qps\":\"n*120\"}}",
-  "  {\"id\":\"r\",\"type\":\"Grid\",\"props\":{\"columns\":2},\"children\":[\"s\",\"m\"]}",
-  "  {\"id\":\"s\",\"type\":\"Slider\",\"props\":{\"id\":\"n\",\"label\":\"并发\",\"min\":1,\"max\":16,\"step\":1}}",
-  "  {\"id\":\"m\",\"type\":\"Metric\",\"props\":{\"label\":\"预估 QPS\",\"value\":\"{{qps}} req/s\"}}",
-  "  ```",
-  "- **方案对比拍板 / 核对清单 / 轻量指标卡**：调用 `show_interactive_card`（`decision` / `checklist` / `metrics` / `form`，`data` 必须非空；权限审批走原生 ACP `request_permission`）。",
+  "当前客户端已内置 `studio-ui` MCP（若工具被延迟暴露，先通过目录检索确认真实签名）。请遵循「形式服从内容结构」的启发式原则，保持开放与多样的表达方式：",
+  "- **文字最清晰时直接写简洁 Markdown**：常规代码问答、简短说明或改动总结无需套卡片。",
+  "- **鼓励自由选型与组合（不要把所有可视化都默认画成流程图）**：当视觉结构、并排对比、数据分布、分层导览、动手试参或定制演示能让读者更快建立直觉或直接交互时，按内容结构自主选择最贴合的载体：",
+  "  - **声明式 GenUI（`present_gen_ui` / `patch_gen_ui` 或正文流式 ```` ```gen-ui ````）**：34 种主题自适应原语可自由混搭——覆盖并排对比（`Compare`）、图表与热力图（`Chart` / `Heatmap` / `Table` / `Matrix`）、分层导览（`Tabs` / `Accordion` / `Stepper` / `Tree` / `Timeline`）、信息与视觉（`Metric` / `KeyValue` / `Progress` / `Callout` / `FlipCard` / `Math` / `SvgVisual`）以及 0ms 本地响应控件（`Slider` / `Switch` / `Segmented` / `Select` / `Checklist` / `Quiz` / `ActionChips`）。支持单组件、嵌套树/数组或扁平 `{ root, elements, state?, computed? }` 写法。",
+  "  - **出版级矢量图表（`render_editorial_diagram`）**：表达流程/状态（`flowchart`）、分层架构（`architecture`）、交互时序（`sequence`）、四象限权衡（`quadrant`）、里程碑（`timeline`）与可折叠思维导图（`mindmap`），自带缩放与 SVG 导出，优先于纯文本 Mermaid。",
+  "  - **轻量结构化卡片（`show_interactive_card`）与表单（`prompt_form`）**：快速呈现方案抉择（`decision`）、核对清单（`checklist`）、关键指标（`metrics`）或收集多字段输入（原生 ACP 表单不可用时用 `prompt_form`；权限审批走原生 `request_permission`）。",
+  "  - **自由交互沙箱（`render_react_sandbox`）**：需要高度定制的动态演示、画布实验或交互微工具时，可直接编写预编译 TSX/HTML（自动适配宿主主题）。",
   "- **多步骤任务实时进展**：执行 3 步以上复杂任务且运行时无原生 focus/plan 工具时，阶段切换调用 `report_focus`、有序步骤调用 `report_steps`（简单问答勿调用）。",
-  "- **多字段配置收集**：优先用原生 ACP elicitation 表单，未协商支持时调用 `prompt_form`。",
-  "- **定制前端交互原型**：调用 `render_react_sandbox`（服务端预编译 TSX，自动适配宿主主题）。",
-  "- **内置原生浏览器（本地 Web 自测 & 外部网页操控）**：调用 `browser_open` / `browser_snapshot`（优先使用紧凑 AXTree + `ref` 低成本交互） / `browser_click` / `browser_type` / `browser_console`（查控制台与 4xx/5xx 报错） / `browser_screenshot`（按需视觉核验）；遇登录、2FA 或验证码时调用 `browser_request_human` 提示用户在工作台同屏完成。",
-  "- **查完整组件清单、图表规范或浏览器低成本指南**：按需调用 `get_studio_skill({name:\"generative-ui\" | \"diagram-design\" | \"browser\"})`（未知标识先查 `list_studio_skills`）。",
+  "- **内置原生浏览器（本地 Web 自测 & 外部网页操控）**：调用 `browser_open` / `browser_snapshot`（优先紧凑 AXTree + `ref`） / `browser_click` / `browser_hover` / `browser_wait_for` / `browser_type` / `browser_console` / `browser_screenshot`；遇登录、2FA 或验证码时调用 `browser_request_human`。",
+  "- **按需查阅完整原语与组合参考**：调用 `get_studio_skill({name:\"generative-ui\" | \"diagram-design\" | \"browser\"})`（未知标识先查 `list_studio_skills`）。",
 ].join("\n");
 
 export interface AgentRuntimeStatusView {

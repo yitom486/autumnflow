@@ -128,6 +128,76 @@ describe("GenUI contract & forgiving parser", () => {
     expect(oversized.value.elements.plot?.props?.svg).toBe(oversizedSvg);
     expect(oversized.warnings?.some((w) => w.message.includes("SvgVisual 体积超过"))).toBe(true);
   });
+
+  it("accepts top-level component arrays, envelope array specs, and nested Tabs with Compare/Table children", () => {
+    const arrRes = normalizeGenUiSpec([
+      { type: "Metric", label: "吞吐", value: "120k/s" },
+      {
+        type: "Chart",
+        chartType: "bar",
+        categories: ["A", "B"],
+        series: [{ name: "耗时", data: [12, 28] }],
+      },
+    ]);
+    expect(arrRes.ok).toBe(true);
+    if (!arrRes.ok) return;
+    const rootEl = arrRes.value.elements[arrRes.value.root];
+    expect(rootEl?.type).toBe("Stack");
+    expect(rootEl?.children).toHaveLength(2);
+    expect(arrRes.value.elements[rootEl!.children![0]!]?.type).toBe("Metric");
+    expect(arrRes.value.elements[rootEl!.children![1]!]?.type).toBe("Chart");
+
+    const envArrRes = normalizeGenUiSpec({
+      title: "方案总览",
+      state: { mode: "fast" },
+      spec: [
+        { type: "Callout", content: "概要说明" },
+        { type: "Metric", label: "模式", value: "{{mode}}" },
+      ],
+    });
+    expect(envArrRes.ok).toBe(true);
+    if (!envArrRes.ok) return;
+    expect(envArrRes.value.state).toEqual({ mode: "fast" });
+    expect(envArrRes.value.elements[envArrRes.value.root]?.children).toHaveLength(2);
+
+    const tabsRes = normalizeGenUiSpec({
+      type: "Tabs",
+      items: [
+        { id: "cmp", label: "对比" },
+        { id: "tbl", label: "明细" },
+      ],
+      children: [
+        {
+          type: "Compare",
+          items: [
+            { title: "方案 A", pros: ["轻量"] },
+            { title: "方案 B", pros: ["高扩展"] },
+          ],
+        },
+        {
+          type: "Table",
+          columns: ["维度", "A", "B"],
+          rows: [["复杂度", "低", "中"]],
+        },
+      ],
+    });
+    expect(tabsRes.ok).toBe(true);
+    if (!tabsRes.ok) return;
+    const tabsRoot = tabsRes.value.elements[tabsRes.value.root];
+    expect(tabsRoot?.type).toBe("Tabs");
+    expect(tabsRoot?.children).toHaveLength(2);
+    expect(tabsRes.value.elements[tabsRoot!.children![0]!]?.type).toBe("Compare");
+    expect(tabsRes.value.elements[tabsRoot!.children![1]!]?.type).toBe("Table");
+
+    const emptyArr = normalizeGenUiSpec([]);
+    expect(emptyArr.ok).toBe(false);
+    if (!emptyArr.ok) {
+      expect(emptyArr.error).toContain("数组为空");
+    }
+
+    const emptyEnvArr = normalizeGenUiSpec({ title: "空视图", spec: [] });
+    expect(emptyEnvArr.ok).toBe(false);
+  });
 });
 
 describe("GenUI streaming JSONL & multiline JSON parser", () => {
@@ -144,6 +214,51 @@ describe("GenUI streaming JSONL & multiline JSON parser", () => {
     expect(parsed.title).toBe("实时估算");
     expect(parsed.spec).not.toBeNull();
     expect(parsed.elementCount).toBe(2);
+  });
+
+  it("parses top-level JSON arrays and auto-wraps multiple rootless JSONL elements into a Stack", () => {
+    const arrayRaw = JSON.stringify([
+      { type: "Metric", label: "内存", value: "2.4 MiB" },
+      { type: "Progress", label: "CPU", value: 18, max: 100 },
+    ]);
+    const fromArray = parseGenUiStream(arrayRaw, { closed: true });
+    expect(fromArray.failed).toBe(false);
+    expect(fromArray.spec).not.toBeNull();
+    const arrRoot = fromArray.spec!.elements[fromArray.spec!.root];
+    expect(arrRoot?.type).toBe("Stack");
+    expect(arrRoot?.children).toHaveLength(2);
+
+    const rootlessJsonl = [
+      '{"title":"分步排查"}',
+      '{"id":"s1","type":"Stepper","steps":[{"title":"定位","status":"done"},{"title":"验证","status":"active"}]}',
+      '{"id":"a1","type":"Accordion","items":[{"title":"常见原因","content":"检查端口占用"}]}',
+    ].join("\n");
+    const fromRootless = parseGenUiStream(rootlessJsonl, { closed: true });
+    expect(fromRootless.failed).toBe(false);
+    expect(fromRootless.title).toBe("分步排查");
+    const wrappedRoot = fromRootless.spec!.elements[fromRootless.spec!.root];
+    expect(wrappedRoot?.type).toBe("Stack");
+    expect(wrappedRoot?.children).toEqual(["s1", "a1"]);
+
+    // Bottom-up JSONL without explicit root selects the sole unreferenced container as root
+    const bottomUpJsonl = [
+      '{"id":"m1","type":"Metric","label":"A","value":"1"}',
+      '{"id":"m2","type":"Metric","label":"B","value":"2"}',
+      '{"id":"grid","type":"Grid","columns":2,"children":["m1","m2"]}',
+    ].join("\n");
+    const fromBottomUp = parseGenUiStream(bottomUpJsonl, { closed: true });
+    expect(fromBottomUp.failed).toBe(false);
+    expect(fromBottomUp.spec?.root).toBe("grid");
+
+    // Explicit root is strictly preserved even if extra orphan elements exist
+    const explicitRootJsonl = [
+      '{"title":"显式根","root":"m1"}',
+      '{"id":"m1","type":"Metric","label":"主指标","value":"42"}',
+      '{"id":"extra","type":"Text","content":"未挂载"}',
+    ].join("\n");
+    const fromExplicit = parseGenUiStream(explicitRootJsonl, { closed: true });
+    expect(fromExplicit.failed).toBe(false);
+    expect(fromExplicit.spec?.root).toBe("m1");
   });
 
   it("auto-escapes raw multiline newlines inside JSON strings (e.g. SvgVisual)", () => {

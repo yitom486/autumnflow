@@ -105,10 +105,16 @@ export function registerPresentationTools(registerStudioTool: RegisterStudioTool
           .describe("外框样式：card（默认带标题栏）、minimal（轻量）、bare（无外框）"),
         submitLabel: z.string().optional().describe("可选默认提交按钮文案"),
         spec: z
-          .union([z.record(z.string(), z.unknown()), z.string()])
+          .union([z.record(z.string(), z.unknown()), z.array(z.unknown()), z.string()])
           .describe(
-            "扁平声明式 GenUI 规格对象：{ root, elements, state?, computed?, sharedScope? }（也兼容嵌套树或 JSON 字符串）。最小示例：" +
-              '{"root":"r","state":{"n":4},"computed":{"qps":"n*120"},"elements":{"r":{"type":"Grid","props":{"columns":2},"children":["s","m"]},"s":{"type":"Slider","props":{"id":"n","label":"并发","min":1,"max":16,"step":1}},"m":{"type":"Metric","props":{"label":"吞吐","value":"{{qps}} req/s"}}}}',
+            "声明式 GenUI 规格，支持三种写法（均兼容 JSON 字符串）：\n" +
+              "1) 单组件简写：`{ type, ...props }`；2) 组件数组或嵌套树：`[ { type, ... }, ... ]`；3) 带状态的扁平图：`{ root, elements, state?, computed?, sharedScope? }`。\n" +
+              "常用原语字段速查（可自由组合，字段写在 props 或节点顶层均可）：\n" +
+              '- 对比/表格: Compare { items:[{ title, subtitle?, badge?, pros?:[], cons?:[], metrics?:[{ label, value }] }] }; Table/Matrix { columns:[], rows:[[]] }\n' +
+              '- 图表/热力图: Chart { chartType:"bar"|"stackedBar"|"horizontalBar"|"line"|"area"|"donut"|"pie", title?, categories?:[], series?:[{ name, data:[] }] 或 data:[{ label, value }] }; Heatmap { values:number[][], rowLabels?, colLabels?, scale?:"sequential"|"diverging" }\n' +
+              '- 分层导览: Tabs { items:[{ id, label, content? }], children?:[...] }; Accordion { items:[{ title, content }] }; Stepper { steps:[{ title, description?, status? }] }; Tree { nodes:[{ label, detail?, children? }] }; Timeline { items:[{ time?, title, description?, status? }] }\n' +
+              '- 信息/视觉: Stack { direction?:"vertical"|"horizontal", gap? }; Grid { columns:1..4 }; Card { title?, description? }; Metric { label, value, delta?, tone? }; KeyValue { items:[{ key, value }] }; Progress { label, value, max? }; Callout { title?, content, tone? }; FlipCard { front, back }; Math { formula }; SvgVisual { svg, title? }\n' +
+              '- 交互控件（配合 state + computed 实现 0ms 本地响应）: Slider { id, label, min, max, step }; Switch { id, label }; Segmented/Select { id, label?, options:[] }; Checklist { id, items:[] }; Quiz { question, options:[], answer, explanation? }; ActionChips { items:[{ label, prompt }] }',
           ),
       },
     },
