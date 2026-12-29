@@ -41,7 +41,7 @@ import { TerminalContextChip } from "./TerminalContextChip";
 import { terminalContext } from "../../../shared/terminal-context";
 import { ACP_INSERT_SNIPPET_EVENT, ACP_COMPOSER_DROP_EVENT, formatSnippetPrompt, type CodeSnippetPayload, type ComposerDropPayload } from "@/lib/composer-bridge";
 import { useWorkbenchStore } from "@/stores/useWorkbenchStore";
-import { getWorkspaceEnv, useActiveSession, useStudioStore, type QueuedPrompt } from "@/stores/useStudioStore";
+import { activeKey, getWorkspaceEnv, sessionOf, useActiveSession, useStudioStore, type QueuedPrompt, type SessionKey } from "@/stores/useStudioStore";
 
 type JsonRecord = Record<string, unknown>;
 
@@ -207,8 +207,29 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
   // 输入框的文本以 store 里的草稿为准（按会话存）：显示、发送、命令/引用插入都读它。
   // 这样没有"把文本写回输入框"的时序问题，也不会打断输入法组词。
   // 草稿是当前会话自己的：切走再切回来还在。
+  const viewKey = useStudioStore(activeKey);
   const composerText = useActiveSession((b) => b.draft);
-  const setComposerText = (text: string) => useStudioStore.getState().setDraft(text);
+  const setComposerText = (text: string, key?: SessionKey) =>
+    useStudioStore.getState().setDraft(text, key);
+  const attachmentsRef = useRef(p.attachments);
+  attachmentsRef.current = p.attachments;
+  const setAttachmentsPropRef = useRef(p.setAttachments);
+  setAttachmentsPropRef.current = p.setAttachments;
+  const appendAttachmentsForKey = (targetKey: SessionKey, extra: Attachment[]) => {
+    if (extra.length === 0) return;
+    const store = useStudioStore.getState();
+    if (activeKey(store) === targetKey) {
+      setAttachmentsPropRef.current([...attachmentsRef.current, ...extra]);
+    } else {
+      const prev = sessionOf(store, targetKey).attachments;
+      store.setAttachments([...prev, ...extra], targetKey);
+    }
+  };
+  const updateDraftForKey = (targetKey: SessionKey, updater: (cur: string) => string) => {
+    const store = useStudioStore.getState();
+    const cur = sessionOf(store, targetKey).draft;
+    store.setDraft(updater(cur), targetKey);
+  };
   const canCancel = useAuiState((s) => s.composer.canCancel);
   const fileRef = useRef<HTMLInputElement>(null);
   const [slashOpen, setSlashOpen] = useState(false);
@@ -238,14 +259,32 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
   const localMenuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    if (!localMenuOpen) return;
     const handleOutside = (e: MouseEvent) => {
       if (localMenuRef.current && !localMenuRef.current.contains(e.target as Node)) {
         setLocalMenuOpen(false);
       }
     };
-    if (localMenuOpen) document.addEventListener("mousedown", handleOutside);
-    return () => document.removeEventListener("mousedown", handleOutside);
+    const handleKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setLocalMenuOpen(false);
+    };
+    document.addEventListener("mousedown", handleOutside);
+    document.addEventListener("keydown", handleKey);
+    return () => {
+      document.removeEventListener("mousedown", handleOutside);
+      document.removeEventListener("keydown", handleKey);
+    };
   }, [localMenuOpen]);
+
+  // Dismiss transient popovers and alerts when switching conversations so menus
+  // never remain open pointing at the departing session's workspace/controls.
+  useEffect(() => {
+    setMoreOpen(false);
+    setLocalMenuOpen(false);
+    setSlashOpen(false);
+    setMentionOpen(false);
+    setNotice(null);
+  }, [viewKey]);
 
   const handleOpenFolder = () => {
     setLocalMenuOpen(false);
@@ -326,11 +365,12 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
   const applyMention = async (filePath: string) => {
     const cwd = p.currentWorkspace;
     if (!cwd) return;
+    const targetKey = activeKey(useStudioStore.getState());
     setMentionOpen(false);
     try {
       const f = await readWorkspaceFile(cwd, filePath);
-      p.setAttachments([...p.attachments, { ...buildMentionAttachment(f), mention: { path: filePath, kind: "file" } }]);
-      setComposerText(applyMentionInsert(composerText, filePath));
+      appendAttachmentsForKey(targetKey, [{ ...buildMentionAttachment(f), mention: { path: filePath, kind: "file" } }]);
+      updateDraftForKey(targetKey, (cur) => applyMentionInsert(cur, filePath));
     } catch (err: unknown) {
       alert(`引用 ${filePath} 失败: ${errorMessage(err)}`);
     }
@@ -432,9 +472,10 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     return () => clearTimeout(t);
   }, [notice]);
 
-  const handleFiles = async (files: FileList | File[] | null) => {
+  const handleFiles = async (files: FileList | File[] | null, explicitKey?: SessionKey) => {
     if (!files || files.length === 0) return;
-    const next = [...p.attachments];
+    const targetKey = explicitKey ?? activeKey(useStudioStore.getState());
+    const added: Attachment[] = [];
     const rejectedImages: string[] = [];
     const tooBig: string[] = [];
     for (const file of Array.from(files)) {
@@ -456,38 +497,43 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
           } catch (err) {
             console.debug("[AcpComposer] 图片压缩失败，已回退原图 (已忽略):", err);
           }
-          next.push({ id, name: file.name, mimeType: file.type, size, preview, block: { type: "image", data: payload, mimeType: file.type || "image/png", name: file.name || null } });
+          added.push({ id, name: file.name, mimeType: file.type, size, preview, block: { type: "image", data: payload, mimeType: file.type || "image/png", name: file.name || null } });
         } else if (kind === "text") {
           const { text } = await readFile(file, false);
-          next.push({ id, name: file.name, mimeType: file.type || "text/plain", size: file.size, block: { type: "resource", uri: `file:///${file.name}`, mimeType: file.type || "text/plain", text: text ?? "", blob: null } });
+          added.push({ id, name: file.name, mimeType: file.type || "text/plain", size: file.size, block: { type: "resource", uri: `file:///${file.name}`, mimeType: file.type || "text/plain", text: text ?? "", blob: null } });
         } else {
-          next.push({ id, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size, block: { type: "resource_link", name: file.name || null, uri: `file:///${file.name}`, mimeType: file.type || null } });
+          added.push({ id, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size, block: { type: "resource_link", name: file.name || null, uri: `file:///${file.name}`, mimeType: file.type || null } });
         }
       } catch (err: unknown) {
         alert(`附件 ${file.name} 读取失败: ${errorMessage(err)}`);
       }
     }
-    p.setAttachments(next);
+    appendAttachmentsForKey(targetKey, added);
     if (fileRef.current) fileRef.current.value = "";
     const msgs: string[] = [];
     if (rejectedImages.length) msgs.push(`${p.agentTitle || "当前智能体"} 不支持图片输入（未声明 image 能力），已忽略：${rejectedImages.join("、")}。可换用支持图片的智能体，或把图片保存到工作区后用 @ 引用路径。`);
     if (tooBig.length) msgs.push(`超过 ${OUTSIDE_FILE_MAX / 1024 / 1024}MB 的文件未添加：${tooBig.join("、")}`);
-    if (msgs.length) setNotice(msgs.join(" "));
+    if (msgs.length && activeKey(useStudioStore.getState()) === targetKey) setNotice(msgs.join(" "));
   };
 
   /** 工作区内的文件 / 文件夹 → @ 引用（文件夹最多展开 FOLDER_FILE_CAP 个文件）。 */
-  const addRefs = async (refs: DragRef[]) => {
+  const addRefs = async (refs: DragRef[], explicitKey?: SessionKey) => {
     const cwd = p.currentWorkspace;
     if (!cwd || refs.length === 0) return;
+    const targetKey = explicitKey ?? activeKey(useStudioStore.getState());
     const added: Attachment[] = [];
-    let text = composerText;
+    const labels: string[] = [];
     const notes: string[] = [];
-    const have = new Set(p.attachments.map((a) => a.mention?.path).filter(Boolean));
+    const curAttachments =
+      activeKey(useStudioStore.getState()) === targetKey
+        ? attachmentsRef.current
+        : sessionOf(useStudioStore.getState(), targetKey).attachments;
+    const have = new Set(curAttachments.map((a) => a.mention?.path).filter(Boolean));
 
     for (const r of refs) {
       // 保证用户拖入的 @引用 文本一定被记录进输入框
       const label = r.kind === "dir" ? `${r.path.replace(/\/$/, "")}/` : r.path;
-      text = `${text}${text && !/\s$/.test(text) ? " " : ""}@${label} `;
+      labels.push(label);
 
       try {
         if (r.kind === "dir") {
@@ -527,21 +573,30 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
       }
     }
 
-    if (added.length) p.setAttachments([...p.attachments, ...added]);
-    setComposerText(text);
-    if (notes.length) setNotice(notes.join("；"));
-
-    // 自动聚焦输入框
-    requestAnimationFrame(() => {
-      const textarea = document.querySelector<HTMLTextAreaElement>('textarea[data-testid="composer-input"], textarea');
-      textarea?.focus();
+    appendAttachmentsForKey(targetKey, added);
+    updateDraftForKey(targetKey, (cur) => {
+      let next = cur;
+      for (const label of labels) {
+        next = `${next}${next && !/\s$/.test(next) ? " " : ""}@${label} `;
+      }
+      return next;
     });
+    if (notes.length && activeKey(useStudioStore.getState()) === targetKey) setNotice(notes.join("；"));
+
+    // 仍在原会话时自动聚焦输入框
+    if (activeKey(useStudioStore.getState()) === targetKey) {
+      requestAnimationFrame(() => {
+        const textarea = document.querySelector<HTMLTextAreaElement>('textarea[data-testid="composer-input"], textarea');
+        textarea?.focus();
+      });
+    }
   };
 
   const processDropData = async (payload: ComposerDropPayload) => {
+    const targetKey = activeKey(useStudioStore.getState());
     const internal = (payload.internalRefs && payload.internalRefs.length) ? payload.internalRefs : getActiveDragRefs();
     if (internal && internal.length) {
-      await addRefs(internal);
+      await addRefs(internal, targetKey);
       return;
     }
     const cwd = p.currentWorkspace;
@@ -557,20 +612,21 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
       else if (isDir) outsideDirs++;
       else outside.push(file);
     });
-    if (refs.length) await addRefs(refs);
-    if (outside.length) await handleFiles(outside);
-    if (outsideDirs) setNotice(`工作区外的文件夹不能直接拖入（${outsideDirs} 个已忽略），请拖入其中的文件。`);
+    if (refs.length) await addRefs(refs, targetKey);
+    if (outside.length) await handleFiles(outside, targetKey);
+    if (outsideDirs && activeKey(useStudioStore.getState()) === targetKey) {
+      setNotice(`工作区外的文件夹不能直接拖入（${outsideDirs} 个已忽略），请拖入其中的文件。`);
+    }
     if (payload.text && !refs.length && !outside.length) {
       const plain = payload.text.trim();
       const match = plain.match(/^@([^\s]+)$/);
       if (match && cwd) {
         const rawPath = match[1].replace(/\/$/, "");
         const isDir = plain.endsWith("/");
-        await addRefs([{ path: rawPath, kind: isDir ? "dir" : "file" }]);
+        await addRefs([{ path: rawPath, kind: isDir ? "dir" : "file" }], targetKey);
         return;
       }
-      const cur = composerText;
-      setComposerText(cur ? `${cur} ${payload.text}` : payload.text);
+      updateDraftForKey(targetKey, (cur) => (cur ? `${cur} ${payload.text}` : payload.text!));
     }
   };
 
@@ -579,12 +635,13 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
     setDragOver(false);
     const dt = e.dataTransfer;
     if (!dt) return;
+    const targetKey = activeKey(useStudioStore.getState());
 
     // 1. 优先提取内部拖拽引用（自定义 MIME 或全局活动引用）
     const internal = decodeDragRefs(dt.getData(ACP_PATH_MIME));
     const activeRefs = internal.length ? internal : getActiveDragRefs();
     if (activeRefs && activeRefs.length) {
-      await addRefs(activeRefs);
+      await addRefs(activeRefs, targetKey);
       return;
     }
 
@@ -604,9 +661,11 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
       else if (isDir) outsideDirs++;
       else outside.push(file);
     });
-    if (refs.length) await addRefs(refs);
-    if (outside.length) await handleFiles(outside);
-    if (outsideDirs) setNotice(`工作区外的文件夹不能直接拖入（${outsideDirs} 个已忽略），请拖入其中的文件。`);
+    if (refs.length) await addRefs(refs, targetKey);
+    if (outside.length) await handleFiles(outside, targetKey);
+    if (outsideDirs && activeKey(useStudioStore.getState()) === targetKey) {
+      setNotice(`工作区外的文件夹不能直接拖入（${outsideDirs} 个已忽略），请拖入其中的文件。`);
+    }
 
     // 3. 兜底纯文本拖拽（如由别处拖来的 @文件路径）
     if (!refs.length && !outside.length) {
@@ -616,50 +675,59 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
         if (match && cwd) {
           const rawPath = match[1].replace(/\/$/, "");
           const isDir = plain.endsWith("/");
-          await addRefs([{ path: rawPath, kind: isDir ? "dir" : "file" }]);
+          await addRefs([{ path: rawPath, kind: isDir ? "dir" : "file" }], targetKey);
           return;
         }
-        const cur = composerText;
-        setComposerText(cur ? `${cur} ${plain}` : plain);
+        updateDraftForKey(targetKey, (cur) => (cur ? `${cur} ${plain}` : plain));
       }
     }
   };
+
+  const processDropDataRef = useRef(processDropData);
+  processDropDataRef.current = processDropData;
+  const currentWorkspaceRef = useRef(p.currentWorkspace);
+  currentWorkspaceRef.current = p.currentWorkspace;
 
   useEffect(() => {
     const handleInsertSnippet = async (e: Event) => {
       const detail = (e as CustomEvent<CodeSnippetPayload>).detail;
       if (!detail) return;
+      const targetKey = activeKey(useStudioStore.getState());
       const formatted = formatSnippetPrompt(detail);
-      const curText = composerText;
-      const newText = curText ? `${curText}\n\n${formatted}\n` : `${formatted}\n`;
-      setComposerText(newText);
+      updateDraftForKey(targetKey, (cur) => (cur ? `${cur}\n\n${formatted}\n` : `${formatted}\n`));
 
       // 如果有当前工作区并且尚未关联附件，补充附件引用
-      const cwd = detail.cwd || p.currentWorkspace;
+      const cwd = detail.cwd || currentWorkspaceRef.current;
       if (cwd && detail.path) {
-        const have = new Set(p.attachments.map((a) => a.mention?.path).filter(Boolean));
+        const curAttachments =
+          activeKey(useStudioStore.getState()) === targetKey
+            ? attachmentsRef.current
+            : sessionOf(useStudioStore.getState(), targetKey).attachments;
+        const have = new Set(curAttachments.map((a) => a.mention?.path).filter(Boolean));
         if (!have.has(detail.path)) {
           try {
             const f = await readWorkspaceFile(cwd, detail.path);
-            p.setAttachments([...p.attachments, { ...buildMentionAttachment(f), mention: { path: detail.path, kind: "file" } }]);
+            appendAttachmentsForKey(targetKey, [{ ...buildMentionAttachment(f), mention: { path: detail.path, kind: "file" } }]);
           } catch {
             // 附件添加失败不阻塞文本插入
           }
         }
       }
 
-      // 自动聚焦输入框
-      requestAnimationFrame(() => {
-        const textarea = document.querySelector<HTMLTextAreaElement>('textarea[data-testid="composer-input"], textarea');
-        textarea?.focus();
-        if (textarea) textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
-      });
+      // 仍在原会话时自动聚焦输入框
+      if (activeKey(useStudioStore.getState()) === targetKey) {
+        requestAnimationFrame(() => {
+          const textarea = document.querySelector<HTMLTextAreaElement>('textarea[data-testid="composer-input"], textarea');
+          textarea?.focus();
+          if (textarea) textarea.selectionStart = textarea.selectionEnd = textarea.value.length;
+        });
+      }
     };
 
     const handleComposerDrop = (e: Event) => {
       const detail = (e as CustomEvent<ComposerDropPayload>).detail;
       if (!detail) return;
-      void processDropData(detail);
+      void processDropDataRef.current(detail);
     };
 
     window.addEventListener(ACP_INSERT_SNIPPET_EVENT, handleInsertSnippet);
@@ -668,7 +736,7 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
       window.removeEventListener(ACP_INSERT_SNIPPET_EVENT, handleInsertSnippet);
       window.removeEventListener(ACP_COMPOSER_DROP_EVENT, handleComposerDrop);
     };
-  }, [aui, p.attachments, p.setAttachments, p.currentWorkspace]);
+  }, []);
 
   const handlePaste = (e: React.ClipboardEvent) => {
     const files = e.clipboardData?.files;

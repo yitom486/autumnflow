@@ -329,4 +329,200 @@ describe("Stage 1: beUI Motion & MessageScroller & PreviewRail", () => {
     });
     el.remove();
   });
+
+  it("cancels stick-to-bottom before jumping, realigns if content above expands mid-jump, and yields immediately to user scroll", async () => {
+    const resizeCallbacks: ResizeObserverCallback[] = [];
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        private cb: ResizeObserverCallback;
+        constructor(cb: ResizeObserverCallback) {
+          this.cb = cb;
+          resizeCallbacks.push(cb);
+        }
+        observe() {}
+        disconnect() {
+          const idx = resizeCallbacks.indexOf(this.cb);
+          if (idx >= 0) resizeCallbacks.splice(idx, 1);
+        }
+      },
+    );
+
+    const items: PreviewRailItem[] = [
+      { id: "msg-1", label: "提问 #1", description: "第一轮" },
+      { id: "msg-2", label: "提问 #2", description: "第二轮" },
+    ];
+    const order: string[] = [];
+    const onActiveChange = vi.fn();
+
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+
+    try {
+      await act(async () => {
+        root.render(
+          h(
+            MessageScroller,
+            {
+              navigation: "rail",
+              items,
+              autoScroll: false,
+              showScrollToBottom: false,
+              onActiveChange,
+              onItemSelect: () => {
+                order.push("onItemSelect");
+              },
+            },
+            h("div", { "data-slot": "message", "data-message-id": "msg-1", "data-from": "user" }, "第一轮"),
+            h("div", { "data-slot": "message", "data-message-id": "msg-2", "data-from": "user" }, "第二轮"),
+          ),
+        );
+      });
+
+      const vpEl = el.querySelector('[data-slot="message-scroller-viewport"]') as HTMLElement;
+      const msg1 = el.querySelector('[data-message-id="msg-1"]') as HTMLElement;
+      const msg2 = el.querySelector('[data-message-id="msg-2"]') as HTMLElement;
+
+      let currentScrollTop = 1000;
+      let currentScrollHeight = 2000;
+      let msg2DocTop = 800; // doc Y coordinate of msg-2
+      Object.defineProperties(vpEl, {
+        clientHeight: { value: 600, configurable: true },
+        scrollHeight: { get: () => currentScrollHeight, configurable: true },
+        scrollTop: {
+          get: () => currentScrollTop,
+          set: (v: number) => {
+            currentScrollTop = v;
+          },
+          configurable: true,
+        },
+      });
+      vi.spyOn(vpEl, "getBoundingClientRect").mockReturnValue({
+        top: 0, bottom: 600, left: 0, right: 800, width: 800, height: 600, x: 0, y: 0, toJSON: () => ({}),
+      });
+      vi.spyOn(msg1, "getBoundingClientRect").mockImplementation(() => ({
+        top: 100 - currentScrollTop, bottom: 180 - currentScrollTop, left: 0, right: 800, width: 800, height: 80, x: 0, y: 100 - currentScrollTop, toJSON: () => ({}),
+      }));
+      vi.spyOn(msg2, "getBoundingClientRect").mockImplementation(() => ({
+        top: msg2DocTop - currentScrollTop, bottom: msg2DocTop + 80 - currentScrollTop, left: 0, right: 800, width: 800, height: 80, x: 0, y: msg2DocTop - currentScrollTop, toJSON: () => ({}),
+      }));
+
+      const scrollCalls: Array<{ top: number; behavior?: ScrollBehavior }> = [];
+      vi.spyOn(vpEl, "scrollTo").mockImplementation((arg: ScrollToOptions | number) => {
+        if (typeof arg === "object" && arg !== null && typeof arg.top === "number") {
+          order.push(`scrollTo:${arg.top}:${arg.behavior ?? "auto"}`);
+          scrollCalls.push({ top: arg.top, behavior: arg.behavior });
+          currentScrollTop = Math.min(arg.top, currentScrollHeight - 600);
+        }
+      });
+
+      const railButtons = el.querySelectorAll<HTMLButtonElement>('[data-slot="preview-rail-item"]');
+      await act(async () => {
+        railButtons[1]?.click();
+      });
+
+      // onItemSelect must run before scrollTo so stick-to-bottom is paused first
+      expect(order[0]).toBe("onItemSelect");
+      expect(scrollCalls[0]).toEqual({ top: 788, behavior: "smooth" });
+
+      // Simulate intermediate scroll event during jump: activeId must NOT flip back to msg-1
+      onActiveChange.mockClear();
+      await act(async () => {
+        vpEl.dispatchEvent(new Event("scroll"));
+      });
+      expect(onActiveChange).not.toHaveBeenCalledWith("msg-1");
+
+      // Simulate an unmeasured diagram/reply above msg-2 expanding by +1200px mid-scroll
+      currentScrollHeight = 3200;
+      msg2DocTop = 2000;
+      await act(async () => {
+        for (const cb of [...resizeCallbacks]) {
+          cb([], {} as ResizeObserver);
+        }
+      });
+      expect(scrollCalls.at(-1)).toEqual({ top: 1988, behavior: "smooth" });
+
+      // Simulate small residual drift on scrollend -> snaps with instant behavior
+      msg2DocTop = 2060;
+      await act(async () => {
+        vpEl.dispatchEvent(new Event("scrollend"));
+      });
+      expect(scrollCalls.at(-1)).toEqual({ top: 2048, behavior: "instant" });
+
+      // Now trigger a fresh jump and immediately cancel via user wheel input
+      const beforeCancelCount = scrollCalls.length;
+      await act(async () => {
+        railButtons[0]?.click();
+      });
+      expect(scrollCalls.length).toBe(beforeCancelCount + 1);
+
+      await act(async () => {
+        vpEl.dispatchEvent(new WheelEvent("wheel", { deltaY: -40 }));
+      });
+      currentScrollHeight = 4000;
+      msg2DocTop = 2800;
+      await act(async () => {
+        for (const cb of [...resizeCallbacks]) {
+          cb([], {} as ResizeObserver);
+        }
+        vpEl.dispatchEvent(new Event("scrollend"));
+      });
+      // Must NOT fight the user after wheel cancel
+      expect(scrollCalls.length).toBe(beforeCancelCount + 1);
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      el.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("compresses dense PreviewRail ticks without clipping and clears stale hover cards on session switch", async () => {
+    const denseItems: PreviewRailItem[] = Array.from({ length: 60 }, (_, i) => ({
+      id: `turn-${i + 1}`,
+      label: `提问 #${i + 1}`,
+      description: `回复 #${i + 1}`,
+    }));
+    const nextSessionItems: PreviewRailItem[] = [
+      { id: "other-1", label: "另一会话提问", description: "另一会话回复" },
+    ];
+
+    const el = document.createElement("div");
+    document.body.appendChild(el);
+    const root = createRoot(el);
+
+    try {
+      await act(async () => {
+        root.render(h(PreviewRail, { items: denseItems, activeId: "turn-60" }));
+      });
+      const nav = el.querySelector('[data-slot="preview-rail"]') as HTMLElement;
+      expect(nav.className).toContain("overflow-y-auto");
+      expect(nav.className).toContain("max-h-full");
+
+      const firstBtn = el.querySelector<HTMLButtonElement>('[data-slot="preview-rail-item"]')!;
+      const btnHeight = Number.parseInt(firstBtn.style.height, 10);
+      expect(btnHeight).toBeGreaterThanOrEqual(8);
+      expect(btnHeight).toBeLessThan(16);
+
+      // Hover an item to open its floating preview card (React maps onPointerEnter from pointerover),
+      // then switch to another session's items.
+      await act(async () => {
+        firstBtn.dispatchEvent(new PointerEvent("pointerover", { pointerType: "mouse", pointerId: 1, bubbles: true }));
+      });
+      expect(el.querySelector('[data-slot="preview-rail-card"]')?.textContent).toContain("提问 #1");
+
+      await act(async () => {
+        root.render(h(PreviewRail, { items: nextSessionItems, activeId: "other-1" }));
+      });
+      // Stale hoveredId from the previous session must not keep an empty or wrong preview card mounted
+      expect(el.querySelector('[data-slot="preview-rail-card"]')).toBeNull();
+    } finally {
+      await act(async () => {
+        root.unmount();
+      });
+      el.remove();
+    }
+  });
 });

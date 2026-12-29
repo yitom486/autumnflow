@@ -45,6 +45,13 @@ export interface UseStickToBottomOptions {
   instantThresholdPx?: number;
 }
 
+/** Dispatched on a scroll viewport before an in-chat anchor/receipt jump so stick-to-bottom yields immediately. */
+export const PAUSE_STICK_TO_BOTTOM_EVENT = "af:pause-stick-to-bottom";
+
+export function dispatchPauseStickToBottom(viewport: HTMLElement): void {
+  viewport.dispatchEvent(new Event(PAUSE_STICK_TO_BOTTOM_EVENT));
+}
+
 export function distanceFromBottom(el: { scrollHeight: number; scrollTop: number; clientHeight: number }): number {
   return Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight);
 }
@@ -100,11 +107,20 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
   /** 面板显隐/拖拽导致视口宽度或高度变化时的瞬时重排窗口（ms），避免打开文件/终端时聊天框出现向下滑动动画。 */
   const layoutSettleUntilMs = useRef<number>(0);
 
+  const syncAwayAttr = useCallback((el: HTMLElement) => {
+    const away = !pinned.current && distanceFromBottom(el) > AT_BOTTOM_TOLERANCE_PX;
+    const value = away ? "true" : "false";
+    if (el.dataset.stickAway !== value) {
+      el.dataset.stickAway = value;
+    }
+  }, []);
+
   const syncScrollMetrics = useCallback((el: HTMLElement) => {
     lastTop.current = el.scrollTop;
     lastScrollHeight.current = el.scrollHeight;
     lastClientHeight.current = el.clientHeight;
-  }, []);
+    syncAwayAttr(el);
+  }, [syncAwayAttr]);
 
   const setPinned = useCallback((next: boolean) => {
     pinned.current = next;
@@ -114,8 +130,9 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       if (el.dataset.stickPinned !== value) {
         el.dataset.stickPinned = value;
       }
+      syncAwayAttr(el);
     }
-  }, []);
+  }, [syncAwayAttr]);
 
   const cancelFollowEase = useCallback(() => {
     if (followRaf.current !== null && typeof window !== "undefined") {
@@ -420,7 +437,12 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       pauseFollowing();
     };
 
+    const onPauseRequest = () => {
+      pauseFollowing();
+    };
+
     el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener(PAUSE_STICK_TO_BOTTOM_EVENT, onPauseRequest);
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
     window.addEventListener("blur", onWindowBlur);
     window.addEventListener("pointerup", onPointerUp, { passive: true });
@@ -460,6 +482,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
         applyPending();
         if (layoutReflow && pinned.current) snapToBottom();
         else follow();
+        syncAwayAttr(el);
       }
     });
     ro.observe(content);
@@ -468,6 +491,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       cancelFollowEase();
       scrollbarPointerActive.current = false;
       el.removeEventListener("scroll", onScroll);
+      el.removeEventListener(PAUSE_STICK_TO_BOTTOM_EVENT, onPauseRequest);
       el.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("blur", onWindowBlur);
       window.removeEventListener("pointerup", onPointerUp);
@@ -478,7 +502,7 @@ export function useStickToBottom<T extends HTMLElement = HTMLDivElement>(
       el.removeEventListener("click", onDisclosure, true);
       ro.disconnect();
     };
-  }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase, setPinned, syncScrollMetrics]);
+  }, [follow, applyPending, pauseFollowing, restoreTo, cancelFollowEase, setPinned, syncScrollMetrics, syncAwayAttr]);
 
   return { viewportRef, contentRef, restoreTo, position, pauseFollowing, preserveReadingPosition, applyPending };
 }

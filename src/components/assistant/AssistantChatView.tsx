@@ -437,7 +437,7 @@ const UserMessageView: React.FC = React.memo(() => {
 
 const EditComposerView: React.FC = () => {
   return (
-    <MessagePrimitive.Root className="flex flex-col items-end [contain-intrinsic-size:auto_200px] [content-visibility:auto]">
+    <MessagePrimitive.Root className="flex flex-col items-end">
       <ComposerPrimitive.Root className="flex w-full max-w-[80%] cursor-text flex-col rounded-2xl rounded-tr-xs border border-primary/40 bg-card transition-[border-color] ml-auto">
         <ComposerPrimitive.Input
           className="min-h-14 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-sm text-foreground outline-none"
@@ -745,7 +745,9 @@ const AssistantMessageView: React.FC = React.memo(() => {
       data-from="assistant"
       className={cn(
         "w-full group",
-        !running && !isLatestMessage && "[contain-intrinsic-size:auto_240px] [content-visibility:auto]",
+        // Do NOT apply content-visibility:auto inside this [overflow-anchor:none] viewport:
+        // unmeasured historical replies collapse to intrinsic placeholders after a session switch
+        // and explode mid-scroll during index-rail jumps, pushing targets thousands of pixels off.
         enterAnimation(messageId, acp?.seenAt),
       )}
       onAnimationEnd={handleEnterAnimationEnd(messageId)}
@@ -1589,18 +1591,17 @@ export const AssistantChatView: React.FC<AssistantChatViewProps> = ({
                 <ArrowDown className="size-4" />跳到最新
               </Button>
             ) : (
-              <ThreadPrimitive.ScrollToBottom asChild behavior="instant">
-                <Button
-                  variant="default"
-                  size="sm"
-                  data-testid="scroll-to-bottom"
-                  onClick={() => { onJumpToLatest?.(); restoreTo(null); }}
-                  className="absolute bottom-4 h-9 pointer-events-auto rounded-full border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 hover:text-primary-foreground disabled:invisible group-data-[stick-pinned=true]/viewport:invisible group-data-[stick-pinned=true]/viewport:pointer-events-none"
-                >
-                  <ArrowDown className="size-4 text-primary-foreground" />
-                  跳到最新
-                </Button>
-              </ThreadPrimitive.ScrollToBottom>
+              <Button
+                type="button"
+                variant="default"
+                size="sm"
+                data-testid="scroll-to-bottom"
+                onClick={() => { onJumpToLatest?.(); restoreTo(null); }}
+                className="absolute bottom-4 h-9 pointer-events-auto rounded-full border border-primary bg-primary px-4 text-sm font-medium text-primary-foreground shadow-lg hover:bg-primary/90 hover:text-primary-foreground group-data-[stick-pinned=true]/viewport:invisible group-data-[stick-pinned=true]/viewport:pointer-events-none group-data-[stick-away=false]/viewport:invisible group-data-[stick-away=false]/viewport:pointer-events-none"
+              >
+                <ArrowDown className="size-4 text-primary-foreground" />
+                跳到最新
+              </Button>
             )}
           </ThreadPrimitive.ViewportFooter>
         </ThreadPrimitive.Viewport>

@@ -4,7 +4,8 @@ import { cleanupTestRoots, createTestRoot } from "../helpers/react-root";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AcpComposer } from "@/components/assistant/AcpComposer";
-import { useStudioStore } from "@/stores/useStudioStore";
+import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
+import { sendSnippetToComposer, sendDropToComposer } from "@/lib/composer-bridge";
 import { setStudio } from "../helpers/studio";
 
 const realFetch = globalThis.fetch;
@@ -205,5 +206,80 @@ describe("composer permission mode passthrough", () => {
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
     expect(onSetMode).toHaveBeenCalledWith("full-access");
+  });
+
+  it("appends code snippets and dropped text to live typed drafts without stale-closure clobbering or cross-session leaks", async () => {
+    let resolveRead!: (res: Response) => void;
+    globalThis.fetch = vi.fn(() => new Promise<Response>((resolve) => {
+      resolveRead = resolve;
+    })) as unknown as typeof fetch;
+
+    const el = await renderComposer();
+    await act(async () => { setStudio({ activeConversationId: 1, sessionId: "s-1" }); });
+    // Type into composer after mount (this previously remained invisible to the stale window listener closure)
+    await act(async () => type(el, "请帮我排查这个报错："));
+
+    await act(async () => {
+      sendSnippetToComposer({
+        path: "src/app.ts",
+        fromLine: 10,
+        toLine: 12,
+        code: "throw new Error('boom');",
+      });
+    });
+
+    // Live draft must preserve what the user typed before the snippet arrived
+    expect(sessionOf(useStudioStore.getState(), "1").draft).toContain("请帮我排查这个报错：");
+    expect(sessionOf(useStudioStore.getState(), "1").draft).toContain("src/app.ts");
+
+    // Switch to session 2 BEFORE the async file read finishes
+    await act(async () => { setStudio({ activeConversationId: 2, sessionId: "s-2" }); });
+    await act(async () => type(el, "会话二的独立草稿"));
+
+    await act(async () => {
+      resolveRead({
+        ok: true,
+        json: async () => ({
+          ok: true,
+          repo: "D:/repo",
+          file: "src/app.ts",
+          mimeType: "text/plain",
+          size: 24,
+          text: "throw new Error('boom');",
+          truncated: false,
+        }),
+      } as unknown as Response);
+      await Promise.resolve();
+    });
+
+    // Async attachment must land on session 1, never leaking into session 2
+    expect(sessionOf(useStudioStore.getState(), "1").attachments.some((a) => a.mention?.path === "src/app.ts")).toBe(true);
+    expect(sessionOf(useStudioStore.getState(), "2").attachments).toHaveLength(0);
+    expect(sessionOf(useStudioStore.getState(), "2").draft).toBe("会话二的独立草稿");
+
+    // Drag-drop text onto session 2 also appends to live typed draft without clobbering
+    await act(async () => {
+      sendDropToComposer({ text: "补充信息" });
+      await Promise.resolve();
+    });
+    expect(sessionOf(useStudioStore.getState(), "2").draft).toBe("会话二的独立草稿 补充信息");
+  });
+
+  it("dismisses open composer popovers when switching conversations", async () => {
+    const el = await renderComposer({
+      connected: true,
+      modes: {
+        currentModeId: "auto",
+        availableModes: [{ id: "auto", name: "Auto" }],
+      },
+    });
+    await act(async () => { setStudio({ activeConversationId: 1, sessionId: "s-1" }); });
+    await act(async () => {
+      (el.querySelector('[data-testid="composer-more"]') as HTMLButtonElement).click();
+    });
+    expect(el.querySelector('[role="dialog"][aria-label="更多输入选项"]')).toBeTruthy();
+
+    await act(async () => { setStudio({ activeConversationId: 2, sessionId: "s-2" }); });
+    expect(el.querySelector('[role="dialog"][aria-label="更多输入选项"]')).toBeNull();
   });
 });

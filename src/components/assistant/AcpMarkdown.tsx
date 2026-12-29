@@ -26,6 +26,7 @@ import {
   ensureLanguage,
   getHighlighter,
 } from "@/lib/shiki-highlighter";
+import { dispatchPauseStickToBottom } from "@/hooks/useStickToBottom";
 import { useThemeStore } from "@/stores/useThemeStore";
 import { rehypeFileReferences, fileLike, resolveFileReference } from "@/lib/file-references";
 import { fsReadRaw } from "@/lib/fs-api";
@@ -412,6 +413,7 @@ function scrollElementWithinViewport(target: HTMLElement, block: "start" | "cent
         block === "center"
           ? targetRect.top - vpRect.top - (vpRect.height - targetRect.height) / 2
           : targetRect.top - vpRect.top - 12;
+      dispatchPauseStickToBottom(parent);
       parent.scrollTo({ top: Math.max(0, parent.scrollTop + offset), behavior: "smooth" });
       return;
     }

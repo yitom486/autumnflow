@@ -111,13 +111,20 @@ export function PreviewRail({
   const selectedId = items.some((item) => item.id === requestedActiveId)
     ? requestedActiveId
     : (items[0]?.id ?? "");
-  const displayedId = hoveredId ?? pinnedId ?? focusedId ?? "";
+  const validItemId = (id: string | null): string =>
+    id && items.some((item) => item.id === id) ? id : "";
+  const displayedId =
+    validItemId(hoveredId) || validItemId(pinnedId) || validItemId(focusedId);
   const highlightedId = displayedId || (highlightActive ? selectedId : "");
   const displayedIndex = items.findIndex((item) => item.id === highlightedId);
-  const rowTemplate = items.length
-    ? `repeat(${items.length}, ${itemSize}px)`
-    : undefined;
   const isHorizontal = orientation === "horizontal";
+  const effectiveItemSize =
+    !isHorizontal && items.length > 24
+      ? Math.max(8, Math.min(itemSize, Math.floor(384 / items.length)))
+      : itemSize;
+  const rowTemplate = items.length
+    ? `repeat(${items.length}, ${effectiveItemSize}px)`
+    : undefined;
 
   const selectItem = (id: string) => {
     if (activeId === undefined) setInternalActiveId(id);
@@ -137,7 +144,7 @@ export function PreviewRail({
         "isolate relative flex w-full overflow-visible",
         isHorizontal
           ? "min-h-64 flex-col items-center justify-center"
-          : "min-h-80",
+          : "max-h-full items-center",
         className,
       )}
     >
@@ -225,7 +232,7 @@ export function PreviewRail({
           "relative z-10 grid shrink-0",
           isHorizontal
             ? "h-12 w-fit max-w-full self-center justify-center"
-            : "w-8 content-center",
+            : "w-8 max-h-full content-center overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
           railClassName,
         )}
       >
@@ -265,11 +272,11 @@ export function PreviewRail({
 
           const sharedClassName = cn(
             "relative flex items-center justify-end text-muted-foreground outline-none transition-opacity focus-visible:ring-1 focus-visible:ring-ring",
-            isHorizontal ? "h-8 w-4" : "h-4 w-7",
+            isHorizontal ? "h-8 w-4" : "w-7",
           );
           const sharedStyle = isHorizontal
-            ? { width: itemSize }
-            : { height: itemSize };
+            ? { width: effectiveItemSize }
+            : { height: effectiveItemSize };
 
           const handlePointerEnter = (event: PointerEvent<HTMLElement>) => {
             if (hover.enter(event)) setHoveredId(item.id);

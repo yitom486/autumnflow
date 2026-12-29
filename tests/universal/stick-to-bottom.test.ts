@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
-import { distanceFromBottom, STICK_THRESHOLD_PX, useStickToBottom } from "../../src/hooks/useStickToBottom";
+import {
+  dispatchPauseStickToBottom,
+  distanceFromBottom,
+  STICK_THRESHOLD_PX,
+  useStickToBottom,
+} from "../../src/hooks/useStickToBottom";
 
 describe("stick to bottom", () => {
   it("measures distance from bottom and never goes negative", () => {
@@ -257,6 +262,82 @@ describe("stick to bottom", () => {
       // Must snap synchronously to bottom without launching a rAF spring animation
       expect(scrollTop).toBe(3100);
       expect(rafSpy).not.toHaveBeenCalled();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("pauses following on dispatchPauseStickToBottom and keeps data-stick-away synced as single source of truth", async () => {
+    const roHolder: { cb: ResizeObserverCallback | null } = { cb: null };
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(callback: ResizeObserverCallback) {
+        roHolder.cb = callback;
+      }
+      observe() {}
+      disconnect() {}
+    });
+
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    let scroll!: ReturnType<typeof useStickToBottom>;
+    function Harness() {
+      scroll = useStickToBottom({ smoothFollow: false });
+      return createElement(
+        "div",
+        { ref: scroll.viewportRef },
+        createElement("div", { ref: scroll.contentRef }, "content"),
+      );
+    }
+
+    try {
+      await act(async () => root.render(createElement(Harness)));
+      const viewport = scroll.viewportRef.current as HTMLDivElement;
+      const content = scroll.contentRef.current as HTMLDivElement;
+      let scrollHeight = 2000;
+      let scrollTop = 1600;
+      Object.defineProperties(viewport, {
+        clientHeight: { configurable: true, value: 400 },
+        scrollHeight: { configurable: true, get: () => scrollHeight },
+        scrollTop: {
+          configurable: true,
+          get: () => scrollTop,
+          set: (top: number) => {
+            scrollTop = Math.min(Math.max(0, top), Math.max(0, scrollHeight - 400));
+          },
+        },
+      });
+
+      scroll.restoreTo(null);
+      expect(viewport.dataset.stickPinned).toBe("true");
+      expect(viewport.dataset.stickAway).toBe("false");
+
+      // Programmatic anchor / steer jump dispatches pause event before scrolling upward
+      dispatchPauseStickToBottom(viewport);
+      expect(viewport.dataset.stickPinned).toBe("false");
+      // Still at bottom (distance = 0): away must stay false so button does not flash on non-scrollable chats
+      expect(viewport.dataset.stickAway).toBe("false");
+
+      // Scroll moves upward to target message; subsequent streaming growth must NOT yank back to bottom
+      scrollTop = 500;
+      viewport.dispatchEvent(new Event("scroll"));
+      expect(viewport.dataset.stickAway).toBe("true");
+
+      scrollHeight = 2400;
+      roHolder.cb?.(
+        [{ target: content, contentRect: { width: 800, height: 2400 } } as unknown as ResizeObserverEntry],
+        {} as ResizeObserver,
+      );
+      expect(scrollTop).toBe(500);
+      expect(viewport.dataset.stickAway).toBe("true");
+
+      // Clicking "跳到最新" restores bottom and hides button immediately
+      scroll.restoreTo(null);
+      expect(scrollTop).toBe(2000);
+      expect(viewport.dataset.stickPinned).toBe("true");
+      expect(viewport.dataset.stickAway).toBe("false");
     } finally {
       await act(async () => root.unmount());
       container.remove();

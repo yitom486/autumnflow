@@ -1123,4 +1123,85 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await lockedDialog.getByRole("button", { name: /新建会话切换/ }).click();
     await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible({ timeout: 10_000 });
   });
+
+  test("lands accurately on the clicked preview-rail turn on the first click after switching back to a long session", async () => {
+    test.setTimeout(90_000);
+    const { page } = stack;
+    await page.setViewportSize({ width: 1100, height: 640 });
+    const sidebar = page.locator("aside").first();
+    const input = page.locator("textarea").first();
+    const viewport = page.getByLabel("会话消息", { exact: true });
+    await expect(input).toBeVisible({ timeout: 15_000 });
+
+    // Create 8 real turns whose assistant replies span multiple screens when combined.
+    const totalTurns = 8;
+    for (let turn = 1; turn <= totalTurns; turn++) {
+      const prompt = `rail-jump-turn-${turn}`;
+      await input.fill(prompt);
+      await input.press("Enter");
+      await expect(page.locator('[data-from="user"]').nth(turn - 1)).toContainText(prompt, {
+        timeout: 10_000,
+      });
+      await expect(page.locator('[data-from="assistant"]').nth(turn - 1)).toContainText(
+        "All stream segments delivered successfully.",
+        { timeout: 15_000 },
+      );
+      await expect(page.getByRole("button", { name: "停止", exact: true })).toBeHidden({
+        timeout: 10_000,
+      });
+    }
+
+    // Switch away to a fresh draft, then switch back to this long conversation (fresh mount snapped to bottom).
+    await sidebar.getByRole("button", { name: "在 workspace-a 中新建会话" }).click({ force: true });
+    await expect(page.getByTestId("welcome-runtime-picker")).toBeVisible({ timeout: 10_000 });
+    await sidebar.getByTitle("绑定运行时：Alpha Runtime").click();
+    await expect(viewport.getByText(`rail-jump-turn-${totalTurns}`)).toBeAttached({ timeout: 10_000 });
+    await expect
+      .poll(() => viewport.evaluate((el) => Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)))
+      .toBeLessThanOrEqual(2);
+
+    const railItems = page.locator('[data-slot="preview-rail-item"]');
+    await expect(railItems).toHaveCount(totalTurns, { timeout: 10_000 });
+
+    // First click on the LAST rail tick must land on the last user turn, never jumping turns above it.
+    const lastUser = page.locator('[data-from="user"]').nth(totalTurns - 1);
+    await railItems.nth(totalTurns - 1).click();
+    await expect(lastUser).toBeInViewport({ timeout: 5_000 });
+    await expect
+      .poll(async () => {
+        return viewport.evaluate((vp) => {
+          const users = vp.querySelectorAll<HTMLElement>('[data-from="user"]');
+          const target = users[users.length - 1];
+          if (!target) return 9999;
+          const vpRect = vp.getBoundingClientRect();
+          const tRect = target.getBoundingClientRect();
+          const atBottom = vp.scrollHeight - vp.scrollTop - vp.clientHeight <= 2;
+          if (atBottom && tRect.top >= vpRect.top && tRect.bottom <= vpRect.bottom) return 0;
+          return Math.abs(tRect.top - vpRect.top - 12);
+        });
+      }, { timeout: 5_000 })
+      .toBeLessThanOrEqual(20);
+
+    // First click on the FIRST rail tick jumps cleanly to turn 1 and reveals "跳到最新".
+    const firstUser = page.locator('[data-from="user"]').first();
+    await railItems.first().click();
+    await expect(firstUser).toBeInViewport({ timeout: 5_000 });
+    await expect
+      .poll(async () =>
+        viewport.evaluate((vp) => {
+          const target = vp.querySelector<HTMLElement>('[data-from="user"]');
+          if (!target) return 9999;
+          return Math.abs(target.getBoundingClientRect().top - vp.getBoundingClientRect().top - 12);
+        }),
+      { timeout: 5_000 })
+      .toBeLessThanOrEqual(20);
+
+    const scrollToBottomBtn = page.getByTestId("scroll-to-bottom");
+    await expect(scrollToBottomBtn).toBeVisible();
+    await scrollToBottomBtn.click();
+    await expect
+      .poll(() => viewport.evaluate((el) => Math.max(0, el.scrollHeight - el.scrollTop - el.clientHeight)))
+      .toBeLessThanOrEqual(2);
+    await expect(scrollToBottomBtn).toBeHidden();
+  });
 });

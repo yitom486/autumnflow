@@ -5,6 +5,7 @@ import { Button } from "@/components/ui/button";
 import type { SteerReceipt } from "@/hooks/useSteerReceipts";
 import type { Message } from "@/lib/message-types";
 import { activeKey, useActiveSession, useStudioStore } from "@/stores/useStudioStore";
+import { dispatchPauseStickToBottom } from "@/hooks/useStickToBottom";
 
 const labels = {
   pending: "正在插话…",
@@ -109,6 +110,7 @@ export const SteerReceipts = memo(function SteerReceipts({ receipts, history, tu
                               parent.scrollTop +
                               (tRect.top - vpRect.top) -
                               (vpRect.height - tRect.height) / 2;
+                            dispatchPauseStickToBottom(parent);
                             parent.scrollTo({ top: Math.max(0, nextTop), behavior: "smooth" });
                             return;
                           }
