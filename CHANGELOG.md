@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.22] - 2026-12-29
+
+### Added
+- **内置浏览器无刷新视口切换、真实移动模拟与 MCP 交互拓展**：
+  - 新增 `browser_viewport` MCP 工具，支持在不刷新页面、保留当前表单与页面状态的前提下切换 `desktop / tablet (768px) / mobile (390px)`、自定义宽高（`320–1920 × 320–1600`）及开关移动设备模拟（`deviceEmulation`）；`browser_open` 同步支持 `deviceEmulation`。
+  - 停靠面板窄于目标宽度（如 `766px` / `600px` 面板预览 `768px` 平板）时自动按向下取整的原生页面缩放适配并在导航后保持，确保 CSS 响应式断点准确命中；开启移动设备模拟后生效移动 `User-Agent`、CDP Touch 事件（`pointer: coarse`、`maxTouchPoints: 5`）与标准设备屏高（`390×844` / `768×1024`），独立弹出窗口切回桌面预设时自动恢复原桌面尺寸，工具栏同步展示移动模拟开关与逻辑视口/缩放比例徽标。
+  - 新增 `browser_select`（按 `value` / `label` / `index` 操作原生 `<select>` 并派发 React/Vue 兼容的 `input`/`change` 事件）与 `browser_upload`（向 `<input type="file">` 设置一个或多个本地文件，支持工作区相对路径与类型/多选校验）；增强 `browser_console` 捕获 `Network.requestWillBeSent` 真实 HTTP 方法与失败 URL，并支持按需返回近期网络请求摘要（`includeNetworkRequests` + `networkFilter: "api" | "all"`），日志抽屉「网络」页签同步展示请求方法、状态码与耗时。
+### Fixed
+- **修复内置浏览器滚动后顶部黑块遮挡、鼠标悬停错位与 `1280×800` 视口锁死**：
+  - 可见标签页的非全页截图优先使用 Electron 原生 `webContents.capturePage()` 避开 CDP 模拟路径，并为 CDP `Page.captureScreenshot` 增加 `15s` 超时与 `debugger.detach()` 中止保护；隐藏态或全页截图与面板挂载并发结束后自动触发跨帧 `1px` `setBounds` 轻推与 `invalidate()`，彻底消除 Chromium `PageHandler` 将渲染视口覆写回旧尺寸及 Wayland 合成表面滚动失步的问题。
+  - 新建标签页优先继承当前停靠面板实际尺寸（仅无挂载面板时回退 `1280×800`），补齐 `BrowserPane` 同级分栏 `ResizeObserver` / `visualViewport.scroll` 监听以及主窗口 `maximize` / `unmaximize` 时的浏览器视图联动重绘。
+
 ## [0.3.21] - 2026-12-29
 
 ### Added
@@ -827,7 +839,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.18...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.22...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -872,3 +884,4 @@
 [0.3.16]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.16
 [0.3.17]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.17
 [0.3.18]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.18
+[0.3.22]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.22
