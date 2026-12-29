@@ -12,6 +12,17 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.21] - 2026-12-29
+
+### Added
+- **排队消息完整多模态编辑与持久化**：
+  - 扩展 Chord `ConversationView.changeQueue(action: "edit")` 契约与 Durable SQLite `InboxDoc` 更新逻辑，支持在行内编辑排队消息时直接 `Ctrl+V` 粘贴截图/图片、拖拽或选择本地图片/文件、逐个移除附件，并允许保存纯图片/附件消息（无需强制非空文字）；所有编辑结果实时落盘 SQLite，应用退出重启后与队列顺序和暂停状态一并完整保留。
+  - 抽离共享多模态附件管线 `src/lib/composer-attachments.ts`，主输入框与排队编辑器共用剪贴板双路图片提取（`files` + `items`）、1600px 自动压缩、能力校验与 blob URL 清理。
+### Fixed
+- **修复排队消息与重启恢复后的图片缩略图丢失**：`inboxItemsToQueuedPrompts` 改为直接从 `block.data` 还原 `data:` 缩略图，避免服务端 `dedupUserImages` 去重清空 `item.images` 后排队项和撤回草稿看不到图片预览。
+### Changed
+- **Release 流水线 macOS 改为尽力构建**：`.github/workflows/release.yml` 对 `Package macOS` 启用 `continue-on-error: true`，避免 GitHub macOS runner 排队池调度超时阻塞或标红 Linux/Windows 正式发版。
+
 ## [0.3.20] - 2026-12-29
 
 ### Fixed
