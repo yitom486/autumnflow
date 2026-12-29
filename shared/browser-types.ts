@@ -5,6 +5,24 @@
 
 export type BrowserViewportPreset = "desktop" | "tablet" | "mobile";
 
+export interface BrowserCustomViewport {
+  width: number;
+  height?: number | null;
+}
+
+export interface BrowserViewportSize {
+  width: number;
+  height: number;
+}
+
+export interface BrowserViewportDeviceProfile {
+  width: number | null;
+  height: number | null;
+  mobile: boolean;
+  maxTouchPoints: number;
+  userAgent: string | null;
+}
+
 export type BrowserNavigateDirection = "back" | "forward" | "reload" | "stop";
 
 export interface BrowserLoadError {
@@ -43,6 +61,7 @@ export interface BrowserOpenOptions extends BrowserScope {
   tabId?: string;
   newTab?: boolean;
   viewport?: BrowserViewportPreset;
+  deviceEmulation?: boolean;
 }
 
 export interface BrowserViewportPayload {
@@ -73,6 +92,10 @@ export interface BrowserTabInfo {
   active: boolean;
   poppedOut: boolean;
   viewportPreset: BrowserViewportPreset;
+  deviceEmulation?: boolean;
+  customViewport?: BrowserCustomViewport | null;
+  viewportFitScale?: number;
+  effectiveViewport?: BrowserViewportSize | null;
   consoleErrorCount: number;
   networkErrorCount: number;
   agentControlled: boolean;
@@ -115,6 +138,18 @@ export interface BrowserNetworkError {
   timestamp: number;
 }
 
+export interface BrowserNetworkRequest {
+  id: number;
+  url: string;
+  method: string;
+  status: number | null;
+  statusText?: string;
+  errorText?: string;
+  resourceType?: string;
+  durationMs?: number;
+  timestamp: number;
+}
+
 export interface BrowserSnapshotResult {
   tabId: string;
   url: string;
@@ -131,6 +166,7 @@ export interface BrowserConsoleResult {
   url: string;
   consoleEntries: BrowserConsoleEntry[];
   networkErrors: BrowserNetworkError[];
+  networkRequests?: BrowserNetworkRequest[];
 }
 
 export interface BrowserScreenshotResult {
@@ -159,6 +195,15 @@ export type BrowserCommandPayload =
       tabId?: string;
       newTab?: boolean;
       viewport?: BrowserViewportPreset;
+      deviceEmulation?: boolean;
+    }
+  | {
+      action: "viewport";
+      preset?: BrowserViewportPreset;
+      width?: number;
+      height?: number;
+      deviceEmulation?: boolean;
+      tabId?: string;
     }
   | {
       action: "snapshot";
@@ -197,6 +242,22 @@ export type BrowserCommandPayload =
       tabId?: string;
     }
   | {
+      action: "select";
+      ref?: string;
+      selector?: string;
+      value?: string;
+      label?: string;
+      index?: number;
+      tabId?: string;
+    }
+  | {
+      action: "upload";
+      paths: string[];
+      ref?: string;
+      selector?: string;
+      tabId?: string;
+    }
+  | {
       action: "press";
       key: string;
       tabId?: string;
@@ -219,6 +280,8 @@ export type BrowserCommandPayload =
       level?: "all" | "warn" | "error";
       limit?: number;
       includeNetworkErrors?: boolean;
+      includeNetworkRequests?: boolean;
+      networkFilter?: "api" | "all";
       clear?: boolean;
     }
   | {
@@ -257,4 +320,33 @@ export const BROWSER_VIEWPORT_WIDTHS: Record<BrowserViewportPreset, number | nul
   desktop: null,
   tablet: 768,
   mobile: 390,
+};
+
+export const BROWSER_VIEWPORT_PROFILES: Record<
+  BrowserViewportPreset,
+  BrowserViewportDeviceProfile
+> = {
+  desktop: {
+    width: null,
+    height: null,
+    mobile: false,
+    maxTouchPoints: 0,
+    userAgent: null,
+  },
+  tablet: {
+    width: 768,
+    height: 1024,
+    mobile: true,
+    maxTouchPoints: 5,
+    userAgent:
+      "Mozilla/5.0 (iPad; CPU OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+  },
+  mobile: {
+    width: 390,
+    height: 844,
+    mobile: true,
+    maxTouchPoints: 5,
+    userAgent:
+      "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
+  },
 };

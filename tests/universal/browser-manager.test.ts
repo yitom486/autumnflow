@@ -1,4 +1,7 @@
 import { EventEmitter } from "node:events";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { BrowserAgentOpenEvent, BrowserBounds } from "../../shared/browser-types";
 
@@ -6,8 +9,14 @@ class MockWebContents extends EventEmitter {
   private destroyed = false;
   private currentUrl = "about:blank";
   private currentTitle = "Mock Page";
+  private currentUserAgent =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
   readonly invalidate = vi.fn();
   capturePage?: ReturnType<typeof vi.fn>;
+  readonly getUserAgent = vi.fn(() => this.currentUserAgent);
+  readonly setUserAgent = vi.fn((ua: string) => {
+    this.currentUserAgent = ua;
+  });
   readonly loadURL = vi.fn(async (url: string) => {
     this.currentUrl = url;
     this.currentTitle = `Title:${url}`;
@@ -99,9 +108,19 @@ class MockBrowserWindow extends EventEmitter {
   readonly webContents = {
     getZoomFactor: () => this.zoomFactor,
   };
+  private contentSize: [number, number] = [1200, 800];
   setTitle = vi.fn();
-  getContentSize = vi.fn(() => [1200, 800] as [number, number]);
-  setContentSize = vi.fn();
+  getContentSize = vi.fn(() => [...this.contentSize] as [number, number]);
+  setContentSize = vi.fn((w: number, h: number) => {
+    this.contentSize = [w, h];
+  });
+  constructor(opts?: { width?: number; height?: number }) {
+    super();
+    if (opts?.width && opts?.height) {
+      this.contentSize = [opts.width, opts.height];
+    }
+    createdWindows.push(this);
+  }
   close = vi.fn(() => {
     this.destroyed = true;
   });
@@ -114,6 +133,7 @@ class MockBrowserWindow extends EventEmitter {
 }
 
 const createdViews: MockWebContentsView[] = [];
+const createdWindows: MockBrowserWindow[] = [];
 const mockOpenExternal = vi.fn(async () => {});
 const mockClipboardWriteText = vi.fn();
 
@@ -151,6 +171,7 @@ const { DesktopBrowserManager } = await import("../../desktop/browser-manager");
 describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)", () => {
   beforeEach(() => {
     createdViews.length = 0;
+    createdWindows.length = 0;
   });
 
   it("isolates background conversation tabs without hijacking the active docked view or closing foreign tabs", async () => {
@@ -708,6 +729,350 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       }
     } finally {
       vi.useRealTimers();
+    }
+  });
+
+  it("supports reload-free viewport switching, narrow-pane tablet auto-fit zoom, mobile device emulation, and popout width restore", async () => {
+    const win = new MockBrowserWindow();
+    const manager = new DesktopBrowserManager(
+      {
+        getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+        broadcastState: () => {},
+        notifyAgentOpenedBrowser: () => {},
+      },
+      { sweepIntervalMs: 0 },
+    );
+
+    try {
+      const narrowPane: BrowserBounds = { x: 693, y: 164, width: 600, height: 867 };
+      manager.setDockedViewport(
+        win as unknown as import("electron").BrowserWindow,
+        narrowPane,
+        true,
+        { tabId: null, ownerId: "pane-narrow" },
+      );
+
+      await manager.executeCommand({
+        action: "open",
+        url: "http://localhost:18096/",
+        conversationId: 10,
+      });
+      const view = createdViews[0]!;
+      manager.setDockedViewport(
+        win as unknown as import("electron").BrowserWindow,
+        narrowPane,
+        true,
+        { tabId: "btab-1", ownerId: "pane-narrow" },
+      );
+
+      const loadCountBefore = view.webContents.loadURL.mock.calls.length;
+
+      // 1. Tablet (768px) inside a narrower 600px pane must scale via native page zoom without reloading
+      const tabletRes = await manager.executeCommand({
+        action: "viewport",
+        preset: "tablet",
+        conversationId: 10,
+      });
+      expect(view.webContents.loadURL).toHaveBeenCalledTimes(loadCountBefore);
+      expect(tabletRes).toMatchObject({
+        ok: true,
+        tabId: "btab-1",
+        value: {
+          preset: "tablet",
+          width: 768,
+          deviceEmulation: false,
+        },
+      });
+      expect(view.bounds).toEqual(narrowPane);
+      const expectedFitScale = 600 / 768;
+      expect(view.webContents.setZoomFactor).toHaveBeenLastCalledWith(
+        Math.floor(expectedFitScale * 10_000) / 10_000,
+      );
+
+      // Re-navigation must re-apply the auto-fit zoom so Chromium cannot silently drop it back to 1
+      view.webContents.setZoomFactor.mockClear();
+      view.webContents.emit("did-finish-load");
+      expect(view.webContents.setZoomFactor).toHaveBeenCalledWith(
+        Math.floor(expectedFitScale * 10_000) / 10_000,
+      );
+
+      // 2. Mobile device emulation (390x844 + Mobile UA + Touch CDP emulation)
+      const mobileRes = await manager.executeCommand({
+        action: "viewport",
+        preset: "mobile",
+        deviceEmulation: true,
+        conversationId: 10,
+      });
+      expect(mobileRes).toMatchObject({
+        ok: true,
+        value: {
+          preset: "mobile",
+          width: 390,
+          height: 844,
+          fitScale: 1,
+          deviceEmulation: true,
+        },
+      });
+      expect(view.bounds).toEqual({
+        x: narrowPane.x + Math.floor((600 - 390) / 2),
+        y: narrowPane.y + Math.floor((867 - 844) / 2),
+        width: 390,
+        height: 844,
+      });
+      expect(view.webContents.setUserAgent).toHaveBeenLastCalledWith(expect.stringContaining("iPhone"));
+      expect(view.webContents.debugger.sendCommand).toHaveBeenCalledWith(
+        "Emulation.setTouchEmulationEnabled",
+        { enabled: true, maxTouchPoints: 5 },
+      );
+      expect(view.webContents.debugger.sendCommand).toHaveBeenCalledWith(
+        "Emulation.setEmitTouchEventsForMouse",
+        { enabled: true, configuration: "mobile" },
+      );
+
+      // 3. Custom viewport dimensions scale proportionally inside the docked pane
+      const customRes = await manager.executeCommand({
+        action: "viewport",
+        width: 1024,
+        height: 640,
+        conversationId: 10,
+      });
+      expect(customRes).toMatchObject({
+        ok: true,
+        value: {
+          width: 1024,
+          height: 640,
+        },
+      });
+      expect(view.bounds.width).toBe(600);
+      expect(view.bounds.height).toBe(Math.round(640 * (600 / 1024)));
+
+      // 4. Switching back to desktop restores desktop UA, disables touch emulation, and resets fitScale
+      view.webContents.debugger.sendCommand.mockClear();
+      const desktopState = manager.uiSetViewportPreset("desktop", "btab-1");
+      const desktopTab = desktopState.tabs.find((t) => t.tabId === "btab-1");
+      expect(desktopTab?.deviceEmulation).toBe(false);
+      expect(desktopTab?.viewportFitScale).toBe(1);
+      expect(view.webContents.setUserAgent).toHaveBeenLastCalledWith(
+        expect.not.stringContaining("iPhone"),
+      );
+      await Promise.resolve();
+      expect(view.webContents.debugger.sendCommand).toHaveBeenCalledWith(
+        "Emulation.setTouchEmulationEnabled",
+        { enabled: false },
+      );
+
+      // 5. Popout window saves desktop size before switching to mobile and restores it on desktop
+      manager.uiTogglePopout("btab-1");
+      const popWin = createdWindows[createdWindows.length - 1]!;
+      expect(popWin).not.toBe(win);
+      popWin.setContentSize(1240, 820);
+      popWin.emit("resize");
+      popWin.setContentSize.mockClear();
+
+      manager.uiSetViewportPreset("mobile", "btab-1");
+      expect(popWin.setContentSize).toHaveBeenLastCalledWith(390, 820);
+
+      manager.uiSetViewportPreset("desktop", "btab-1");
+      expect(popWin.setContentSize).toHaveBeenLastCalledWith(1240, 820);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("supports browser_select, browser_upload, and network request tracking in browser_console", async () => {
+    const win = new MockBrowserWindow();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "af-browser-upload-test-"));
+    const sampleFile = path.join(tmpDir, "report.csv");
+    const secondFile = path.join(tmpDir, "extra.csv");
+    fs.writeFileSync(sampleFile, "a,b\n1,2\n");
+    fs.writeFileSync(secondFile, "x,y\n3,4\n");
+
+    const manager = new DesktopBrowserManager(
+      {
+        getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+        broadcastState: () => {},
+        notifyAgentOpenedBrowser: () => {},
+      },
+      { sweepIntervalMs: 0 },
+    );
+
+    try {
+      await manager.executeCommand({
+        action: "open",
+        url: "http://localhost:5173/form",
+        conversationId: 22,
+        cwd: tmpDir,
+      });
+      const view = createdViews[0]!;
+      const sendCdp = view.webContents.debugger.sendCommand;
+
+      // Prepare snapshot refMap with a select (e1) and file input (e2)
+      sendCdp.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Accessibility.getFullAXTree") {
+          return {
+            nodes: [
+              {
+                nodeId: "1",
+                role: { value: "combobox" },
+                name: { value: "Region" },
+                backendDOMNodeId: 101,
+              },
+              {
+                nodeId: "2",
+                role: { value: "button" },
+                name: { value: "Upload CSV" },
+                backendDOMNodeId: 202,
+              },
+            ],
+          };
+        }
+        if (method === "DOM.resolveNode" && params?.backendNodeId === 101) {
+          return { object: { objectId: "obj-select-101" } };
+        }
+        if (method === "Runtime.callFunctionOn" && params?.objectId === "obj-select-101") {
+          return { result: { value: { ok: true, value: "hk", label: "Hong Kong", index: 1 } } };
+        }
+        if (method === "DOM.describeNode" && params?.backendNodeId === 202) {
+          return {
+            node: {
+              nodeName: "INPUT",
+              backendNodeId: 202,
+              attributes: ["type", "file", "id", "csv-upload"],
+            },
+          };
+        }
+        if (method === "DOM.setFileInputFiles") {
+          return {};
+        }
+        return {};
+      });
+
+      const snap = await manager.executeCommand({
+        action: "snapshot",
+        conversationId: 22,
+      });
+      expect(snap).toMatchObject({ refCount: 2 });
+
+      // 1. browser_select via ref
+      const selectRes = await manager.executeCommand({
+        action: "select",
+        ref: "e1",
+        label: "Hong Kong",
+        conversationId: 22,
+      });
+      expect(selectRes).toMatchObject({
+        ok: true,
+        value: { value: "hk", label: "Hong Kong", index: 1 },
+      });
+
+      // 2. browser_upload resolves relative path against workspace cwd & rejects multiple on non-multiple input
+      const uploadRes = await manager.executeCommand({
+        action: "upload",
+        ref: "e2",
+        paths: ["report.csv"],
+        conversationId: 22,
+        cwd: tmpDir,
+      });
+      expect(uploadRes).toMatchObject({
+        ok: true,
+        value: { files: ["report.csv"], count: 1 },
+      });
+      expect(sendCdp).toHaveBeenCalledWith("DOM.setFileInputFiles", {
+        files: [sampleFile],
+        backendNodeId: 202,
+      });
+      await expect(
+        manager.executeCommand({
+          action: "upload",
+          ref: "e2",
+          paths: ["report.csv", "extra.csv"],
+          conversationId: 22,
+          cwd: tmpDir,
+        }),
+      ).rejects.toThrow("multiple");
+      await expect(
+        manager.executeCommand({
+          action: "upload",
+          ref: "e2",
+          paths: ["missing.csv"],
+          conversationId: 22,
+          cwd: tmpDir,
+        }),
+      ).rejects.toThrow("不存在");
+
+      // 3. Network request tracking with method + resourceType filtering in browser_console
+      view.webContents.debugger.emit("message", {}, "Network.requestWillBeSent", {
+        requestId: "req-1",
+        type: "Fetch",
+        request: { url: "http://localhost:5173/api/pools", method: "GET" },
+      });
+      view.webContents.debugger.emit("message", {}, "Network.responseReceived", {
+        requestId: "req-1",
+        type: "Fetch",
+        response: { url: "http://localhost:5173/api/pools", status: 200, statusText: "OK" },
+      });
+      view.webContents.debugger.emit("message", {}, "Network.requestWillBeSent", {
+        requestId: "req-2",
+        type: "Image",
+        request: { url: "http://localhost:5173/logo.png", method: "GET" },
+      });
+      view.webContents.debugger.emit("message", {}, "Network.responseReceived", {
+        requestId: "req-2",
+        type: "Image",
+        response: { url: "http://localhost:5173/logo.png", status: 200, statusText: "OK" },
+      });
+      view.webContents.debugger.emit("message", {}, "Network.requestWillBeSent", {
+        requestId: "req-3",
+        type: "XHR",
+        request: { url: "http://localhost:5173/api/submit", method: "POST" },
+      });
+      view.webContents.debugger.emit("message", {}, "Network.responseReceived", {
+        requestId: "req-3",
+        type: "XHR",
+        response: { url: "http://localhost:5173/api/submit", status: 500, statusText: "Internal Server Error" },
+      });
+
+      const defaultConsole = (await manager.executeCommand({
+        action: "console",
+        conversationId: 22,
+      })) as import("../../shared/browser-types").BrowserConsoleResult;
+      expect(defaultConsole.networkRequests).toBeUndefined();
+      expect(defaultConsole.networkErrors).toHaveLength(1);
+      expect(defaultConsole.networkErrors[0]).toMatchObject({
+        method: "POST",
+        status: 500,
+        url: "http://localhost:5173/api/submit",
+      });
+
+      const apiConsole = (await manager.executeCommand({
+        action: "console",
+        includeNetworkRequests: true,
+        conversationId: 22,
+      })) as import("../../shared/browser-types").BrowserConsoleResult;
+      expect(apiConsole.networkRequests?.map((r) => `${r.method} ${r.status} ${r.url}`)).toEqual([
+        "GET 200 http://localhost:5173/api/pools",
+        "POST 500 http://localhost:5173/api/submit",
+      ]);
+
+      const allConsole = (await manager.executeCommand({
+        action: "console",
+        includeNetworkRequests: true,
+        networkFilter: "all",
+        clear: true,
+        conversationId: 22,
+      })) as import("../../shared/browser-types").BrowserConsoleResult;
+      expect(allConsole.networkRequests).toHaveLength(3);
+
+      const afterClear = (await manager.executeCommand({
+        action: "console",
+        includeNetworkRequests: true,
+        conversationId: 22,
+      })) as import("../../shared/browser-types").BrowserConsoleResult;
+      expect(afterClear.networkRequests).toHaveLength(0);
+      expect(afterClear.networkErrors).toHaveLength(0);
+    } finally {
+      manager.dispose();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

@@ -1,3 +1,4 @@
+import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import WebSocket from "ws";
 import { buildAxSnapshot, validateBrowserUrl, type CdpAxNode } from "../../server/browser/ax-snapshot";
@@ -79,9 +80,16 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
   });
 
   it("loads the bundled browser skill and executes browser_* MCP tools through the relay", async () => {
+    const prevSkillsDir = process.env.AUTUMNFLOW_SKILLS_DIR;
+    process.env.AUTUMNFLOW_SKILLS_DIR = path.resolve(process.cwd(), "server", "universal", "skills");
     const skill = getStudioSkill("browser");
+    if (prevSkillsDir === undefined) delete process.env.AUTUMNFLOW_SKILLS_DIR;
+    else process.env.AUTUMNFLOW_SKILLS_DIR = prevSkillsDir;
     expect(skill).not.toBeNull();
     expect(skill?.content).toContain("browser_snapshot");
+    expect(skill?.content).toContain("browser_viewport");
+    expect(skill?.content).toContain("browser_select");
+    expect(skill?.content).toContain("browser_upload");
     expect(skill?.content).toContain("browser_request_human");
 
     const calls: string[] = [];
@@ -89,6 +97,16 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
       calls.push(cmd.action);
       if (cmd.action === "open") {
         return { ok: true, tabId: "btab-1", url: cmd.url, title: "Demo App" };
+      }
+      if (cmd.action === "viewport") {
+        return {
+          ok: true,
+          tabId: "btab-1",
+          url: "http://localhost:5173/",
+          title: "Demo App",
+          detail: "已无刷新切换视口为 mobile (390×844)",
+          value: { preset: cmd.preset ?? "mobile", width: 390, height: 844, deviceEmulation: Boolean(cmd.deviceEmulation) },
+        };
       }
       if (cmd.action === "snapshot") {
         return {
@@ -100,6 +118,29 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
           snapshot: '- button "Run" [ref=e1]',
           consoleErrors: 0,
           networkErrors: 0,
+        };
+      }
+      if (cmd.action === "console") {
+        return {
+          tabId: "btab-1",
+          url: "http://localhost:5173/",
+          consoleEntries: [],
+          networkErrors: [],
+          ...(cmd.includeNetworkRequests
+            ? {
+                networkRequests: [
+                  {
+                    id: 1,
+                    url: "http://localhost:5173/api/health",
+                    method: "GET",
+                    status: 200,
+                    resourceType: "Fetch",
+                    durationMs: 14,
+                    timestamp: Date.now(),
+                  },
+                ],
+              }
+            : {}),
         };
       }
       if (cmd.action === "screenshot") {
@@ -159,11 +200,36 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
     const waitRes = await rpc("browser_wait_for", { text: "Loaded", timeoutMs: 1000 });
     expect(waitRes.result?.isError).not.toBe(true);
 
+    const vpRes = await rpc("browser_viewport", { preset: "mobile", deviceEmulation: true });
+    expect(vpRes.result?.isError).not.toBe(true);
+    expect(vpRes.result?.content?.[0]?.text).toContain("390×844");
+
+    const selectRes = await rpc("browser_select", { ref: "e1", label: "Option A" });
+    expect(selectRes.result?.isError).not.toBe(true);
+
+    const uploadRes = await rpc("browser_upload", { ref: "e1", paths: ["/tmp/demo.txt"] });
+    expect(uploadRes.result?.isError).not.toBe(true);
+
+    const consoleRes = await rpc("browser_console", { includeNetworkRequests: true, networkFilter: "api" });
+    expect(consoleRes.result?.isError).not.toBe(true);
+    expect(consoleRes.result?.content?.[0]?.text).toContain("[GET 200]");
+    expect(consoleRes.result?.content?.[0]?.text).toContain("/api/health");
+
     const shotRes = await rpc("browser_screenshot", {});
     expect(shotRes.result?.content?.[0]?.type).toBe("image");
     expect(shotRes.result?.content?.[0]?.data).toBe("AAAA");
 
-    expect(calls).toEqual(["open", "snapshot", "hover", "wait_for", "screenshot"]);
+    expect(calls).toEqual([
+      "open",
+      "snapshot",
+      "hover",
+      "wait_for",
+      "viewport",
+      "select",
+      "upload",
+      "console",
+      "screenshot",
+    ]);
   });
 
   it("authenticates /browser-bridge WebSocket relay and forwards commands end-to-end", async () => {

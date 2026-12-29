@@ -58,17 +58,56 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
         tabId: z.string().optional().describe("可选目标标签页 ID，默认复用当前激活标签"),
         newTab: z.boolean().optional().describe("是否在新标签页打开"),
         viewport: z.enum(["desktop", "tablet", "mobile"]).optional().describe("可选视口预设"),
+        deviceEmulation: z
+          .boolean()
+          .optional()
+          .describe("是否开启移动设备模拟（Touch 事件 + 移动 UA + 标准设备屏高）"),
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
     },
-    async ({ url, tabId, newTab, viewport }) =>
-      runBrowserTool({ action: "open", url, tabId, newTab, viewport }, (raw) => {
+    async ({ url, tabId, newTab, viewport, deviceEmulation }) =>
+      runBrowserTool({ action: "open", url, tabId, newTab, viewport, deviceEmulation }, (raw) => {
         const res = raw as BrowserActionResult;
         return {
           content: [
             {
               type: "text",
               text: `已打开 [${res.tabId}] ${res.title || res.url} (${res.url})。建议下一步调用 browser_snapshot 获取低成本页面结构与元素 ref。`,
+            },
+          ],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_viewport",
+    {
+      title: "无刷新切换浏览器视口",
+      description: descFor("browser_viewport"),
+      inputSchema: {
+        preset: z
+          .enum(["desktop", "tablet", "mobile"])
+          .optional()
+          .describe("视口预设：desktop（跟随面板）/ tablet (768px) / mobile (390px)"),
+        width: z.number().int().min(320).max(1920).optional().describe("可选自定义视口宽度像素（320–1920）"),
+        height: z.number().int().min(320).max(1600).optional().describe("可选自定义视口高度像素（320–1600）"),
+        deviceEmulation: z
+          .boolean()
+          .optional()
+          .describe("是否开启移动设备模拟（Touch 事件 + 移动 UA + 标准机屏高 390×844 / 768×1024）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ preset, width, height, deviceEmulation, tabId }) =>
+      runBrowserTool({ action: "viewport", preset, width, height, deviceEmulation, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${res.detail || "已切换视口"} · 当前页面: ${res.title} (${res.url})`,
             },
           ],
           structuredContent: { ...res },
@@ -201,6 +240,57 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
   );
 
   registerStudioTool(
+    "browser_select",
+    {
+      title: "选择下拉框选项",
+      description: descFor("browser_select"),
+      inputSchema: {
+        ref: z.string().optional().describe("来自 browser_snapshot 的 <select> 元素 ref（优先使用）"),
+        selector: z.string().optional().describe("备用 CSS 选择器"),
+        value: z.string().optional().describe("按 option 的 value 属性匹配"),
+        label: z.string().optional().describe("按 option 的可见文本匹配"),
+        index: z.number().int().min(0).optional().describe("按 0 起始的选项索引匹配"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ ref, selector, value, label, index, tabId }) =>
+      runBrowserTool({ action: "select", ref, selector, value, label, index, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || "已选择选项"} · 当前页面: ${res.url}` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_upload",
+    {
+      title: "上传本地文件",
+      description: descFor("browser_upload"),
+      inputSchema: {
+        paths: z
+          .array(z.string().min(1))
+          .min(1)
+          .describe("要上传的本地文件路径列表（支持绝对路径或相对当前工作区的路径）"),
+        ref: z.string().optional().describe("来自 browser_snapshot 的文件输入框 ref（优先使用）"),
+        selector: z.string().optional().describe("备用 CSS 选择器（如 input[type='file']）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ paths, ref, selector, tabId }) =>
+      runBrowserTool({ action: "upload", paths, ref, selector, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || "已设置上传文件"} · 当前页面: ${res.url}` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
     "browser_press",
     {
       title: "发送键盘按键",
@@ -268,41 +358,72 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
   registerStudioTool(
     "browser_console",
     {
-      title: "读取控制台与网络报错",
+      title: "读取控制台与网络日志",
       description: descFor("browser_console"),
       inputSchema: {
         tabId: z.string().optional().describe("可选标签页 ID"),
         level: z.enum(["all", "warn", "error"]).optional().describe("日志级别过滤（默认 all）"),
         limit: z.number().int().min(1).max(200).optional().describe("最多返回条数（默认 50）"),
         includeNetworkErrors: z.boolean().optional().describe("是否同时返回 4xx/5xx 与失败请求（默认 true）"),
+        includeNetworkRequests: z
+          .boolean()
+          .optional()
+          .describe("是否额外返回近期网络请求摘要（含 2xx/3xx 成功请求，默认 false 以节省 Token）"),
+        networkFilter: z
+          .enum(["api", "all"])
+          .optional()
+          .describe("近期网络请求过滤范围：api（默认，仅 Fetch/XHR/Document 与异常请求）或 all（全部资源）"),
         clear: z.boolean().optional().describe("读取后是否清空缓冲区"),
       },
       annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
     },
-    async ({ tabId, level, limit, includeNetworkErrors, clear }) =>
-      runBrowserTool({ action: "console", tabId, level, limit, includeNetworkErrors, clear }, (raw) => {
-        const res = raw as BrowserConsoleResult;
-        const lines: string[] = [`# Browser Diagnostics [${res.tabId}] (${res.url})`];
-        if (res.consoleEntries.length === 0) {
-          lines.push("Console: (no matching entries)");
-        } else {
-          lines.push(`Console (${res.consoleEntries.length}):`);
-          for (const e of res.consoleEntries) {
-            const loc = e.url ? ` (${e.url}${e.line ? `:${e.line}` : ""})` : "";
-            lines.push(`- [${e.level.toUpperCase()}] ${e.text}${loc}`);
+    async ({ tabId, level, limit, includeNetworkErrors, includeNetworkRequests, networkFilter, clear }) =>
+      runBrowserTool(
+        {
+          action: "console",
+          tabId,
+          level,
+          limit,
+          includeNetworkErrors,
+          includeNetworkRequests,
+          networkFilter,
+          clear,
+        },
+        (raw) => {
+          const res = raw as BrowserConsoleResult;
+          const lines: string[] = [`# Browser Diagnostics [${res.tabId}] (${res.url})`];
+          if (res.consoleEntries.length === 0) {
+            lines.push("Console: (no matching entries)");
+          } else {
+            lines.push(`Console (${res.consoleEntries.length}):`);
+            for (const e of res.consoleEntries) {
+              const loc = e.url ? ` (${e.url}${e.line ? `:${e.line}` : ""})` : "";
+              lines.push(`- [${e.level.toUpperCase()}] ${e.text}${loc}`);
+            }
           }
-        }
-        if (res.networkErrors.length > 0) {
-          lines.push(`Network errors (${res.networkErrors.length}):`);
-          for (const n of res.networkErrors) {
-            lines.push(`- [${n.status ?? "ERR"}] ${n.url} — ${n.errorText}`);
+          if (res.networkErrors.length > 0) {
+            lines.push(`Network errors (${res.networkErrors.length}):`);
+            for (const n of res.networkErrors) {
+              lines.push(`- [${n.method} ${n.status ?? "ERR"}] ${n.url} — ${n.errorText}`);
+            }
           }
-        }
-        return {
-          content: [{ type: "text", text: lines.join("\n") }],
-          structuredContent: { ...res },
-        };
-      }),
+          if (res.networkRequests && res.networkRequests.length > 0) {
+            lines.push(`Network requests (${res.networkRequests.length}):`);
+            for (const r of res.networkRequests) {
+              const timing = typeof r.durationMs === "number" ? ` (${r.durationMs}ms)` : "";
+              const kind = r.resourceType ? ` [${r.resourceType}]` : "";
+              const statusStr = r.status !== null ? String(r.status) : `ERR: ${r.errorText ?? "failed"}`;
+              lines.push(`- [${r.method} ${statusStr}]${kind} ${r.url}${timing}`);
+            }
+          } else if (includeNetworkRequests) {
+            lines.push("Network requests: (no matching requests)");
+          }
+          return {
+            content: [{ type: "text", text: lines.join("\n") }],
+            structuredContent: { ...res },
+          };
+        },
+      ),
   );
 
   registerStudioTool(

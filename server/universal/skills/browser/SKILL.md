@@ -12,7 +12,7 @@ AutumnFlow 在桌面端内置了基于 Chromium 的工作台浏览器，支持**
 
 1. **永远优先用 `browser_snapshot` 而非 `browser_screenshot`**
    - `browser_snapshot` 返回压缩后的无障碍树（AXTree）与短编号引用（如 `[ref=e4]`），单次仅消耗约 300–1200 Token，比每步截大图便宜 10~20 倍。
-   - 拿到 `ref` 后，直接用 `browser_click({ ref: "e6" })`、`browser_hover({ ref: "e5" })`、`browser_type({ ref: "e4", text: "...", submit: true })` 精确操作，无需猜测 CSS 选择器。
+   - 拿到 `ref` 后，直接用 `browser_click({ ref: "e6" })`、`browser_hover({ ref: "e5" })`、`browser_type({ ref: "e4", text: "...", submit: true })`、`browser_select({ ref: "e7", label: "..." })`、`browser_upload({ ref: "e8", paths: ["..."] })` 精确操作，无需猜测 CSS 选择器。
    - 需要等待异步渲染或弹窗出现/消失时，优先用 `browser_wait_for({ text: "..." })` 或 `browser_wait_for({ selector: "...", state: "hidden" })`，不要反复空刷 `browser_snapshot`。
    - 页面跳转或 DOM 大幅变化后，重新调一次 `browser_snapshot` 刷新 `ref`。
 2. **仅在需要视觉核验时才调用 `browser_screenshot`**
@@ -21,10 +21,11 @@ AutumnFlow 在桌面端内置了基于 Chromium 的工作台浏览器，支持**
 
 ## 场景一：本地 Web 应用开发自测闭环
 
-1. `browser_open({ url: "http://localhost:5173" })`（需要测移动端时可加 `viewport: "mobile"`）。
-2. `browser_console({ level: "warn" })`：第一时间查看是否有 `console.error`、未捕获异常或 4xx/5xx 请求失败。
-3. `browser_snapshot({ interactiveOnly: true })`：定位按钮、表单、导航并走一遍核心交互流程。
-4. 若视觉排版是重点，最后按需调用一次 `browser_screenshot({ maxWidth: 1280 })` 自检。
+1. `browser_open({ url: "http://localhost:5173" })`（需要直接测移动端可传 `viewport: "mobile"` 与 `deviceEmulation: true`）。
+2. `browser_console({ level: "warn", includeNetworkRequests: true })`：第一时间查看 `console.error`、未捕获异常、4xx/5xx 报错以及近期 API 请求状态与耗时。
+3. `browser_snapshot({ interactiveOnly: true })`：定位按钮、表单、下拉框与上传控件并走一遍核心交互流程（原生 `<select>` 用 `browser_select`，文件上传用 `browser_upload`）。
+4. **响应式与移动端多尺寸自测**：用 `browser_viewport({ preset: "tablet" })` / `browser_viewport({ preset: "mobile", deviceEmulation: true })` / `browser_viewport({ width: 1024, height: 768 })` 在**不刷新页面、保留当前状态**的情况下依次验收不同断点（窄面板会自动按比例缩放确保真触发目标断点）。
+5. 若视觉排版是重点，最后按需调用一次 `browser_screenshot({ maxWidth: 1280 })` 自检。
 
 ## 场景二：外部网页浏览与自动化
 

@@ -78,6 +78,10 @@ interface Window {
         preset: import("../shared/browser-types").BrowserViewportPreset,
         tabId?: string,
       ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      setDeviceEmulation?: (
+        enabled: boolean,
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       togglePopout: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       resumeHuman: () => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       getConsole: (tabId?: string) => Promise<import("../shared/browser-types").BrowserConsoleResult>;

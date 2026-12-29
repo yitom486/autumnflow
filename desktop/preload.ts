@@ -80,6 +80,7 @@ contextBridge.exposeInMainWorld("autumnflow", {
         tabId?: string;
         newTab?: boolean;
         viewport?: "desktop" | "tablet" | "mobile";
+        deviceEmulation?: boolean;
         conversationId?: number | null;
         cwd?: string | null;
       },
@@ -104,6 +105,8 @@ contextBridge.exposeInMainWorld("autumnflow", {
       ipcRenderer.invoke("browser:closeConversationTabs", conversationId),
     setViewportPreset: (preset: "desktop" | "tablet" | "mobile", tabId?: string): Promise<unknown> =>
       ipcRenderer.invoke("browser:setViewportPreset", preset, tabId),
+    setDeviceEmulation: (enabled: boolean, tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:setDeviceEmulation", enabled, tabId),
     togglePopout: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:togglePopout", tabId),
     resumeHuman: (): Promise<unknown> => ipcRenderer.invoke("browser:resumeHuman"),
     getConsole: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:getConsole", tabId),

@@ -106,7 +106,14 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
     title: "打开内置浏览器",
     summary: "在工作台内置浏览器中打开本地预览或外部网页",
     description:
-      "【内置浏览器】在 AutumnFlow 工作台右侧打开或导航到指定 http/https 网址（支持 localhost 本地开发预览与外部网页；支持 newTab 与 desktop/tablet/mobile 视口切换）。",
+      "【内置浏览器】在 AutumnFlow 工作台右侧打开或导航到指定 http/https 网址（支持 localhost 本地开发预览与外部网页；支持 newTab、desktop/tablet/mobile 视口预设与可选 deviceEmulation 移动模拟）。",
+  },
+  {
+    name: "browser_viewport",
+    title: "无刷新切换浏览器视口",
+    summary: "不重新加载页面即可切换桌面/平板/手机、自定义尺寸或移动设备模拟",
+    description:
+      "【无刷新视口切换】在不重载当前页面、保留表单与状态的前提下，切换 desktop / tablet (768px) / mobile (390px) 预设、自定义宽高（320–1920 × 320–1600）或开关真实移动设备模拟（Touch 事件 + 移动 UA + 标准机屏高），停靠面板窄于目标宽度时自动等比缩放适配。",
   },
   {
     name: "browser_snapshot",
@@ -144,6 +151,20 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
       "【输入文本】定位到 ref 或 CSS selector 并输入真实文本，支持 clear 先清空原有内容、submit 自动按回车提交。",
   },
   {
+    name: "browser_select",
+    title: "选择下拉框选项",
+    summary: "按 value、label 或 index 选择原生 <select> 下拉框选项",
+    description:
+      "【下拉选择】定位到原生 <select> 元素的 ref 或 CSS selector，按 value / label / index 选中选项并派发标准 input 与 change 事件（兼容 React/Vue 受控组件）。",
+  },
+  {
+    name: "browser_upload",
+    title: "上传本地文件",
+    summary: "向 <input type=\"file\"> 设置一个或多个本地文件",
+    description:
+      "【文件上传】向指定 ref 或 CSS selector 的 <input type=\"file\"> 控件设置本地文件路径（支持工作区相对路径或绝对路径），无需弹出系统文件选择器即可触发上传与 change 事件。",
+  },
+  {
     name: "browser_press",
     title: "发送键盘按键",
     summary: "向当前页面发送 Enter / Escape / Tab / 方向键等按键",
@@ -166,10 +187,10 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   },
   {
     name: "browser_console",
-    title: "读取控制台与网络报错",
-    summary: "查看页面 Console 日志、未捕获异常与 4xx/5xx 网络错误",
+    title: "读取控制台与网络日志",
+    summary: "查看页面 Console 日志、4xx/5xx 网络报错及可选近期 API 请求摘要",
     description:
-      "【调试日志】读取内置浏览器实时捕获的 Console 日志（可按 all/warn/error 过滤）以及 HTTP 4xx/5xx 与请求失败记录，本地开发自测必用。",
+      "【调试日志】读取内置浏览器实时捕获的 Console 日志（可按 all/warn/error 过滤）、HTTP 4xx/5xx 与请求失败记录，以及可选近期网络请求摘要（includeNetworkRequests，支持 api/all 过滤），本地开发自测必用。",
   },
   {
     name: "browser_eval",

@@ -212,6 +212,13 @@ export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
       return browserManager.uiSetViewportPreset(preset, tabId);
     },
   );
+  ipcMain.handle(
+    "browser:setDeviceEmulation",
+    (e, enabled: boolean, tabId?: string) => {
+      host.assertOurSender(e, "browser:setDeviceEmulation");
+      return browserManager.uiSetDeviceEmulation(Boolean(enabled), tabId);
+    },
+  );
   ipcMain.handle("browser:togglePopout", (e, tabId?: string) => {
     host.assertOurSender(e, "browser:togglePopout");
     return browserManager.uiTogglePopout(tabId);

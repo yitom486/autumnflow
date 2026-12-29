@@ -17,6 +17,7 @@ import {
   Monitor,
   Tablet,
   Smartphone,
+  Hand,
   ExternalLink,
   PanelRightClose,
   Terminal,
@@ -44,6 +45,7 @@ import type {
   BrowserConsoleEntry,
   BrowserFindResult,
   BrowserNetworkError,
+  BrowserNetworkRequest,
   BrowserStateSnapshot,
   BrowserViewportPreset,
 } from "../../../shared/browser-types";
@@ -117,6 +119,7 @@ export const BrowserPane: React.FC = () => {
   const [consoleFilter, setConsoleFilter] = useState<ConsoleFilter>("all");
   const [consoleEntries, setConsoleEntries] = useState<BrowserConsoleEntry[]>([]);
   const [networkErrors, setNetworkErrors] = useState<BrowserNetworkError[]>([]);
+  const [networkRequests, setNetworkRequests] = useState<BrowserNetworkRequest[]>([]);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [showAllTabs, setShowAllTabs] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -285,6 +288,18 @@ export const BrowserPane: React.FC = () => {
           (prev.length === 0 ||
             (prev[prev.length - 1]?.timestamp === next[next.length - 1]?.timestamp &&
               prev[prev.length - 1]?.url === next[next.length - 1]?.url))
+        ) {
+          return prev;
+        }
+        return next;
+      });
+      setNetworkRequests((prev) => {
+        const next = res.networkRequests ?? [];
+        if (
+          prev.length === next.length &&
+          (prev.length === 0 ||
+            (prev[prev.length - 1]?.id === next[next.length - 1]?.id &&
+              prev[prev.length - 1]?.status === next[next.length - 1]?.status))
         ) {
           return prev;
         }
@@ -465,6 +480,14 @@ export const BrowserPane: React.FC = () => {
     } catch {}
   };
 
+  const handleToggleDeviceEmulation = async () => {
+    if (!api?.setDeviceEmulation || !activeTab) return;
+    try {
+      const next = await api.setDeviceEmulation(!activeTab.deviceEmulation, activeTab.tabId);
+      setState(next);
+    } catch {}
+  };
+
   const handleZoom = async (factor: number) => {
     if (!api?.setZoom || !activeTab) return;
     try {
@@ -526,7 +549,7 @@ export const BrowserPane: React.FC = () => {
     if (filteredNetworkErrors.length > 0) {
       lines.push("", "Network Errors:");
       for (const n of filteredNetworkErrors.slice(-15)) {
-        lines.push(`- [${n.status ?? "NET"}] ${n.url} — ${n.errorText}`);
+        lines.push(`- [${n.method} ${n.status ?? "NET"}] ${n.url} — ${n.errorText}`);
       }
     }
     if (filteredConsoleEntries.length > 0) {
@@ -576,6 +599,16 @@ export const BrowserPane: React.FC = () => {
 
   const totalErrors = (activeTab?.consoleErrorCount ?? 0) + (activeTab?.networkErrorCount ?? 0);
   const currentZoom = activeTab?.zoomFactor ?? 1;
+  const viewportFitScale = activeTab?.viewportFitScale ?? 1;
+  const effectiveViewport = activeTab?.effectiveViewport ?? null;
+  const showViewportBadge = Boolean(
+    activeTab &&
+      effectiveViewport &&
+      (activeTab.viewportPreset !== "desktop" ||
+        activeTab.customViewport ||
+        activeTab.deviceEmulation ||
+        viewportFitScale < 0.999),
+  );
   const hasRealUrl = Boolean(activeTab?.url && activeTab.url !== "about:blank");
   const activeFindMatches =
     findResult && findResult.tabId === activeTabId ? findResult : null;
@@ -747,9 +780,9 @@ export const BrowserPane: React.FC = () => {
           )}
         </form>
 
-        {/* Viewport Presets */}
+        {/* Viewport Presets & Mobile Device Emulation */}
         {activeTab && (
-          <div className="hidden sm:flex items-center rounded-md border border-border p-0.5 text-muted-foreground">
+          <div className="hidden sm:flex items-center gap-0.5 rounded-md border border-border p-0.5 text-muted-foreground">
             {(
               [
                 { id: "desktop", label: "桌面视口", icon: Monitor },
@@ -764,7 +797,7 @@ export const BrowserPane: React.FC = () => {
                 onClick={() => void handlePreset(id)}
                 className={cn(
                   "rounded p-1 transition-colors",
-                  activeTab.viewportPreset === id
+                  activeTab.viewportPreset === id && !activeTab.customViewport
                     ? "bg-accent text-foreground"
                     : "hover:text-foreground",
                 )}
@@ -772,6 +805,41 @@ export const BrowserPane: React.FC = () => {
                 <Icon className="h-3.5 w-3.5" />
               </button>
             ))}
+            {api.setDeviceEmulation && (
+              <>
+                <span className="mx-0.5 h-3.5 w-px bg-border" />
+                <button
+                  type="button"
+                  title={
+                    activeTab.deviceEmulation
+                      ? "关闭真实移动设备模拟（Touch + 移动 UA + 标准机屏高）"
+                      : "开启真实移动设备模拟（Touch + 移动 UA + 标准机屏高）"
+                  }
+                  onClick={() => void handleToggleDeviceEmulation()}
+                  className={cn(
+                    "rounded p-1 transition-colors",
+                    activeTab.deviceEmulation
+                      ? "bg-primary/15 text-primary"
+                      : "hover:text-foreground",
+                  )}
+                >
+                  <Hand className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+            {showViewportBadge && effectiveViewport && (
+              <span
+                title={
+                  viewportFitScale < 0.999
+                    ? `当前逻辑视口 ${effectiveViewport.width}×${effectiveViewport.height}，已按 ${Math.round(viewportFitScale * 100)}% 缩放以完整适配当前面板`
+                    : `当前逻辑视口 ${effectiveViewport.width}×${effectiveViewport.height}`
+                }
+                className="hidden xl:inline-flex items-center rounded bg-muted/60 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums"
+              >
+                {effectiveViewport.width}×{effectiveViewport.height}
+                {viewportFitScale < 0.999 ? ` · ${Math.round(viewportFitScale * 100)}%` : ""}
+              </span>
+            )}
           </div>
         )}
 
@@ -1141,7 +1209,10 @@ export const BrowserPane: React.FC = () => {
                     id: "warn",
                     label: `警告 (${consoleEntries.filter((e) => e.level === "error" || e.level === "warn").length})`,
                   },
-                  { id: "network", label: `网络 (${networkErrors.length})` },
+                  {
+                    id: "network",
+                    label: `网络 (${networkRequests.length > 0 ? networkRequests.length : networkErrors.length})`,
+                  },
                 ] as const
               ).map((tab) => (
                 <button
@@ -1186,6 +1257,7 @@ export const BrowserPane: React.FC = () => {
                   void api.clearConsole(activeTab.tabId).then(setState);
                   setConsoleEntries([]);
                   setNetworkErrors([]);
+                  setNetworkRequests([]);
                 }}
                 title="清空日志"
                 className="rounded p-1 hover:bg-accent hover:text-foreground"
@@ -1203,30 +1275,77 @@ export const BrowserPane: React.FC = () => {
             </div>
           </div>
           <div className="flex-1 overflow-y-auto p-2 font-mono text-[11px] space-y-1">
-            {filteredConsoleEntries.length === 0 && filteredNetworkErrors.length === 0 && (
-              <div className="text-muted-foreground/70">当前筛选条件下暂无控制台日志或网络报错。</div>
-            )}
-            {filteredNetworkErrors.map((n) => (
-              <div key={`net-${n.id}`} className="rounded bg-destructive/10 px-2 py-1 text-destructive">
-                <span className="font-semibold">[{n.status ?? "NET"}]</span> {n.url} — {n.errorText}
-              </div>
-            ))}
-            {filteredConsoleEntries.map((entry) => (
-              <div
-                key={`con-${entry.id}`}
-                className={cn(
-                  "rounded px-2 py-0.5 break-all",
-                  entry.level === "error"
-                    ? "bg-destructive/10 text-destructive"
-                    : entry.level === "warn"
-                      ? "bg-warning/10 text-warning"
-                      : "text-muted-foreground",
+            {consoleFilter === "network" ? (
+              networkRequests.length > 0 ? (
+                networkRequests.map((r) => {
+                  const isErr = r.status === null || r.status >= 400;
+                  return (
+                    <div
+                      key={`req-${r.id}`}
+                      className={cn(
+                        "rounded px-2 py-0.5 break-all",
+                        isErr
+                          ? "bg-destructive/10 text-destructive"
+                          : "text-muted-foreground",
+                      )}
+                    >
+                      <span className="font-semibold mr-1.5">
+                        [{r.method} {r.status ?? "NET"}]
+                      </span>
+                      {r.resourceType && (
+                        <span className="opacity-70 mr-1.5">[{r.resourceType}]</span>
+                      )}
+                      <span>{r.url}</span>
+                      {typeof r.durationMs === "number" && (
+                        <span className="opacity-60 ml-1.5">{r.durationMs}ms</span>
+                      )}
+                      {r.errorText && <span className="ml-1.5">— {r.errorText}</span>}
+                    </div>
+                  );
+                })
+              ) : filteredNetworkErrors.length > 0 ? (
+                filteredNetworkErrors.map((n) => (
+                  <div key={`net-${n.id}`} className="rounded bg-destructive/10 px-2 py-1 text-destructive">
+                    <span className="font-semibold">
+                      [{n.method} {n.status ?? "NET"}]
+                    </span>{" "}
+                    {n.url} — {n.errorText}
+                  </div>
+                ))
+              ) : (
+                <div className="text-muted-foreground/70">当前筛选条件下暂无网络请求记录。</div>
+              )
+            ) : (
+              <>
+                {filteredConsoleEntries.length === 0 && filteredNetworkErrors.length === 0 && (
+                  <div className="text-muted-foreground/70">当前筛选条件下暂无控制台日志或网络报错。</div>
                 )}
-              >
-                <span className="uppercase opacity-70 mr-1.5">[{entry.level}]</span>
-                <span>{entry.text}</span>
-              </div>
-            ))}
+                {filteredNetworkErrors.map((n) => (
+                  <div key={`net-${n.id}`} className="rounded bg-destructive/10 px-2 py-1 text-destructive">
+                    <span className="font-semibold">
+                      [{n.method} {n.status ?? "NET"}]
+                    </span>{" "}
+                    {n.url} — {n.errorText}
+                  </div>
+                ))}
+                {filteredConsoleEntries.map((entry) => (
+                  <div
+                    key={`con-${entry.id}`}
+                    className={cn(
+                      "rounded px-2 py-0.5 break-all",
+                      entry.level === "error"
+                        ? "bg-destructive/10 text-destructive"
+                        : entry.level === "warn"
+                          ? "bg-warning/10 text-warning"
+                          : "text-muted-foreground",
+                    )}
+                  >
+                    <span className="uppercase opacity-70 mr-1.5">[{entry.level}]</span>
+                    <span>{entry.text}</span>
+                  </div>
+                ))}
+              </>
+            )}
           </div>
         </div>
       )}

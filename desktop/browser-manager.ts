@@ -6,11 +6,13 @@
  * 2. Low-token Studio MCP `browser_*` automation via native `webContents.debugger`
  *    (Accessibility Tree + short `ref` IDs, Console/Network capture, on-demand JPEG screenshots).
  */
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { BrowserWindow, Menu, WebContentsView, clipboard, nativeImage, session, shell } from "electron";
 import type { MenuItemConstructorOptions, WebContents } from "electron";
 import WebSocket from "ws";
 import {
-  BROWSER_VIEWPORT_WIDTHS,
+  BROWSER_VIEWPORT_PROFILES,
   type BrowserActionResult,
   type BrowserAgentOpenEvent,
   type BrowserBounds,
@@ -19,10 +21,12 @@ import {
   type BrowserConsoleEntry,
   type BrowserConsoleResult,
   type BrowserCrashInfo,
+  type BrowserCustomViewport,
   type BrowserFindResult,
   type BrowserLoadError,
   type BrowserNavigateDirection,
   type BrowserNetworkError,
+  type BrowserNetworkRequest,
   type BrowserOpenOptions,
   type BrowserScope,
   type BrowserScreenshotResult,
@@ -30,6 +34,7 @@ import {
   type BrowserStateSnapshot,
   type BrowserTabInfo,
   type BrowserViewportPreset,
+  type BrowserViewportSize,
 } from "../shared/browser-types";
 import { normalizeBrowserWorkspace } from "../shared/browser-scope";
 import {
@@ -43,11 +48,29 @@ import { BROWSER_BRIDGE_ROUTE } from "../server/browser/relay";
 const BROWSER_PARTITION = "persist:autumnflow-browser";
 const MAX_CONSOLE_ENTRIES = 200;
 const MAX_NETWORK_ERRORS = 100;
+const MAX_NETWORK_REQUESTS = 100;
+const MAX_TRACKED_REQUESTS = 300;
 const DEFAULT_MAX_BROWSER_TABS = 8;
 const DEFAULT_BROWSER_TAB_IDLE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_BROWSER_SWEEP_INTERVAL_MS = 60 * 1000;
 const DEFAULT_SCREENSHOT_CDP_TIMEOUT_MS = 15_000;
 const REPAINT_RESTORE_DELAY_MS = 24;
+const DEFAULT_POPOUT_WIDTH = 1160;
+const DEFAULT_POPOUT_HEIGHT = 780;
+const API_RESOURCE_TYPES = new Set(["Fetch", "XHR", "Document"]);
+
+interface PendingNetworkRequest {
+  url: string;
+  method: string;
+  resourceType?: string;
+  startedAt: number;
+}
+
+interface ComputedViewportLayout {
+  bounds: BrowserBounds;
+  fitScale: number;
+  effectiveViewport: BrowserViewportSize;
+}
 
 class CdpTimeoutError extends Error {
   constructor(method: string, timeoutMs: number) {
@@ -94,14 +117,23 @@ interface ManagedTab {
   title: string;
   loading: boolean;
   viewportPreset: BrowserViewportPreset;
+  deviceEmulation: boolean;
+  customViewport: BrowserCustomViewport | null;
+  viewportFitScale: number;
+  effectiveViewport: BrowserViewportSize | null;
+  defaultUserAgent: string;
+  lastDesktopPopoutSize: BrowserViewportSize | null;
   zoomFactor: number;
   devtoolsOpen: boolean;
   loadError: BrowserLoadError | null;
   crashed: BrowserCrashInfo | null;
   consoleEntries: BrowserConsoleEntry[];
   networkErrors: BrowserNetworkError[];
+  networkRequests: BrowserNetworkRequest[];
+  pendingRequests: Map<string, PendingNetworkRequest>;
   consoleSeq: number;
   networkSeq: number;
+  networkRequestSeq: number;
   refMap: Record<string, AxRefTarget>;
   debuggerAttached: boolean;
   enabledCdpDomains: Set<CdpDomain>;
@@ -260,6 +292,10 @@ export class DesktopBrowserManager {
         active: tab.tabId === this.activeTabId,
         poppedOut: tab.popoutWin !== null && !tab.popoutWin.isDestroyed(),
         viewportPreset: tab.viewportPreset,
+        deviceEmulation: tab.deviceEmulation,
+        customViewport: tab.customViewport,
+        viewportFitScale: tab.viewportFitScale,
+        effectiveViewport: tab.effectiveViewport,
         consoleErrorCount: tab.consoleEntries.filter((e) => e.level === "error").length,
         networkErrorCount: tab.networkErrors.length,
         agentControlled: tab.agentControlled,
@@ -295,7 +331,7 @@ export class DesktopBrowserManager {
     initialUrl = "about:blank",
     viewport: BrowserViewportPreset = "desktop",
     scope?: BrowserScope,
-    options?: { attachDiagnostics?: boolean },
+    options?: { attachDiagnostics?: boolean; deviceEmulation?: boolean },
   ): ManagedTab {
     const tabId = `btab-${++this.tabSeq}`;
     const browserSession = session.fromPartition(BROWSER_PARTITION);
@@ -308,10 +344,15 @@ export class DesktopBrowserManager {
         spellcheck: false,
       },
     });
+    const deviceEmulation = options?.deviceEmulation === true;
     // Prefer the current docked pane geometry when known so newly created tabs do not start
     // at a mismatched 1280x800 layout before BrowserPane attaches them; fall back to 1280x800
     // when running headlessly before any pane mounts.
-    view.setBounds(this.resolveInitialTabBounds(viewport));
+    const initialLayout = this.resolveInitialTabLayout(viewport, null, deviceEmulation);
+    view.setBounds(initialLayout.bounds);
+    const wcWithUa = view.webContents as WebContents & { getUserAgent?: () => string };
+    const defaultUserAgent =
+      typeof wcWithUa.getUserAgent === "function" ? wcWithUa.getUserAgent() : "";
 
     const tab: ManagedTab = {
       tabId,
@@ -328,14 +369,23 @@ export class DesktopBrowserManager {
       title: "新标签页",
       loading: false,
       viewportPreset: viewport,
+      deviceEmulation,
+      customViewport: null,
+      viewportFitScale: initialLayout.fitScale,
+      effectiveViewport: initialLayout.effectiveViewport,
+      defaultUserAgent,
+      lastDesktopPopoutSize: null,
       zoomFactor: 1,
       devtoolsOpen: false,
       loadError: null,
       crashed: null,
       consoleEntries: [],
       networkErrors: [],
+      networkRequests: [],
+      pendingRequests: new Map<string, PendingNetworkRequest>(),
       consoleSeq: 0,
       networkSeq: 0,
+      networkRequestSeq: 0,
       refMap: {},
       debuggerAttached: false,
       enabledCdpDomains: new Set<CdpDomain>(),
@@ -379,10 +429,18 @@ export class DesktopBrowserManager {
       tab.crashed = null;
       tab.url = wc.getURL() || tab.url;
       tab.title = wc.getTitle() || tab.url || "新标签页";
+      if (tab.zoomFactor !== 1 || tab.viewportFitScale !== 1) {
+        this.applyEffectiveZoom(tab);
+      }
       if (tab.dockedVisible) {
         this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: 40 });
       }
       this.emitState();
+    });
+    wc.on("dom-ready", () => {
+      if (tab.zoomFactor !== 1 || tab.viewportFitScale !== 1) {
+        this.applyEffectiveZoom(tab);
+      }
     });
     wc.on("did-stop-loading", () => {
       tab.loading = false;
@@ -434,6 +492,9 @@ export class DesktopBrowserManager {
     wc.on("did-navigate", (_e, url) => {
       tab.url = url;
       tab.refMap = {};
+      if (tab.zoomFactor !== 1 || tab.viewportFitScale !== 1) {
+        this.applyEffectiveZoom(tab);
+      }
       this.emitState();
     });
     wc.on("did-navigate-in-page", (_e, url) => {
@@ -455,6 +516,9 @@ export class DesktopBrowserManager {
       // Agent-automated tabs capture runtime/network errors from first load;
       // DOM / Accessibility / Page domains still attach lazily on demand.
       this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
+    }
+    if (this.isMobileEmulationActive(tab)) {
+      void this.applyDeviceEmulation(tab);
     }
     this.evictOverflowTabs(tabId);
     return tab;
@@ -672,33 +736,93 @@ export class DesktopBrowserManager {
             line: typeof details?.lineNumber === "number" ? details.lineNumber + 1 : undefined,
             timestamp: Date.now(),
           });
-        } else if (method === "Network.responseReceived") {
-          const resp = params.response as { url?: string; status?: number; statusText?: string } | undefined;
-          if (resp && typeof resp.status === "number" && resp.status >= 400) {
-            this.pushNetworkError(tab, {
-              id: ++tab.networkSeq,
-              url: clampString(resp.url || "", 300),
-              method: "HTTP",
-              status: resp.status,
-              errorText: resp.statusText || `HTTP ${resp.status}`,
+        } else if (method === "Network.requestWillBeSent") {
+          const requestId = typeof params.requestId === "string" ? params.requestId : "";
+          const req = params.request as { url?: string; method?: string } | undefined;
+          if (requestId && req?.url) {
+            tab.pendingRequests.set(requestId, {
+              url: clampString(req.url, 300),
+              method: typeof req.method === "string" && req.method ? req.method.toUpperCase() : "GET",
               resourceType: typeof params.type === "string" ? params.type : undefined,
-              timestamp: Date.now(),
+              startedAt: Date.now(),
             });
+            if (tab.pendingRequests.size > MAX_TRACKED_REQUESTS) {
+              const oldestKey = tab.pendingRequests.keys().next().value;
+              if (oldestKey !== undefined) tab.pendingRequests.delete(oldestKey);
+            }
+          }
+        } else if (method === "Network.responseReceived") {
+          const requestId = typeof params.requestId === "string" ? params.requestId : "";
+          const pending = requestId ? tab.pendingRequests.get(requestId) : undefined;
+          if (requestId) tab.pendingRequests.delete(requestId);
+          const resp = params.response as { url?: string; status?: number; statusText?: string } | undefined;
+          if (resp && typeof resp.status === "number") {
+            const reqUrl = clampString(resp.url || pending?.url || "", 300);
+            const reqMethod = pending?.method || "GET";
+            const resourceType = typeof params.type === "string" ? params.type : pending?.resourceType;
+            const now = Date.now();
+            const durationMs = pending ? Math.max(0, now - pending.startedAt) : undefined;
+            this.pushNetworkRequest(tab, {
+              id: ++tab.networkRequestSeq,
+              url: reqUrl,
+              method: reqMethod,
+              status: resp.status,
+              statusText: resp.statusText || undefined,
+              resourceType,
+              durationMs,
+              timestamp: now,
+            });
+            if (resp.status >= 400) {
+              this.pushNetworkError(tab, {
+                id: ++tab.networkSeq,
+                url: reqUrl,
+                method: reqMethod,
+                status: resp.status,
+                errorText: resp.statusText || `HTTP ${resp.status}`,
+                resourceType,
+                timestamp: now,
+              });
+            }
           }
         } else if (method === "Network.loadingFailed") {
+          const requestId = typeof params.requestId === "string" ? params.requestId : "";
+          const pending = requestId ? tab.pendingRequests.get(requestId) : undefined;
+          if (requestId) tab.pendingRequests.delete(requestId);
           const errText = typeof params.errorText === "string" ? params.errorText : "Network error";
           if (errText === "net::ERR_ABORTED") return;
-          this.pushNetworkError(tab, {
-            id: ++tab.networkSeq,
-            url: clampString(typeof params.blockedReason === "string" ? params.blockedReason : tab.url, 300),
-            method: "FETCH",
+          const reqUrl = clampString(
+            pending?.url || (typeof params.blockedReason === "string" ? params.blockedReason : tab.url),
+            300,
+          );
+          const reqMethod = pending?.method || "FETCH";
+          const resourceType = typeof params.type === "string" ? params.type : pending?.resourceType;
+          const now = Date.now();
+          const durationMs = pending ? Math.max(0, now - pending.startedAt) : undefined;
+          this.pushNetworkRequest(tab, {
+            id: ++tab.networkRequestSeq,
+            url: reqUrl,
+            method: reqMethod,
             status: null,
             errorText: errText,
-            resourceType: typeof params.type === "string" ? params.type : undefined,
-            timestamp: Date.now(),
+            resourceType,
+            durationMs,
+            timestamp: now,
+          });
+          this.pushNetworkError(tab, {
+            id: ++tab.networkSeq,
+            url: reqUrl,
+            method: reqMethod,
+            status: null,
+            errorText: errText,
+            resourceType,
+            timestamp: now,
           });
         }
       });
+
+      if (this.isMobileEmulationActive(tab)) {
+        void this.applyCdpDeviceEmulation(tab, true);
+      }
     }
 
     for (const domain of domains) {
@@ -726,6 +850,13 @@ export class DesktopBrowserManager {
       tab.networkErrors.splice(0, tab.networkErrors.length - MAX_NETWORK_ERRORS);
     }
     this.emitState();
+  }
+
+  private pushNetworkRequest(tab: ManagedTab, req: BrowserNetworkRequest): void {
+    tab.networkRequests.push(req);
+    if (tab.networkRequests.length > MAX_NETWORK_REQUESTS) {
+      tab.networkRequests.splice(0, tab.networkRequests.length - MAX_NETWORK_REQUESTS);
+    }
   }
 
   private pruneDeadDockedPanes(): void {
@@ -801,9 +932,16 @@ export class DesktopBrowserManager {
       const popoutAlive = tab.popoutWin !== null && !tab.popoutWin.isDestroyed();
       if (popoutAlive && tab.popoutWin) {
         const [popW, popH] = tab.popoutWin.getContentSize();
-        if (shouldNudge && popW > 40 && popH > 40) {
+        const layout = this.computeViewportLayout({
+          preset: tab.viewportPreset,
+          customViewport: tab.customViewport,
+          deviceEmulation: tab.deviceEmulation,
+          container: { x: 0, y: 0, width: popW, height: popH },
+          zoomFactor: 1,
+        });
+        if (shouldNudge && layout.bounds.width > 40 && layout.bounds.height > 40) {
           try {
-            tab.view.setBounds({ x: 0, y: 0, width: popW - 1, height: popH });
+            tab.view.setBounds({ ...layout.bounds, width: layout.bounds.width - 1 });
           } catch {
             return;
           }
@@ -814,7 +952,15 @@ export class DesktopBrowserManager {
             }
             try {
               const [latestW, latestH] = tab.popoutWin.getContentSize();
-              tab.view.setBounds({ x: 0, y: 0, width: latestW, height: latestH });
+              const latestLayout = this.computeViewportLayout({
+                preset: tab.viewportPreset,
+                customViewport: tab.customViewport,
+                deviceEmulation: tab.deviceEmulation,
+                container: { x: 0, y: 0, width: latestW, height: latestH },
+                zoomFactor: 1,
+              });
+              tab.view.setBounds(latestLayout.bounds);
+              this.applyEffectiveZoom(tab);
               wcWithInvalidate.invalidate?.();
             } catch {
               // ignore window transition errors
@@ -1023,35 +1169,87 @@ export class DesktopBrowserManager {
     );
   }
 
-  private computePresetBounds(
-    preset: BrowserViewportPreset,
-    container: BrowserBounds,
-    zoomFactor = 1,
-  ): BrowserBounds {
-    const scale = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
-    const scaledX = Math.round(container.x * scale);
-    const scaledY = Math.round(container.y * scale);
-    const scaledW = Math.max(0, Math.round(container.width * scale));
-    const scaledH = Math.max(0, Math.round(container.height * scale));
-    const presetWidth = BROWSER_VIEWPORT_WIDTHS[preset];
-    if (!presetWidth || scaledW <= presetWidth) {
+  private computeViewportLayout(opts: {
+    preset: BrowserViewportPreset;
+    customViewport: BrowserCustomViewport | null;
+    deviceEmulation: boolean;
+    container: BrowserBounds;
+    zoomFactor?: number;
+  }): ComputedViewportLayout {
+    const scale = Number.isFinite(opts.zoomFactor) && (opts.zoomFactor ?? 0) > 0 ? opts.zoomFactor! : 1;
+    const scaledX = Math.round(opts.container.x * scale);
+    const scaledY = Math.round(opts.container.y * scale);
+    const scaledW = Math.max(0, Math.round(opts.container.width * scale));
+    const scaledH = Math.max(0, Math.round(opts.container.height * scale));
+
+    const profile = BROWSER_VIEWPORT_PROFILES[opts.preset];
+    const targetW = opts.customViewport?.width ?? profile.width;
+    const targetH =
+      opts.customViewport?.height ??
+      (opts.deviceEmulation ? profile.height : null);
+
+    if (!targetW) {
       return {
-        x: scaledX,
-        y: scaledY,
-        width: scaledW,
-        height: scaledH,
+        bounds: { x: scaledX, y: scaledY, width: scaledW, height: scaledH },
+        fitScale: 1,
+        effectiveViewport: { width: scaledW, height: scaledH },
       };
     }
-    const offsetX = Math.floor((scaledW - presetWidth) / 2);
+
+    if (!targetH) {
+      if (scaledW >= targetW) {
+        const offsetX = Math.floor((scaledW - targetW) / 2);
+        return {
+          bounds: { x: scaledX + offsetX, y: scaledY, width: targetW, height: scaledH },
+          fitScale: 1,
+          effectiveViewport: { width: targetW, height: scaledH },
+        };
+      }
+      // Narrow docked pane (e.g. 766px pane previewing 768px tablet): fill the pane width
+      // and apply native Chromium page zoom so CSS media queries still hit the exact target width.
+      const fitScale = Math.max(0.25, scaledW / targetW);
+      return {
+        bounds: { x: scaledX, y: scaledY, width: scaledW, height: scaledH },
+        fitScale,
+        effectiveViewport: {
+          width: targetW,
+          height: Math.max(1, Math.round(scaledH / fitScale)),
+        },
+      };
+    }
+
+    const fitScale = Math.max(0.25, Math.min(1, scaledW / targetW, scaledH / targetH));
+    const viewW = Math.max(40, Math.min(scaledW, Math.round(targetW * fitScale)));
+    const viewH = Math.max(40, Math.min(scaledH, Math.round(targetH * fitScale)));
+    const offsetX = Math.floor((scaledW - viewW) / 2);
+    const offsetY = Math.floor((scaledH - viewH) / 2);
     return {
-      x: scaledX + offsetX,
-      y: scaledY,
-      width: presetWidth,
-      height: scaledH,
+      bounds: { x: scaledX + offsetX, y: scaledY + offsetY, width: viewW, height: viewH },
+      fitScale,
+      effectiveViewport: { width: targetW, height: targetH },
     };
   }
 
-  private resolveInitialTabBounds(viewport: BrowserViewportPreset): BrowserBounds {
+  private resolveHeadlessLayout(
+    viewport: BrowserViewportPreset,
+    customViewport: BrowserCustomViewport | null,
+    deviceEmulation: boolean,
+  ): ComputedViewportLayout {
+    const profile = BROWSER_VIEWPORT_PROFILES[viewport];
+    const width = customViewport?.width ?? profile.width ?? 1280;
+    const height = customViewport?.height ?? (deviceEmulation ? profile.height : null) ?? 800;
+    return {
+      bounds: { x: 0, y: 0, width, height },
+      fitScale: 1,
+      effectiveViewport: { width, height },
+    };
+  }
+
+  private resolveInitialTabLayout(
+    viewport: BrowserViewportPreset,
+    customViewport: BrowserCustomViewport | null,
+    deviceEmulation: boolean,
+  ): ComputedViewportLayout {
     this.pruneDeadDockedPanes();
     const preferredWin = this.host.getHostWindow();
     const preferredPane = preferredWin ? this.dockedPanes.get(preferredWin) : undefined;
@@ -1062,32 +1260,184 @@ export class DesktopBrowserManager {
       preferredPane.bounds.width >= 40 &&
       preferredPane.bounds.height >= 40
     ) {
-      return this.computePresetBounds(
-        viewport,
-        preferredPane.bounds,
-        this.getWindowZoomFactor(preferredWin),
-      );
+      return this.computeViewportLayout({
+        preset: viewport,
+        customViewport,
+        deviceEmulation,
+        container: preferredPane.bounds,
+        zoomFactor: this.getWindowZoomFactor(preferredWin),
+      });
     }
     for (const [hostWin, pane] of this.dockedPanes.entries()) {
       if (hostWin.isDestroyed()) continue;
       if (pane.bounds.width >= 40 && pane.bounds.height >= 40) {
-        return this.computePresetBounds(
-          viewport,
-          pane.bounds,
-          this.getWindowZoomFactor(hostWin),
-        );
+        return this.computeViewportLayout({
+          preset: viewport,
+          customViewport,
+          deviceEmulation,
+          container: pane.bounds,
+          zoomFactor: this.getWindowZoomFactor(hostWin),
+        });
       }
     }
-    return {
-      x: 0,
-      y: 0,
-      width: BROWSER_VIEWPORT_WIDTHS[viewport] ?? 1280,
-      height: 800,
-    };
+    return this.resolveHeadlessLayout(viewport, customViewport, deviceEmulation);
   }
 
-  private computeTargetBounds(tab: ManagedTab, container: BrowserBounds, zoomFactor = 1): BrowserBounds {
-    return this.computePresetBounds(tab.viewportPreset, container, zoomFactor);
+  private applyEffectiveZoom(tab: ManagedTab): void {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || typeof wc.setZoomFactor !== "function") return;
+    const rawZoom = tab.zoomFactor * tab.viewportFitScale;
+    // Floor (not round) so narrow-pane auto-fit zoom never rounds slightly upward and causes
+    // Chromium's `Math.floor(boundsWidth / zoom)` to fall 1px short of CSS breakpoints like 768px.
+    const clampedZoom = Math.max(0.25, Math.min(3, Math.floor(rawZoom * 10_000) / 10_000));
+    try {
+      wc.setZoomFactor(clampedZoom);
+    } catch {
+      // ignore if view is transitioning
+    }
+  }
+
+  private isMobileEmulationActive(tab: ManagedTab): boolean {
+    return tab.deviceEmulation && (tab.viewportPreset !== "desktop" || tab.customViewport !== null);
+  }
+
+  private targetUserAgentForTab(tab: ManagedTab): string {
+    if (!this.isMobileEmulationActive(tab)) return tab.defaultUserAgent;
+    const profile =
+      tab.viewportPreset === "tablet"
+        ? BROWSER_VIEWPORT_PROFILES.tablet
+        : BROWSER_VIEWPORT_PROFILES.mobile;
+    return profile.userAgent ?? tab.defaultUserAgent;
+  }
+
+  private async applyCdpDeviceEmulation(tab: ManagedTab, enabled: boolean): Promise<void> {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || !tab.debuggerAttached) return;
+    const profile =
+      tab.viewportPreset === "tablet"
+        ? BROWSER_VIEWPORT_PROFILES.tablet
+        : BROWSER_VIEWPORT_PROFILES.mobile;
+    const targetUA = this.targetUserAgentForTab(tab);
+    try {
+      if (enabled) {
+        await wc.debugger.sendCommand("Emulation.setTouchEmulationEnabled", {
+          enabled: true,
+          maxTouchPoints: profile.maxTouchPoints,
+        });
+        await wc.debugger.sendCommand("Emulation.setEmitTouchEventsForMouse", {
+          enabled: true,
+          configuration: "mobile",
+        });
+        if (targetUA) {
+          await wc.debugger.sendCommand("Emulation.setUserAgentOverride", {
+            userAgent: targetUA,
+          });
+        }
+      } else {
+        await wc.debugger.sendCommand("Emulation.setEmitTouchEventsForMouse", {
+          enabled: false,
+        });
+        await wc.debugger.sendCommand("Emulation.setTouchEmulationEnabled", {
+          enabled: false,
+        });
+        if (tab.defaultUserAgent) {
+          await wc.debugger.sendCommand("Emulation.setUserAgentOverride", {
+            userAgent: tab.defaultUserAgent,
+          });
+        }
+      }
+    } catch {
+      // ignore if debugger detached mid-flight or target does not support emulation domain
+    }
+  }
+
+  private async applyDeviceEmulation(tab: ManagedTab): Promise<void> {
+    const wc = tab.view.webContents as WebContents & { setUserAgent?: (ua: string) => void };
+    if (wc.isDestroyed()) return;
+    const active = this.isMobileEmulationActive(tab);
+    const targetUA = this.targetUserAgentForTab(tab);
+    if (typeof wc.setUserAgent === "function" && targetUA) {
+      try {
+        wc.setUserAgent(targetUA);
+      } catch {
+        // ignore if view is transitioning
+      }
+    }
+    if (active) {
+      this.ensureDebuggerAttached(tab, []);
+      await this.applyCdpDeviceEmulation(tab, true);
+    } else if (tab.debuggerAttached) {
+      await this.applyCdpDeviceEmulation(tab, false);
+    }
+  }
+
+  private applyViewportLayout(tab: ManagedTab, opts?: { forceRepaint?: boolean }): void {
+    if (tab.popoutWin && !tab.popoutWin.isDestroyed()) {
+      const [curW, curH] = tab.popoutWin.getContentSize();
+      const profile = BROWSER_VIEWPORT_PROFILES[tab.viewportPreset];
+      let nextW: number;
+      let nextH: number;
+      if (tab.customViewport) {
+        nextW = tab.customViewport.width;
+        nextH = tab.customViewport.height ?? Math.max(curH, 640);
+      } else if (tab.viewportPreset !== "desktop") {
+        nextW = profile.width ?? curW;
+        nextH = tab.deviceEmulation && profile.height ? profile.height : Math.max(curH, 640);
+      } else {
+        const restore = tab.lastDesktopPopoutSize ?? {
+          width: DEFAULT_POPOUT_WIDTH,
+          height: DEFAULT_POPOUT_HEIGHT,
+        };
+        nextW = restore.width;
+        nextH = restore.height;
+      }
+      try {
+        tab.popoutWin.setContentSize(nextW, nextH);
+      } catch {
+        // ignore window resize errors
+      }
+      const [appliedW, appliedH] = tab.popoutWin.getContentSize();
+      const layout = this.computeViewportLayout({
+        preset: tab.viewportPreset,
+        customViewport: tab.customViewport,
+        deviceEmulation: tab.deviceEmulation,
+        container: { x: 0, y: 0, width: appliedW, height: appliedH },
+        zoomFactor: 1,
+      });
+      tab.viewportFitScale = layout.fitScale;
+      tab.effectiveViewport = layout.effectiveViewport;
+      tab.view.setVisible(true);
+      tab.view.setBounds(layout.bounds);
+      this.applyEffectiveZoom(tab);
+      if (opts?.forceRepaint) {
+        this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: 24 });
+      }
+      return;
+    }
+
+    if (opts?.forceRepaint) {
+      tab.viewportResyncNeeded = true;
+    }
+    this.syncDockedAttachment();
+
+    // If this tab is currently headless / unattached, apply the resolved viewport layout
+    // (preserving known docked pane dimensions when present, falling back to headless bounds)
+    // so agent snapshot/screenshot sees the requested dimensions immediately.
+    if (!tab.dockedVisible && (!tab.popoutWin || tab.popoutWin.isDestroyed())) {
+      const layout = this.resolveInitialTabLayout(
+        tab.viewportPreset,
+        tab.customViewport,
+        tab.deviceEmulation,
+      );
+      tab.viewportFitScale = layout.fitScale;
+      tab.effectiveViewport = layout.effectiveViewport;
+      try {
+        tab.view.setBounds(layout.bounds);
+      } catch {
+        // ignore
+      }
+      this.applyEffectiveZoom(tab);
+    }
   }
 
   syncDockedAttachment(): void {
@@ -1127,7 +1477,24 @@ export class DesktopBrowserManager {
           tab.attachedWin = desired.win;
 
           const winZoom = this.getWindowZoomFactor(desired.win);
-          const targetBounds = this.computeTargetBounds(tab, desired.bounds, winZoom);
+          const layout = this.computeViewportLayout({
+            preset: tab.viewportPreset,
+            customViewport: tab.customViewport,
+            deviceEmulation: tab.deviceEmulation,
+            container: desired.bounds,
+            zoomFactor: winZoom,
+          });
+          const targetBounds = layout.bounds;
+          const prevFitScale = tab.viewportFitScale;
+          const prevEffW = tab.effectiveViewport?.width;
+          const prevEffH = tab.effectiveViewport?.height;
+          const fitScaleChanged = Math.abs(prevFitScale - layout.fitScale) > 0.0005;
+          const effectiveSizeChanged =
+            prevEffW !== layout.effectiveViewport.width ||
+            prevEffH !== layout.effectiveViewport.height;
+          tab.viewportFitScale = layout.fitScale;
+          tab.effectiveViewport = layout.effectiveViewport;
+
           const wasHidden = !tab.dockedVisible;
           const sameBounds = this.boundsEqual(tab.lastDockedBounds, targetBounds);
           const needsResync = tab.viewportResyncNeeded;
@@ -1150,6 +1517,10 @@ export class DesktopBrowserManager {
             tab.view.setBounds(targetBounds);
           }
 
+          if (fitScaleChanged || ((wasHidden || justAttached || needsResync) && (tab.zoomFactor !== 1 || layout.fitScale !== 1))) {
+            this.applyEffectiveZoom(tab);
+          }
+
           tab.dockedVisible = true;
           tab.lastDockedBounds = targetBounds;
 
@@ -1161,6 +1532,10 @@ export class DesktopBrowserManager {
             // Schedule a deferred cross-frame repaint nudge for Linux Wayland/Ozone where
             // first-attach or same-tick bounds changes can be coalesced before Viz commits.
             this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: 32 });
+          }
+
+          if (fitScaleChanged || effectiveSizeChanged) {
+            this.emitState();
           }
         } catch {
           // ignore window transition errors
@@ -1225,6 +1600,7 @@ export class DesktopBrowserManager {
         tabId: opts?.tabId,
         newTab: opts?.newTab,
         viewport: opts?.viewport,
+        deviceEmulation: opts?.deviceEmulation,
         conversationId: opts?.conversationId ?? null,
         cwd: opts?.cwd ?? null,
       },
@@ -1282,11 +1658,7 @@ export class DesktopBrowserManager {
       ? Math.round(Math.max(0.5, Math.min(2, zoomFactor)) * 100) / 100
       : 1;
     tab.zoomFactor = safeZoom;
-    try {
-      tab.view.webContents.setZoomFactor(safeZoom);
-    } catch {
-      // ignore if view is transitioning
-    }
+    this.applyEffectiveZoom(tab);
     this.emitState();
     return this.getState();
   }
@@ -1347,16 +1719,50 @@ export class DesktopBrowserManager {
 
   uiSetViewportPreset(preset: BrowserViewportPreset, tabId?: string): BrowserStateSnapshot {
     const tab = this.resolveTab(tabId, false);
-    tab.viewportPreset = preset;
-    if (tab.popoutWin && !tab.popoutWin.isDestroyed()) {
-      const targetW = BROWSER_VIEWPORT_WIDTHS[preset];
-      if (targetW) {
-        const [, h] = tab.popoutWin.getContentSize();
-        tab.popoutWin.setContentSize(targetW, Math.max(h, 640));
+    if (
+      tab.popoutWin &&
+      !tab.popoutWin.isDestroyed() &&
+      tab.viewportPreset === "desktop" &&
+      !tab.customViewport &&
+      preset !== "desktop"
+    ) {
+      const [curW, curH] = tab.popoutWin.getContentSize();
+      if (curW >= 480 && curH >= 320) {
+        tab.lastDesktopPopoutSize = { width: curW, height: curH };
       }
-    } else {
-      this.syncDockedAttachment();
     }
+    tab.viewportPreset = preset;
+    tab.customViewport = null;
+    if (preset === "desktop") {
+      tab.deviceEmulation = false;
+    }
+    this.applyViewportLayout(tab, { forceRepaint: true });
+    void this.applyDeviceEmulation(tab);
+    this.emitState();
+    return this.getState();
+  }
+
+  uiSetDeviceEmulation(enabled: boolean, tabId?: string): BrowserStateSnapshot {
+    const tab = this.resolveTab(tabId, false);
+    const nextEnabled = Boolean(enabled);
+    if (
+      nextEnabled &&
+      tab.popoutWin &&
+      !tab.popoutWin.isDestroyed() &&
+      tab.viewportPreset === "desktop" &&
+      !tab.customViewport
+    ) {
+      const [curW, curH] = tab.popoutWin.getContentSize();
+      if (curW >= 480 && curH >= 320) {
+        tab.lastDesktopPopoutSize = { width: curW, height: curH };
+      }
+    }
+    tab.deviceEmulation = nextEnabled;
+    if (nextEnabled && tab.viewportPreset === "desktop" && !tab.customViewport) {
+      tab.viewportPreset = "mobile";
+    }
+    this.applyViewportLayout(tab, { forceRepaint: true });
+    void this.applyDeviceEmulation(tab);
     this.emitState();
     return this.getState();
   }
@@ -1379,10 +1785,16 @@ export class DesktopBrowserManager {
 
     // Pop out into dedicated window
     this.detachFromDockedWindow(tab);
-    const presetW = BROWSER_VIEWPORT_WIDTHS[tab.viewportPreset];
+    const profile = BROWSER_VIEWPORT_PROFILES[tab.viewportPreset];
+    const presetW = tab.customViewport?.width ?? profile.width;
+    const presetH =
+      tab.customViewport?.height ??
+      (tab.deviceEmulation ? profile.height : null);
+    const initialW = presetW ?? tab.lastDesktopPopoutSize?.width ?? DEFAULT_POPOUT_WIDTH;
+    const initialH = presetH ?? tab.lastDesktopPopoutSize?.height ?? DEFAULT_POPOUT_HEIGHT;
     const pop = new BrowserWindow({
-      width: presetW ?? 1160,
-      height: 780,
+      width: initialW,
+      height: initialH,
       minWidth: 380,
       minHeight: 420,
       title: `AutumnFlow Browser — ${tab.title}`,
@@ -1398,8 +1810,24 @@ export class DesktopBrowserManager {
     const resizePop = () => {
       if (pop.isDestroyed()) return;
       const [w, h] = pop.getContentSize();
+      if (tab.viewportPreset === "desktop" && !tab.customViewport && w >= 480 && h >= 320) {
+        tab.lastDesktopPopoutSize = { width: w, height: h };
+      }
+      const layout = this.computeViewportLayout({
+        preset: tab.viewportPreset,
+        customViewport: tab.customViewport,
+        deviceEmulation: tab.deviceEmulation,
+        container: { x: 0, y: 0, width: w, height: h },
+        zoomFactor: 1,
+      });
+      const prevFit = tab.viewportFitScale;
+      tab.viewportFitScale = layout.fitScale;
+      tab.effectiveViewport = layout.effectiveViewport;
       tab.view.setVisible(true);
-      tab.view.setBounds({ x: 0, y: 0, width: w, height: h });
+      tab.view.setBounds(layout.bounds);
+      if (Math.abs(prevFit - layout.fitScale) > 0.0005 || tab.zoomFactor !== 1 || layout.fitScale !== 1) {
+        this.applyEffectiveZoom(tab);
+      }
     };
     resizePop();
     pop.on("resize", resizePop);
@@ -1437,6 +1865,7 @@ export class DesktopBrowserManager {
       url: tab.url,
       consoleEntries: [...tab.consoleEntries],
       networkErrors: [...tab.networkErrors],
+      networkRequests: [...tab.networkRequests],
     };
   }
 
@@ -1444,6 +1873,8 @@ export class DesktopBrowserManager {
     const tab = this.resolveTab(tabId, false);
     tab.consoleEntries = [];
     tab.networkErrors = [];
+    tab.networkRequests = [];
+    tab.pendingRequests.clear();
     this.emitState();
     return this.getState();
   }
@@ -1614,11 +2045,14 @@ export class DesktopBrowserManager {
     const tab = this.resolveTab(command.tabId, false, scope);
     const labelMap: Record<BrowserCommand["action"], string> = {
       open: "正在打开页面…",
+      viewport: "正在切换视口…",
       snapshot: "正在读取页面结构…",
       click: "正在点击元素…",
       hover: "正在悬停元素…",
       wait_for: "正在等待页面条件…",
       type: "正在输入内容…",
+      select: "正在选择下拉选项…",
+      upload: "正在上传文件…",
       press: "正在发送按键…",
       scroll: "正在滚动页面…",
       navigate: "正在导航…",
@@ -1636,6 +2070,8 @@ export class DesktopBrowserManager {
 
     try {
       switch (command.action) {
+        case "viewport":
+          return await this.cmdViewport(tab, command);
         case "snapshot":
           return await this.cmdSnapshot(tab, command);
         case "click":
@@ -1646,6 +2082,10 @@ export class DesktopBrowserManager {
           return await this.cmdWaitFor(tab, command);
         case "type":
           return await this.cmdType(tab, command);
+        case "select":
+          return await this.cmdSelect(tab, command);
+        case "upload":
+          return await this.cmdUpload(tab, command);
         case "press":
           return await this.cmdPress(tab, command);
         case "scroll":
@@ -1660,6 +2100,10 @@ export class DesktopBrowserManager {
           return await this.cmdScreenshot(tab, command);
         case "request_human":
           return this.cmdRequestHuman(tab, command);
+        default: {
+          const _exhaustive: never = command;
+          throw new Error(`不支持的浏览器命令: ${String((_exhaustive as { action?: unknown }).action)}`);
+        }
       }
     } finally {
       tab.agentControlled = false;
@@ -1683,13 +2127,29 @@ export class DesktopBrowserManager {
     };
 
     let tab: ManagedTab;
+    const requestedEmulation = cmd.deviceEmulation;
+    const effectiveInitialViewport =
+      cmd.viewport ?? (requestedEmulation === true ? "mobile" : "desktop");
     if (cmd.tabId) {
       tab = this.resolveTab(cmd.tabId, false, scope);
-      if (cmd.viewport) tab.viewportPreset = cmd.viewport;
+      if (cmd.viewport) {
+        tab.viewportPreset = cmd.viewport;
+        tab.customViewport = null;
+        if (cmd.viewport === "desktop" && requestedEmulation === undefined) {
+          tab.deviceEmulation = false;
+        }
+      }
+      if (requestedEmulation !== undefined) {
+        tab.deviceEmulation = requestedEmulation;
+        if (requestedEmulation && tab.viewportPreset === "desktop" && !tab.customViewport) {
+          tab.viewportPreset = "mobile";
+        }
+      }
       if (fromAgent) this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
     } else if (cmd.newTab) {
-      tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope, {
+      tab = this.createTab(checked.url, effectiveInitialViewport, scope, {
         attachDiagnostics: fromAgent,
+        deviceEmulation: requestedEmulation === true,
       });
     } else {
       // Reuse only a tab owned by this same conversation (or compatible unowned tab when unscoped).
@@ -1698,11 +2158,24 @@ export class DesktopBrowserManager {
       if (existing) {
         tab = existing;
         this.adoptUnownedTab(tab, scope);
-        if (cmd.viewport) tab.viewportPreset = cmd.viewport;
+        if (cmd.viewport) {
+          tab.viewportPreset = cmd.viewport;
+          tab.customViewport = null;
+          if (cmd.viewport === "desktop" && requestedEmulation === undefined) {
+            tab.deviceEmulation = false;
+          }
+        }
+        if (requestedEmulation !== undefined) {
+          tab.deviceEmulation = requestedEmulation;
+          if (requestedEmulation && tab.viewportPreset === "desktop" && !tab.customViewport) {
+            tab.viewportPreset = "mobile";
+          }
+        }
         if (fromAgent) this.ensureDebuggerAttached(tab, ["Runtime", "Network"]);
       } else {
-        tab = this.createTab(checked.url, cmd.viewport ?? "desktop", scope, {
+        tab = this.createTab(checked.url, effectiveInitialViewport, scope, {
           attachDiagnostics: fromAgent,
+          deviceEmulation: requestedEmulation === true,
         });
       }
     }
@@ -1727,7 +2200,10 @@ export class DesktopBrowserManager {
         cwd: tab.ownerCwd,
       });
     }
-    this.syncDockedAttachment();
+    this.applyViewportLayout(tab);
+    if (requestedEmulation !== undefined || this.isMobileEmulationActive(tab)) {
+      await this.applyDeviceEmulation(tab);
+    }
     this.emitState();
 
     try {
@@ -1800,6 +2276,97 @@ export class DesktopBrowserManager {
     tab.title = wc.getTitle() || tab.url;
     tab.loading = false;
     this.emitState();
+  }
+
+  private async cmdViewport(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "viewport" }>,
+  ): Promise<BrowserActionResult> {
+    const hasCustomDims = cmd.width !== undefined || cmd.height !== undefined;
+    if (!cmd.preset && !hasCustomDims && cmd.deviceEmulation === undefined) {
+      throw new Error(
+        "browser_viewport 至少需要提供 preset（desktop/tablet/mobile）、width/height 或 deviceEmulation 之一。",
+      );
+    }
+
+    if (
+      tab.popoutWin &&
+      !tab.popoutWin.isDestroyed() &&
+      tab.viewportPreset === "desktop" &&
+      !tab.customViewport &&
+      (cmd.preset === "tablet" ||
+        cmd.preset === "mobile" ||
+        hasCustomDims ||
+        cmd.deviceEmulation === true)
+    ) {
+      const [curW, curH] = tab.popoutWin.getContentSize();
+      if (curW >= 480 && curH >= 320) {
+        tab.lastDesktopPopoutSize = { width: curW, height: curH };
+      }
+    }
+
+    if (hasCustomDims) {
+      const baseWidth =
+        cmd.width ??
+        tab.customViewport?.width ??
+        BROWSER_VIEWPORT_PROFILES[cmd.preset ?? tab.viewportPreset].width ??
+        tab.effectiveViewport?.width ??
+        1280;
+      const clampedW = Math.round(Math.max(320, Math.min(baseWidth, 1920)));
+      const clampedH =
+        cmd.height !== undefined
+          ? Math.round(Math.max(320, Math.min(cmd.height, 1600)))
+          : tab.customViewport?.height ?? null;
+      if (cmd.preset) {
+        tab.viewportPreset = cmd.preset;
+      }
+      tab.customViewport = { width: clampedW, height: clampedH };
+    } else if (cmd.preset) {
+      tab.viewportPreset = cmd.preset;
+      tab.customViewport = null;
+      if (cmd.preset === "desktop" && cmd.deviceEmulation === undefined) {
+        tab.deviceEmulation = false;
+      }
+    }
+
+    if (cmd.deviceEmulation !== undefined) {
+      tab.deviceEmulation = cmd.deviceEmulation;
+      if (cmd.deviceEmulation && tab.viewportPreset === "desktop" && !tab.customViewport) {
+        tab.viewportPreset = "mobile";
+      }
+    }
+
+    this.applyViewportLayout(tab, { forceRepaint: true });
+    await this.applyDeviceEmulation(tab);
+    tab.refMap = {};
+    this.emitState();
+
+    const eff = tab.effectiveViewport ?? {
+      width: tab.view.getBounds().width,
+      height: tab.view.getBounds().height,
+    };
+    const scaleSuffix =
+      tab.viewportFitScale < 0.999
+        ? `（按 ${Math.round(tab.viewportFitScale * 100)}% 缩放适配当前面板）`
+        : "";
+    const emuSuffix = this.isMobileEmulationActive(tab) ? " · 已开启移动设备模拟（Touch + UA）" : "";
+    tab.url = tab.view.webContents.getURL() || tab.url;
+    tab.title = tab.view.webContents.getTitle() || tab.title;
+    return {
+      ok: true,
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      detail: `已无刷新切换视口为 ${tab.viewportPreset} (${eff.width}×${eff.height})${scaleSuffix}${emuSuffix}`,
+      value: {
+        preset: tab.viewportPreset,
+        width: eff.width,
+        height: eff.height,
+        fitScale: tab.viewportFitScale,
+        deviceEmulation: this.isMobileEmulationActive(tab),
+        customViewport: tab.customViewport,
+      },
+    };
   }
 
   private async cmdSnapshot(
@@ -1981,6 +2548,265 @@ export class DesktopBrowserManager {
     };
   }
 
+  private async cmdSelect(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "select" }>,
+  ): Promise<BrowserActionResult> {
+    if (!cmd.ref && !cmd.selector) {
+      throw new Error("browser_select 必须提供 ref（来自 browser_snapshot）或 selector。");
+    }
+    if (cmd.value === undefined && cmd.label === undefined && cmd.index === undefined) {
+      throw new Error("browser_select 必须提供 value、label 或 index 之一。");
+    }
+
+    interface SelectOutcome {
+      ok: boolean;
+      error?: string;
+      value?: string;
+      label?: string;
+      index?: number;
+    }
+
+    const selectFnSource = `function(criteria) {
+      const el = this;
+      if (!el || String(el.tagName || "").toUpperCase() !== "SELECT") {
+        return { ok: false, error: "目标元素不是原生 <select> 下拉框（若是自定义下拉菜单，请使用 browser_click 展开后再点选项）。" };
+      }
+      if (el.disabled) {
+        return { ok: false, error: "目标 <select> 元素处于禁用状态（disabled）。" };
+      }
+      const options = Array.from(el.options || []);
+      if (options.length === 0) {
+        return { ok: false, error: "目标 <select> 没有任何可选项。" };
+      }
+      let matchedIndex = -1;
+      if (typeof criteria.index === "number" && Number.isInteger(criteria.index)) {
+        if (criteria.index >= 0 && criteria.index < options.length) {
+          matchedIndex = criteria.index;
+        }
+      } else if (typeof criteria.value === "string") {
+        matchedIndex = options.findIndex((o) => o.value === criteria.value);
+      } else if (typeof criteria.label === "string") {
+        const needle = criteria.label.trim();
+        matchedIndex = options.findIndex((o) => (o.textContent || o.label || "").trim() === needle);
+        if (matchedIndex === -1) {
+          const lower = needle.toLowerCase();
+          matchedIndex = options.findIndex(
+            (o) => (o.textContent || o.label || "").trim().toLowerCase() === lower,
+          );
+        }
+      }
+      if (matchedIndex === -1) {
+        const preview = options
+          .slice(0, 15)
+          .map((o, i) => "[" + i + "] " + JSON.stringify((o.textContent || "").trim()) + " (value=" + JSON.stringify(o.value) + ")")
+          .join(", ");
+        return { ok: false, error: "未找到匹配的选项。可用选项：" + preview };
+      }
+      const chosen = options[matchedIndex];
+      if (chosen.disabled) {
+        return { ok: false, error: "目标选项处于禁用状态（disabled）。" };
+      }
+      el.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      el.focus();
+      const proto = Object.getPrototypeOf(el);
+      const desc = Object.getOwnPropertyDescriptor(proto, "value");
+      el.selectedIndex = matchedIndex;
+      if (desc && desc.set) {
+        desc.set.call(el, chosen.value);
+      } else {
+        el.value = chosen.value;
+      }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+      el.dispatchEvent(new Event("change", { bubbles: true }));
+      return {
+        ok: true,
+        value: chosen.value,
+        label: (chosen.textContent || chosen.label || "").trim(),
+        index: matchedIndex,
+      };
+    }`;
+
+    const criteria = {
+      ...(cmd.value !== undefined ? { value: cmd.value } : {}),
+      ...(cmd.label !== undefined ? { label: cmd.label } : {}),
+      ...(cmd.index !== undefined ? { index: cmd.index } : {}),
+    };
+
+    let outcome: SelectOutcome | undefined;
+    if (cmd.ref) {
+      const target = tab.refMap[cmd.ref];
+      if (!target) {
+        throw new Error(`元素引用 "${cmd.ref}" 已失效或不存在，请先调用 browser_snapshot 获取最新页面快照。`);
+      }
+      const resolved = await this.sendCdp<{ object?: { objectId?: string } }>(
+        tab,
+        "DOM.resolveNode",
+        { backendNodeId: target.backendDOMNodeId },
+      );
+      const objectId = resolved.object?.objectId;
+      if (!objectId) {
+        throw new Error(`无法解析元素引用 "${cmd.ref}" 对应的 DOM 节点，请重新获取 browser_snapshot。`);
+      }
+      const callRes = await this.sendCdp<{ result?: { value?: SelectOutcome } }>(
+        tab,
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration: selectFnSource,
+          arguments: [{ value: criteria }],
+          returnByValue: true,
+        },
+      );
+      outcome = callRes.result?.value;
+    } else if (cmd.selector) {
+      const evalRes = await this.sendCdp<{ result?: { value?: SelectOutcome } }>(
+        tab,
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
+            const el = document.querySelector(${JSON.stringify(cmd.selector)});
+            if (!el) return { ok: false, error: ${JSON.stringify(`未找到元素 selector="${cmd.selector}"`)} };
+            return (${selectFnSource}).call(el, ${JSON.stringify(criteria)});
+          })()`,
+          returnByValue: true,
+        },
+      );
+      outcome = evalRes.result?.value;
+    }
+
+    if (!outcome?.ok) {
+      throw new Error(outcome?.error || "选择下拉选项失败。");
+    }
+
+    await new Promise((r) => setTimeout(r, 120));
+    tab.url = tab.view.webContents.getURL() || tab.url;
+    tab.title = tab.view.webContents.getTitle() || tab.title;
+    return {
+      ok: true,
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      detail: `已选择选项 [${outcome.index}] "${outcome.label}" (value=${JSON.stringify(outcome.value)})`,
+      value: {
+        value: outcome.value,
+        label: outcome.label,
+        index: outcome.index,
+      },
+    };
+  }
+
+  private async cmdUpload(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "upload" }>,
+  ): Promise<BrowserActionResult> {
+    if (!cmd.ref && !cmd.selector) {
+      throw new Error("browser_upload 必须提供 ref（来自 browser_snapshot）或 selector。");
+    }
+    if (!Array.isArray(cmd.paths) || cmd.paths.length === 0) {
+      throw new Error("browser_upload 的 paths 必须包含至少一个本地文件路径。");
+    }
+
+    const baseDir = cmd.cwd?.trim() || tab.ownerCwd || "";
+    const resolvedPaths: string[] = [];
+    for (const raw of cmd.paths) {
+      const trimmed = typeof raw === "string" ? raw.trim() : "";
+      if (!trimmed) {
+        throw new Error("browser_upload 包含空文件路径。");
+      }
+      const absPath = path.isAbsolute(trimmed)
+        ? trimmed
+        : baseDir
+          ? path.resolve(baseDir, trimmed)
+          : "";
+      if (!absPath) {
+        throw new Error(`相对路径 "${trimmed}" 无法解析：请提供绝对路径或在工作区会话内调用。`);
+      }
+      if (!fs.existsSync(absPath)) {
+        throw new Error(`待上传文件不存在: ${absPath}`);
+      }
+      const stat = fs.statSync(absPath);
+      if (!stat.isFile()) {
+        throw new Error(`待上传路径不是普通文件: ${absPath}`);
+      }
+      resolvedPaths.push(absPath);
+    }
+
+    let backendNodeId: number;
+    if (cmd.ref) {
+      const target = tab.refMap[cmd.ref];
+      if (!target) {
+        throw new Error(`元素引用 "${cmd.ref}" 已失效或不存在，请先调用 browser_snapshot 获取最新页面快照。`);
+      }
+      backendNodeId = target.backendDOMNodeId;
+    } else {
+      const doc = await this.sendCdp<{ root?: { nodeId?: number } }>(tab, "DOM.getDocument", {
+        depth: 1,
+      });
+      const rootNodeId = doc.root?.nodeId;
+      if (typeof rootNodeId !== "number") {
+        throw new Error("无法获取页面文档根节点。");
+      }
+      const queried = await this.sendCdp<{ nodeId?: number }>(tab, "DOM.querySelector", {
+        nodeId: rootNodeId,
+        selector: cmd.selector!,
+      });
+      if (!queried.nodeId) {
+        throw new Error(`未找到文件上传控件 selector="${cmd.selector}"`);
+      }
+      const described = await this.sendCdp<{
+        node?: { backendNodeId?: number; nodeName?: string; attributes?: string[] };
+      }>(tab, "DOM.describeNode", { nodeId: queried.nodeId });
+      if (typeof described.node?.backendNodeId !== "number") {
+        throw new Error(`无法解析文件上传控件 selector="${cmd.selector}"`);
+      }
+      backendNodeId = described.node.backendNodeId;
+    }
+
+    const nodeInfo = await this.sendCdp<{
+      node?: { nodeName?: string; attributes?: string[] };
+    }>(tab, "DOM.describeNode", { backendNodeId });
+    const nodeName = String(nodeInfo.node?.nodeName || "").toUpperCase();
+    const attrs = Array.isArray(nodeInfo.node?.attributes) ? nodeInfo.node.attributes : [];
+    let inputType = "";
+    let hasMultiple = false;
+    for (let i = 0; i + 1 < attrs.length; i += 2) {
+      const key = String(attrs[i] || "").toLowerCase();
+      const val = String(attrs[i + 1] || "").toLowerCase();
+      if (key === "type") inputType = val;
+      if (key === "multiple") hasMultiple = true;
+    }
+    if (nodeName !== "INPUT" || inputType !== "file") {
+      throw new Error(
+        `目标元素不是 <input type="file"> 文件上传控件（实际为 <${nodeName.toLowerCase() || "unknown"}${inputType ? ` type="${inputType}"` : ""}>）。`,
+      );
+    }
+    if (resolvedPaths.length > 1 && !hasMultiple) {
+      throw new Error("目标 <input type=\"file\"> 未声明 multiple 属性，仅支持上传单个文件。");
+    }
+
+    await this.sendCdp(tab, "DOM.setFileInputFiles", {
+      files: resolvedPaths,
+      backendNodeId,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+
+    tab.url = tab.view.webContents.getURL() || tab.url;
+    tab.title = tab.view.webContents.getTitle() || tab.title;
+    const names = resolvedPaths.map((p) => path.basename(p));
+    return {
+      ok: true,
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      detail: `已设置 ${names.length} 个上传文件：${names.join(", ")}`,
+      value: {
+        files: names,
+        count: names.length,
+      },
+    };
+  }
+
   private async cmdPress(
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "press" }>,
@@ -2070,9 +2896,22 @@ export class DesktopBrowserManager {
     });
     const consoleEntries = filtered.slice(-limit);
     const networkErrors = cmd.includeNetworkErrors === false ? [] : tab.networkErrors.slice(-limit);
+    let networkRequests: BrowserNetworkRequest[] | undefined;
+    if (cmd.includeNetworkRequests) {
+      const reqFilter = cmd.networkFilter ?? "api";
+      const matched =
+        reqFilter === "all"
+          ? tab.networkRequests
+          : tab.networkRequests.filter(
+              (r) => !r.resourceType || API_RESOURCE_TYPES.has(r.resourceType) || r.status === null || r.status >= 400,
+            );
+      networkRequests = matched.slice(-limit);
+    }
     if (cmd.clear) {
       tab.consoleEntries = [];
       tab.networkErrors = [];
+      tab.networkRequests = [];
+      tab.pendingRequests.clear();
       this.emitState();
     }
     return {
@@ -2080,6 +2919,7 @@ export class DesktopBrowserManager {
       url: tab.view.webContents.getURL() || tab.url,
       consoleEntries,
       networkErrors,
+      ...(networkRequests !== undefined ? { networkRequests } : {}),
     };
   }
 
