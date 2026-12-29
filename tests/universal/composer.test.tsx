@@ -4,6 +4,8 @@ import { cleanupTestRoots, createTestRoot } from "../helpers/react-root";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { AcpAssistantProvider } from "@/components/assistant/AcpAssistantProvider";
 import { AcpComposer } from "@/components/assistant/AcpComposer";
+import { PromptQueue } from "@/components/assistant/PromptQueue";
+import { inboxItemsToQueuedPrompts } from "@/lib/durable-view-adapter";
 import { sessionOf, useStudioStore } from "@/stores/useStudioStore";
 import { sendSnippetToComposer, sendDropToComposer } from "@/lib/composer-bridge";
 import { setStudio } from "../helpers/studio";
@@ -281,5 +283,122 @@ describe("composer permission mode passthrough", () => {
 
     await act(async () => { setStudio({ activeConversationId: 2, sessionId: "s-2" }); });
     expect(el.querySelector('[role="dialog"][aria-label="更多输入选项"]')).toBeNull();
+  });
+});
+
+describe("queued prompt multimodal editing and thumbnail restoration", () => {
+  it("restores image preview thumbnails from block.data even when item.images is deduped", () => {
+    const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const prompts = inboxItemsToQueuedPrompts([
+      {
+        submissionId: 7,
+        requestId: "req-7",
+        text: "看这张图",
+        displayText: "看这张图",
+        blocks: [
+          { type: "text", text: "看这张图" },
+          { type: "image", data: tinyPng, mimeType: "image/png", name: "shot.png" },
+        ],
+        images: [],
+        createdAt: 1000,
+      },
+    ]);
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]?.attachments).toHaveLength(1);
+    expect(prompts[0]?.attachments?.[0]?.preview).toBe(`data:image/png;base64,${tinyPng}`);
+  });
+
+  it("supports pasting images, removing attachments, and saving image-only queued prompts in PromptQueue", async () => {
+    const onChangeQueue = vi.fn(async () => true);
+    const tinyBytes = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10]);
+    const pastedFile = new File([tinyBytes], "clip.png", { type: "image/png" });
+    const { el, root } = createTestRoot();
+
+    await act(async () => {
+      root.render(
+        h(PromptQueue, {
+          onSendAttachmentOnly: () => {},
+          onClear: () => {},
+          isStreaming: true,
+          commands: [],
+          supportImage: true,
+          attachments: [],
+          setAttachments: () => {},
+          agentTitle: "Codex",
+          onChangeQueue,
+          queuedPrompts: [
+            {
+              id: "12",
+              text: "原排队消息",
+              createdAt: 1000,
+              attachments: [
+                {
+                  id: "old-att",
+                  name: "old.png",
+                  mimeType: "image/png",
+                  size: 10,
+                  preview: "data:image/png;base64,AAAA",
+                  block: { type: "image", data: "AAAA", mimeType: "image/png", name: "old.png" },
+                },
+              ],
+            },
+          ],
+        }),
+      );
+    });
+
+    // Open inline editor
+    await act(async () => {
+      (el.querySelector('button[aria-label="编辑排队消息"]') as HTMLButtonElement).click();
+    });
+    expect(el.querySelectorAll('[data-testid="queue-edit-attachment"]')).toHaveLength(1);
+
+    // Paste a screenshot into the edit textarea
+    const editorTextarea = el.querySelector('textarea[aria-label="编辑消息内容"]') as HTMLTextAreaElement;
+    expect(editorTextarea).toBeTruthy();
+    await act(async () => {
+      const pasteEvent = new Event("paste", { bubbles: true, cancelable: true }) as unknown as ClipboardEvent;
+      Object.defineProperty(pasteEvent, "clipboardData", {
+        value: {
+          files: [pastedFile],
+          items: [],
+        },
+      });
+      editorTextarea.dispatchEvent(pasteEvent);
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(el.querySelectorAll('[data-testid="queue-edit-attachment"]')).toHaveLength(2);
+
+    // Remove the old attachment and clear text to verify image-only save is enabled
+    await act(async () => {
+      (el.querySelector('button[aria-label="移除附件 old.png"]') as HTMLButtonElement).click();
+    });
+    expect(el.querySelectorAll('[data-testid="queue-edit-attachment"]')).toHaveLength(1);
+
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value")!.set!;
+      setter.call(editorTextarea, "");
+      editorTextarea.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+
+    const saveBtn = Array.from(el.querySelectorAll("button")).find((b) => b.textContent?.trim() === "保存")!;
+    expect(saveBtn.disabled).toBe(false);
+    await act(async () => {
+      saveBtn.click();
+    });
+
+    expect(onChangeQueue).toHaveBeenCalledTimes(1);
+    const payload = (onChangeQueue.mock.calls[0] as unknown as [Record<string, unknown>])[0];
+    expect(payload).toMatchObject({
+      action: "edit",
+      submissionId: 12,
+      text: "",
+      previous: "原排队消息",
+    });
+    expect(payload.blocks).toHaveLength(1);
+    expect((payload.blocks as Array<{ type: string; name?: string }>)[0]).toMatchObject({
+      type: "image",
+      name: "clip.png",
+    });
   });
 });

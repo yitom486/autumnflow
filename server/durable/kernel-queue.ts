@@ -7,7 +7,12 @@ import type {
   SubmissionRecord,
   Tx,
 } from "@earendil-works/pi-durable";
-import type { InboxItemState } from "../../shared/durable-types";
+import {
+  normalizeDurablePromptBlock,
+  type DurableImage,
+  type DurablePromptBlock,
+  type InboxItemState,
+} from "../../shared/durable-types";
 import { ConversationCatalogDoc, InboxDoc, LiveTurnDoc } from "./documents";
 import {
   asConversationId,
@@ -22,6 +27,8 @@ export interface QueueUpdateChange {
   position?: number;
   text?: string;
   previous?: string;
+  blocks?: DurablePromptBlock[];
+  images?: DurableImage[];
 }
 
 export async function queuePromptTx(
@@ -152,13 +159,34 @@ export async function updateQueueOp(
     if (idx < 0) return null;
     const item = inbox.items[idx];
     if (change.action === "edit") {
-      const text = change.text?.trim();
-      if (!text || (change.previous !== undefined && item.text !== change.previous)) return null;
-      const first = item.blocks[0];
-      if (first?.type === "text" && first.text === item.text) first.text = text;
-      else item.blocks.unshift({ type: "text", text });
-      item.text = text;
-      item.displayText = text;
+      if (change.previous !== undefined && item.text !== change.previous) return null;
+      const text = (change.text ?? "").trim();
+      if (change.blocks !== undefined) {
+        const normalizedBlocks = change.blocks
+          .map((block) => normalizeDurablePromptBlock(block))
+          .filter((block): block is DurablePromptBlock => block !== null);
+        if (!text && normalizedBlocks.length === 0) return null;
+        const first = normalizedBlocks[0];
+        const hasLeadingText = first?.type === "text" && first.text === text;
+        const finalBlocks: DurablePromptBlock[] =
+          text && !hasLeadingText
+            ? [{ type: "text", text }, ...normalizedBlocks]
+            : normalizedBlocks;
+        item.blocks = finalBlocks;
+        item.images = dedupUserImages(finalBlocks, change.images);
+        item.text = text;
+        item.displayText = text;
+      } else {
+        const attachmentBlocks = item.blocks.filter(
+          (block, idx) => !(idx === 0 && block.type === "text" && block.text === item.text),
+        );
+        if (!text && attachmentBlocks.length === 0) return null;
+        item.blocks = text
+          ? [{ type: "text", text }, ...attachmentBlocks]
+          : attachmentBlocks;
+        item.text = text;
+        item.displayText = text;
+      }
     } else {
       const position = change.action === "interrupt" ? 0 : change.position;
       if (

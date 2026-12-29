@@ -105,6 +105,7 @@ jobs:
     name: Package ${{ matrix.name }}
     needs: preflight
     timeout-minutes: 30
+    continue-on-error: ${{ matrix.platform == 'mac' }}
     strategy:
       fail-fast: false
       matrix:

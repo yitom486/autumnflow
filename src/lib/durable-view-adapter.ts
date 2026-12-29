@@ -525,7 +525,16 @@ export function inboxItemsToQueuedPrompts(items: readonly InboxItemState[] | und
           block: { ...block },
           size:
             "data" in block ? Math.floor(block.data.length * 0.75) : "text" in block ? (block.text?.length ?? 0) : 0,
-          ...(block.type === "image" ? { preview: item.images.find((img) => img.name === block.name)?.src } : {}),
+          ...(block.type === "image"
+            ? {
+                preview:
+                  (block.data
+                    ? block.data.startsWith("data:")
+                      ? block.data
+                      : `data:${block.mimeType || "image/png"};base64,${block.data}`
+                    : undefined) ?? item.images.find((img) => img.name === block.name)?.src,
+              }
+            : {}),
         },
       ];
     }),

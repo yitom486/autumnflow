@@ -178,3 +178,107 @@ it("reserves a queued steer exactly once across two windows and settlement", asy
     await rm(dir, { force: true, recursive: true });
   }
 });
+
+
+it("persists edited multimodal queued prompts and paused queue state across full kernel restart", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "af-queue-persist-"));
+  const dbPath = join(dir, "db.sqlite");
+  const spools = join(dir, "spools");
+  const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+  const kernel1 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spools });
+  const manager1 = new RuntimeManager(kernel1);
+  let convId = 0;
+  let firstSubId = 0;
+  let secondSubId = 0;
+  try {
+    await manager1.init();
+    const created = await kernel1.createConversation({
+      agentId: "codex",
+      cwd: dir,
+      externalSessionId: "fixture",
+    });
+    convId = created.conversationId;
+    await manager1.changeQueue(convId, { action: "pause" });
+
+    const first = await kernel1.enqueueSubmission(convId, {
+      text: "纯文本排队",
+      blocks: [{ type: "text", text: "纯文本排队" }],
+    });
+    const second = await kernel1.enqueueSubmission(convId, {
+      text: "带图消息",
+      blocks: [
+        { type: "text", text: "带图消息" },
+        { type: "image", data: tinyPng, mimeType: "image/png", name: "orig.png" },
+      ],
+    });
+    firstSubId = first.item.submissionId;
+    secondSubId = second.item.submissionId;
+
+    // 1. Add a pasted screenshot to a previously text-only queued item
+    expect(
+      await manager1.changeQueue(convId, {
+        action: "edit",
+        submissionId: firstSubId,
+        text: "加上截图一起排查",
+        previous: "纯文本排队",
+        blocks: [
+          { type: "text", text: "加上截图一起排查" },
+          { type: "image", data: tinyPng, mimeType: "image/png", name: "pasted-shot.png" },
+        ],
+      }),
+    ).toBe(true);
+
+    // 2. Allow image-only edit (empty text + preserved image block)
+    expect(
+      await manager1.changeQueue(convId, {
+        action: "edit",
+        submissionId: secondSubId,
+        text: "",
+        previous: "带图消息",
+        blocks: [{ type: "image", data: tinyPng, mimeType: "image/png", name: "orig.png" }],
+      }),
+    ).toBe(true);
+
+    // 3. Reject completely empty edit (empty text AND no blocks)
+    expect(
+      await manager1.changeQueue(convId, {
+        action: "edit",
+        submissionId: secondSubId,
+        text: "   ",
+        previous: "",
+        blocks: [],
+      }),
+    ).toBe(false);
+  } finally {
+    await manager1.shutdown();
+    await kernel1.close();
+  }
+
+  // Reopen SQLite from scratch (simulating app exit + relaunch)
+  const kernel2 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spools });
+  try {
+    const recovery = await kernel2.recoverAfterRestart();
+    expect(recovery.preservedInboxItems).toBe(2);
+
+    const inbox = await kernel2.snapshotInbox(convId);
+    expect(inbox?.paused).toBe(true);
+    expect(inbox?.items).toHaveLength(2);
+    expect(inbox?.items[0]).toMatchObject({
+      submissionId: firstSubId,
+      text: "加上截图一起排查",
+      blocks: [
+        { type: "text", text: "加上截图一起排查" },
+        { type: "image", data: tinyPng, mimeType: "image/png", name: "pasted-shot.png" },
+      ],
+    });
+    expect(inbox?.items[1]).toMatchObject({
+      submissionId: secondSubId,
+      text: "",
+      blocks: [{ type: "image", data: tinyPng, mimeType: "image/png", name: "orig.png" }],
+    });
+  } finally {
+    await kernel2.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});

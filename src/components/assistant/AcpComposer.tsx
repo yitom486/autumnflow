@@ -33,8 +33,10 @@ import { PromptQueue } from "./PromptQueue";
 import { Button } from "@/components/ui/button";
 import { configCurrentValue, findConfigOption, extractModelThinking, searchWorkspaceFiles, readWorkspaceFile, type Attachment, type ConfigOptionLike, type ModelCatalogEntry, type WorkspaceFileEntry } from "@/lib/universal-api";
 import type { ModelVariantGroupDto } from "../../../shared/contracts";
+import type { DurableImage, DurablePromptBlock } from "../../../shared/durable-types";
 import { matchMentionToken, applyMentionInsert, buildMentionAttachment, formatFileSize } from "@/lib/mention";
-import { ACP_PATH_MIME, decodeDragRefs, getActiveDragRefs, relativeToWorkspace, classifyOutsideFile, collectFolderFiles, stripMentionText, FOLDER_FILE_CAP, OUTSIDE_FILE_MAX, type DragRef } from "@/lib/composer-drop";
+import { ACP_PATH_MIME, decodeDragRefs, getActiveDragRefs, relativeToWorkspace, collectFolderFiles, stripMentionText, FOLDER_FILE_CAP, type DragRef } from "@/lib/composer-drop";
+import { extractClipboardFiles, processComposerFiles, revokeBlobPreview } from "@/lib/composer-attachments";
 import { fsList } from "@/lib/fs-api";
 import { matchSlashToken, replaceSlashToken, mergeCommands, filterCommands, type SlashCommand } from "@/lib/slash-commands";
 import { TerminalContextChip } from "./TerminalContextChip";
@@ -115,6 +117,8 @@ export interface AcpComposerProps {
     position?: number;
     text?: string;
     previous?: string;
+    blocks?: DurablePromptBlock[];
+    images?: DurableImage[];
   }) => Promise<boolean>;
   onInterrupt?: (text: string) => Promise<void>;
   /** Withdraw a queued prompt before it is sent. */
@@ -146,60 +150,12 @@ export interface AcpComposerProps {
   onToggleTerminal?: () => void;
 }
 
-const TEXTISH = /^(text\/|application\/(json|javascript|typescript|xml|x-www-form-urlencoded)|.*\+(json|xml)$)/;
-
-function readFile(file: File, supportImage: boolean): Promise<{ text?: string; dataUrl?: string }> {
-  return new Promise((resolve, reject) => {
-    const r = new FileReader();
-    r.onerror = () => reject(new Error("读取文件失败"));
-    if (file.type.startsWith("image/") && supportImage) {
-      r.onload = () => resolve({ dataUrl: String(r.result || "") });
-      r.readAsDataURL(file);
-    } else if (TEXTISH.test(file.type) || file.type === "") {
-      r.onload = () => resolve({ text: String(r.result || "") });
-      r.readAsText(file);
-    } else if (file.size < 512 * 1024) {
-      r.onload = () => resolve({ text: String(r.result || "") });
-      r.readAsText(file);
-    } else {
-      r.onload = () => resolve({ dataUrl: String(r.result || "") });
-      r.readAsDataURL(file);
-    }
-  });
-}
-
 function curVal(opt: ConfigOptionLike): string {
   return configCurrentValue(opt);
 }
 
 function pickRole(options: ConfigOptionLike[] | null | undefined, role: "model" | "thinking" | "permission"): ConfigOptionLike | undefined {
   return findConfigOption(options, role);
-}
-
-/**
- * 大图发送前客户端压缩：最长边 >1600px 时等比缩放 (canvas)，jpeg/webp
- * 质量 0.85。失败时抛给调用方 fallback 原图 (best-effort，不阻断发送)。
- */
-async function downscaleImage(dataUrl: string, mimeType: string): Promise<string> {
-  const MAX_DIM = 1600;
-  const bitmap = await createImageBitmap(await (await fetch(dataUrl)).blob());
-  if (bitmap.width <= MAX_DIM && bitmap.height <= MAX_DIM) {
-    bitmap.close();
-    return dataUrl;
-  }
-  const scale = MAX_DIM / Math.max(bitmap.width, bitmap.height);
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.round(bitmap.width * scale);
-  canvas.height = Math.round(bitmap.height * scale);
-  const ctx = canvas.getContext("2d");
-  if (!ctx) {
-    bitmap.close();
-    return dataUrl;
-  }
-  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
-  bitmap.close();
-  const quality = mimeType === "image/jpeg" || mimeType === "image/webp" ? 0.85 : undefined;
-  return canvas.toDataURL(mimeType, quality);
 }
 
 export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
@@ -475,45 +431,16 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
   const handleFiles = async (files: FileList | File[] | null, explicitKey?: SessionKey) => {
     if (!files || files.length === 0) return;
     const targetKey = explicitKey ?? activeKey(useStudioStore.getState());
-    const added: Attachment[] = [];
-    const rejectedImages: string[] = [];
-    const tooBig: string[] = [];
-    for (const file of Array.from(files)) {
-      const kind = classifyOutsideFile(file, p.supportImage);
-      if (kind === "reject-image") { rejectedImages.push(file.name || "图片"); continue; }
-      if (kind === "reject-size") { tooBig.push(file.name); continue; }
-      try {
-        const id = `att-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-        if (kind === "image") {
-          const { dataUrl } = await readFile(file, true);
-          if (!dataUrl) continue;
-          let payload = dataUrl.split(",")[1] || "";
-          let size = file.size;
-          const preview: string | undefined = URL.createObjectURL(file);
-          try {
-            const small = await downscaleImage(dataUrl, file.type);
-            payload = small.split(",")[1] || payload;
-            size = Math.round((payload.length * 3) / 4);
-          } catch (err) {
-            console.debug("[AcpComposer] 图片压缩失败，已回退原图 (已忽略):", err);
-          }
-          added.push({ id, name: file.name, mimeType: file.type, size, preview, block: { type: "image", data: payload, mimeType: file.type || "image/png", name: file.name || null } });
-        } else if (kind === "text") {
-          const { text } = await readFile(file, false);
-          added.push({ id, name: file.name, mimeType: file.type || "text/plain", size: file.size, block: { type: "resource", uri: `file:///${file.name}`, mimeType: file.type || "text/plain", text: text ?? "", blob: null } });
-        } else {
-          added.push({ id, name: file.name, mimeType: file.type || "application/octet-stream", size: file.size, block: { type: "resource_link", name: file.name || null, uri: `file:///${file.name}`, mimeType: file.type || null } });
-        }
-      } catch (err: unknown) {
-        alert(`附件 ${file.name} 读取失败: ${errorMessage(err)}`);
-      }
-    }
+    const { added, notices, errors } = await processComposerFiles(files, {
+      supportImage: p.supportImage,
+      agentTitle: p.agentTitle,
+    });
+    for (const msg of errors) alert(msg);
     appendAttachmentsForKey(targetKey, added);
     if (fileRef.current) fileRef.current.value = "";
-    const msgs: string[] = [];
-    if (rejectedImages.length) msgs.push(`${p.agentTitle || "当前智能体"} 不支持图片输入（未声明 image 能力），已忽略：${rejectedImages.join("、")}。可换用支持图片的智能体，或把图片保存到工作区后用 @ 引用路径。`);
-    if (tooBig.length) msgs.push(`超过 ${OUTSIDE_FILE_MAX / 1024 / 1024}MB 的文件未添加：${tooBig.join("、")}`);
-    if (msgs.length && activeKey(useStudioStore.getState()) === targetKey) setNotice(msgs.join(" "));
+    if (notices.length && activeKey(useStudioStore.getState()) === targetKey) {
+      setNotice(notices.join(" "));
+    }
   };
 
   /** 工作区内的文件 / 文件夹 → @ 引用（文件夹最多展开 FOLDER_FILE_CAP 个文件）。 */
@@ -739,16 +666,16 @@ export const AcpComposer: React.FC<AcpComposerProps> = (p) => {
   }, []);
 
   const handlePaste = (e: React.ClipboardEvent) => {
-    const files = e.clipboardData?.files;
-    if (files && files.length > 0) {
+    const files = extractClipboardFiles(e.clipboardData);
+    if (files.length > 0) {
       e.preventDefault();
-      handleFiles(files);
+      void handleFiles(files);
     }
   };
 
   const removeAttachment = (id: string) => {
     const target = p.attachments.find((a) => a.id === id);
-    if (target?.preview) URL.revokeObjectURL(target.preview);
+    revokeBlobPreview(target?.preview);
     p.setAttachments(p.attachments.filter((x) => x.id !== id));
     if (target?.mention) setComposerText(stripMentionText(composerText, target.mention.path));
   };

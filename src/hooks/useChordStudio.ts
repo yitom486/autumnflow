@@ -395,6 +395,8 @@ function useActiveConversationHold(conversationId: number | null, watchStream: b
       position?: number;
       text?: string;
       previous?: string;
+      blocks?: DurablePromptBlock[];
+      images?: DurableImage[];
     }) => {
       if (!ref) return { changed: false };
       return ref.changeQueue(change, BACKGROUND_CONTEXT);

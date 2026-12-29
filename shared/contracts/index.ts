@@ -824,10 +824,18 @@ export const ConversationView = remote("autumnflow.conversation-view", {
       obj({ submissionId: int() }),
       obj({ steered: bool() }),
     ),
-    changeQueue: method(obj({
-      action: oneOf("pause","resume","move","edit","interrupt"),
-      submissionId: opt(int()), position: opt(int()), text: opt(str()), previous: opt(str()),
-    }),obj({changed:bool()})),
+    changeQueue: method(
+      obj({
+        action: oneOf("pause", "resume", "move", "edit", "interrupt"),
+        submissionId: opt(int()),
+        position: opt(int()),
+        text: opt(str()),
+        previous: opt(str()),
+        blocks: opt(arr(PromptBlockSchema)),
+        images: opt(arr(ImageSchema)),
+      }),
+      obj({ changed: bool() }),
+    ),
     clearInbox: method(undefined, obj({ removed: int() })),
     readHistory: method(
       obj({ entryId: int(), direction: oneOf("before", "around", "after") }),
