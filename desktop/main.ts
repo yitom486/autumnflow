@@ -93,7 +93,7 @@ let quitting = false;
 const gpuCrashTracker = new CrashWindowTracker({ windowMs: 60_000, autoRecoverLimit: 2 });
 let gpuFallbackDialogOpen = false;
 
-/** 触发 Chromium 重新合成当前帧，缓解 Windows 唤醒/解锁/GPU 重启后的黑屏表面残留。 */
+/** 触发 Chromium 重新合成当前帧，缓解窗口唤醒/解锁/状态切换/GPU 重启后的表面残留或视口失步。 */
 function repaintWindow(targetWin: BrowserWindow): void {
   if (targetWin.isDestroyed() || !targetWin.isVisible()) return;
   try {
@@ -101,6 +101,7 @@ function repaintWindow(targetWin: BrowserWindow): void {
   } catch {
     // ignore
   }
+  browserManager.repaintWindowViews(targetWin);
 }
 
 function repaintAllWindows(): void {
@@ -509,6 +510,8 @@ async function createWindow(cwd?: string): Promise<BrowserWindow> {
   );
   w.on("restore", () => repaintWindow(w));
   w.on("show", () => repaintWindow(w));
+  w.on("maximize", () => repaintWindow(w));
+  w.on("unmaximize", () => repaintWindow(w));
   console.log(`[Electron] 桌面窗口已创建 (${isDev ? "开发版" : "正式版"})`);
   w.once("ready-to-show", () => {
     if (!w.isDestroyed()) {

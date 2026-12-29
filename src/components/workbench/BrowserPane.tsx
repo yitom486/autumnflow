@@ -369,9 +369,17 @@ export const BrowserPane: React.FC = () => {
     schedule(true);
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => schedule(false)) : null;
     if (ro) {
-      if (el) ro.observe(el);
-      // Observing body catches horizontal `left` shifts when sidebar/chat panels resize
-      // without changing `hostRef`'s own width/height.
+      if (el) {
+        ro.observe(el);
+        // Observe sibling workbench panels (chat / filetree) so horizontal `left` shifts
+        // update WebContentsView bounds even when `hostRef`'s own width/height stay unchanged.
+        const panelGroup = el.closest("section")?.parentElement?.parentElement;
+        if (panelGroup) {
+          for (const child of Array.from(panelGroup.children)) {
+            if (child instanceof HTMLElement && child !== el) ro.observe(child);
+          }
+        }
+      }
       if (typeof document !== "undefined" && document.body) ro.observe(document.body);
     }
     const onResize = () => schedule(true);
@@ -381,6 +389,7 @@ export const BrowserPane: React.FC = () => {
     };
     window.addEventListener("resize", onResize);
     window.visualViewport?.addEventListener("resize", onResize);
+    window.visualViewport?.addEventListener("scroll", onResize);
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
@@ -388,6 +397,7 @@ export const BrowserPane: React.FC = () => {
       ro?.disconnect();
       window.removeEventListener("resize", onResize);
       window.visualViewport?.removeEventListener("resize", onResize);
+      window.visualViewport?.removeEventListener("scroll", onResize);
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVisibility);
     };

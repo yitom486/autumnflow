@@ -46,6 +46,15 @@ const MAX_NETWORK_ERRORS = 100;
 const DEFAULT_MAX_BROWSER_TABS = 8;
 const DEFAULT_BROWSER_TAB_IDLE_TTL_MS = 15 * 60 * 1000;
 const DEFAULT_BROWSER_SWEEP_INTERVAL_MS = 60 * 1000;
+const DEFAULT_SCREENSHOT_CDP_TIMEOUT_MS = 15_000;
+const REPAINT_RESTORE_DELAY_MS = 24;
+
+class CdpTimeoutError extends Error {
+  constructor(method: string, timeoutMs: number) {
+    super(`CDP ${method} timed out after ${timeoutMs}ms`);
+    this.name = "CdpTimeoutError";
+  }
+}
 
 type CdpDomain = "Runtime" | "Network" | "Page" | "DOM" | "Accessibility";
 
@@ -77,6 +86,10 @@ interface ManagedTab {
   /** Deferred Wayland/Ozone repaint timers cleared on hide/detach/destroy. */
   repaintTimer: ReturnType<typeof setTimeout> | null;
   repaintRestoreTimer: ReturnType<typeof setTimeout> | null;
+  /** Number of active CDP Page.captureScreenshot calls for this tab. */
+  screenshotInFlight: number;
+  /** True when Chromium's RenderWidgetHostView may need a bounds nudge after CDP screenshot/hide. */
+  viewportResyncNeeded: boolean;
   url: string;
   title: string;
   loading: boolean;
@@ -179,6 +192,8 @@ export interface BrowserManagerOptions {
   idleTabTtlMs?: number;
   /** Periodic idle tab sweep interval in ms (`0` disables timer). Default: 60s. */
   sweepIntervalMs?: number;
+  /** Timeout in ms for CDP Page.captureScreenshot calls before aborting. Default: 15s. */
+  screenshotTimeoutMs?: number;
   /** Clock override for tests. */
   now?: () => number;
 }
@@ -189,6 +204,7 @@ export class DesktopBrowserManager {
   private readonly dockedPanes = new Map<BrowserWindow, DockedPaneState>();
   private readonly maxTabs: number;
   private readonly idleTabTtlMs: number;
+  private readonly screenshotTimeoutMs: number;
   private readonly now: () => number;
   private tabSeq = 0;
   private activeTabId: string | null = null;
@@ -215,6 +231,8 @@ export class DesktopBrowserManager {
         process.env.AUTUMNFLOW_BROWSER_TAB_IDLE_TTL_MS,
         DEFAULT_BROWSER_TAB_IDLE_TTL_MS,
       );
+    this.screenshotTimeoutMs =
+      options.screenshotTimeoutMs ?? DEFAULT_SCREENSHOT_CDP_TIMEOUT_MS;
     this.now = options.now ?? (() => Date.now());
     const sweepIntervalMs = options.sweepIntervalMs ?? DEFAULT_BROWSER_SWEEP_INTERVAL_MS;
     if (this.idleTabTtlMs > 0 && sweepIntervalMs > 0) {
@@ -290,13 +308,10 @@ export class DesktopBrowserManager {
         spellcheck: false,
       },
     });
-    // Ensure a sane default viewport even before BrowserPane mounts and syncs docked bounds.
-    view.setBounds({
-      x: 0,
-      y: 0,
-      width: BROWSER_VIEWPORT_WIDTHS[viewport] ?? 1280,
-      height: 800,
-    });
+    // Prefer the current docked pane geometry when known so newly created tabs do not start
+    // at a mismatched 1280x800 layout before BrowserPane attaches them; fall back to 1280x800
+    // when running headlessly before any pane mounts.
+    view.setBounds(this.resolveInitialTabBounds(viewport));
 
     const tab: ManagedTab = {
       tabId,
@@ -307,6 +322,8 @@ export class DesktopBrowserManager {
       lastDockedBounds: null,
       repaintTimer: null,
       repaintRestoreTimer: null,
+      screenshotInFlight: 0,
+      viewportResyncNeeded: false,
       url: initialUrl,
       title: "新标签页",
       loading: false,
@@ -740,6 +757,33 @@ export class DesktopBrowserManager {
     }
   }
 
+  private isTabVisiblyDisplayed(tab: ManagedTab): boolean {
+    return tab.dockedVisible || (tab.popoutWin !== null && !tab.popoutWin.isDestroyed());
+  }
+
+  private resetDebugger(tab: ManagedTab): void {
+    const wc = tab.view.webContents;
+    tab.enabledCdpDomains.clear();
+    if (!tab.debuggerAttached) return;
+    tab.debuggerAttached = false;
+    try {
+      if (!wc.isDestroyed()) {
+        wc.debugger.detach();
+      }
+    } catch {
+      // ignore if already detached
+    }
+  }
+
+  private resyncVisibleBounds(tab: ManagedTab, opts?: { delayMs?: number }): void {
+    tab.viewportResyncNeeded = false;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || !this.isTabVisiblyDisplayed(tab)) return;
+    const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
+    wcWithInvalidate.invalidate?.();
+    this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: opts?.delayMs ?? 24 });
+  }
+
   private scheduleCompositorRepaint(
     tab: ManagedTab,
     opts?: { nudge?: boolean; delayMs?: number },
@@ -752,20 +796,44 @@ export class DesktopBrowserManager {
       if (this.disposed) return;
       const wc = tab.view.webContents;
       if (wc.isDestroyed()) return;
+      const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
 
       const popoutAlive = tab.popoutWin !== null && !tab.popoutWin.isDestroyed();
-      if (popoutAlive) {
-        const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
-        wcWithInvalidate.invalidate?.();
+      if (popoutAlive && tab.popoutWin) {
+        const [popW, popH] = tab.popoutWin.getContentSize();
+        if (shouldNudge && popW > 40 && popH > 40) {
+          try {
+            tab.view.setBounds({ x: 0, y: 0, width: popW - 1, height: popH });
+          } catch {
+            return;
+          }
+          const restoreTimer = setTimeout(() => {
+            tab.repaintRestoreTimer = null;
+            if (this.disposed || wc.isDestroyed() || !tab.popoutWin || tab.popoutWin.isDestroyed()) {
+              return;
+            }
+            try {
+              const [latestW, latestH] = tab.popoutWin.getContentSize();
+              tab.view.setBounds({ x: 0, y: 0, width: latestW, height: latestH });
+              wcWithInvalidate.invalidate?.();
+            } catch {
+              // ignore window transition errors
+            }
+          }, REPAINT_RESTORE_DELAY_MS);
+          restoreTimer.unref?.();
+          tab.repaintRestoreTimer = restoreTimer;
+        } else {
+          wcWithInvalidate.invalidate?.();
+        }
         return;
       }
 
       if (!tab.dockedVisible || !tab.attachedWin || tab.attachedWin.isDestroyed()) return;
       const target = tab.lastDockedBounds;
-      const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
       if (shouldNudge && target && target.width > 40) {
         // Asynchronous 1px nudge across separate frames prevents Linux Wayland/Ozone from
-        // coalescing same-tick bounds mutations before a Viz compositor frame commits.
+        // coalescing same-tick bounds mutations before a Viz compositor frame commits, and
+        // forces Chromium's RenderWidgetHostView to resync after CDP screenshot emulation.
         try {
           tab.view.setBounds({ ...target, width: target.width - 1 });
         } catch {
@@ -782,7 +850,7 @@ export class DesktopBrowserManager {
           } catch {
             // ignore window transition errors
           }
-        }, 16);
+        }, REPAINT_RESTORE_DELAY_MS);
         restoreTimer.unref?.();
         tab.repaintRestoreTimer = restoreTimer;
       } else {
@@ -793,15 +861,31 @@ export class DesktopBrowserManager {
     tab.repaintTimer = timer;
   }
 
+  /** Force a deferred compositor repaint on visible browser views attached to a specific window. */
+  repaintWindowViews(targetWin: BrowserWindow): void {
+    if (this.disposed || targetWin.isDestroyed()) return;
+    for (const tab of this.tabs.values()) {
+      const wc = tab.view.webContents;
+      if (wc.isDestroyed()) continue;
+      const isPopout = tab.popoutWin === targetWin && !tab.popoutWin.isDestroyed();
+      const isDocked = tab.dockedVisible && tab.attachedWin === targetWin;
+      if (isDocked || isPopout) {
+        const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
+        wcWithInvalidate.invalidate?.();
+        this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: 48 });
+      }
+    }
+  }
+
   /** Force a deferred compositor repaint on all currently visible browser views (e.g. after GPU restart or system wake). */
   repaintAllViews(): void {
     for (const tab of this.tabs.values()) {
       const wc = tab.view.webContents;
       if (wc.isDestroyed()) continue;
-      if (tab.dockedVisible || (tab.popoutWin && !tab.popoutWin.isDestroyed())) {
+      if (this.isTabVisiblyDisplayed(tab)) {
         const wcWithInvalidate = wc as WebContents & { invalidate?: () => void };
         wcWithInvalidate.invalidate?.();
-        this.scheduleCompositorRepaint(tab, { nudge: tab.dockedVisible, delayMs: 48 });
+        this.scheduleCompositorRepaint(tab, { nudge: true, delayMs: 48 });
       }
     }
   }
@@ -932,13 +1016,24 @@ export class DesktopBrowserManager {
     }
   }
 
-  private computeTargetBounds(tab: ManagedTab, container: BrowserBounds, zoomFactor = 1): BrowserBounds {
+  private getWindowZoomFactor(win: BrowserWindow): number {
+    return (
+      (win as BrowserWindow & { webContents?: { getZoomFactor?: () => number } }).webContents
+        ?.getZoomFactor?.() ?? 1
+    );
+  }
+
+  private computePresetBounds(
+    preset: BrowserViewportPreset,
+    container: BrowserBounds,
+    zoomFactor = 1,
+  ): BrowserBounds {
     const scale = Number.isFinite(zoomFactor) && zoomFactor > 0 ? zoomFactor : 1;
     const scaledX = Math.round(container.x * scale);
     const scaledY = Math.round(container.y * scale);
     const scaledW = Math.max(0, Math.round(container.width * scale));
     const scaledH = Math.max(0, Math.round(container.height * scale));
-    const presetWidth = BROWSER_VIEWPORT_WIDTHS[tab.viewportPreset];
+    const presetWidth = BROWSER_VIEWPORT_WIDTHS[preset];
     if (!presetWidth || scaledW <= presetWidth) {
       return {
         x: scaledX,
@@ -954,6 +1049,45 @@ export class DesktopBrowserManager {
       width: presetWidth,
       height: scaledH,
     };
+  }
+
+  private resolveInitialTabBounds(viewport: BrowserViewportPreset): BrowserBounds {
+    this.pruneDeadDockedPanes();
+    const preferredWin = this.host.getHostWindow();
+    const preferredPane = preferredWin ? this.dockedPanes.get(preferredWin) : undefined;
+    if (
+      preferredWin &&
+      !preferredWin.isDestroyed() &&
+      preferredPane &&
+      preferredPane.bounds.width >= 40 &&
+      preferredPane.bounds.height >= 40
+    ) {
+      return this.computePresetBounds(
+        viewport,
+        preferredPane.bounds,
+        this.getWindowZoomFactor(preferredWin),
+      );
+    }
+    for (const [hostWin, pane] of this.dockedPanes.entries()) {
+      if (hostWin.isDestroyed()) continue;
+      if (pane.bounds.width >= 40 && pane.bounds.height >= 40) {
+        return this.computePresetBounds(
+          viewport,
+          pane.bounds,
+          this.getWindowZoomFactor(hostWin),
+        );
+      }
+    }
+    return {
+      x: 0,
+      y: 0,
+      width: BROWSER_VIEWPORT_WIDTHS[viewport] ?? 1280,
+      height: 800,
+    };
+  }
+
+  private computeTargetBounds(tab: ManagedTab, container: BrowserBounds, zoomFactor = 1): BrowserBounds {
+    return this.computePresetBounds(tab.viewportPreset, container, zoomFactor);
   }
 
   syncDockedAttachment(): void {
@@ -992,15 +1126,21 @@ export class DesktopBrowserManager {
           }
           tab.attachedWin = desired.win;
 
-          const winZoom =
-            (desired.win as BrowserWindow & { webContents?: { getZoomFactor?: () => number } })
-              .webContents?.getZoomFactor?.() ?? 1;
+          const winZoom = this.getWindowZoomFactor(desired.win);
           const targetBounds = this.computeTargetBounds(tab, desired.bounds, winZoom);
           const wasHidden = !tab.dockedVisible;
           const sameBounds = this.boundsEqual(tab.lastDockedBounds, targetBounds);
+          const needsResync = tab.viewportResyncNeeded;
+          if (tab.screenshotInFlight === 0) {
+            tab.viewportResyncNeeded = false;
+          }
+
+          if (!sameBounds && !wasHidden && !justAttached && !needsResync) {
+            this.clearRepaintTimers(tab);
+          }
 
           tab.view.setVisible(true);
-          if (wasHidden && sameBounds && targetBounds.width > 40) {
+          if ((wasHidden || needsResync) && sameBounds && targetBounds.width > 40) {
             // Linux Aura/Ozone may keep a stale/blank compositor surface when re-showing a
             // previously hidden WebContentsView with identical bounds. A synchronous 1px nudge
             // + restore forces a fresh frame commit without stealing keyboard focus.
@@ -1013,7 +1153,7 @@ export class DesktopBrowserManager {
           tab.dockedVisible = true;
           tab.lastDockedBounds = targetBounds;
 
-          if ((wasHidden || justAttached) && !tab.view.webContents.isDestroyed()) {
+          if ((wasHidden || justAttached || needsResync) && !tab.view.webContents.isDestroyed()) {
             const wcWithInvalidate = tab.view.webContents as WebContents & {
               invalidate?: () => void;
             };
@@ -1972,27 +2112,51 @@ export class DesktopBrowserManager {
     };
   }
 
-  private async cmdScreenshot(
+  private async sendCdpWithTimeout<T = Record<string, unknown>>(
     tab: ManagedTab,
-    cmd: Extract<BrowserCommand, { action: "screenshot" }>,
-  ): Promise<BrowserScreenshotResult> {
-    const quality = Math.max(35, Math.min(cmd.quality ?? 68, 92));
-    const maxWidth = Math.max(480, Math.min(cmd.maxWidth ?? 1280, 1920));
-    const captured = await this.sendCdp<{ data?: string }>(tab, "Page.captureScreenshot", {
-      format: "jpeg",
-      quality,
-      ...(cmd.fullPage ? { captureBeyondViewport: true } : {}),
-    });
-    if (!captured.data) {
-      throw new Error("页面截图失败：未返回图像数据");
+    method: string,
+    params: Record<string, unknown> | undefined,
+    timeoutMs: number,
+  ): Promise<T> {
+    if (timeoutMs <= 0) {
+      return this.sendCdp<T>(tab, method, params);
     }
-    const rawBuf = Buffer.from(captured.data, "base64");
-    let img = nativeImage.createFromBuffer(rawBuf);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    try {
+      return await Promise.race([
+        this.sendCdp<T>(tab, method, params),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            timer = null;
+            reject(new CdpTimeoutError(method, timeoutMs));
+          }, timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) {
+        clearTimeout(timer);
+      }
+    }
+  }
+
+  private encodeScreenshotImage(
+    tab: ManagedTab,
+    initialImg: Electron.NativeImage,
+    maxWidth: number,
+    quality: number,
+    preEncodedJpeg?: Buffer<ArrayBufferLike>,
+  ): BrowserScreenshotResult {
+    let img = initialImg;
     let size = img.getSize();
-    let finalBuf: Buffer<ArrayBufferLike> = rawBuf;
+    let finalBuf: Buffer<ArrayBufferLike>;
     if (size.width > maxWidth) {
       img = img.resize({ width: maxWidth, quality: "good" });
       size = img.getSize();
+      finalBuf = img.toJPEG(quality);
+    } else if (preEncodedJpeg) {
+      finalBuf = preEncodedJpeg;
+    } else {
       finalBuf = img.toJPEG(quality);
     }
     return {
@@ -2004,6 +2168,83 @@ export class DesktopBrowserManager {
       height: size.height,
       base64: finalBuf.toString("base64"),
     };
+  }
+
+  private async cmdScreenshot(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "screenshot" }>,
+  ): Promise<BrowserScreenshotResult> {
+    const quality = Math.max(35, Math.min(cmd.quality ?? 68, 92));
+    const maxWidth = Math.max(480, Math.min(cmd.maxWidth ?? 1280, 1920));
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) throw new Error("浏览器标签页已关闭");
+
+    // For visible viewport-only screenshots, prefer Electron's native `capturePage()` over CDP
+    // `Page.captureScreenshot` so Chromium never enters DevTools emulation/capture paths that can
+    // desync renderer viewport dimensions or scrolling on Wayland/Linux.
+    if (
+      !cmd.fullPage &&
+      this.isTabVisiblyDisplayed(tab) &&
+      typeof wc.capturePage === "function"
+    ) {
+      try {
+        const capturedImg = await wc.capturePage();
+        if (capturedImg && typeof capturedImg.isEmpty === "function" && !capturedImg.isEmpty()) {
+          return this.encodeScreenshotImage(tab, capturedImg, maxWidth, quality);
+        }
+      } catch {
+        // Fall through to CDP Page.captureScreenshot when native surface capture is unavailable
+      }
+    }
+
+    const fullPage = cmd.fullPage === true;
+    const wasVisibleAtStart = this.isTabVisiblyDisplayed(tab);
+    tab.screenshotInFlight += 1;
+    if (fullPage || !wasVisibleAtStart) {
+      tab.viewportResyncNeeded = true;
+    }
+
+    let cdpTimedOut = false;
+    try {
+      const captured = await this.sendCdpWithTimeout<{ data?: string }>(
+        tab,
+        "Page.captureScreenshot",
+        {
+          format: "jpeg",
+          quality,
+          ...(fullPage ? { captureBeyondViewport: true } : {}),
+        },
+        this.screenshotTimeoutMs,
+      );
+      if (!captured.data) {
+        throw new Error("页面截图失败：未返回图像数据");
+      }
+      const rawBuf = Buffer.from(captured.data, "base64");
+      const img = nativeImage.createFromBuffer(rawBuf);
+      return this.encodeScreenshotImage(tab, img, maxWidth, quality, rawBuf);
+    } catch (err) {
+      if (err instanceof CdpTimeoutError) {
+        cdpTimedOut = true;
+        // Detaching the CDP debugger aborts any pending Chromium PageHandler::CaptureScreenshot
+        // callback so its ScreenshotCaptured cleanup cannot later overwrite RenderWidgetHostView
+        // back to a stale pre-attach size (e.g. 1280x800) when the user views this tab.
+        this.resetDebugger(tab);
+        throw new Error(
+          this.isTabVisiblyDisplayed(tab)
+            ? `页面截图超时 (${this.screenshotTimeoutMs}ms)，请重试。`
+            : "页面截图超时：当前标签页处于后台隐藏状态，无法完成渲染帧采集。请切换到该标签页后再试，或改用 browser_snapshot 读取页面结构。",
+        );
+      }
+      throw err;
+    } finally {
+      tab.screenshotInFlight = Math.max(0, tab.screenshotInFlight - 1);
+      if (cdpTimedOut || fullPage || !wasVisibleAtStart || !this.isTabVisiblyDisplayed(tab)) {
+        tab.viewportResyncNeeded = true;
+      }
+      if (tab.screenshotInFlight === 0 && !wc.isDestroyed() && this.isTabVisiblyDisplayed(tab)) {
+        this.resyncVisibleBounds(tab, { delayMs: 24 });
+      }
+    }
   }
 
   private cmdTabs(cmd: Extract<BrowserCommand, { action: "tabs" }>): {

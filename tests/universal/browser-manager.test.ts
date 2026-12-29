@@ -7,6 +7,7 @@ class MockWebContents extends EventEmitter {
   private currentUrl = "about:blank";
   private currentTitle = "Mock Page";
   readonly invalidate = vi.fn();
+  capturePage?: ReturnType<typeof vi.fn>;
   readonly loadURL = vi.fn(async (url: string) => {
     this.currentUrl = url;
     this.currentTitle = `Title:${url}`;
@@ -548,6 +549,165 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       ).rejects.toThrow("必须至少提供 text 或 selector");
     } finally {
       manager.dispose();
+    }
+  });
+
+  it("inherits known docked viewport bounds for new tabs, uses capturePage for visible viewport shots, and resyncs bounds after fullPage/late CDP screenshots", async () => {
+    vi.useFakeTimers();
+    try {
+      const win = new MockBrowserWindow();
+      const manager = new DesktopBrowserManager(
+        {
+          getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+          broadcastState: () => {},
+          notifyAgentOpenedBrowser: () => {},
+        },
+        { sweepIntervalMs: 0, screenshotTimeoutMs: 500 },
+      );
+
+      try {
+        // 1. Open and dock btab-1 at 766x867
+        const open1 = manager.uiOpen("http://127.0.0.1:18096/", { conversationId: 1 });
+        await vi.advanceTimersByTimeAsync(0);
+        await open1;
+        const view1 = createdViews[0]!;
+        const paneBox: BrowserBounds = { x: 693, y: 132, width: 766, height: 867 };
+        manager.setDockedViewport(
+          win as unknown as import("electron").BrowserWindow,
+          paneBox,
+          true,
+          { tabId: "btab-1", ownerId: "pane-main" },
+        );
+        await vi.advanceTimersByTimeAsync(80);
+
+        // Visible viewport-only screenshot should prefer native capturePage() without touching CDP Page.captureScreenshot
+        const fakeNativeImg = {
+          isEmpty: () => false,
+          getSize: () => ({ width: 766, height: 867 }),
+          resize: () => ({
+            getSize: () => ({ width: 766, height: 867 }),
+            toJPEG: () => Buffer.from("native-jpeg"),
+          }),
+          toJPEG: () => Buffer.from("native-jpeg"),
+        };
+        view1.webContents.capturePage = vi.fn(async () => fakeNativeImg);
+        const visibleShot = await manager.executeCommand({
+          action: "screenshot",
+          tabId: "btab-1",
+          conversationId: 1,
+        });
+        expect(view1.webContents.capturePage).toHaveBeenCalledTimes(1);
+        expect(view1.webContents.debugger.attach).not.toHaveBeenCalled();
+        expect(visibleShot).toMatchObject({
+          tabId: "btab-1",
+          width: 766,
+          height: 867,
+          base64: Buffer.from("native-jpeg").toString("base64"),
+        });
+
+        // 2. Creating a second tab while docked pane bounds are known should inherit 766x867 instead of 1280x800
+        const open2 = manager.executeCommand({
+          action: "open",
+          url: "http://127.0.0.1:18096/pools",
+          conversationId: 2,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await open2;
+        const view2 = createdViews[1]!;
+        expect(view2.getBounds()).toEqual(paneBox);
+
+        // 3. Full-page CDP screenshot on a hidden/detached tab that resolves AFTER attach+resize
+        // must trigger a post-screenshot bounds nudge so Chromium cannot leave RenderWidgetHostView stale.
+        let resolveShot!: (v: Record<string, unknown>) => void;
+        view2.webContents.debugger.sendCommand.mockImplementation(async (method: string) => {
+          if (method === "Page.captureScreenshot") {
+            return await new Promise<Record<string, unknown>>((resolve) => {
+              resolveShot = resolve;
+            });
+          }
+          return {};
+        });
+        const lateShotPromise = manager.executeCommand({
+          action: "screenshot",
+          tabId: "btab-2",
+          fullPage: true,
+          conversationId: 2,
+        });
+        // Flush Page.enable / captureScreenshot kickoff while btab-2 is still hidden
+        await vi.advanceTimersByTimeAsync(10);
+
+        // BrowserPane attaches btab-2 while screenshot is still in flight
+        manager.setDockedViewport(
+          win as unknown as import("electron").BrowserWindow,
+          paneBox,
+          true,
+          { tabId: "btab-2", ownerId: "pane-main" },
+        );
+        await vi.advanceTimersByTimeAsync(80);
+        view2.boundsHistory.length = 0;
+        view2.webContents.invalidate.mockClear();
+
+        // Now Chromium's late ScreenshotCaptured resolves
+        resolveShot({ data: Buffer.from("cdp-jpeg").toString("base64") });
+        const lateShotRes = await lateShotPromise;
+        expect(lateShotRes).toMatchObject({ tabId: "btab-2", mimeType: "image/jpeg" });
+
+        // Post-screenshot resync must nudge width-1 -> width across frames and invalidate
+        await vi.advanceTimersByTimeAsync(80);
+        expect(view2.boundsHistory).toEqual([
+          { ...paneBox, width: paneBox.width - 1 },
+          paneBox,
+        ]);
+        expect(view2.webContents.invalidate).toHaveBeenCalledTimes(2);
+
+        // 4. Hidden CDP screenshot that stalls past screenshotTimeoutMs must detach debugger to abort
+        // Chromium's dangling PageHandler callback and reject with a clear message.
+        manager.setDockedViewport(
+          win as unknown as import("electron").BrowserWindow,
+          null,
+          false,
+          { tabId: null, ownerId: "pane-main" },
+        );
+        view2.webContents.debugger.detach.mockClear();
+        view2.webContents.debugger.sendCommand.mockImplementation(async (method: string) => {
+          if (method === "Page.captureScreenshot") {
+            return await new Promise<Record<string, unknown>>(() => {});
+          }
+          return {};
+        });
+        const stalledShot = manager.executeCommand({
+          action: "screenshot",
+          tabId: "btab-2",
+          fullPage: true,
+          conversationId: 2,
+        });
+        const stalledExpectation = expect(stalledShot).rejects.toThrow("后台隐藏状态");
+        await vi.advanceTimersByTimeAsync(600);
+        await stalledExpectation;
+        expect(view2.webContents.debugger.detach).toHaveBeenCalledTimes(1);
+
+        // 5. repaintWindowViews repaints visible views attached to that specific window
+        manager.setDockedViewport(
+          win as unknown as import("electron").BrowserWindow,
+          paneBox,
+          true,
+          { tabId: "btab-2", ownerId: "pane-main" },
+        );
+        await vi.advanceTimersByTimeAsync(80);
+        view2.boundsHistory.length = 0;
+        view2.webContents.invalidate.mockClear();
+        manager.repaintWindowViews(win as unknown as import("electron").BrowserWindow);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(view2.boundsHistory).toEqual([
+          { ...paneBox, width: paneBox.width - 1 },
+          paneBox,
+        ]);
+        expect(view2.webContents.invalidate).toHaveBeenCalledTimes(2);
+      } finally {
+        manager.dispose();
+      }
+    } finally {
+      vi.useRealTimers();
     }
   });
 });
