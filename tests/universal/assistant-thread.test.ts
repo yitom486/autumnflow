@@ -1158,4 +1158,91 @@ describe("assistant-ui ACP thread (client smoke)", () => {
       vi.restoreAllMocks();
     }
   });
+
+  it("stops execution plan spinner and shimmer on settled turns and auto-folds once a running 100% plan settles", async () => {
+    // 1. Live running turn with an in_progress step MUST spin and shimmer
+    const livePlan = [
+      { content: "确认 165 切换条件", status: "completed" },
+      { content: "切换并等待设备上线", status: "in_progress" },
+      { content: "核验双池心跳与连接", status: "pending" },
+    ];
+    const { el, rerender } = await mountView({
+      messages: [
+        {
+          id: "asst-plan",
+          role: "assistant",
+          content: "正在切换中…",
+          plan: livePlan,
+          timestamp: "14:06",
+          isStreaming: true,
+        },
+      ],
+      isRunning: true,
+    });
+
+    expect(el.querySelector('[data-slot="todo-status-spinner"]')).not.toBeNull();
+    expect(el.querySelector('[data-slot="execution-plan"] .shimmer')).not.toBeNull();
+
+    // 2. Once settled (even with a legacy SQLite row whose plan item still says `in_progress`),
+    // the spinner and shimmer MUST stop and render a calm static paused state.
+    await rerender({
+      messages: [
+        {
+          id: "asst-plan",
+          role: "assistant",
+          content: "165 已切换到新版，等待确认下一步。",
+          plan: livePlan,
+          turnStatus: "done",
+          timestamp: "14:06",
+          isStreaming: false,
+        },
+      ],
+      isRunning: false,
+    });
+
+    const planRoot = el.querySelector('[data-slot="execution-plan"]');
+    expect(planRoot).not.toBeNull();
+    expect(planRoot!.querySelector('[data-slot="todo-status-spinner"]')).toBeNull();
+    expect(planRoot!.querySelector(".animate-spin")).toBeNull();
+    expect(planRoot!.querySelector(".shimmer")).toBeNull();
+    expect(planRoot!.textContent).toContain("已暂停");
+
+    // 3. Running turn that hits 100% complete stays open while running, then auto-folds on settle
+    const completedPlan = [
+      { content: "步骤一", status: "completed" },
+      { content: "步骤二", status: "completed" },
+    ];
+    await rerender({
+      messages: [
+        {
+          id: "asst-plan-done",
+          role: "assistant",
+          content: "正在收尾总结…",
+          plan: completedPlan,
+          timestamp: "14:07",
+          isStreaming: true,
+        },
+      ],
+      isRunning: true,
+    });
+    const runningTrigger = el.querySelector<HTMLButtonElement>('[data-slot="execution-plan"] button[aria-expanded]');
+    expect(runningTrigger?.getAttribute("aria-expanded")).toBe("true");
+
+    await rerender({
+      messages: [
+        {
+          id: "asst-plan-done",
+          role: "assistant",
+          content: "全部完成。",
+          plan: completedPlan,
+          turnStatus: "done",
+          timestamp: "14:07",
+          isStreaming: false,
+        },
+      ],
+      isRunning: false,
+    });
+    const settledTrigger = el.querySelector<HTMLButtonElement>('[data-slot="execution-plan"] button[aria-expanded]');
+    expect(settledTrigger?.getAttribute("aria-expanded")).toBe("false");
+  });
 });

@@ -831,20 +831,51 @@ const AssistantMessageView: React.FC = React.memo(() => {
 
         {acp?.plan && acp.plan.length > 0 && (() => {
           const items: TodoItem[] = acp.plan.map((pl, idx) => {
-            const rawStatus = (pl.status ?? "").toLowerCase();
-            const status: TodoItemStatus =
-              rawStatus === "completed" || rawStatus === "done"
-                ? "completed"
-                : rawStatus === "in_progress" || rawStatus === "in-progress" || rawStatus === "running"
-                  ? "in-progress"
-                  : rawStatus === "cancelled" || rawStatus === "canceled" || rawStatus === "skipped"
-                    ? "cancelled"
-                    : "pending";
+            const rawStatus = (pl.status ?? "").trim().toLowerCase();
+            const isRawActive =
+              rawStatus === "in_progress" ||
+              rawStatus === "in-progress" ||
+              rawStatus === "inprogress" ||
+              rawStatus === "running" ||
+              rawStatus === "active";
+            const isRawPaused = rawStatus === "paused" || rawStatus === "interrupted";
+            let status: TodoItemStatus;
+            if (rawStatus === "completed" || rawStatus === "done" || rawStatus === "complete") {
+              status = "completed";
+            } else if (isRawActive) {
+              if (running) {
+                status = "in-progress";
+              } else if (acp.turnStatus === "cancelled" || acp.turnStatus === "error") {
+                status = "cancelled";
+              } else {
+                status = "paused";
+              }
+            } else if (isRawPaused) {
+              status =
+                !running && (acp.turnStatus === "cancelled" || acp.turnStatus === "error")
+                  ? "cancelled"
+                  : "paused";
+            } else if (
+              rawStatus === "cancelled" ||
+              rawStatus === "canceled" ||
+              rawStatus === "skipped" ||
+              rawStatus === "failed"
+            ) {
+              status = "cancelled";
+            } else {
+              status = "pending";
+            }
+            const pausedDetail =
+              status === "paused"
+                ? acp.turnStatus === "interrupted"
+                  ? "已中断"
+                  : "已暂停"
+                : undefined;
             return {
               id: `plan-${idx}`,
               title: pl.content,
               status,
-              detail: pl.priority || undefined,
+              detail: pl.priority || pausedDetail,
             };
           });
           return (
@@ -852,6 +883,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
               <TodoList
                 items={items}
                 title="执行计划"
+                active={running}
                 collapseOnComplete={!running}
                 labels={{
                   title: "执行计划",
@@ -860,6 +892,7 @@ const AssistantMessageView: React.FC = React.memo(() => {
                   empty: "暂无计划项",
                   pending: "待执行",
                   inProgress: "进行中",
+                  paused: "已暂停",
                   completed: "已完成",
                   cancelled: "已取消",
                 }}

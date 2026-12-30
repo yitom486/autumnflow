@@ -1,5 +1,13 @@
 import { randomUUID } from "node:crypto";
 import {
+  hasCodemodePresentations,
+  isGenerativeToolName,
+} from "../durable/projector-payload";
+import {
+  parseMessageSegmentPhase,
+  TurnTextSegmentBuffer,
+} from "../durable/projector-segments";
+import {
   isTerminalToolStatus,
   mapRawToolStatus,
   toStrictJson,
@@ -193,7 +201,7 @@ export function foldReplayedUpdatesToEntries(
 
   let currentUserText = "";
   let currentTurn: {
-    text: string;
+    textBuffer: TurnTextSegmentBuffer;
     thought: string;
     toolCalls: DurableToolCall[];
     model: string | null;
@@ -223,8 +231,10 @@ export function foldReplayedUpdatesToEntries(
 
   const flushTurn = () => {
     if (!currentTurn) return;
+    const { text, progressText } = currentTurn.textBuffer.partitionForSettlement();
     if (
-      !currentTurn.text.trim() &&
+      !text.trim() &&
+      !(progressText ?? "").trim() &&
       !currentTurn.thought.trim() &&
       currentTurn.toolCalls.length === 0
     ) {
@@ -244,8 +254,8 @@ export function foldReplayedUpdatesToEntries(
         errorMessage: null,
         errorKind: null,
         errorNextAction: null,
-        text: turn.text,
-        progressText: null,
+        text,
+        progressText,
         thought: turn.thought || null,
         thoughtTiming: null,
         toolCalls: turn.toolCalls,
@@ -265,7 +275,13 @@ export function foldReplayedUpdatesToEntries(
   const ensureTurn = () => {
     flushUser();
     if (!currentTurn) {
-      currentTurn = { text: "", thought: "", toolCalls: [], model: null, mode: null };
+      currentTurn = {
+        textBuffer: new TurnTextSegmentBuffer(),
+        thought: "",
+        toolCalls: [],
+        model: null,
+        mode: null,
+      };
     }
     return currentTurn;
   };
@@ -283,28 +299,61 @@ export function foldReplayedUpdatesToEntries(
       continue;
     }
 
+    if (kind === "agent_message_item") {
+      const msgId = typeof rawUpdate.messageId === "string" && rawUpdate.messageId ? rawUpdate.messageId : null;
+      const phase = typeof rawUpdate.phase === "string" ? rawUpdate.phase : "";
+      const messagePhase = parseMessageSegmentPhase(rawUpdate.messagePhase);
+      if (msgId && (phase === "started" || phase === "completed")) {
+        const turn = ensureTurn();
+        if (phase === "started") {
+          turn.textBuffer.handleMessageItemStarted(msgId, messagePhase);
+        } else {
+          const finalText = typeof rawUpdate.text === "string" && rawUpdate.text.length > 0 ? rawUpdate.text : null;
+          turn.textBuffer.handleMessageItemCompleted(msgId, finalText, messagePhase);
+        }
+      }
+      continue;
+    }
+
     if (kind === "agent_message_chunk" || kind === "agent_message") {
       const turn = ensureTurn();
-      turn.text += extractTextFromChunk(rawUpdate.content ?? rawUpdate.text);
+      const text = extractTextFromChunk(rawUpdate.content ?? rawUpdate.text);
+      const msgId = typeof rawUpdate.messageId === "string" && rawUpdate.messageId ? rawUpdate.messageId : null;
+      if (text) {
+        turn.textBuffer.handleMessageChunk(text, msgId);
+      }
       continue;
     }
 
     if (kind === "agent_thought_chunk" || kind === "agent_thought") {
       const turn = ensureTurn();
-      turn.thought += extractTextFromChunk(rawUpdate.content ?? rawUpdate.text);
+      const text = extractTextFromChunk(rawUpdate.content ?? rawUpdate.text);
+      if (text) {
+        turn.textBuffer.markThoughtPause();
+        turn.thought += text;
+      }
       continue;
     }
 
     if (kind === "tool_call" || kind === "tool_call_update") {
       const turn = ensureTurn();
       const id = String(rawUpdate.toolCallId ?? rawUpdate.id ?? `tc-${turn.toolCalls.length + 1}`);
+      const rawName = typeof rawUpdate.name === "string" ? rawUpdate.name : null;
+      const rawTitle = typeof rawUpdate.title === "string" && rawUpdate.title ? rawUpdate.title : null;
+      const isGenerative =
+        isGenerativeToolName(rawName, rawTitle) || hasCodemodePresentations(rawUpdate.rawOutput);
       let tc = turn.toolCalls.find((t) => t.id === id);
       if (!tc) {
+        if (!isGenerative) {
+          turn.textBuffer.markNonGenerativeToolCall();
+        } else {
+          turn.textBuffer.appendGenerativePlaceholderSegment(id);
+        }
         tc = {
           id,
-          title: typeof rawUpdate.title === "string" && rawUpdate.title ? rawUpdate.title : id,
+          title: rawTitle ?? id,
           kind: typeof rawUpdate.kind === "string" ? rawUpdate.kind : null,
-          name: typeof rawUpdate.name === "string" ? rawUpdate.name : null,
+          name: rawName,
           status: mapRawToolStatus(rawUpdate.status),
           startedAt: now,
           completedAt: null,

@@ -18,6 +18,7 @@ import { cn } from "@/lib/utils";
 export type TodoItemStatus =
   | "pending"
   | "in-progress"
+  | "paused"
   | "completed"
   | "cancelled";
 
@@ -42,6 +43,7 @@ export const todoListMessages = {
   empty: "No tasks yet",
   pending: "Pending",
   inProgress: "In progress",
+  paused: "Paused",
   completed: "Completed",
   cancelled: "Cancelled",
 };
@@ -51,6 +53,7 @@ export type TodoListMessages = typeof todoListMessages;
 const STATUS_MESSAGE = {
   pending: "pending",
   "in-progress": "inProgress",
+  paused: "paused",
   completed: "completed",
   cancelled: "cancelled",
 } as const satisfies Record<TodoItemStatus, keyof TodoListMessages>;
@@ -60,6 +63,8 @@ export interface TodoListProps {
   items: TodoItem[];
   /** Header text. Default: "To-dos" */
   title?: ReactNode;
+  /** Whether the backing turn is actively running. When false, in-progress rows render statically as paused instead of spinning. Default: true */
+  active?: boolean;
   /** Whether the list is expanded, for controlled use. */
   open?: boolean;
   /** Whether the list starts expanded when uncontrolled. Default: true */
@@ -148,6 +153,7 @@ function TodoStatusIcon({
       className={cn(
         "mx-0.5 size-5 shrink-0 overflow-visible text-muted-foreground",
         status === "in-progress" && "text-signal",
+        status === "paused" && "text-warning",
         status === "completed" && "text-success",
         status === "cancelled" && "text-destructive",
       )}
@@ -162,9 +168,12 @@ function TodoStatusIcon({
         strokeDasharray={status === "pending" ? "2 3" : undefined}
         strokeLinecap="round"
         initial={false}
-        animate={{ fillOpacity: status === "completed" ? 0.08 : 0 }}
+        animate={{ fillOpacity: status === "completed" || status === "paused" ? 0.08 : 0 }}
         transition={reduce ? { duration: 0 } : { duration: 0.18, ease: EASE_OUT }}
-        className={cn(status === "in-progress" && "opacity-25")}
+        className={cn(
+          status === "in-progress" && "opacity-25",
+          status === "paused" && "opacity-60",
+        )}
       />
       {isIndeterminate ? (
         <g
@@ -219,6 +228,19 @@ function TodoStatusIcon({
         transition={reduce ? { duration: 0 } : { duration: 0.24, ease: EASE_OUT }}
       />
       <motion.path
+        d="M9.75 8.75v6.5M14.25 8.75v6.5"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+        initial={false}
+        animate={{
+          pathLength: status === "paused" ? 1 : 0,
+          opacity: status === "paused" ? 1 : 0,
+        }}
+        transition={reduce ? { duration: 0 } : { duration: 0.2, ease: EASE_OUT }}
+      />
+      <motion.path
         d="M8.5 8.5 15.5 15.5M15.5 8.5 8.5 15.5"
         fill="none"
         stroke="currentColor"
@@ -238,6 +260,7 @@ function TodoStatusIcon({
 export function TodoList({
   items,
   title,
+  active = true,
   open,
   defaultOpen = true,
   onOpenChange,
@@ -257,16 +280,18 @@ export function TodoList({
   const allComplete = items.length > 0 && completed === items.length;
   const itemCount = items.length;
   // Reopens when finished work gets a new item; folds once everything is
-  // done, if asked to, including a list that mounts already complete.
+  // done AND collapseOnComplete is enabled (including when a running turn
+  // finishes after already reaching 100%, or when mounting already complete).
+  const shouldCollapse = allComplete && collapseOnComplete;
   const [currentOpen, setOpen] = useStatusOpen({
-    status: allComplete,
+    status: shouldCollapse,
     initialStatus: false,
     open,
     defaultOpen,
     onOpenChange,
-    decide: (wasComplete, isComplete) => {
-      if (wasComplete && !isComplete) return true;
-      if (!wasComplete && isComplete && collapseOnComplete) return false;
+    decide: (wasCollapsed, isCollapsed) => {
+      if (wasCollapsed && !isCollapsed) return true;
+      if (!wasCollapsed && isCollapsed) return false;
       return undefined;
     },
   });
@@ -359,7 +384,9 @@ export function TodoList({
             <ol aria-live="polite" className="space-y-0">
             <AnimatePresence initial={false} mode="popLayout">
               {items.map((item) => {
-                const status = item.status ?? "pending";
+                const rawStatus = item.status ?? "pending";
+                const status: TodoItemStatus =
+                  !active && rawStatus === "in-progress" ? "paused" : rawStatus;
                 return (
                   <motion.li
                     layout="position"
@@ -385,6 +412,7 @@ export function TodoList({
                         "min-w-0 flex-1 truncate text-sm leading-5",
                         status === "pending" && "text-muted-foreground/65",
                         status === "in-progress" && "font-medium text-foreground",
+                        status === "paused" && "text-foreground/85",
                         status === "completed" && "text-muted-foreground/60",
                         status === "cancelled" && "text-muted-foreground/55",
                       )}

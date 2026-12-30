@@ -129,19 +129,80 @@ export function parseLocations(raw: unknown): DurableToolLocation[] {
   return out;
 }
 
+export function normalizePlanEntryStatus(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase();
+  if (!normalized) return null;
+  if (normalized === "completed" || normalized === "done" || normalized === "complete") {
+    return "completed";
+  }
+  if (
+    normalized === "in_progress" ||
+    normalized === "in-progress" ||
+    normalized === "inprogress" ||
+    normalized === "running" ||
+    normalized === "active"
+  ) {
+    return "in_progress";
+  }
+  if (normalized === "paused" || normalized === "interrupted") {
+    return "paused";
+  }
+  if (
+    normalized === "cancelled" ||
+    normalized === "canceled" ||
+    normalized === "skipped" ||
+    normalized === "failed"
+  ) {
+    return "cancelled";
+  }
+  if (normalized === "pending" || normalized === "todo" || normalized === "queued") {
+    return "pending";
+  }
+  return raw.trim();
+}
+
 export function parsePlanEntries(raw: unknown): DurablePlanEntry[] {
   if (!Array.isArray(raw)) return [];
   const out: DurablePlanEntry[] = [];
   for (const item of raw) {
     const rec = asRecord(item);
-    if (!rec || typeof rec.content !== "string") continue;
+    if (!rec) continue;
+    const content =
+      asString(rec.content)?.trim() ??
+      asString(rec.step)?.trim() ??
+      asString(rec.title)?.trim() ??
+      asString(rec.text)?.trim() ??
+      asString(rec.task)?.trim();
+    if (!content) continue;
     out.push({
-      content: rec.content,
-      priority: typeof rec.priority === "string" ? rec.priority : null,
-      status: typeof rec.status === "string" ? rec.status : null,
+      content,
+      priority: asString(rec.priority)?.trim() ?? null,
+      status: normalizePlanEntryStatus(rec.status),
     });
   }
   return out;
+}
+
+/**
+ * Extract structured plan entries from a raw ACP / Codex `plan` session update.
+ * Returns `null` when the payload carries no structured plan array (e.g., Codex
+ * `item/plan/delta` text chunks) so callers never clobber an active checklist.
+ */
+export function parsePlanEntriesFromUpdate(
+  update: Record<string, unknown>,
+): DurablePlanEntry[] | null {
+  const list = Array.isArray(update.entries)
+    ? update.entries
+    : Array.isArray(update.plan)
+      ? update.plan
+      : Array.isArray(update.steps)
+        ? update.steps
+        : Array.isArray(update.todos)
+          ? update.todos
+          : null;
+  if (!list) return null;
+  return parsePlanEntries(list);
 }
 
 function truncateHeadTail(text: string, maxChars: number): string {

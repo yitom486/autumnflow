@@ -142,6 +142,7 @@ const EXECUTE_TOOL_NAMES = new Set([
 const META_TOOL_NAMES = new Set([
   "update_focus",
   "update_steps",
+  "update_plan",
   "report_focus",
   "report_steps",
   "task_boundary",
@@ -157,9 +158,16 @@ export function isMetaStatusToolName(name?: string | null, title?: string | null
 function normalizeStepStatus(raw: unknown): string {
   const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (s === "done" || s === "completed" || s === "complete") return "completed";
-  if (s === "in_progress" || s === "in-progress" || s === "running" || s === "active") {
+  if (
+    s === "in_progress" ||
+    s === "in-progress" ||
+    s === "inprogress" ||
+    s === "running" ||
+    s === "active"
+  ) {
     return "in_progress";
   }
+  if (s === "paused" || s === "interrupted") return "paused";
   if (s === "skipped" || s === "cancelled" || s === "canceled" || s === "failed") {
     return "cancelled";
   }
@@ -169,11 +177,13 @@ function normalizeStepStatus(raw: unknown): string {
 function parseStepsInput(rawInput: Record<string, unknown>): DurablePlanEntry[] | null {
   const list = Array.isArray(rawInput.steps)
     ? rawInput.steps
-    : Array.isArray(rawInput.todos)
-      ? rawInput.todos
-      : Array.isArray(rawInput.items)
-        ? rawInput.items
-        : null;
+    : Array.isArray(rawInput.plan)
+      ? rawInput.plan
+      : Array.isArray(rawInput.todos)
+        ? rawInput.todos
+        : Array.isArray(rawInput.items)
+          ? rawInput.items
+          : null;
   if (!list) return null;
   const entries: DurablePlanEntry[] = [];
   for (const item of list) {
@@ -181,6 +191,7 @@ function parseStepsInput(rawInput: Record<string, unknown>): DurablePlanEntry[] 
     if (!rec) continue;
     const content =
       asNonEmptyString(rec.title) ??
+      asNonEmptyString(rec.step) ??
       asNonEmptyString(rec.content) ??
       asNonEmptyString(rec.text) ??
       asNonEmptyString(rec.task);
@@ -226,6 +237,7 @@ export function extractMetaToolSignals(
 
   if (
     key === "update_steps" ||
+    key === "update_plan" ||
     key === "report_steps" ||
     key === "todo_write" ||
     key === "todowrite"
@@ -491,6 +503,7 @@ function normalizeAntigravityExtendedToolCall(
       }
     } else if (
       toolKey === "update_steps" ||
+      toolKey === "update_plan" ||
       toolKey === "report_steps" ||
       toolKey === "todo_write" ||
       toolKey === "todowrite"

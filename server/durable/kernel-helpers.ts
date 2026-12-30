@@ -6,6 +6,7 @@ import type {
   ConversationMetaState,
   ConversationOrigin,
   DurableImage,
+  DurablePlanEntry,
   DurablePromptBlock,
   HostApprovalMode,
   InboxItemState,
@@ -83,6 +84,10 @@ export interface SettleTurnInput {
   errorKind?: string | null;
   errorNextAction?: string | null;
   externalTurnId?: string | null;
+  /** Optional settled final conclusion text partitioned from intermediate commentary. */
+  settledText?: string | null;
+  /** Optional settled intermediate commentary text collapsed into `progressText`. */
+  settledProgressText?: string | null;
   finalUsage?: Partial<NonNullable<TurnEntryData["usage"]>> | null;
   shouldStartNext?: () => boolean;
 }
@@ -202,6 +207,50 @@ export function finalizeSettledToolCalls(
         : tc.status,
     completedAt: tc.completedAt ?? ts,
   }));
+}
+
+/**
+ * Freeze any non-terminal (`in_progress`) execution plan step when a turn settles
+ * so historical/paused turns never leave an infinite spinner running in the UI.
+ *
+ * - `done` / `interrupted`: marks still-running steps `"paused"` (truthful—never
+ *   falsely flips an unfinished step to `"completed"`).
+ * - `cancelled` / `error`: marks still-running steps `"cancelled"`.
+ */
+export function finalizeSettledPlan(
+  plan: readonly DurablePlanEntry[],
+  status: TurnTerminalStatus,
+): DurablePlanEntry[] {
+  let settledInProgressStatus: "paused" | "cancelled";
+  switch (status) {
+    case "done":
+    case "interrupted":
+      settledInProgressStatus = "paused";
+      break;
+    case "cancelled":
+    case "error":
+      settledInProgressStatus = "cancelled";
+      break;
+    default: {
+      const _exhaustive: never = status;
+      settledInProgressStatus = _exhaustive;
+    }
+  }
+
+  return plan.map((entry) => {
+    const raw = (entry.status ?? "").trim().toLowerCase();
+    const isActive =
+      raw === "in_progress" ||
+      raw === "in-progress" ||
+      raw === "inprogress" ||
+      raw === "running" ||
+      raw === "active";
+    if (!isActive) return { ...entry };
+    return {
+      ...entry,
+      status: settledInProgressStatus,
+    };
+  });
 }
 
 export function catalogRowFromMeta(

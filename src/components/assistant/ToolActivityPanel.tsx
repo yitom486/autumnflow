@@ -812,7 +812,7 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
               </span>
               {hasProgress && (
                 <span className="font-mono text-[11px] tabular-nums text-muted-foreground">
-                  ({progress!.trim().length} 字 · (已收拢))
+                  · {progress!.trim().length} 字 (已收拢)
                 </span>
               )}
             </div>
@@ -861,7 +861,7 @@ export const ToolActivityPanel: React.FC<ToolActivityPanelProps> = memo(
                         <ScrollText className="size-3.5 shrink-0" />
                         <span className="font-medium text-foreground/90">阶段推进记录</span>
                         <span className="font-mono text-[10px] tabular-nums text-muted-foreground">
-                          ({progress!.trim().length} 字 · {running ? "正在推进…" : "(已收拢)"})
+                          {progress!.trim().length} 字 · {running ? "正在推进…" : "(已收拢)"}
                         </span>
                         <ChevronDown
                           className={cn(

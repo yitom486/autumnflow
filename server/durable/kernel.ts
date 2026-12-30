@@ -86,6 +86,7 @@ import {
   catalogRowFromMeta,
   dedupUserImages,
   deriveTitleFromText,
+  finalizeSettledPlan,
   finalizeSettledToolCalls,
   type BeginTurnInput,
   type CreateConversationInput,
@@ -769,11 +770,17 @@ export class AutumnFlowDurableKernel {
       }
 
       const finalUsage = mergeDurableUsage(liveDraft.usage, input.finalUsage);
+      const candidateText =
+        typeof input.settledText === "string" ? input.settledText : liveDraft.text;
+      const candidateProgress =
+        input.settledProgressText !== undefined
+          ? (input.settledProgressText ?? "")
+          : liveDraft.progressText;
       const resolvedText =
-        liveDraft.text.trim().length > 0 ? liveDraft.text : liveDraft.progressText || "";
+        candidateText.trim().length > 0 ? candidateText : candidateProgress || "";
       const resolvedProgress =
-        liveDraft.text.trim().length > 0 && liveDraft.progressText.trim().length > 0
-          ? liveDraft.progressText
+        candidateText.trim().length > 0 && candidateProgress.trim().length > 0
+          ? candidateProgress
           : null;
 
       const turnData: TurnEntryData = {
@@ -796,7 +803,7 @@ export class AutumnFlowDurableKernel {
             }
           : null,
         toolCalls: finalizeSettledToolCalls(liveDraft.toolCalls, input.status, ts),
-        plan: [...liveDraft.plan],
+        plan: finalizeSettledPlan(liveDraft.plan, input.status),
         contentBlocks: [...liveDraft.contentBlocks],
         artifacts: [...liveDraft.artifacts],
         images: [...liveDraft.images],

@@ -1491,13 +1491,16 @@ export class RuntimeManager {
     } finally {
       this.cancelPendingForConversation(conversationId);
       await projector.flush().catch(() => {});
+      const textPartition = projector.getSettledTextPartition();
       projector.dispose();
 
       if (handle.subagents && handle.subagents.size > 0) {
         for (const sub of handle.subagents.values()) {
           await sub.ready.catch(() => {});
+          let subPartition: { text: string; progressText: string | null } | null = null;
           if (sub.projector) {
             await sub.projector.flush().catch(() => {});
+            subPartition = sub.projector.getSettledTextPartition();
             sub.projector.dispose();
           }
           if (sub.conversationId !== null && sub.turnId !== null) {
@@ -1506,6 +1509,12 @@ export class RuntimeManager {
                 turnId: sub.turnId,
                 status,
                 stopReason,
+                ...(subPartition
+                  ? {
+                      settledText: subPartition.text,
+                      settledProgressText: subPartition.progressText,
+                    }
+                  : {}),
               })
               .catch(() => {});
           }
@@ -1529,6 +1538,8 @@ export class RuntimeManager {
               errorMessage,
               errorKind,
               errorNextAction,
+              settledText: textPartition.text,
+              settledProgressText: textPartition.progressText,
               shouldStartNext: () => !this.draining,
             }),
         );

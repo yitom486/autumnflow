@@ -20,6 +20,7 @@ import {
   EMPTY_ORPHAN_GRACE_MS,
   asConversationId,
   asSubmissionId,
+  finalizeSettledPlan,
   finalizeSettledToolCalls,
   toolCallCwd,
   type OrphanConversationRepairReport,
@@ -100,7 +101,7 @@ export async function recoverKernelAfterRestart(
               }
             : null,
           toolCalls: finalizeSettledToolCalls(liveDraft.toolCalls, "interrupted", ts),
-          plan: [...liveDraft.plan],
+          plan: finalizeSettledPlan(liveDraft.plan, "interrupted"),
           contentBlocks: [...liveDraft.contentBlocks],
           artifacts: [...liveDraft.artifacts],
           images: [...liveDraft.images],

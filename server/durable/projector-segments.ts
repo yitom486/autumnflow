@@ -1,9 +1,30 @@
 import { appendText, type Draft } from "@earendil-works/chord/delta";
 import type { LiveTurnState } from "../../shared/durable-types";
 
+export type MessageSegmentPhase = "commentary" | "final_answer";
+
+export interface SettledTextPartition {
+  text: string;
+  progressText: string | null;
+}
+
+export function parseMessageSegmentPhase(raw: unknown): MessageSegmentPhase | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.trim().toLowerCase();
+  if (normalized === "commentary") return "commentary";
+  if (normalized === "final_answer" || normalized === "final") return "final_answer";
+  return null;
+}
+
 interface TextSegment {
   /** Transport-level item id when provided (e.g. Codex `agent_message_item`). */
   messageId: string | null;
+  /** Upstream semantic phase when provided (e.g. Codex `commentary` vs `final_answer`). */
+  messagePhase: MessageSegmentPhase | null;
+  /** True when a non-generative tool call occurred after this segment already had text. */
+  followedByToolCall: boolean;
+  /** True when this segment holds an inline generative UI tool placeholder. */
+  isGenerativePlaceholder: boolean;
   text: string;
   /** True once this segment should no longer receive anonymous/subsequent text. */
   sealed: boolean;
@@ -85,6 +106,85 @@ export class TurnTextSegmentBuffer {
     }
   }
 
+  /**
+   * Mark that a regular (non-generative) tool call started: seal the active
+   * non-empty segment and flag all prior non-empty text segments as pre-tool
+   * narration so settlement can fold them into `progressText`.
+   */
+  markNonGenerativeToolCall(): void {
+    this.sealActiveSegmentIfNonEmpty();
+    for (const seg of this.segments) {
+      if (!seg.isGenerativePlaceholder && seg.text.trim().length > 0) {
+        seg.followedByToolCall = true;
+      }
+    }
+  }
+
+  /**
+   * Partition a completed turn's accumulated segments into:
+   * - `progressText`: leading intermediate commentary / pre-tool narration
+   * - `text`: final user-facing conclusion (plus any inline generative UI cards)
+   *
+   * Single-segment answers, pure-text turns without commentary/tools, and turns
+   * that stopped before producing any final conclusion stay intact in `text`.
+   */
+  partitionForSettlement(): SettledTextPartition {
+    const nonEmpty = this.segments.filter((seg) => seg.text.trim().length > 0);
+    if (nonEmpty.length <= 1) {
+      return { text: this.composeText(), progressText: null };
+    }
+
+    // Never push an inline generative UI placeholder (or text after it) into
+    // `progressText`, because `AssistantMessageBody` mounts inline cards from `text`.
+    const firstGenIdx = nonEmpty.findIndex((seg) => seg.isGenerativePlaceholder);
+    const maxPrefixEnd = firstGenIdx >= 0 ? firstGenIdx : nonEmpty.length;
+
+    const isIntermediate = (seg: TextSegment): boolean => {
+      if (seg.isGenerativePlaceholder) return false;
+      if (seg.messagePhase === "commentary") return true;
+      if (seg.messagePhase === "final_answer") return false;
+      return seg.followedByToolCall;
+    };
+
+    let splitIdx = 0;
+    while (splitIdx < maxPrefixEnd && isIntermediate(nonEmpty[splitIdx]!)) {
+      splitIdx += 1;
+    }
+
+    if (splitIdx === 0 || splitIdx >= nonEmpty.length) {
+      // If upstream tagged every segment as `commentary` (or omitted `final_answer`)
+      // yet the final segment occurred after all tool calls, keep that last segment
+      // as the visible conclusion and fold only the preceding commentary.
+      if (
+        splitIdx >= nonEmpty.length &&
+        firstGenIdx === -1 &&
+        nonEmpty.length >= 2 &&
+        !nonEmpty[nonEmpty.length - 1]!.followedByToolCall
+      ) {
+        splitIdx = nonEmpty.length - 1;
+      } else {
+        return { text: this.composeText(), progressText: null };
+      }
+    }
+
+    let progressOut = "";
+    for (let i = 0; i < splitIdx; i++) {
+      progressOut = joinTextSegments(progressOut, nonEmpty[i]!.text);
+    }
+    let textOut = "";
+    for (let i = splitIdx; i < nonEmpty.length; i++) {
+      textOut = joinTextSegments(textOut, nonEmpty[i]!.text);
+    }
+
+    if (!textOut.trim()) {
+      return { text: this.composeText(), progressText: null };
+    }
+    return {
+      text: textOut,
+      progressText: progressOut.trim().length > 0 ? progressOut : null,
+    };
+  }
+
   markThoughtPause(): void {
     const activeSeg =
       this.activeSegmentIndex !== null ? this.segments[this.activeSegmentIndex] : undefined;
@@ -152,6 +252,9 @@ export class TurnTextSegmentBuffer {
     this.sealActiveSegment();
     this.segments.push({
       messageId: null,
+      messagePhase: null,
+      followedByToolCall: false,
+      isGenerativePlaceholder: true,
       text: token,
       sealed: true,
       completed: true,
@@ -159,19 +262,30 @@ export class TurnTextSegmentBuffer {
     this.markFullTextRecompose();
   }
 
-  handleMessageItemStarted(msgId: string): void {
+  handleMessageItemStarted(msgId: string, messagePhase: MessageSegmentPhase | null = null): void {
     const existingIdx = this.segmentIndexByMessageId.get(msgId);
     if (existingIdx !== undefined) {
       const existing = this.segments[existingIdx];
-      if (existing && !existing.completed && !existing.sealed) {
-        this.activeSegmentIndex = existingIdx;
-        this.sealBeforeNextText = false;
+      if (existing) {
+        if (messagePhase) existing.messagePhase = messagePhase;
+        if (!existing.completed && !existing.sealed) {
+          this.activeSegmentIndex = existingIdx;
+          this.sealBeforeNextText = false;
+        }
       }
       return;
     }
     this.sealActiveSegment();
     const nextIdx = this.segments.length;
-    this.segments.push({ messageId: msgId, text: "", sealed: false, completed: false });
+    this.segments.push({
+      messageId: msgId,
+      messagePhase,
+      followedByToolCall: false,
+      isGenerativePlaceholder: false,
+      text: "",
+      sealed: false,
+      completed: false,
+    });
     this.segmentIndexByMessageId.set(msgId, nextIdx);
     this.activeSegmentIndex = nextIdx;
     this.sealBeforeNextText = false;
@@ -180,11 +294,13 @@ export class TurnTextSegmentBuffer {
   handleMessageItemCompleted(
     msgId: string,
     finalText: string | null,
+    messagePhase: MessageSegmentPhase | null = null,
   ): { acceptedFinalText: boolean; needsFlush: boolean } {
     let acceptedFinalText = false;
     const existingIdx = this.segmentIndexByMessageId.get(msgId);
     if (existingIdx !== undefined) {
       const seg = this.segments[existingIdx];
+      if (messagePhase) seg.messagePhase = messagePhase;
       if (seg.completed) {
         return { acceptedFinalText: false, needsFlush: false };
       }
@@ -206,6 +322,9 @@ export class TurnTextSegmentBuffer {
       const nextIdx = this.segments.length;
       this.segments.push({
         messageId: msgId,
+        messagePhase,
+        followedByToolCall: false,
+        isGenerativePlaceholder: false,
         text: finalText ?? "",
         sealed: true,
         completed: true,
@@ -242,7 +361,15 @@ export class TurnTextSegmentBuffer {
       }
       this.sealActiveSegment();
       const nextIdx = this.segments.length;
-      this.segments.push({ messageId: chunkMessageId, text, sealed: false, completed: false });
+      this.segments.push({
+        messageId: chunkMessageId,
+        messagePhase: null,
+        followedByToolCall: false,
+        isGenerativePlaceholder: false,
+        text,
+        sealed: false,
+        completed: false,
+      });
       this.segmentIndexByMessageId.set(chunkMessageId, nextIdx);
       this.activeSegmentIndex = nextIdx;
       this.sealBeforeNextText = false;
@@ -266,7 +393,15 @@ export class TurnTextSegmentBuffer {
     } else {
       this.sealActiveSegment();
       const nextIdx = this.segments.length;
-      this.segments.push({ messageId: null, text, sealed: false, completed: false });
+      this.segments.push({
+        messageId: null,
+        messagePhase: null,
+        followedByToolCall: false,
+        isGenerativePlaceholder: false,
+        text,
+        sealed: false,
+        completed: false,
+      });
       this.activeSegmentIndex = nextIdx;
       this.recordTailAppend(text, true);
     }

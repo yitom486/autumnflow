@@ -48,11 +48,16 @@ import {
   isGenerativeToolName,
   parseContextUsageEvent,
   parseLocations,
-  parsePlanEntries,
+  parsePlanEntriesFromUpdate,
   parseRawUsageUpdate,
   parseRetryNoticeEvent,
 } from "./projector-payload";
-import { TurnTextSegmentBuffer, writeLiveText } from "./projector-segments";
+import {
+  parseMessageSegmentPhase,
+  TurnTextSegmentBuffer,
+  writeLiveText,
+  type SettledTextPartition,
+} from "./projector-segments";
 
 export { extractTextFromContent };
 
@@ -327,15 +332,17 @@ export class TurnEventProjector {
     if (kind === "agent_message_item") {
       const msgId = asString(u.messageId);
       const phase = asString(u.phase);
+      const messagePhase = parseMessageSegmentPhase(u.messagePhase);
       if (!msgId || (phase !== "started" && phase !== "completed")) return;
       if (phase === "started") {
-        this.textBuffer.handleMessageItemStarted(msgId);
+        this.textBuffer.handleMessageItemStarted(msgId, messagePhase);
         return;
       }
       const finalText = typeof u.text === "string" && u.text.length > 0 ? u.text : null;
       const { acceptedFinalText, needsFlush } = this.textBuffer.handleMessageItemCompleted(
         msgId,
         finalText,
+        messagePhase,
       );
       if (acceptedFinalText && this.activeRetryNotice !== null) {
         this.activeRetryNotice = null;
@@ -438,15 +445,26 @@ export class TurnEventProjector {
       return;
     }
 
-    // 5. Execution plan & proposed plan (Plan mode / cursor/create_plan)
+    // 5. Execution plan & proposed plan (Plan mode / cursor/create_plan / Codex turn/plan/updated)
     if (kind === "plan") {
-      const entries = parsePlanEntries(u.entries);
+      const entries = parsePlanEntriesFromUpdate(u);
+      if (entries === null) return;
+      const activeStep = entries.find((entry) => entry.status === "in_progress") ?? null;
       this.enqueueStructural(async () => {
         await this.kernel.patchLiveTurn(
           this.conversationId,
           (live) => {
             if (!live.active) return;
+            const focusCameFromPlan = Boolean(
+              live.focusSummary &&
+                (live.plan.some((p) => p.content === live.focusSummary) ||
+                  entries.some((p) => p.content === live.focusSummary)),
+            );
             live.plan = entries;
+            if (activeStep && (!live.focusSummary || focusCameFromPlan)) {
+              live.focusSummary = activeStep.content;
+              live.statusHint = activeStep.content;
+            }
           },
           "immediate",
           this.ctx,
@@ -636,7 +654,9 @@ export class TurnEventProjector {
       this.pendingToolOutput.delete(callId);
     }
 
-    if (kind === "tool_call") {
+    if (!isGenerative && (kind === "tool_call" || previousStatus === null)) {
+      this.textBuffer.markNonGenerativeToolCall();
+    } else if (kind === "tool_call") {
       this.textBuffer.sealActiveSegmentIfNonEmpty();
     }
     if (isGenerative) {
@@ -844,6 +864,11 @@ export class TurnEventProjector {
         );
       });
     }
+  }
+
+  /** Compute the settled `text` (final conclusion) + `progressText` (intermediate commentary) partition. */
+  getSettledTextPartition(): SettledTextPartition {
+    return this.textBuffer.partitionForSettlement();
   }
 
   /** Flush all buffered streaming text/thought/tool chunks and wait for all queued writes. */

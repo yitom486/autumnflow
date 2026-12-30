@@ -952,4 +952,340 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     await projector.dispose();
     await kernel.close();
   });
+
+  it("partitions Codex commentary and pre-tool narration into progressText on settlement while keeping inline generative cards and pure text intact", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "commentary-partition.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+
+    try {
+      // 1. Codex commentary + final_answer -> streams live smoothly, then settles into progressText + text
+      const { conversationId: codexConv } = await kernel.createConversation({
+        agentId: "codex",
+        cwd: "/tmp/codex-commentary",
+      });
+      const t1 = await kernel.beginTurn(codexConv, {
+        text: "排查网络切换故障",
+        blocks: [{ type: "text", text: "排查网络切换故障" }],
+      });
+      const p1 = new TurnEventProjector({ kernel, conversationId: codexConv, turnId: t1.turnId });
+
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_item",
+          messageId: "c1",
+          phase: "started",
+          messagePhase: "commentary",
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "c1",
+          content: { type: "text", text: "我会先检查路由器日志。" },
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_item",
+          messageId: "c1",
+          phase: "completed",
+          messagePhase: "commentary",
+          text: "我会先检查路由器日志。",
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-1",
+          title: "ssh router",
+          kind: "execute",
+          status: "completed",
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_item",
+          messageId: "c2",
+          phase: "started",
+          messagePhase: "commentary",
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_item",
+          messageId: "c2",
+          phase: "completed",
+          messagePhase: "commentary",
+          text: "已进入管理页，正在核对时间线。",
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-2",
+          title: "browser_snapshot",
+          kind: "read",
+          status: "completed",
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_item",
+          messageId: "f1",
+          phase: "started",
+          messagePhase: "final_answer",
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_chunk",
+          messageId: "f1",
+          content: { type: "text", text: "排查完成：故障原因是上游光猫重拨。" },
+        },
+      });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "agent_message_item",
+          messageId: "f1",
+          phase: "completed",
+          messagePhase: "final_answer",
+          text: "排查完成：故障原因是上游光猫重拨。",
+        },
+      });
+      await p1.flush();
+
+      // Scheme A: during live streaming, full text stays monotonically visible.
+      expect((await kernel.snapshotLive(codexConv))?.text).toBe(
+        "我会先检查路由器日志。\n\n已进入管理页，正在核对时间线。\n\n排查完成：故障原因是上游光猫重拨。",
+      );
+
+      const part1 = p1.getSettledTextPartition();
+      expect(part1).toEqual({
+        progressText: "我会先检查路由器日志。\n\n已进入管理页，正在核对时间线。",
+        text: "排查完成：故障原因是上游光猫重拨。",
+      });
+      await p1.dispose();
+      await kernel.settleTurn(codexConv, {
+        turnId: t1.turnId,
+        status: "done",
+        settledText: part1.text,
+        settledProgressText: part1.progressText,
+      });
+
+      const win1 = await kernel.readEntriesWindow(codexConv, { limit: 10 });
+      const turnEntry1 = win1.entries.find((e) => e.kind === "af.turn");
+      expect(turnEntry1?.kind).toBe("af.turn");
+      if (turnEntry1?.kind === "af.turn") {
+        expect(turnEntry1.data.progressText).toBe("我会先检查路由器日志。\n\n已进入管理页，正在核对时间线。");
+        expect(turnEntry1.data.text).toBe("排查完成：故障原因是上游光猫重拨。");
+      }
+
+      // 2. Non-Codex runtime (no messagePhase): pre-tool narration folds, generative UI stays in text
+      const { conversationId: genericConv } = await kernel.createConversation({
+        agentId: "claude-code",
+        cwd: "/tmp/generic-partition",
+      });
+      const t2 = await kernel.beginTurn(genericConv, {
+        text: "画一张架构图",
+        blocks: [{ type: "text", text: "画一张架构图" }],
+      });
+      const p2 = new TurnEventProjector({ kernel, conversationId: genericConv, turnId: t2.turnId });
+      p2.handleRawUpdate({
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "我先读取模块清单。" } },
+      });
+      p2.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "tc-read",
+          title: "read_file",
+          kind: "read",
+          status: "completed",
+        },
+      });
+      p2.handleRawUpdate({
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "下面是系统架构图：" } },
+      });
+      p2.handleRawUpdate({
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: "gen-arch",
+          name: "render_editorial_diagram",
+          title: "render_editorial_diagram",
+          status: "completed",
+        },
+      });
+      p2.handleRawUpdate({
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "关键结论如上。" } },
+      });
+      await p2.flush();
+
+      const part2 = p2.getSettledTextPartition();
+      expect(part2.progressText).toBe("我先读取模块清单。");
+      expect(part2.text).toBe("下面是系统架构图：\n\n::acp-tool[gen-arch]::\n\n关键结论如上。");
+      await p2.dispose();
+      await kernel.settleTurn(genericConv, {
+        turnId: t2.turnId,
+        status: "done",
+        settledText: part2.text,
+        settledProgressText: part2.progressText,
+      });
+
+      // 3. Pure multi-paragraph answer (no tools, no commentary) must NEVER collapse
+      const t3 = await kernel.beginTurn(genericConv, {
+        text: "解释一下原理",
+        blocks: [{ type: "text", text: "解释一下原理" }],
+      });
+      const p3 = new TurnEventProjector({ kernel, conversationId: genericConv, turnId: t3.turnId });
+      p3.handleRawUpdate({
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "第一段解释。" } },
+      });
+      p3.handleRawUpdate({
+        update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "再补充第二段" } },
+      });
+      p3.handleRawUpdate({
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "第二段解释。" } },
+      });
+      await p3.flush();
+      expect(p3.getSettledTextPartition()).toEqual({
+        progressText: null,
+        text: "第一段解释。\n\n第二段解释。",
+      });
+      await p3.dispose();
+      await kernel.settleTurn(genericConv, { turnId: t3.turnId, status: "done" });
+
+      // 4. Cancelled mid-tool-loop turn with no post-tool conclusion keeps partial text visible
+      const t4 = await kernel.beginTurn(genericConv, {
+        text: "跑长任务",
+        blocks: [{ type: "text", text: "跑长任务" }],
+      });
+      const p4 = new TurnEventProjector({ kernel, conversationId: genericConv, turnId: t4.turnId });
+      p4.handleRawUpdate({
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "正在执行第一步。" } },
+      });
+      p4.handleRawUpdate({
+        update: { sessionUpdate: "tool_call", toolCallId: "tc-a", title: "step1", status: "completed" },
+      });
+      p4.handleRawUpdate({
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "正在执行第二步。" } },
+      });
+      p4.handleRawUpdate({
+        update: { sessionUpdate: "tool_call", toolCallId: "tc-b", title: "step2", status: "running" },
+      });
+      await p4.flush();
+      expect(p4.getSettledTextPartition()).toEqual({
+        progressText: null,
+        text: "正在执行第一步。\n\n正在执行第二步。",
+      });
+      await p4.dispose();
+      await kernel.settleTurn(genericConv, { turnId: t4.turnId, status: "cancelled" });
+    } finally {
+      await kernel.close();
+    }
+  });
+
+  it("parses Codex turn/plan/updated without delta clobbering and freezes in_progress plan steps on settlement and restart recovery", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "plan-settlement.sqlite");
+    const kernel = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir: path.join(dir, "tool-outputs"),
+    });
+
+    try {
+      const { conversationId } = await kernel.createConversation({
+        agentId: "codex",
+        cwd: "/tmp/codex-plan",
+      });
+
+      // Turn 1: Codex turn/plan/updated (camelCase `inProgress` + `step`) + stray `item/plan/delta`
+      const t1 = await kernel.beginTurn(conversationId, {
+        text: "切换 165",
+        blocks: [{ type: "text", text: "切换 165" }],
+      });
+      const p1 = new TurnEventProjector({ kernel, conversationId, turnId: t1.turnId });
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "plan",
+          plan: [
+            { step: "确认 165 切换条件", status: "completed" },
+            { step: "切换并等待设备上线", status: "inProgress" },
+            { step: "核验双池心跳与连接", status: "pending" },
+          ],
+        },
+      });
+      // Stray text delta without plan array must NOT wipe live.plan!
+      p1.handleRawUpdate({
+        update: {
+          sessionUpdate: "plan",
+          itemId: "plan-1",
+          delta: "streaming plan explanation...",
+        },
+      });
+      await p1.flush();
+
+      const live1 = await kernel.snapshotLive(conversationId);
+      expect(live1?.plan).toEqual([
+        { content: "确认 165 切换条件", priority: null, status: "completed" },
+        { content: "切换并等待设备上线", priority: null, status: "in_progress" },
+        { content: "核验双池心跳与连接", priority: null, status: "pending" },
+      ]);
+      expect(live1?.focusSummary).toBe("切换并等待设备上线");
+
+      await p1.dispose();
+      // Settling as `done` while step 2 is still in_progress must mark it `paused` (never spin forever or falsely mark `completed`).
+      await kernel.settleTurn(conversationId, { turnId: t1.turnId, status: "done" });
+
+      // Turn 2: Cancelled turn must mark in_progress step as `cancelled`
+      const t2 = await kernel.beginTurn(conversationId, {
+        text: "继续执行",
+        blocks: [{ type: "text", text: "继续执行" }],
+      });
+      const p2 = new TurnEventProjector({ kernel, conversationId, turnId: t2.turnId });
+      p2.handleRawUpdate({
+        update: {
+          sessionUpdate: "plan",
+          entries: [
+            { content: "步骤一", status: "completed" },
+            { content: "步骤二", status: "in_progress" },
+          ],
+        },
+      });
+      await p2.flush();
+      await p2.dispose();
+      await kernel.settleTurn(conversationId, { turnId: t2.turnId, status: "cancelled" });
+
+      const win = await kernel.readEntriesWindow(conversationId, { limit: 20 });
+      const turns = win.entries.filter((e) => e.kind === "af.turn");
+      expect(turns).toHaveLength(2);
+      expect(turns[0]!.data.plan.map((s) => s.status)).toEqual(["completed", "paused", "pending"]);
+      expect(turns[1]!.data.plan.map((s) => s.status)).toEqual(["completed", "cancelled"]);
+
+      // Turn 3: Host crash/restart recovery freezes in_progress plan step as `paused`
+      const t3 = await kernel.beginTurn(conversationId, {
+        text: "重启中断测试",
+        blocks: [{ type: "text", text: "重启中断测试" }],
+      });
+      const p3 = new TurnEventProjector({ kernel, conversationId, turnId: t3.turnId });
+      p3.handleRawUpdate({
+        update: {
+          sessionUpdate: "plan",
+          entries: [{ content: "等待恢复", status: "in_progress" }],
+        },
+      });
+      await p3.flush();
+      await p3.dispose();
+
+      await kernel.recoverAfterRestart();
+      const winAfterRecovery = await kernel.readEntriesWindow(conversationId, { limit: 20 });
+      const recoveredTurn = winAfterRecovery.entries.filter((e) => e.kind === "af.turn").at(-1);
+      expect(recoveredTurn?.data.status).toBe("interrupted");
+      expect(recoveredTurn?.data.plan.map((s) => s.status)).toEqual(["paused"]);
+    } finally {
+      await kernel.close();
+    }
+  });
 });
