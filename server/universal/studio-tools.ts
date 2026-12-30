@@ -118,9 +118,9 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
     name: "browser_snapshot",
     title: "页面低成本快照",
-    summary: "读取紧凑 AXTree 结构与元素短引用 ref（e1/e2...）",
+    summary: "读取紧凑 AXTree 结构、元素短引用 ref 及子 iframe 列表",
     description:
-      "【低成本页面快照】返回页面紧凑无障碍树（AXTree）及可交互元素的短编号 ref（如 e1、e2）和当前报错计数。操作网页优先使用本工具而非反复截图，Token 消耗极低。",
+      "【低成本页面快照】返回页面紧凑无障碍树（AXTree）、可交互元素短编号 ref（如 e1、e2）、子 iframe 列表与报错计数；支持传入 frame（编号/名称/URL 片段）切入指定 iframe 读取结构。",
   },
   {
     name: "browser_click",
@@ -139,9 +139,9 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
     name: "browser_wait_for",
     title: "等待页面条件",
-    summary: "等待指定文字或选择器变为可见或隐藏",
+    summary: "等待文字、选择器、URL 跳转或网络空闲（networkIdle）条件满足",
     description:
-      "【条件等待】轮询等待页面中指定 text 或 CSS selector 达到 visible（默认）或 hidden 状态（最长 15s），避免无意义的反复 snapshot 或硬编码 sleep。",
+      "【条件等待】轮询等待页面中指定 text、CSS selector、urlIncludes（URL 片段）或 networkIdle（Fetch/XHR 请求静默）条件满足（最长 15s），避免反复空刷 snapshot 或硬编码 sleep。",
   },
   {
     name: "browser_type",
@@ -207,11 +207,18 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
       "【调试日志】读取内置浏览器实时捕获的 Console 日志（可按 all/warn/error 过滤）、HTTP 4xx/5xx 与请求失败记录，以及可选近期网络请求摘要（includeNetworkRequests，支持 api/all 过滤），本地开发自测必用。",
   },
   {
+    name: "browser_network_body",
+    title: "读取接口响应体",
+    summary: "按需读取近期捕获的 Fetch/XHR 网络请求响应内容（自动截断保低 Token）",
+    description:
+      "【接口响应体排查】按 browser_console 返回的请求编号 requestId 或 urlIncludes 按需读取对应 API 请求的响应体内容（JSON/文本自动截断至 maxChars），排查后端 4xx/5xx 或接口数据结构时使用。",
+  },
+  {
     name: "browser_eval",
     title: "页面脚本求值",
-    summary: "在当前页面上下文执行只读查询或轻量调试 JS 表达式",
+    summary: "在主页面或指定 iframe 上下文执行只读查询或轻量调试 JS 表达式",
     description:
-      "【页面求值】在内置浏览器当前页面上下文执行轻量 JS 表达式并返回可序列化结果（适合读取计算样式、DOM 数量或页面状态）。",
+      "【页面求值】在内置浏览器主页面或指定 iframe（传 frame 参数）上下文执行轻量 JS 表达式并返回可序列化结果。",
   },
   {
     name: "browser_screenshot",

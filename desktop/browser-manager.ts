@@ -25,13 +25,16 @@ import {
   type BrowserCustomViewport,
   type BrowserDownloadItem,
   type BrowserFindResult,
+  type BrowserFrameInfo,
   type BrowserLoadError,
   type BrowserNavigateDirection,
+  type BrowserNetworkBodyResult,
   type BrowserNetworkError,
   type BrowserNetworkRequest,
   type BrowserOpenOptions,
   type BrowserPendingDialog,
   type BrowserPickedElement,
+  type BrowserProxyMode,
   type BrowserScope,
   type BrowserScreenshotResult,
   type BrowserShortcutAction,
@@ -58,6 +61,12 @@ import {
   buildCancelElementPickerScript,
   buildStartElementPickerScript,
 } from "./browser/picker-script";
+import {
+  flattenChildFrames,
+  formatProxySummary,
+  resolveFrameQuery,
+  type CdpFrameTree,
+} from "./browser/frames";
 
 const BROWSER_PARTITION = "persist:autumnflow-browser";
 const MAX_CONSOLE_ENTRIES = 200;
@@ -223,10 +232,13 @@ interface ManagedTab {
   networkErrors: BrowserNetworkError[];
   networkRequests: BrowserNetworkRequest[];
   pendingRequests: Map<string, PendingNetworkRequest>;
+  activeNetworkRequestIds: Set<string>;
+  lastNetworkActivityAt: number;
   consoleSeq: number;
   networkSeq: number;
   networkRequestSeq: number;
   refMap: Record<string, AxRefTarget>;
+  refFrameMap: Record<string, string>;
   debuggerAttached: boolean;
   enabledCdpDomains: Set<CdpDomain>;
   lastUsedAt: number;
@@ -321,6 +333,8 @@ export class DesktopBrowserManager {
   private readonly now: () => number;
   private sessionConfigured = false;
   private configuredDesktopUa = "";
+  private proxyMode: BrowserProxyMode = "system";
+  private proxySummary = "系统默认";
   private readonly downloads: BrowserDownloadItem[] = [];
   private downloadSeq = 0;
   private tabSeq = 0;
@@ -400,6 +414,7 @@ export class DesktopBrowserManager {
       activeTabId: this.activeTabId,
       tabs: tabList,
       downloads: [...this.downloads],
+      proxy: { mode: this.proxyMode, summary: this.proxySummary },
       pausedForHuman: this.pausedForHuman,
       pauseReason: this.pauseReason,
       pauseTabId: this.pauseTabId,
@@ -497,6 +512,28 @@ export class DesktopBrowserManager {
       sessionWithEvents.on("will-download", (_event, item, dlWc) => {
         this.trackDownloadItem(item, dlWc);
       });
+    }
+
+    void this.refreshProxySummary(browserSession);
+  }
+
+  private async refreshProxySummary(browserSession: Session): Promise<void> {
+    const sess = browserSession as Session & {
+      resolveProxy?: (url: string) => Promise<string>;
+    };
+    if (typeof sess.resolveProxy !== "function") {
+      this.proxySummary = formatProxySummary("", this.proxyMode);
+      return;
+    }
+    try {
+      const resolved = await sess.resolveProxy("https://example.com/");
+      const next = formatProxySummary(resolved, this.proxyMode);
+      if (next !== this.proxySummary) {
+        this.proxySummary = next;
+        this.emitState();
+      }
+    } catch {
+      this.proxySummary = formatProxySummary("", this.proxyMode);
     }
   }
 
@@ -751,10 +788,13 @@ export class DesktopBrowserManager {
       networkErrors: [],
       networkRequests: [],
       pendingRequests: new Map<string, PendingNetworkRequest>(),
+      activeNetworkRequestIds: new Set<string>(),
+      lastNetworkActivityAt: this.now(),
       consoleSeq: 0,
       networkSeq: 0,
       networkRequestSeq: 0,
       refMap: {},
+      refFrameMap: {},
       debuggerAttached: false,
       enabledCdpDomains: new Set<CdpDomain>(),
       lastUsedAt: this.now(),
@@ -813,6 +853,8 @@ export class DesktopBrowserManager {
     wc.on("did-start-navigation", (_e, _url, _isInPlace, isMainFrame) => {
       if (isMainFrame) {
         tab.loadError = null;
+        tab.activeNetworkRequestIds.clear();
+        tab.lastNetworkActivityAt = this.now();
       }
     });
     wc.on("did-finish-load", () => {
@@ -883,6 +925,7 @@ export class DesktopBrowserManager {
     wc.on("did-navigate", (_e, url) => {
       tab.url = url;
       tab.refMap = {};
+      tab.refFrameMap = {};
       if (tab.zoomFactor !== 1 || tab.viewportFitScale !== 1) {
         this.applyEffectiveZoom(tab);
       }
@@ -891,6 +934,7 @@ export class DesktopBrowserManager {
     wc.on("did-navigate-in-page", (_e, url) => {
       tab.url = url;
       tab.refMap = {};
+      tab.refFrameMap = {};
       this.emitState();
     });
     wc.on("page-title-updated", (_e, title) => {
@@ -1093,6 +1137,7 @@ export class DesktopBrowserManager {
       wc.debugger.on("detach", () => {
         tab.debuggerAttached = false;
         tab.enabledCdpDomains.clear();
+        tab.activeNetworkRequestIds.clear();
       });
 
       wc.debugger.on("message", (_event, method, params: Record<string, unknown>) => {
@@ -1131,23 +1176,33 @@ export class DesktopBrowserManager {
         } else if (method === "Network.requestWillBeSent") {
           const requestId = typeof params.requestId === "string" ? params.requestId : "";
           const req = params.request as { url?: string; method?: string } | undefined;
+          const resourceType = typeof params.type === "string" ? params.type : undefined;
           if (requestId && req?.url) {
             tab.pendingRequests.set(requestId, {
               url: clampString(req.url, 300),
               method: typeof req.method === "string" && req.method ? req.method.toUpperCase() : "GET",
-              resourceType: typeof params.type === "string" ? params.type : undefined,
+              resourceType,
               startedAt: Date.now(),
             });
+            if (!resourceType || API_RESOURCE_TYPES.has(resourceType)) {
+              tab.activeNetworkRequestIds.add(requestId);
+              tab.lastNetworkActivityAt = this.now();
+            }
             if (tab.pendingRequests.size > MAX_TRACKED_REQUESTS) {
               const oldestKey = tab.pendingRequests.keys().next().value;
-              if (oldestKey !== undefined) tab.pendingRequests.delete(oldestKey);
+              if (oldestKey !== undefined) {
+                tab.pendingRequests.delete(oldestKey);
+                tab.activeNetworkRequestIds.delete(oldestKey);
+              }
             }
           }
         } else if (method === "Network.responseReceived") {
           const requestId = typeof params.requestId === "string" ? params.requestId : "";
           const pending = requestId ? tab.pendingRequests.get(requestId) : undefined;
           if (requestId) tab.pendingRequests.delete(requestId);
-          const resp = params.response as { url?: string; status?: number; statusText?: string } | undefined;
+          const resp = params.response as
+            | { url?: string; status?: number; statusText?: string; mimeType?: string }
+            | undefined;
           if (resp && typeof resp.status === "number") {
             const reqUrl = clampString(resp.url || pending?.url || "", 300);
             const reqMethod = pending?.method || "GET";
@@ -1156,10 +1211,12 @@ export class DesktopBrowserManager {
             const durationMs = pending ? Math.max(0, now - pending.startedAt) : undefined;
             this.pushNetworkRequest(tab, {
               id: ++tab.networkRequestSeq,
+              ...(requestId ? { cdpRequestId: requestId } : {}),
               url: reqUrl,
               method: reqMethod,
               status: resp.status,
               statusText: resp.statusText || undefined,
+              mimeType: typeof resp.mimeType === "string" && resp.mimeType ? resp.mimeType : undefined,
               resourceType,
               durationMs,
               timestamp: now,
@@ -1176,10 +1233,23 @@ export class DesktopBrowserManager {
               });
             }
           }
+        } else if (method === "Network.loadingFinished") {
+          const requestId = typeof params.requestId === "string" ? params.requestId : "";
+          if (requestId) {
+            tab.pendingRequests.delete(requestId);
+            if (tab.activeNetworkRequestIds.delete(requestId)) {
+              tab.lastNetworkActivityAt = this.now();
+            }
+          }
         } else if (method === "Network.loadingFailed") {
           const requestId = typeof params.requestId === "string" ? params.requestId : "";
           const pending = requestId ? tab.pendingRequests.get(requestId) : undefined;
-          if (requestId) tab.pendingRequests.delete(requestId);
+          if (requestId) {
+            tab.pendingRequests.delete(requestId);
+            if (tab.activeNetworkRequestIds.delete(requestId)) {
+              tab.lastNetworkActivityAt = this.now();
+            }
+          }
           const errText = typeof params.errorText === "string" ? params.errorText : "Network error";
           if (errText === "net::ERR_ABORTED") return;
           const reqUrl = clampString(
@@ -2239,6 +2309,34 @@ export class DesktopBrowserManager {
     return this.getState();
   }
 
+  async uiSetProxyMode(mode: BrowserProxyMode): Promise<BrowserStateSnapshot> {
+    const nextMode: BrowserProxyMode = mode === "direct" ? "direct" : "system";
+    this.proxyMode = nextMode;
+    const browserSession = session.fromPartition(BROWSER_PARTITION) as Session & {
+      setProxy?: (config: { mode: "direct" | "system" }) => Promise<void>;
+    };
+    this.ensureBrowserSessionConfigured(browserSession);
+    if (typeof browserSession.setProxy === "function") {
+      await browserSession.setProxy({ mode: nextMode });
+    }
+    await this.refreshProxySummary(browserSession);
+    this.emitState();
+    return this.getState();
+  }
+
+  async uiGetNetworkBody(
+    requestId: number,
+    tabId?: string,
+  ): Promise<BrowserNetworkBodyResult> {
+    const tab = this.resolveTab(tabId, false);
+    return this.cmdNetworkBody(tab, {
+      action: "network_body",
+      requestId,
+      maxChars: 8_000,
+      tabId: tab.tabId,
+    });
+  }
+
   uiToggleDevTools(tabId?: string): BrowserStateSnapshot {
     const tab = this.resolveTab(tabId, false);
     tab.lastUsedAt = this.now();
@@ -2539,15 +2637,126 @@ export class DesktopBrowserManager {
     return (await wc.debugger.sendCommand(method, params)) as T;
   }
 
+  private async listChildFrames(tab: ManagedTab): Promise<{
+    mainFrameId: string;
+    frames: BrowserFrameInfo[];
+    parentById: Map<string, string>;
+  }> {
+    this.ensureDebuggerAttached(tab, []);
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || !tab.debuggerAttached) {
+      return { mainFrameId: "", frames: [], parentById: new Map() };
+    }
+    try {
+      const res = (await wc.debugger.sendCommand("Page.getFrameTree")) as {
+        frameTree?: CdpFrameTree;
+      };
+      return flattenChildFrames(res?.frameTree);
+    } catch {
+      return { mainFrameId: "", frames: [], parentById: new Map() };
+    }
+  }
+
+  private async resolveFrameTarget(
+    tab: ManagedTab,
+    frameQuery: string,
+  ): Promise<{ frame: BrowserFrameInfo; parentById: Map<string, string> }> {
+    const tree = await this.listChildFrames(tab);
+    const matched = resolveFrameQuery(tree.frames, frameQuery);
+    if (!matched) {
+      const avail =
+        tree.frames.length > 0
+          ? tree.frames
+              .slice(0, 10)
+              .map((f) => `[${f.index}] ${f.name || "(unnamed)"} (${f.url})`)
+              .join(", ")
+          : "(当前页面没有子 iframe)";
+      throw new Error(`未找到匹配的 iframe "${frameQuery}"。可用 frame：${avail}`);
+    }
+    return { frame: matched, parentById: tree.parentById };
+  }
+
+  private async computeFrameOffset(
+    tab: ManagedTab,
+    frameId: string,
+    parentById?: Map<string, string>,
+  ): Promise<{ x: number; y: number }> {
+    let parents = parentById;
+    if (!parents) {
+      const tree = await this.listChildFrames(tab);
+      parents = tree.parentById;
+    }
+    let offsetX = 0;
+    let offsetY = 0;
+    let current: string | undefined = frameId;
+    let guard = 0;
+    while (current && parents.has(current) && guard < 8) {
+      guard += 1;
+      try {
+        const owner = await this.sendCdp<{ backendNodeId?: number }>(tab, "DOM.getFrameOwner", {
+          frameId: current,
+        });
+        if (typeof owner.backendNodeId === "number") {
+          const box = await this.sendCdp<{ model?: { content?: number[]; border?: number[] } }>(
+            tab,
+            "DOM.getBoxModel",
+            { backendNodeId: owner.backendNodeId },
+          );
+          const quad = box.model?.content ?? box.model?.border;
+          if (quad && quad.length >= 2) {
+            offsetX += quad[0]!;
+            offsetY += quad[1]!;
+          }
+        }
+      } catch {
+        break;
+      }
+      current = parents.get(current);
+    }
+    return { x: Math.round(offsetX), y: Math.round(offsetY) };
+  }
+
+  private async evaluateInFrame<T = unknown>(
+    tab: ManagedTab,
+    frameId: string,
+    expression: string,
+    opts?: { awaitPromise?: boolean; timeout?: number },
+  ): Promise<{
+    result?: { value?: T; description?: string; type?: string };
+    exceptionDetails?: { text?: string; exception?: { description?: string } };
+  }> {
+    const world = await this.sendCdp<{ executionContextId?: number }>(
+      tab,
+      "Page.createIsolatedWorld",
+      { frameId, worldName: "autumnflow-frame" },
+    );
+    if (typeof world.executionContextId !== "number") {
+      throw new Error(`无法在 iframe (${frameId}) 中创建执行上下文。`);
+    }
+    return this.sendCdp<{
+      result?: { value?: T; description?: string; type?: string };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(tab, "Runtime.evaluate", {
+      contextId: world.executionContextId,
+      expression,
+      returnByValue: true,
+      ...(opts?.awaitPromise ? { awaitPromise: true } : {}),
+      ...(opts?.timeout ? { timeout: opts.timeout } : {}),
+    });
+  }
+
   private async resolveElementCenter(
     tab: ManagedTab,
-    opts: { ref?: string; selector?: string },
-  ): Promise<{ x: number; y: number; backendDOMNodeId?: number }> {
+    opts: { ref?: string; selector?: string; frame?: string },
+  ): Promise<{ x: number; y: number; backendDOMNodeId?: number; frameId?: string }> {
     if (opts.ref) {
       const target = tab.refMap[opts.ref];
       if (!target) {
         throw new Error(`元素引用 "${opts.ref}" 已失效或不存在，请先调用 browser_snapshot 获取最新页面快照。`);
       }
+      const refFrameId = opts.frame
+        ? (await this.resolveFrameTarget(tab, opts.frame)).frame.frameId
+        : tab.refFrameMap[opts.ref];
       await this.sendCdp(tab, "DOM.scrollIntoViewIfNeeded", {
         backendNodeId: target.backendDOMNodeId,
       }).catch(() => {});
@@ -2562,7 +2771,9 @@ export class DesktopBrowserManager {
       }
       const x = Math.round((quad[0]! + quad[2]! + quad[4]! + quad[6]!) / 4);
       const y = Math.round((quad[1]! + quad[3]! + quad[5]! + quad[7]!) / 4);
-      return { x, y, backendDOMNodeId: target.backendDOMNodeId };
+      // Note: CDP DOM.getBoxModel already returns coordinates in top-level viewport space
+      // even for nodes inside child iframes; do not double-add the iframe owner offset here.
+      return { x, y, backendDOMNodeId: target.backendDOMNodeId, frameId: refFrameId };
     }
 
     if (opts.selector) {
@@ -2573,6 +2784,20 @@ export class DesktopBrowserManager {
         const r = el.getBoundingClientRect();
         return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2), w: r.width, h: r.height };
       })()`;
+      if (opts.frame) {
+        const { frame, parentById } = await this.resolveFrameTarget(tab, opts.frame);
+        const evaluated = await this.evaluateInFrame<{ x: number; y: number; w: number; h: number } | null>(
+          tab,
+          frame.frameId,
+          expr,
+        );
+        const rect = evaluated.result?.value;
+        if (!rect || (rect.w === 0 && rect.h === 0)) {
+          throw new Error(`在 iframe "${opts.frame}" 中未找到可见元素 selector="${opts.selector}"`);
+        }
+        const offset = await this.computeFrameOffset(tab, frame.frameId, parentById);
+        return { x: rect.x + offset.x, y: rect.y + offset.y, frameId: frame.frameId };
+      }
       const evaluated = await this.sendCdp<{ result?: { value?: { x: number; y: number; w: number; h: number } | null } }>(
         tab,
         "Runtime.evaluate",
@@ -2732,6 +2957,7 @@ export class DesktopBrowserManager {
       scroll: "正在滚动页面…",
       navigate: "正在导航…",
       console: "正在读取控制台日志…",
+      network_body: "正在读取接口响应体…",
       eval: "正在执行页面查询…",
       screenshot: "正在截取画面…",
       tabs: "正在切换标签…",
@@ -2747,6 +2973,7 @@ export class DesktopBrowserManager {
       if (
         command.action !== "dialog" &&
         command.action !== "console" &&
+        command.action !== "network_body" &&
         command.action !== "request_human" &&
         command.action !== "viewport"
       ) {
@@ -2782,6 +3009,8 @@ export class DesktopBrowserManager {
           return await this.cmdNavigate(tab, command);
         case "console":
           return this.cmdConsole(tab, command);
+        case "network_body":
+          return await this.cmdNetworkBody(tab, command);
         case "eval":
           return await this.cmdEval(tab, command);
         case "screenshot":
@@ -3027,6 +3256,7 @@ export class DesktopBrowserManager {
     this.applyViewportLayout(tab, { forceRepaint: true });
     await this.applyDeviceEmulation(tab);
     tab.refMap = {};
+    tab.refFrameMap = {};
     this.emitState();
 
     const eff = tab.effectiveViewport ?? {
@@ -3061,12 +3291,34 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "snapshot" }>,
   ): Promise<BrowserSnapshotResult> {
-    const res = await this.sendCdp<{ nodes?: CdpAxNode[] }>(tab, "Accessibility.getFullAXTree");
+    let activeFrame: BrowserFrameInfo | null = null;
+    let childFrames: BrowserFrameInfo[] = [];
+
+    if (cmd.frame) {
+      const resolved = await this.resolveFrameTarget(tab, cmd.frame);
+      activeFrame = resolved.frame;
+    }
+
+    const res = await this.sendCdp<{ nodes?: CdpAxNode[] }>(
+      tab,
+      "Accessibility.getFullAXTree",
+      activeFrame ? { frameId: activeFrame.frameId } : undefined,
+    );
     const built = buildAxSnapshot(res.nodes ?? [], {
       interactiveOnly: cmd.interactiveOnly,
       maxNodes: cmd.maxNodes,
     });
     tab.refMap = built.refMap;
+    tab.refFrameMap = {};
+    if (activeFrame) {
+      for (const ref of Object.keys(built.refMap)) {
+        tab.refFrameMap[ref] = activeFrame.frameId;
+      }
+    } else {
+      const tree = await this.listChildFrames(tab);
+      childFrames = tree.frames;
+    }
+
     return {
       tabId: tab.tabId,
       url: tab.view.webContents.getURL() || tab.url,
@@ -3076,6 +3328,8 @@ export class DesktopBrowserManager {
       snapshot: built.snapshot,
       consoleErrors: tab.consoleEntries.filter((e) => e.level === "error").length,
       networkErrors: tab.networkErrors.length,
+      ...(childFrames.length > 0 ? { frames: childFrames } : {}),
+      ...(activeFrame ? { activeFrame } : {}),
     };
   }
 
@@ -3084,7 +3338,11 @@ export class DesktopBrowserManager {
     cmd: Extract<BrowserCommand, { action: "click" }>,
   ): Promise<BrowserActionResult> {
     await this.ensureDomainEnabled(tab, "Page");
-    const pos = await this.resolveElementCenter(tab, { ref: cmd.ref, selector: cmd.selector });
+    const pos = await this.resolveElementCenter(tab, {
+      ref: cmd.ref,
+      selector: cmd.selector,
+      frame: cmd.frame,
+    });
     const outcome = await this.raceWithDialog(
       tab,
       this.dispatchClickAt(tab, pos.x, pos.y, cmd.doubleClick === true),
@@ -3112,7 +3370,11 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "hover" }>,
   ): Promise<BrowserActionResult> {
-    const pos = await this.resolveElementCenter(tab, { ref: cmd.ref, selector: cmd.selector });
+    const pos = await this.resolveElementCenter(tab, {
+      ref: cmd.ref,
+      selector: cmd.selector,
+      frame: cmd.frame,
+    });
     await this.sendCdp(tab, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
       x: pos.x,
@@ -3136,14 +3398,24 @@ export class DesktopBrowserManager {
   ): Promise<BrowserActionResult> {
     const text = cmd.text?.trim() || "";
     const selector = cmd.selector?.trim() || "";
-    if (!text && !selector) {
-      throw new Error("browser_wait_for 必须至少提供 text 或 selector 之一。");
+    const urlIncludes = cmd.urlIncludes?.trim() || "";
+    const waitForIdle = cmd.networkIdle === true;
+    if (!text && !selector && !urlIncludes && !waitForIdle) {
+      throw new Error(
+        "browser_wait_for 必须至少提供 text、selector、urlIncludes 或 networkIdle: true 之一。",
+      );
+    }
+    if (waitForIdle) {
+      this.ensureDebuggerAttached(tab, ["Network"]);
     }
     const desiredState = cmd.state === "hidden" ? "hidden" : "visible";
     const timeoutMs = Math.max(200, Math.min(cmd.timeoutMs ?? 5_000, 15_000));
+    const idleMs = Math.max(200, Math.min(cmd.idleMs ?? 500, 3_000));
     const startedAt = this.now();
 
-    const checkExpr = `(() => {
+    const checkDomExpr =
+      text || selector
+        ? `(() => {
       const sel = ${JSON.stringify(selector)};
       const needle = ${JSON.stringify(text)};
       const isVisible = (el) => {
@@ -3167,35 +3439,65 @@ export class DesktopBrowserManager {
         matched = bodyText.includes(needle);
       }
       return matched;
-    })()`;
+    })()`
+        : null;
 
     while (true) {
-      const evalRes = await this.sendCdp<{ result?: { value?: unknown } }>(
-        tab,
-        "Runtime.evaluate",
-        { expression: checkExpr, returnByValue: true },
-      );
-      const isPresent = evalRes.result?.value === true;
-      const satisfied = desiredState === "visible" ? isPresent : !isPresent;
-      if (satisfied) {
+      let domOk = true;
+      if (checkDomExpr) {
+        const evalRes = await this.sendCdp<{ result?: { value?: unknown } }>(
+          tab,
+          "Runtime.evaluate",
+          { expression: checkDomExpr, returnByValue: true },
+        );
+        const isPresent = evalRes.result?.value === true;
+        domOk = desiredState === "visible" ? isPresent : !isPresent;
+      }
+
+      let urlOk = true;
+      if (urlIncludes) {
+        const currentUrl = tab.view.webContents.getURL() || tab.url;
+        const hasSub = currentUrl.includes(urlIncludes);
+        urlOk = desiredState === "visible" ? hasSub : !hasSub;
+      }
+
+      let idleOk = true;
+      if (waitForIdle) {
+        const quietElapsed = this.now() - tab.lastNetworkActivityAt;
+        idleOk = tab.activeNetworkRequestIds.size === 0 && quietElapsed >= idleMs;
+      }
+
+      if (domOk && urlOk && idleOk) {
         const elapsed = Math.max(0, this.now() - startedAt);
         tab.url = tab.view.webContents.getURL() || tab.url;
         tab.title = tab.view.webContents.getTitle() || tab.title;
+        const desc = [
+          selector || text ? desiredState : "",
+          urlIncludes ? `urlIncludes="${urlIncludes}"` : "",
+          waitForIdle ? `networkIdle(${idleMs}ms)` : "",
+        ]
+          .filter(Boolean)
+          .join(" + ");
         return {
           ok: true,
           tabId: tab.tabId,
           url: tab.url,
           title: tab.title,
-          detail: `条件已满足（${desiredState}，耗时 ${elapsed}ms）`,
+          detail: `条件已满足（${desc}，耗时 ${elapsed}ms）`,
         };
       }
       if (this.now() - startedAt >= timeoutMs) {
-        const targetDesc = [selector ? `selector="${selector}"` : "", text ? `text="${text}"` : ""]
+        const targetDesc = [
+          selector ? `selector="${selector}"` : "",
+          text ? `text="${text}"` : "",
+          urlIncludes ? `urlIncludes="${urlIncludes}"` : "",
+          waitForIdle ? `networkIdle(pending=${tab.activeNetworkRequestIds.size})` : "",
+        ]
           .filter(Boolean)
           .join(" 且 ");
-        throw new Error(`等待超时 (${timeoutMs}ms)：${targetDesc} 未达到 ${desiredState} 状态。`);
+        throw new Error(`等待超时 (${timeoutMs}ms)：${targetDesc} 未满足条件。`);
       }
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 120));
     }
   }
 
@@ -3203,8 +3505,14 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "type" }>,
   ): Promise<BrowserActionResult> {
+    let targetFrameId: string | undefined;
     if (cmd.ref || cmd.selector) {
-      const pos = await this.resolveElementCenter(tab, { ref: cmd.ref, selector: cmd.selector });
+      const pos = await this.resolveElementCenter(tab, {
+        ref: cmd.ref,
+        selector: cmd.selector,
+        frame: cmd.frame,
+      });
+      targetFrameId = pos.frameId;
       await this.dispatchClickAt(tab, pos.x, pos.y, false);
       if (pos.backendDOMNodeId !== undefined) {
         await this.sendCdp(tab, "DOM.focus", { backendNodeId: pos.backendDOMNodeId }).catch(() => {});
@@ -3212,20 +3520,23 @@ export class DesktopBrowserManager {
     }
 
     if (cmd.clear) {
-      await this.sendCdp(tab, "Runtime.evaluate", {
-        expression: `(() => {
-          const el = document.activeElement;
-          if (el && ("value" in el)) {
-            const proto = Object.getPrototypeOf(el);
-            const desc = Object.getOwnPropertyDescriptor(proto, "value");
-            if (desc && desc.set) desc.set.call(el, "");
-            else el.value = "";
-            el.dispatchEvent(new Event("input", { bubbles: true }));
-          } else if (el && el.isContentEditable) {
-            el.textContent = "";
-          }
-        })()`,
-      }).catch(() => {});
+      const clearExpr = `(() => {
+        const el = document.activeElement;
+        if (el && ("value" in el)) {
+          const proto = Object.getPrototypeOf(el);
+          const desc = Object.getOwnPropertyDescriptor(proto, "value");
+          if (desc && desc.set) desc.set.call(el, "");
+          else el.value = "";
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        } else if (el && el.isContentEditable) {
+          el.textContent = "";
+        }
+      })()`;
+      if (targetFrameId) {
+        await this.evaluateInFrame(tab, targetFrameId, clearExpr).catch(() => {});
+      } else {
+        await this.sendCdp(tab, "Runtime.evaluate", { expression: clearExpr }).catch(() => {});
+      }
     }
 
     if (cmd.text) {
@@ -3361,19 +3672,26 @@ export class DesktopBrowserManager {
       );
       outcome = callRes.result?.value;
     } else if (cmd.selector) {
-      const evalRes = await this.sendCdp<{ result?: { value?: SelectOutcome } }>(
-        tab,
-        "Runtime.evaluate",
-        {
-          expression: `(() => {
-            const el = document.querySelector(${JSON.stringify(cmd.selector)});
-            if (!el) return { ok: false, error: ${JSON.stringify(`未找到元素 selector="${cmd.selector}"`)} };
-            return (${selectFnSource}).call(el, ${JSON.stringify(criteria)});
-          })()`,
-          returnByValue: true,
-        },
-      );
-      outcome = evalRes.result?.value;
+      const expr = `(() => {
+        const el = document.querySelector(${JSON.stringify(cmd.selector)});
+        if (!el) return { ok: false, error: ${JSON.stringify(`未找到元素 selector="${cmd.selector}"`)} };
+        return (${selectFnSource}).call(el, ${JSON.stringify(criteria)});
+      })()`;
+      if (cmd.frame) {
+        const { frame } = await this.resolveFrameTarget(tab, cmd.frame);
+        const evalRes = await this.evaluateInFrame<SelectOutcome>(tab, frame.frameId, expr);
+        outcome = evalRes.result?.value;
+      } else {
+        const evalRes = await this.sendCdp<{ result?: { value?: SelectOutcome } }>(
+          tab,
+          "Runtime.evaluate",
+          {
+            expression: expr,
+            returnByValue: true,
+          },
+        );
+        outcome = evalRes.result?.value;
+      }
     }
 
     if (!outcome?.ok) {
@@ -3731,19 +4049,120 @@ export class DesktopBrowserManager {
     };
   }
 
+  private async cmdNetworkBody(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "network_body" }>,
+  ): Promise<BrowserNetworkBodyResult> {
+    this.ensureDebuggerAttached(tab, ["Network"]);
+    const maxChars = Math.max(256, Math.min(cmd.maxChars ?? 4_000, 16_000));
+    const urlNeedle = cmd.urlIncludes?.trim() || "";
+
+    let entry: BrowserNetworkRequest | undefined;
+    if (typeof cmd.requestId === "number") {
+      entry = tab.networkRequests.find((r) => r.id === cmd.requestId);
+    } else if (urlNeedle) {
+      for (let i = tab.networkRequests.length - 1; i >= 0; i--) {
+        const candidate = tab.networkRequests[i]!;
+        if (candidate.url.includes(urlNeedle)) {
+          entry = candidate;
+          break;
+        }
+      }
+    } else {
+      for (let i = tab.networkRequests.length - 1; i >= 0; i--) {
+        const candidate = tab.networkRequests[i]!;
+        if (candidate.cdpRequestId && (!candidate.resourceType || API_RESOURCE_TYPES.has(candidate.resourceType))) {
+          entry = candidate;
+          break;
+        }
+      }
+    }
+
+    if (!entry) {
+      throw new Error(
+        typeof cmd.requestId === "number"
+          ? `未找到编号为 #${cmd.requestId} 的网络请求记录（请先调用 browser_console({ includeNetworkRequests: true }) 查看请求编号）。`
+          : urlNeedle
+            ? `未找到 URL 包含 "${urlNeedle}" 的网络请求记录。`
+            : "当前标签页没有已捕获的 API 网络请求记录。",
+      );
+    }
+    if (!entry.cdpRequestId) {
+      throw new Error(`请求 #${entry.id} (${entry.url}) 未能完成响应，没有可读取的响应体。`);
+    }
+
+    const res = await this.sendCdp<{ body?: string; base64Encoded?: boolean }>(
+      tab,
+      "Network.getResponseBody",
+      { requestId: entry.cdpRequestId },
+    );
+    const rawBody = typeof res.body === "string" ? res.body : "";
+    const base64Encoded = res.base64Encoded === true;
+    const mime = (entry.mimeType || "").toLowerCase();
+    const isTextLike =
+      !mime ||
+      mime.includes("json") ||
+      mime.includes("text") ||
+      mime.includes("xml") ||
+      mime.includes("javascript") ||
+      mime.includes("svg") ||
+      mime.includes("html") ||
+      mime.includes("x-www-form-urlencoded");
+
+    let textBody: string;
+    let truncated = false;
+    if (base64Encoded) {
+      const buf = Buffer.from(rawBody, "base64");
+      if (isTextLike) {
+        const decoded = buf.toString("utf-8");
+        truncated = decoded.length > maxChars;
+        textBody = truncated ? `${decoded.slice(0, maxChars)}\n…(truncated, ${decoded.length} chars total)` : decoded;
+      } else {
+        textBody = `[binary response: ${entry.mimeType || "application/octet-stream"}, ${buf.length} bytes]`;
+      }
+    } else {
+      truncated = rawBody.length > maxChars;
+      textBody = truncated ? `${rawBody.slice(0, maxChars)}\n…(truncated, ${rawBody.length} chars total)` : rawBody;
+    }
+
+    return {
+      tabId: tab.tabId,
+      requestId: entry.id,
+      method: entry.method,
+      url: entry.url,
+      status: entry.status,
+      mimeType: entry.mimeType,
+      truncated,
+      base64Encoded,
+      body: textBody,
+    };
+  }
+
   private async cmdEval(
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "eval" }>,
   ): Promise<BrowserActionResult> {
-    const res = await this.sendCdp<{
+    let res: {
       result?: { value?: unknown; description?: string; type?: string };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
-    }>(tab, "Runtime.evaluate", {
-      expression: cmd.expression,
-      awaitPromise: true,
-      returnByValue: true,
-      timeout: 10_000,
-    });
+    };
+    if (cmd.frame) {
+      const { frame } = await this.resolveFrameTarget(tab, cmd.frame);
+      res = await this.evaluateInFrame(tab, frame.frameId, cmd.expression, {
+        awaitPromise: true,
+        timeout: 10_000,
+      });
+    } else {
+      res = await this.sendCdp<{
+        result?: { value?: unknown; description?: string; type?: string };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>(tab, "Runtime.evaluate", {
+        expression: cmd.expression,
+        awaitPromise: true,
+        returnByValue: true,
+        timeout: 10_000,
+      });
+    }
     if (res.exceptionDetails) {
       throw new Error(
         res.exceptionDetails.exception?.description || res.exceptionDetails.text || "脚本执行异常",

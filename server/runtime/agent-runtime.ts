@@ -149,7 +149,7 @@ export const CLIENT_GENERATIVE_UI_HINT = [
   "  - **轻量结构化卡片（`show_interactive_card`）与表单（`prompt_form`）**：快速呈现方案抉择（`decision`）、核对清单（`checklist`）、关键指标（`metrics`）或收集多字段输入（原生 ACP 表单不可用时用 `prompt_form`；权限审批走原生 `request_permission`）。",
   "  - **自由交互沙箱（`render_react_sandbox`）**：需要高度定制的动态演示、画布实验或交互微工具时，可直接编写预编译 TSX/HTML（自动适配宿主主题）。",
   "- **多步骤任务实时进展**：执行 3 步以上复杂任务且运行时无原生 focus/plan 工具时，阶段切换调用 `report_focus`、有序步骤调用 `report_steps`（简单问答勿调用）。",
-  "- **内置原生浏览器（本地 Web 自测 & 外部网页操控）**：调用 `browser_open` / `browser_viewport`（无刷新切桌面/平板/手机及移动模拟） / `browser_snapshot`（优先紧凑 AXTree + `ref`） / `browser_click` / `browser_hover` / `browser_wait_for` / `browser_type` / `browser_select` / `browser_upload` / `browser_console`（含可选近期 API 请求摘要） / `browser_screenshot`；遇登录、2FA 或验证码时调用 `browser_request_human`。",
+  "- **内置原生浏览器（本地 Web 自测 & 外部网页操控）**：调用 `browser_open` / `browser_viewport`（无刷新切桌面/平板/手机及移动模拟） / `browser_snapshot`（优先紧凑 AXTree + `ref`，支持 `frame` 穿透子 iframe） / `browser_click` / `browser_hover` / `browser_wait_for`（支持文本、选择器、`urlIncludes`、`networkIdle`） / `browser_type` / `browser_select` / `browser_upload` / `browser_press`（支持组合键如 `Control+a`） / `browser_drag` / `browser_dialog`（处理 JS alert/confirm/prompt） / `browser_console` + `browser_network_body`（按需读接口响应体） / `browser_screenshot`；遇登录、2FA 或验证码时调用 `browser_request_human`。",
   "- **按需查阅完整原语与组合参考**：调用 `get_studio_skill({name:\"generative-ui\" | \"diagram-design\" | \"browser\"})`（未知标识先查 `list_studio_skills`）。",
 ].join("\n");
 

@@ -7,6 +7,7 @@ import type {
   BrowserActionResult,
   BrowserCommand,
   BrowserConsoleResult,
+  BrowserNetworkBodyResult,
   BrowserScreenshotResult,
   BrowserSnapshotResult,
 } from "../../shared/browser-types";
@@ -124,22 +125,40 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
         tabId: z.string().optional().describe("可选标签页 ID，默认当前激活标签"),
         interactiveOnly: z.boolean().optional().describe("是否仅输出可交互控件（更省 Token）"),
         maxNodes: z.number().int().min(20).max(600).optional().describe("最大输出节点数（默认 240）"),
+        frame: z
+          .string()
+          .optional()
+          .describe("可选目标子 iframe（传编号如 \"1\"、name、URL 片段或 frameId）"),
       },
       annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
     },
-    async ({ tabId, interactiveOnly, maxNodes }) =>
-      runBrowserTool({ action: "snapshot", tabId, interactiveOnly, maxNodes }, (raw) => {
+    async ({ tabId, interactiveOnly, maxNodes, frame }) =>
+      runBrowserTool({ action: "snapshot", tabId, interactiveOnly, maxNodes, frame }, (raw) => {
         const res = raw as BrowserSnapshotResult;
-        const header = [
+        const lines: string[] = [
           `# Browser Snapshot [${res.tabId}]`,
           `Title: ${res.title}`,
           `URL: ${res.url}`,
+        ];
+        if (res.activeFrame) {
+          lines.push(
+            `Active Frame: [${res.activeFrame.index}] ${res.activeFrame.name || "(unnamed)"} (${res.activeFrame.url})`,
+          );
+        }
+        lines.push(
           `Refs: ${res.refCount}${res.truncated ? " (truncated)" : ""} | Console errors: ${res.consoleErrors} | Network errors: ${res.networkErrors}`,
-          "",
-          res.snapshot,
-        ].join("\n");
+        );
+        if (res.frames && res.frames.length > 0) {
+          lines.push(
+            `Frames (${res.frames.length}): ${res.frames
+              .slice(0, 8)
+              .map((f) => `[${f.index}] ${f.name || "(unnamed)"} (${f.url})`)
+              .join(" | ")}`,
+          );
+        }
+        lines.push("", res.snapshot);
         return {
-          content: [{ type: "text", text: header }],
+          content: [{ type: "text", text: lines.join("\n") }],
           structuredContent: { ...res },
         };
       }),
@@ -153,13 +172,14 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
       inputSchema: {
         ref: z.string().optional().describe("来自 browser_snapshot 的元素短引用（如 e4，优先使用）"),
         selector: z.string().optional().describe("备用 CSS 选择器"),
+        frame: z.string().optional().describe("可选目标子 iframe（编号/名称/URL 片段）"),
         doubleClick: z.boolean().optional().describe("是否双击"),
         tabId: z.string().optional().describe("可选标签页 ID"),
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
     },
-    async ({ ref, selector, doubleClick, tabId }) =>
-      runBrowserTool({ action: "click", ref, selector, doubleClick, tabId }, (raw) => {
+    async ({ ref, selector, frame, doubleClick, tabId }) =>
+      runBrowserTool({ action: "click", ref, selector, frame, doubleClick, tabId }, (raw) => {
         const res = raw as BrowserActionResult;
         return {
           content: [{ type: "text", text: `${res.detail || "已点击"} · 当前页面: ${res.title} (${res.url})` }],
@@ -176,12 +196,13 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
       inputSchema: {
         ref: z.string().optional().describe("来自 browser_snapshot 的元素短引用（如 e4，优先使用）"),
         selector: z.string().optional().describe("备用 CSS 选择器"),
+        frame: z.string().optional().describe("可选目标子 iframe（编号/名称/URL 片段）"),
         tabId: z.string().optional().describe("可选标签页 ID"),
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
     },
-    async ({ ref, selector, tabId }) =>
-      runBrowserTool({ action: "hover", ref, selector, tabId }, (raw) => {
+    async ({ ref, selector, frame, tabId }) =>
+      runBrowserTool({ action: "hover", ref, selector, frame, tabId }, (raw) => {
         const res = raw as BrowserActionResult;
         return {
           content: [{ type: "text", text: `${res.detail || "已悬停"} · 当前页面: ${res.title} (${res.url})` }],
@@ -198,20 +219,26 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
       inputSchema: {
         text: z.string().optional().describe("要等待出现或消失的页面文本"),
         selector: z.string().optional().describe("要等待出现或消失的 CSS 选择器"),
+        urlIncludes: z.string().optional().describe("要等待当前 URL 包含（或不再包含）的子串"),
+        networkIdle: z.boolean().optional().describe("是否等待 Fetch/XHR/Document 请求全部静默"),
+        idleMs: z.number().int().min(200).max(3000).optional().describe("networkIdle 所需的静默毫秒数（默认 500）"),
         state: z.enum(["visible", "hidden"]).optional().describe("目标状态：visible（默认）或 hidden"),
         timeoutMs: z.number().int().min(200).max(15000).optional().describe("最长等待毫秒数（默认 5000，上限 15000）"),
         tabId: z.string().optional().describe("可选标签页 ID"),
       },
       annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
     },
-    async ({ text, selector, state, timeoutMs, tabId }) =>
-      runBrowserTool({ action: "wait_for", text, selector, state, timeoutMs, tabId }, (raw) => {
-        const res = raw as BrowserActionResult;
-        return {
-          content: [{ type: "text", text: `${res.detail || "等待条件已满足"} · 当前页面: ${res.title} (${res.url})` }],
-          structuredContent: { ...res },
-        };
-      }),
+    async ({ text, selector, urlIncludes, networkIdle, idleMs, state, timeoutMs, tabId }) =>
+      runBrowserTool(
+        { action: "wait_for", text, selector, urlIncludes, networkIdle, idleMs, state, timeoutMs, tabId },
+        (raw) => {
+          const res = raw as BrowserActionResult;
+          return {
+            content: [{ type: "text", text: `${res.detail || "等待条件已满足"} · 当前页面: ${res.title} (${res.url})` }],
+            structuredContent: { ...res },
+          };
+        },
+      ),
   );
 
   registerStudioTool(
@@ -223,14 +250,15 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
         text: z.string().describe("要输入的文本内容"),
         ref: z.string().optional().describe("目标输入框 ref（来自 browser_snapshot）"),
         selector: z.string().optional().describe("备用 CSS 选择器"),
+        frame: z.string().optional().describe("可选目标子 iframe（编号/名称/URL 片段）"),
         clear: z.boolean().optional().describe("输入前是否先清空现有内容"),
         submit: z.boolean().optional().describe("输入完成后是否自动按 Enter 提交"),
         tabId: z.string().optional().describe("可选标签页 ID"),
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
     },
-    async ({ text, ref, selector, clear, submit, tabId }) =>
-      runBrowserTool({ action: "type", text, ref, selector, clear, submit, tabId }, (raw) => {
+    async ({ text, ref, selector, frame, clear, submit, tabId }) =>
+      runBrowserTool({ action: "type", text, ref, selector, frame, clear, submit, tabId }, (raw) => {
         const res = raw as BrowserActionResult;
         return {
           content: [{ type: "text", text: `${res.detail || "已输入"} · 当前页面: ${res.url}` }],
@@ -247,6 +275,7 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
       inputSchema: {
         ref: z.string().optional().describe("来自 browser_snapshot 的 <select> 元素 ref（优先使用）"),
         selector: z.string().optional().describe("备用 CSS 选择器"),
+        frame: z.string().optional().describe("可选目标子 iframe（编号/名称/URL 片段）"),
         value: z.string().optional().describe("按 option 的 value 属性匹配"),
         label: z.string().optional().describe("按 option 的可见文本匹配"),
         index: z.number().int().min(0).optional().describe("按 0 起始的选项索引匹配"),
@@ -254,8 +283,8 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
     },
-    async ({ ref, selector, value, label, index, tabId }) =>
-      runBrowserTool({ action: "select", ref, selector, value, label, index, tabId }, (raw) => {
+    async ({ ref, selector, frame, value, label, index, tabId }) =>
+      runBrowserTool({ action: "select", ref, selector, frame, value, label, index, tabId }, (raw) => {
         const res = raw as BrowserActionResult;
         return {
           content: [{ type: "text", text: `${res.detail || "已选择选项"} · 当前页面: ${res.url}` }],
@@ -463,7 +492,7 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
               const timing = typeof r.durationMs === "number" ? ` (${r.durationMs}ms)` : "";
               const kind = r.resourceType ? ` [${r.resourceType}]` : "";
               const statusStr = r.status !== null ? String(r.status) : `ERR: ${r.errorText ?? "failed"}`;
-              lines.push(`- [${r.method} ${statusStr}]${kind} ${r.url}${timing}`);
+              lines.push(`- [#${r.id} ${r.method} ${statusStr}]${kind} ${r.url}${timing}`);
             }
           } else if (includeNetworkRequests) {
             lines.push("Network requests: (no matching requests)");
@@ -477,18 +506,63 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
   );
 
   registerStudioTool(
+    "browser_network_body",
+    {
+      title: "读取接口响应体",
+      description: descFor("browser_network_body"),
+      inputSchema: {
+        requestId: z
+          .number()
+          .int()
+          .min(1)
+          .optional()
+          .describe("来自 browser_console({ includeNetworkRequests: true }) 的请求编号 #id"),
+        urlIncludes: z
+          .string()
+          .optional()
+          .describe("按 URL 子串匹配最近一条已捕获请求（如 \"/api/pools\"）"),
+        maxChars: z
+          .number()
+          .int()
+          .min(256)
+          .max(16000)
+          .optional()
+          .describe("最大返回字符数（默认 4000，上限 16000）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: { ...STUDIO_READONLY_ANNOTATIONS, openWorldHint: true },
+    },
+    async ({ requestId, urlIncludes, maxChars, tabId }) =>
+      runBrowserTool({ action: "network_body", requestId, urlIncludes, maxChars, tabId }, (raw) => {
+        const res = raw as BrowserNetworkBodyResult;
+        const header = [
+          `# Network Response Body [#${res.requestId} ${res.method} ${res.status ?? "ERR"}]`,
+          `URL: ${res.url}`,
+          ...(res.mimeType ? [`MIME: ${res.mimeType}`] : []),
+          "",
+          res.body,
+        ].join("\n");
+        return {
+          content: [{ type: "text", text: header }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
     "browser_eval",
     {
       title: "页面脚本求值",
       description: descFor("browser_eval"),
       inputSchema: {
         expression: z.string().min(1).describe("在页面上下文求值的 JS 表达式（返回可 JSON 序列化的值）"),
+        frame: z.string().optional().describe("可选目标子 iframe（编号/名称/URL 片段）"),
         tabId: z.string().optional().describe("可选标签页 ID"),
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
     },
-    async ({ expression, tabId }) =>
-      runBrowserTool({ action: "eval", expression, tabId }, (raw) => {
+    async ({ expression, frame, tabId }) =>
+      runBrowserTool({ action: "eval", expression, frame, tabId }, (raw) => {
         const res = raw as BrowserActionResult;
         const formatted = typeof res.value === "string" ? res.value : JSON.stringify(res.value, null, 2);
         return {

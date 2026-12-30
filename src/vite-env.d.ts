@@ -111,6 +111,13 @@ interface Window {
         accept: boolean,
         opts?: { promptText?: string; tabId?: string },
       ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      setProxyMode?: (
+        mode: import("../shared/browser-types").BrowserProxyMode,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      getNetworkBody?: (
+        requestId: number,
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserNetworkBodyResult>;
       onState: (cb: (snapshot: import("../shared/browser-types").BrowserStateSnapshot) => void) => () => void;
       onFindResult?: (cb: (result: import("../shared/browser-types").BrowserFindResult) => void) => () => void;
       onShortcut?: (cb: (action: import("../shared/browser-types").BrowserShortcutAction) => void) => () => void;

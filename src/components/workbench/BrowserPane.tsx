@@ -41,6 +41,7 @@ import {
   Download,
   Eraser,
   FolderOpen,
+  Network,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { sendDropToComposer } from "@/lib/composer-bridge";
@@ -133,6 +134,8 @@ export const BrowserPane: React.FC = () => {
   const [pickingElement, setPickingElement] = useState(false);
   const [sentPickedElement, setSentPickedElement] = useState(false);
   const [dialogPrompt, setDialogPrompt] = useState("");
+  const [expandedReqId, setExpandedReqId] = useState<number | null>(null);
+  const [reqBodies, setReqBodies] = useState<Record<number, { loading: boolean; text?: string; error?: string }>>({});
   const [recentUrls, setRecentUrls] = useState<string[]>(() => loadRecentUrls());
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -277,6 +280,8 @@ export const BrowserPane: React.FC = () => {
   useEffect(() => {
     setFindResult(null);
     setPickingElement(false);
+    setExpandedReqId(null);
+    setReqBodies({});
   }, [activeTabId]);
 
   useEffect(() => {
@@ -643,6 +648,43 @@ export const BrowserPane: React.FC = () => {
       setNetworkRequests([]);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleProxyMode = async () => {
+    if (!api?.setProxyMode) return;
+    const nextMode = state.proxy?.mode === "direct" ? "system" : "direct";
+    try {
+      const next = await api.setProxyMode(nextMode);
+      setState(next);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleNetworkBody = async (reqId: number) => {
+    if (!api?.getNetworkBody || !activeTab) return;
+    if (expandedReqId === reqId) {
+      setExpandedReqId(null);
+      return;
+    }
+    setExpandedReqId(reqId);
+    if (reqBodies[reqId]?.text !== undefined || reqBodies[reqId]?.loading) return;
+    setReqBodies((prev) => ({ ...prev, [reqId]: { loading: true } }));
+    try {
+      const res = await api.getNetworkBody(reqId, activeTab.tabId);
+      setReqBodies((prev) => ({
+        ...prev,
+        [reqId]: { loading: false, text: res.body || "(空响应体)" },
+      }));
+    } catch (err) {
+      setReqBodies((prev) => ({
+        ...prev,
+        [reqId]: {
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+        },
+      }));
     }
   };
 
@@ -1573,6 +1615,26 @@ export const BrowserPane: React.FC = () => {
               ))}
             </div>
             <div className="flex items-center gap-1">
+              {api.setProxyMode && state.proxy && (
+                <button
+                  type="button"
+                  onClick={() => void handleToggleProxyMode()}
+                  title={
+                    state.proxy.mode === "direct"
+                      ? "当前为直连模式，点击切回跟随系统代理"
+                      : `当前：${state.proxy.summary}，点击切换为直连（排查代理分流/连接失败）`
+                  }
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-[10px] transition-colors",
+                    state.proxy.mode === "direct"
+                      ? "border-warning/40 bg-warning/10 text-warning"
+                      : "border-border text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  <Network className="h-3 w-3" />
+                  <span className="max-w-36 truncate">{state.proxy.summary}</span>
+                </button>
+              )}
               {(filteredConsoleEntries.length > 0 || filteredNetworkErrors.length > 0) && (
                 <button
                   type="button"
@@ -1600,6 +1662,8 @@ export const BrowserPane: React.FC = () => {
                   setConsoleEntries([]);
                   setNetworkErrors([]);
                   setNetworkRequests([]);
+                  setExpandedReqId(null);
+                  setReqBodies({});
                 }}
                 title="清空日志"
                 className="rounded p-1 hover:bg-accent hover:text-foreground"
@@ -1621,6 +1685,9 @@ export const BrowserPane: React.FC = () => {
               networkRequests.length > 0 ? (
                 networkRequests.map((r) => {
                   const isErr = r.status === null || r.status >= 400;
+                  const canInspect = Boolean(r.cdpRequestId && api.getNetworkBody);
+                  const isExpanded = expandedReqId === r.id;
+                  const bodyState = reqBodies[r.id];
                   return (
                     <div
                       key={`req-${r.id}`}
@@ -1631,17 +1698,65 @@ export const BrowserPane: React.FC = () => {
                           : "text-muted-foreground",
                       )}
                     >
-                      <span className="font-semibold mr-1.5">
-                        [{r.method} {r.status ?? "NET"}]
-                      </span>
-                      {r.resourceType && (
-                        <span className="opacity-70 mr-1.5">[{r.resourceType}]</span>
+                      <div
+                        role={canInspect ? "button" : undefined}
+                        tabIndex={canInspect ? 0 : undefined}
+                        onClick={canInspect ? () => void handleToggleNetworkBody(r.id) : undefined}
+                        onKeyDown={
+                          canInspect
+                            ? (e) => {
+                                if (e.key === "Enter" || e.key === " ") {
+                                  e.preventDefault();
+                                  void handleToggleNetworkBody(r.id);
+                                }
+                              }
+                            : undefined
+                        }
+                        className={cn(canInspect && "cursor-pointer hover:underline")}
+                        title={canInspect ? "点击查看或收起响应体" : undefined}
+                      >
+                        <span className="font-semibold mr-1.5">
+                          [#{r.id} {r.method} {r.status ?? "NET"}]
+                        </span>
+                        {r.resourceType && (
+                          <span className="opacity-70 mr-1.5">[{r.resourceType}]</span>
+                        )}
+                        <span>{r.url}</span>
+                        {typeof r.durationMs === "number" && (
+                          <span className="opacity-60 ml-1.5">{r.durationMs}ms</span>
+                        )}
+                        {r.errorText && <span className="ml-1.5">— {r.errorText}</span>}
+                      </div>
+                      {isExpanded && bodyState && (
+                        <div className="mt-1 rounded border border-border bg-muted/40 p-1.5 text-[10px] text-foreground">
+                          {bodyState.loading ? (
+                            <span className="text-muted-foreground">正在读取响应体…</span>
+                          ) : bodyState.error ? (
+                            <span className="text-destructive">{bodyState.error}</span>
+                          ) : (
+                            <div className="space-y-1">
+                              <div className="flex items-center justify-between text-muted-foreground">
+                                <span>{r.mimeType || "response body"}</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    sendDropToComposer({
+                                      text: `接口 \`${r.method} ${r.url}\` (${r.status ?? "ERR"}) 响应体：\n\`\`\`\n${(bodyState.text || "").slice(0, 3000)}\n\`\`\``,
+                                    })
+                                  }
+                                  className="inline-flex items-center gap-1 rounded px-1 py-0.5 hover:bg-accent hover:text-foreground"
+                                >
+                                  <MessageSquareShare className="h-2.5 w-2.5" />
+                                  <span>发给对话</span>
+                                </button>
+                              </div>
+                              <pre className="max-h-28 overflow-auto whitespace-pre-wrap break-all font-mono">
+                                {bodyState.text}
+                              </pre>
+                            </div>
+                          )}
+                        </div>
                       )}
-                      <span>{r.url}</span>
-                      {typeof r.durationMs === "number" && (
-                        <span className="opacity-60 ml-1.5">{r.durationMs}ms</span>
-                      )}
-                      {r.errorText && <span className="ml-1.5">— {r.errorText}</span>}
                     </div>
                   );
                 })

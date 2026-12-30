@@ -135,6 +135,10 @@ contextBridge.exposeInMainWorld("autumnflow", {
       accept: boolean,
       opts?: { promptText?: string; tabId?: string },
     ): Promise<unknown> => ipcRenderer.invoke("browser:handleDialog", accept, opts),
+    setProxyMode: (mode: "system" | "direct"): Promise<unknown> =>
+      ipcRenderer.invoke("browser:setProxyMode", mode),
+    getNetworkBody: (requestId: number, tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:getNetworkBody", requestId, tabId),
     onState: (cb: (snapshot: unknown) => void): (() => void) => {
       const h = (_: unknown, snapshot: unknown) => cb(snapshot);
       ipcRenderer.on("browser:state", h);

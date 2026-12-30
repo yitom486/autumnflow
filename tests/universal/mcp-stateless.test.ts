@@ -421,6 +421,7 @@ describe("Studio MCP 2026 stateless transport", () => {
         "browser_snapshot",
         "browser_wait_for",
         "browser_console",
+        "browser_network_body",
         "browser_screenshot",
       ]);
       const openWorldExternalTools = new Set(["mcp_lazy_call"]);

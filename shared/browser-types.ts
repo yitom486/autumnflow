@@ -51,6 +51,32 @@ export interface BrowserPendingDialog {
   openedAt: number;
 }
 
+export type BrowserProxyMode = "system" | "direct";
+
+export interface BrowserProxyInfo {
+  mode: BrowserProxyMode;
+  summary: string;
+}
+
+export interface BrowserFrameInfo {
+  index: number;
+  frameId: string;
+  name: string;
+  url: string;
+  parentFrameId?: string;
+}
+
+export interface BrowserNetworkBodyResult {
+  tabId: string;
+  requestId: number;
+  method: string;
+  url: string;
+  status: number | null;
+  mimeType?: string;
+  truncated: boolean;
+  base64Encoded: boolean;
+  body: string;
+}
 export interface BrowserPickedElement {
   tabId: string;
   url: string;
@@ -152,6 +178,7 @@ export interface BrowserStateSnapshot {
   activeTabId: string | null;
   tabs: BrowserTabInfo[];
   downloads?: BrowserDownloadItem[];
+  proxy?: BrowserProxyInfo;
   pausedForHuman: boolean;
   pauseReason: string | null;
   pauseTabId?: string | null;
@@ -179,10 +206,12 @@ export interface BrowserNetworkError {
 
 export interface BrowserNetworkRequest {
   id: number;
+  cdpRequestId?: string;
   url: string;
   method: string;
   status: number | null;
   statusText?: string;
+  mimeType?: string;
   errorText?: string;
   resourceType?: string;
   durationMs?: number;
@@ -198,6 +227,8 @@ export interface BrowserSnapshotResult {
   snapshot: string;
   consoleErrors: number;
   networkErrors: number;
+  frames?: BrowserFrameInfo[];
+  activeFrame?: BrowserFrameInfo | null;
 }
 
 export interface BrowserConsoleResult {
@@ -249,11 +280,13 @@ export type BrowserCommandPayload =
       tabId?: string;
       interactiveOnly?: boolean;
       maxNodes?: number;
+      frame?: string;
     }
   | {
       action: "click";
       ref?: string;
       selector?: string;
+      frame?: string;
       tabId?: string;
       doubleClick?: boolean;
     }
@@ -261,12 +294,16 @@ export type BrowserCommandPayload =
       action: "hover";
       ref?: string;
       selector?: string;
+      frame?: string;
       tabId?: string;
     }
   | {
       action: "wait_for";
       text?: string;
       selector?: string;
+      urlIncludes?: string;
+      networkIdle?: boolean;
+      idleMs?: number;
       state?: "visible" | "hidden";
       timeoutMs?: number;
       tabId?: string;
@@ -275,6 +312,7 @@ export type BrowserCommandPayload =
       action: "type";
       ref?: string;
       selector?: string;
+      frame?: string;
       text: string;
       clear?: boolean;
       submit?: boolean;
@@ -284,6 +322,7 @@ export type BrowserCommandPayload =
       action: "select";
       ref?: string;
       selector?: string;
+      frame?: string;
       value?: string;
       label?: string;
       index?: number;
@@ -339,8 +378,16 @@ export type BrowserCommandPayload =
       clear?: boolean;
     }
   | {
+      action: "network_body";
+      requestId?: number;
+      urlIncludes?: string;
+      maxChars?: number;
+      tabId?: string;
+    }
+  | {
       action: "eval";
       expression: string;
+      frame?: string;
       tabId?: string;
     }
   | {
@@ -366,6 +413,7 @@ export type BrowserCommand = BrowserCommandPayload & BrowserScope;
 export type BrowserCommandResult =
   | BrowserSnapshotResult
   | BrowserConsoleResult
+  | BrowserNetworkBodyResult
   | BrowserScreenshotResult
   | BrowserActionResult
   | { tabs: BrowserTabInfo[]; activeTabId: string | null };

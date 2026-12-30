@@ -156,6 +156,8 @@ const mockSession = Object.assign(mockSessionEmitter, {
   setPermissionCheckHandler: vi.fn(),
   clearStorageData: vi.fn(async () => {}),
   clearCache: vi.fn(async () => {}),
+  setProxy: vi.fn(async () => {}),
+  resolveProxy: vi.fn(async () => "PROXY 127.0.0.1:7897"),
 });
 const mockApp = {
   name: "autumnflow",
@@ -210,6 +212,11 @@ const {
   matchBrowserShortcut,
   parseKeyChord,
 } = await import("../../desktop/browser/keyboard");
+const {
+  flattenChildFrames,
+  formatProxySummary,
+  resolveFrameQuery,
+} = await import("../../desktop/browser/frames");
 
 describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)", () => {
   beforeEach(() => {
@@ -221,6 +228,8 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
     mockSession.setPermissionCheckHandler.mockClear();
     mockSession.clearStorageData.mockClear();
     mockSession.clearCache.mockClear();
+    mockSession.setProxy.mockClear();
+    mockSession.resolveProxy.mockClear();
     mockOpenPath.mockClear();
     mockShowItemInFolder.mockClear();
     mockApp.userAgentFallback =
@@ -620,7 +629,7 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
           action: "wait_for",
           conversationId: 11,
         }),
-      ).rejects.toThrow("必须至少提供 text 或 selector");
+      ).rejects.toThrow("必须至少提供 text、selector");
     } finally {
       manager.dispose();
     }
@@ -1465,6 +1474,230 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       expect(dupState.tabs).toHaveLength(2);
       const afterCloseOthers = manager.uiCloseOtherTabs("btab-1");
       expect(afterCloseOthers.tabs.map((t) => t.tabId)).toEqual(["btab-1"]);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("supports Wave 2 network response bodies, wait_for url/networkIdle, proxy toggle, and iframe penetration", async () => {
+    const flat = flattenChildFrames({
+      frame: { id: "main-f", url: "http://localhost:5173/" },
+      childFrames: [
+        {
+          frame: { id: "child-1", name: "preview", url: "http://localhost:5173/embed" },
+          childFrames: [
+            { frame: { id: "grand-1", name: "nested", url: "http://localhost:5173/nested" } },
+          ],
+        },
+      ],
+    });
+    expect(flat.frames.map((f) => `${f.index}:${f.frameId}:${f.name}`)).toEqual([
+      "1:child-1:preview",
+      "2:grand-1:nested",
+    ]);
+    expect(resolveFrameQuery(flat.frames, "1")?.frameId).toBe("child-1");
+    expect(resolveFrameQuery(flat.frames, "nested")?.frameId).toBe("grand-1");
+    expect(resolveFrameQuery(flat.frames, "/embed")?.frameId).toBe("child-1");
+    expect(formatProxySummary("PROXY 127.0.0.1:7897", "system")).toBe("系统代理 (127.0.0.1:7897)");
+    expect(formatProxySummary("DIRECT", "direct")).toBe("直连");
+
+    let clock = 2_000_000;
+    const win = new MockBrowserWindow();
+    const manager = new DesktopBrowserManager(
+      {
+        getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+        broadcastState: () => {},
+        notifyAgentOpenedBrowser: () => {},
+      },
+      { sweepIntervalMs: 0, now: () => clock },
+    );
+
+    try {
+      await manager.executeCommand({
+        action: "open",
+        url: "http://localhost:5173/app",
+        conversationId: 50,
+      });
+      const view = createdViews[0]!;
+      const sendCdp = view.webContents.debugger.sendCommand;
+
+      // 1. Proxy mode switching (direct <-> system)
+      mockSession.resolveProxy.mockResolvedValueOnce("DIRECT");
+      const directState = await manager.uiSetProxyMode("direct");
+      expect(mockSession.setProxy).toHaveBeenCalledWith({ mode: "direct" });
+      expect(directState.proxy).toEqual({ mode: "direct", summary: "直连" });
+
+      mockSession.resolveProxy.mockResolvedValueOnce("PROXY 127.0.0.1:7897");
+      const sysState = await manager.uiSetProxyMode("system");
+      expect(mockSession.setProxy).toHaveBeenLastCalledWith({ mode: "system" });
+      expect(sysState.proxy).toEqual({ mode: "system", summary: "系统代理 (127.0.0.1:7897)" });
+
+      // 2. Network response body capture (JSON text + binary summary)
+      view.webContents.debugger.emit("message", {}, "Network.requestWillBeSent", {
+        requestId: "cdp-10",
+        type: "Fetch",
+        request: { url: "http://localhost:5173/api/items", method: "GET" },
+      });
+      view.webContents.debugger.emit("message", {}, "Network.responseReceived", {
+        requestId: "cdp-10",
+        type: "Fetch",
+        response: {
+          url: "http://localhost:5173/api/items",
+          status: 200,
+          statusText: "OK",
+          mimeType: "application/json",
+        },
+      });
+      view.webContents.debugger.emit("message", {}, "Network.loadingFinished", {
+        requestId: "cdp-10",
+      });
+
+      sendCdp.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Network.getResponseBody" && params?.requestId === "cdp-10") {
+          return { body: JSON.stringify({ ok: true, count: 42 }), base64Encoded: false };
+        }
+        if (method === "Page.getFrameTree") {
+          return {
+            frameTree: {
+              frame: { id: "main-f", url: "http://localhost:5173/app" },
+              childFrames: [
+                { frame: { id: "frame-sub", name: "widget", url: "http://localhost:5173/widget" } },
+              ],
+            },
+          };
+        }
+        if (method === "Accessibility.getFullAXTree") {
+          if (params?.frameId === "frame-sub") {
+            return {
+              nodes: [
+                {
+                  nodeId: "10",
+                  role: { value: "button" },
+                  name: { value: "Inside Frame" },
+                  backendDOMNodeId: 777,
+                },
+              ],
+            };
+          }
+          return { nodes: [] };
+        }
+        if (method === "DOM.getFrameOwner" && params?.frameId === "frame-sub") {
+          return { backendNodeId: 500 };
+        }
+        if (method === "DOM.getBoxModel") {
+          if (params?.backendNodeId === 500) {
+            return { model: { content: [100, 200, 400, 200, 400, 500, 100, 500] } };
+          }
+          if (params?.backendNodeId === 777) {
+            return { model: { border: [10, 20, 90, 20, 90, 50, 10, 50] } };
+          }
+        }
+        if (method === "Page.createIsolatedWorld" && params?.frameId === "frame-sub") {
+          return { executionContextId: 99 };
+        }
+        if (method === "Runtime.evaluate" && params?.contextId === 99) {
+          return { result: { value: "from-iframe" } };
+        }
+        return {};
+      });
+
+      const bodyRes = await manager.executeCommand({
+        action: "network_body",
+        urlIncludes: "/api/items",
+        conversationId: 50,
+      });
+      expect(bodyRes).toMatchObject({
+        requestId: 1,
+        method: "GET",
+        status: 200,
+        body: '{"ok":true,"count":42}',
+        truncated: false,
+      });
+
+      // 3. wait_for urlIncludes + networkIdle
+      clock += 600;
+      const waitRes = await manager.executeCommand({
+        action: "wait_for",
+        urlIncludes: "/app",
+        networkIdle: true,
+        idleMs: 300,
+        conversationId: 50,
+      });
+      expect(waitRes).toMatchObject({ ok: true });
+
+      // 4. Multi-iframe discovery + frame snapshot + offset click + frame eval
+      const mainSnap = await manager.executeCommand({
+        action: "snapshot",
+        conversationId: 50,
+      });
+      expect(mainSnap).toMatchObject({
+        frames: [{ index: 1, frameId: "frame-sub", name: "widget", url: "http://localhost:5173/widget" }],
+      });
+
+      const frameSnap = await manager.executeCommand({
+        action: "snapshot",
+        frame: "widget",
+        conversationId: 50,
+      });
+      expect(frameSnap).toMatchObject({
+        refCount: 1,
+        activeFrame: { index: 1, frameId: "frame-sub", name: "widget" },
+      });
+
+      // Clicking e1 inside iframe uses DOM.getBoxModel top-level coords directly (50, 35);
+      // clicking by selector + frame translates iframe-local getBoundingClientRect() via owner offset (100, 200).
+      sendCdp.mockClear();
+      const clickRes = await manager.executeCommand({
+        action: "click",
+        ref: "e1",
+        conversationId: 50,
+      });
+      expect(clickRes).toMatchObject({ ok: true, detail: expect.stringContaining("(50, 35)") });
+
+      sendCdp.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.getFrameTree") {
+          return {
+            frameTree: {
+              frame: { id: "main-f", url: "http://localhost:5173/app" },
+              childFrames: [
+                { frame: { id: "frame-sub", name: "widget", url: "http://localhost:5173/widget" } },
+              ],
+            },
+          };
+        }
+        if (method === "Page.createIsolatedWorld" && params?.frameId === "frame-sub") {
+          return { executionContextId: 99 };
+        }
+        if (method === "Runtime.evaluate" && params?.contextId === 99) {
+          const expr = String(params?.expression || "");
+          if (expr.includes("#btn-in-frame")) {
+            return { result: { value: { x: 40, y: 25, w: 80, h: 30 } } };
+          }
+          return { result: { value: "from-iframe" } };
+        }
+        if (method === "DOM.getFrameOwner" && params?.frameId === "frame-sub") {
+          return { backendNodeId: 500 };
+        }
+        if (method === "DOM.getBoxModel" && params?.backendNodeId === 500) {
+          return { model: { content: [100, 200, 400, 200, 400, 500, 100, 500] } };
+        }
+        return {};
+      });
+      const selectorClickRes = await manager.executeCommand({
+        action: "click",
+        selector: "#btn-in-frame",
+        frame: "widget",
+        conversationId: 50,
+      });
+      expect(selectorClickRes).toMatchObject({ ok: true, detail: expect.stringContaining("(140, 225)") });
+
+      const evalRes = await manager.executeCommand({
+        action: "eval",
+        frame: "1",
+        expression: "window.name",
+        conversationId: 50,
+      });
+      expect(evalRes).toMatchObject({ ok: true, value: "from-iframe" });
     } finally {
       manager.dispose();
     }

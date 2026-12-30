@@ -90,6 +90,8 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
     expect(skill?.content).toContain("browser_viewport");
     expect(skill?.content).toContain("browser_select");
     expect(skill?.content).toContain("browser_upload");
+    expect(skill?.content).toContain("browser_dialog");
+    expect(skill?.content).toContain("browser_network_body");
     expect(skill?.content).toContain("browser_request_human");
 
     const calls: string[] = [];
@@ -141,6 +143,19 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
                 ],
               }
             : {}),
+        };
+      }
+      if (cmd.action === "network_body") {
+        return {
+          tabId: "btab-1",
+          requestId: 1,
+          method: "GET",
+          url: "http://localhost:5173/api/health",
+          status: 200,
+          mimeType: "application/json",
+          truncated: false,
+          base64Encoded: false,
+          body: '{"status":"healthy"}',
         };
       }
       if (cmd.action === "screenshot") {
@@ -224,8 +239,12 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
 
     const consoleRes = await rpc("browser_console", { includeNetworkRequests: true, networkFilter: "api" });
     expect(consoleRes.result?.isError).not.toBe(true);
-    expect(consoleRes.result?.content?.[0]?.text).toContain("[GET 200]");
+    expect(consoleRes.result?.content?.[0]?.text).toContain("[#1 GET 200]");
     expect(consoleRes.result?.content?.[0]?.text).toContain("/api/health");
+
+    const bodyRes = await rpc("browser_network_body", { requestId: 1 });
+    expect(bodyRes.result?.isError).not.toBe(true);
+    expect(bodyRes.result?.content?.[0]?.text).toContain('{"status":"healthy"}');
 
     const shotRes = await rpc("browser_screenshot", {});
     expect(shotRes.result?.content?.[0]?.type).toBe("image");
@@ -244,6 +263,7 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
       "dialog",
       "navigate",
       "console",
+      "network_body",
       "screenshot",
     ]);
   });

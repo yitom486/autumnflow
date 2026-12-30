@@ -278,6 +278,20 @@ export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
       return browserManager.uiHandleDialog(Boolean(accept), opts);
     },
   );
+  ipcMain.handle(
+    "browser:setProxyMode",
+    (e, mode: "system" | "direct") => {
+      host.assertOurSender(e, "browser:setProxyMode");
+      return browserManager.uiSetProxyMode(mode === "direct" ? "direct" : "system");
+    },
+  );
+  ipcMain.handle(
+    "browser:getNetworkBody",
+    (e, requestId: number, tabId?: string) => {
+      host.assertOurSender(e, "browser:getNetworkBody");
+      return browserManager.uiGetNetworkBody(Number(requestId), tabId);
+    },
+  );
 
   // 网关 token 交给页面：preload 透出 `autumnflow.getGatewayToken()`，前端
   // （src/lib/gateway-auth.ts）启动时取一次，之后所有 /api/universal/* 请求带
