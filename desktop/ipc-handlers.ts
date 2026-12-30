@@ -235,6 +235,49 @@ export function registerDesktopIpcHandlers(host: DesktopIpcHost): void {
     host.assertOurSender(e, "browser:clearConsole");
     return browserManager.uiClearConsole(tabId);
   });
+  ipcMain.handle("browser:captureScreenshot", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:captureScreenshot");
+    return browserManager.uiCaptureScreenshot(tabId);
+  });
+  ipcMain.handle("browser:pickElement", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:pickElement");
+    return browserManager.uiPickElement(tabId);
+  });
+  ipcMain.handle("browser:cancelPickElement", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:cancelPickElement");
+    return browserManager.uiCancelPickElement(tabId);
+  });
+  ipcMain.handle("browser:clearSiteData", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:clearSiteData");
+    return browserManager.uiClearSiteData(tabId);
+  });
+  ipcMain.handle("browser:duplicateTab", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:duplicateTab");
+    return browserManager.uiDuplicateTab(tabId);
+  });
+  ipcMain.handle("browser:closeOtherTabs", (e, tabId?: string) => {
+    host.assertOurSender(e, "browser:closeOtherTabs");
+    return browserManager.uiCloseOtherTabs(tabId);
+  });
+  ipcMain.handle("browser:openDownload", (e, id: string) => {
+    host.assertOurSender(e, "browser:openDownload");
+    return browserManager.uiOpenDownload(String(id || ""));
+  });
+  ipcMain.handle("browser:revealDownload", (e, id: string) => {
+    host.assertOurSender(e, "browser:revealDownload");
+    browserManager.uiRevealDownload(String(id || ""));
+  });
+  ipcMain.handle("browser:dismissDownload", (e, id?: string) => {
+    host.assertOurSender(e, "browser:dismissDownload");
+    return browserManager.uiDismissDownload(id);
+  });
+  ipcMain.handle(
+    "browser:handleDialog",
+    (e, accept: boolean, opts?: { promptText?: string; tabId?: string }) => {
+      host.assertOurSender(e, "browser:handleDialog");
+      return browserManager.uiHandleDialog(Boolean(accept), opts);
+    },
+  );
 
   // 网关 token 交给页面：preload 透出 `autumnflow.getGatewayToken()`，前端
   // （src/lib/gateway-auth.ts）启动时取一次，之后所有 /api/universal/* 请求带

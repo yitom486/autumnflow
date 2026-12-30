@@ -210,6 +210,18 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
     const uploadRes = await rpc("browser_upload", { ref: "e1", paths: ["/tmp/demo.txt"] });
     expect(uploadRes.result?.isError).not.toBe(true);
 
+    const pressRes = await rpc("browser_press", { key: "Control+a" });
+    expect(pressRes.result?.isError).not.toBe(true);
+
+    const dragRes = await rpc("browser_drag", { fromRef: "e1", toSelector: "#dropzone" });
+    expect(dragRes.result?.isError).not.toBe(true);
+
+    const dialogRes = await rpc("browser_dialog", { accept: true });
+    expect(dialogRes.result?.isError).not.toBe(true);
+
+    const navRes = await rpc("browser_navigate", { direction: "hard_reload" });
+    expect(navRes.result?.isError).not.toBe(true);
+
     const consoleRes = await rpc("browser_console", { includeNetworkRequests: true, networkFilter: "api" });
     expect(consoleRes.result?.isError).not.toBe(true);
     expect(consoleRes.result?.content?.[0]?.text).toContain("[GET 200]");
@@ -227,6 +239,10 @@ describe("Native Built-in Browser (AXTree, URL guard, Relay, MCP)", () => {
       "viewport",
       "select",
       "upload",
+      "press",
+      "drag",
+      "dialog",
+      "navigate",
       "console",
       "screenshot",
     ]);

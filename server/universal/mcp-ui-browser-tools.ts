@@ -293,10 +293,13 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
   registerStudioTool(
     "browser_press",
     {
-      title: "发送键盘按键",
+      title: "发送键盘按键或组合键",
       description: descFor("browser_press"),
       inputSchema: {
-        key: z.string().min(1).describe("按键名（如 Enter / Escape / Tab / Backspace / ArrowDown / Space）"),
+        key: z
+          .string()
+          .min(1)
+          .describe("按键或组合键（如 Enter / Escape / Tab / F5 / Control+a / Shift+Tab / Meta+k / Alt+ArrowLeft）"),
         tabId: z.string().optional().describe("可选标签页 ID"),
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
@@ -306,6 +309,53 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
         const res = raw as BrowserActionResult;
         return {
           content: [{ type: "text", text: res.detail || `已发送按键 ${key}` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_drag",
+    {
+      title: "拖拽网页元素",
+      description: descFor("browser_drag"),
+      inputSchema: {
+        fromRef: z.string().optional().describe("起点元素 ref（来自 browser_snapshot，优先使用）"),
+        fromSelector: z.string().optional().describe("起点备用 CSS 选择器"),
+        toRef: z.string().optional().describe("终点元素 ref（来自 browser_snapshot，优先使用）"),
+        toSelector: z.string().optional().describe("终点备用 CSS 选择器"),
+        steps: z.number().int().min(2).max(30).optional().describe("平滑插值步数（默认 10）"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ fromRef, fromSelector, toRef, toSelector, steps, tabId }) =>
+      runBrowserTool({ action: "drag", fromRef, fromSelector, toRef, toSelector, steps, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: `${res.detail || "已拖拽"} · 当前页面: ${res.url}` }],
+          structuredContent: { ...res },
+        };
+      }),
+  );
+
+  registerStudioTool(
+    "browser_dialog",
+    {
+      title: "处理网页原生弹窗",
+      description: descFor("browser_dialog"),
+      inputSchema: {
+        accept: z.boolean().describe("true 为确定/接受，false 为取消/关闭"),
+        promptText: z.string().optional().describe("当弹窗为 prompt 时输入的文本"),
+        tabId: z.string().optional().describe("可选标签页 ID"),
+      },
+      annotations: BROWSER_INTERACTIVE_ANNOTATIONS,
+    },
+    async ({ accept, promptText, tabId }) =>
+      runBrowserTool({ action: "dialog", accept, promptText, tabId }, (raw) => {
+        const res = raw as BrowserActionResult;
+        return {
+          content: [{ type: "text", text: res.detail || (accept ? "已确定弹窗" : "已取消弹窗") }],
           structuredContent: { ...res },
         };
       }),
@@ -340,7 +390,7 @@ export function registerBrowserTools(registerStudioTool: RegisterStudioToolFn): 
       title: "浏览器导航",
       description: descFor("browser_navigate"),
       inputSchema: {
-        direction: z.enum(["back", "forward", "reload"]).describe("导航动作"),
+        direction: z.enum(["back", "forward", "reload", "hard_reload"]).describe("导航动作"),
         tabId: z.string().optional().describe("可选标签页 ID"),
       },
       annotations: BROWSER_INTERACTIVE_ANNOTATIONS,

@@ -23,7 +23,44 @@ export interface BrowserViewportDeviceProfile {
   userAgent: string | null;
 }
 
-export type BrowserNavigateDirection = "back" | "forward" | "reload" | "stop";
+export type BrowserNavigateDirection = "back" | "forward" | "reload" | "hard_reload" | "stop";
+
+export type BrowserShortcutAction =
+  | { kind: "focus_url"; tabId: string }
+  | { kind: "find"; tabId: string }
+  | { kind: "new_tab"; tabId: string };
+
+export interface BrowserDownloadItem {
+  id: string;
+  tabId: string | null;
+  filename: string;
+  url: string;
+  savePath: string;
+  totalBytes: number;
+  receivedBytes: number;
+  state: "progressing" | "completed" | "cancelled" | "interrupted";
+  startedAt: number;
+  updatedAt: number;
+}
+
+export interface BrowserPendingDialog {
+  type: "alert" | "confirm" | "prompt" | "beforeunload";
+  message: string;
+  defaultPrompt?: string;
+  url?: string;
+  openedAt: number;
+}
+
+export interface BrowserPickedElement {
+  tabId: string;
+  url: string;
+  tag: string;
+  selector: string;
+  text: string;
+  rect: { x: number; y: number; width: number; height: number };
+  styles: Record<string, string>;
+  attributes: Record<string, string>;
+}
 
 export interface BrowserLoadError {
   code: number;
@@ -106,6 +143,7 @@ export interface BrowserTabInfo {
   devtoolsOpen?: boolean;
   loadError?: BrowserLoadError | null;
   crashed?: BrowserCrashInfo | null;
+  pendingDialog?: BrowserPendingDialog | null;
 }
 
 export interface BrowserStateSnapshot {
@@ -113,6 +151,7 @@ export interface BrowserStateSnapshot {
   mode: "electron" | "cdp" | "unavailable";
   activeTabId: string | null;
   tabs: BrowserTabInfo[];
+  downloads?: BrowserDownloadItem[];
   pausedForHuman: boolean;
   pauseReason: string | null;
   pauseTabId?: string | null;
@@ -263,6 +302,21 @@ export type BrowserCommandPayload =
       tabId?: string;
     }
   | {
+      action: "drag";
+      fromRef?: string;
+      fromSelector?: string;
+      toRef?: string;
+      toSelector?: string;
+      steps?: number;
+      tabId?: string;
+    }
+  | {
+      action: "dialog";
+      accept: boolean;
+      promptText?: string;
+      tabId?: string;
+    }
+  | {
       action: "scroll";
       direction: "up" | "down" | "left" | "right";
       amount?: number;
@@ -271,7 +325,7 @@ export type BrowserCommandPayload =
     }
   | {
       action: "navigate";
-      direction: "back" | "forward" | "reload";
+      direction: "back" | "forward" | "reload" | "hard_reload";
       tabId?: string;
     }
   | {

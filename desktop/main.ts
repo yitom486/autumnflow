@@ -709,6 +709,15 @@ const browserManager = new DesktopBrowserManager({
       }
     }
   },
+  broadcastShortcut: (action) => {
+    for (const w of windows) {
+      if (!w.isDestroyed()) {
+        try {
+          w.webContents.send("browser:shortcut", action);
+        } catch {}
+      }
+    }
+  },
   notifyAgentOpenedBrowser: (event) => {
     // Broadcast to every live window so whichever window owns that conversation/workspace
     // routes the browser tab into its own bucket without hijacking unrelated windows.

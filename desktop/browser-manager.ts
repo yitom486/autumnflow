@@ -7,9 +7,10 @@
  *    (Accessibility Tree + short `ref` IDs, Console/Network capture, on-demand JPEG screenshots).
  */
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { app, BrowserWindow, Menu, WebContentsView, clipboard, nativeImage, session, shell } from "electron";
-import type { HandlerDetails, MenuItemConstructorOptions, Session, WebContents } from "electron";
+import type { DownloadItem, HandlerDetails, MenuItemConstructorOptions, Session, WebContents } from "electron";
 import WebSocket from "ws";
 import {
   BROWSER_VIEWPORT_PROFILES,
@@ -22,14 +23,18 @@ import {
   type BrowserConsoleResult,
   type BrowserCrashInfo,
   type BrowserCustomViewport,
+  type BrowserDownloadItem,
   type BrowserFindResult,
   type BrowserLoadError,
   type BrowserNavigateDirection,
   type BrowserNetworkError,
   type BrowserNetworkRequest,
   type BrowserOpenOptions,
+  type BrowserPendingDialog,
+  type BrowserPickedElement,
   type BrowserScope,
   type BrowserScreenshotResult,
+  type BrowserShortcutAction,
   type BrowserSnapshotResult,
   type BrowserStateSnapshot,
   type BrowserTabInfo,
@@ -44,6 +49,15 @@ import {
   type CdpAxNode,
 } from "../server/browser/ax-snapshot";
 import { BROWSER_BRIDGE_ROUTE } from "../server/browser/relay";
+import {
+  matchBrowserShortcut,
+  nextBrowserZoomStep,
+  parseKeyChord,
+} from "./browser/keyboard";
+import {
+  buildCancelElementPickerScript,
+  buildStartElementPickerScript,
+} from "./browser/picker-script";
 
 const BROWSER_PARTITION = "persist:autumnflow-browser";
 const MAX_CONSOLE_ENTRIES = 200;
@@ -59,6 +73,7 @@ const DEFAULT_POPOUT_WIDTH = 1160;
 const DEFAULT_POPOUT_HEIGHT = 780;
 const DEFAULT_POPUP_WIDTH = 520;
 const DEFAULT_POPUP_HEIGHT = 680;
+const MAX_DOWNLOAD_HISTORY = 10;
 const API_RESOURCE_TYPES = new Set(["Fetch", "XHR", "Document"]);
 const ALLOWED_BROWSER_PERMISSIONS = new Set([
   "clipboard-read",
@@ -202,6 +217,8 @@ interface ManagedTab {
   devtoolsOpen: boolean;
   loadError: BrowserLoadError | null;
   crashed: BrowserCrashInfo | null;
+  pendingDialog: BrowserPendingDialog | null;
+  dialogWaiters: Set<(dialog: BrowserPendingDialog) => void>;
   consoleEntries: BrowserConsoleEntry[];
   networkErrors: BrowserNetworkError[];
   networkRequests: BrowserNetworkRequest[];
@@ -226,30 +243,18 @@ interface DockedPaneState {
   ownerId: string | null;
 }
 
-interface KeyDef {
-  key: string;
-  code: string;
-  windowsVirtualKeyCode: number;
-  text?: string;
+function resolveUniqueDownloadPath(dir: string, rawFilename: string): string {
+  const safeBase = path.basename(rawFilename || "download").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_") || "download";
+  const ext = path.extname(safeBase);
+  const stem = ext ? safeBase.slice(0, -ext.length) : safeBase;
+  let candidate = path.join(dir, safeBase);
+  let suffix = 1;
+  while (fs.existsSync(candidate) && suffix < 1000) {
+    candidate = path.join(dir, `${stem} (${suffix})${ext}`);
+    suffix += 1;
+  }
+  return candidate;
 }
-
-const KEY_MAP: Record<string, KeyDef> = {
-  Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, text: "\r" },
-  Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9 },
-  Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27 },
-  Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8 },
-  Delete: { key: "Delete", code: "Delete", windowsVirtualKeyCode: 46 },
-  ArrowUp: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38 },
-  ArrowDown: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40 },
-  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37 },
-  ArrowRight: { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39 },
-  Home: { key: "Home", code: "Home", windowsVirtualKeyCode: 36 },
-  End: { key: "End", code: "End", windowsVirtualKeyCode: 35 },
-  PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33 },
-  PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34 },
-  Space: { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
-  " ": { key: " ", code: "Space", windowsVirtualKeyCode: 32, text: " " },
-};
 
 function formatRemoteObject(arg: unknown): string {
   if (!arg || typeof arg !== "object") return String(arg ?? "");
@@ -290,6 +295,7 @@ export interface BrowserManagerHost {
   broadcastState: (snapshot: BrowserStateSnapshot) => void;
   notifyAgentOpenedBrowser: (event: BrowserAgentOpenEvent) => void;
   broadcastFindResult?: (result: BrowserFindResult) => void;
+  broadcastShortcut?: (action: BrowserShortcutAction) => void;
 }
 
 export interface BrowserManagerOptions {
@@ -315,6 +321,8 @@ export class DesktopBrowserManager {
   private readonly now: () => number;
   private sessionConfigured = false;
   private configuredDesktopUa = "";
+  private readonly downloads: BrowserDownloadItem[] = [];
+  private downloadSeq = 0;
   private tabSeq = 0;
   private activeTabId: string | null = null;
   private pausedForHuman = false;
@@ -383,6 +391,7 @@ export class DesktopBrowserManager {
         devtoolsOpen: tab.devtoolsOpen,
         loadError: tab.loadError,
         crashed: tab.crashed,
+        pendingDialog: tab.pendingDialog,
       });
     }
     return {
@@ -390,6 +399,7 @@ export class DesktopBrowserManager {
       mode: "electron",
       activeTabId: this.activeTabId,
       tabs: tabList,
+      downloads: [...this.downloads],
       pausedForHuman: this.pausedForHuman,
       pauseReason: this.pauseReason,
       pauseTabId: this.pauseTabId,
@@ -475,6 +485,101 @@ export class DesktopBrowserManager {
       } catch {
         // ignore if unsupported in mock
       }
+    }
+
+    const sessionWithEvents = browserSession as Session & {
+      on?: (
+        event: string,
+        listener: (event: unknown, item: DownloadItem, wc: WebContents) => void,
+      ) => void;
+    };
+    if (typeof sessionWithEvents.on === "function") {
+      sessionWithEvents.on("will-download", (_event, item, dlWc) => {
+        this.trackDownloadItem(item, dlWc);
+      });
+    }
+  }
+
+  private findTabByWebContents(wc: WebContents | undefined): ManagedTab | null {
+    if (!wc) return null;
+    for (const tab of this.tabs.values()) {
+      if (tab.view.webContents === wc) return tab;
+      for (const pop of tab.popupWindows) {
+        if (!pop.isDestroyed() && pop.webContents === wc) return tab;
+      }
+    }
+    return null;
+  }
+
+  private trackDownloadItem(item: DownloadItem, dlWc?: WebContents): void {
+    const appWithPaths = app as (typeof app & { getPath?: (name: string) => string }) | undefined;
+    let downloadsDir = os.tmpdir();
+    try {
+      if (typeof appWithPaths?.getPath === "function") {
+        downloadsDir = appWithPaths.getPath("downloads") || os.tmpdir();
+      }
+    } catch {
+      downloadsDir = os.tmpdir();
+    }
+    const rawFilename = typeof item.getFilename === "function" ? item.getFilename() : "download";
+    const savePath = resolveUniqueDownloadPath(downloadsDir, rawFilename);
+    try {
+      if (typeof item.setSavePath === "function") {
+        item.setSavePath(savePath);
+      }
+    } catch {
+      // ignore if test mock or OS rejects
+    }
+
+    const ownerTab = this.findTabByWebContents(dlWc);
+    const now = this.now();
+    const record: BrowserDownloadItem = {
+      id: `bdl-${++this.downloadSeq}`,
+      tabId: ownerTab?.tabId ?? null,
+      filename: path.basename(savePath),
+      url: typeof item.getURL === "function" ? clampString(item.getURL(), 300) : "",
+      savePath,
+      totalBytes: typeof item.getTotalBytes === "function" ? item.getTotalBytes() : 0,
+      receivedBytes: typeof item.getReceivedBytes === "function" ? item.getReceivedBytes() : 0,
+      state: "progressing",
+      startedAt: now,
+      updatedAt: now,
+    };
+    this.downloads.unshift(record);
+    if (this.downloads.length > MAX_DOWNLOAD_HISTORY) {
+      this.downloads.splice(MAX_DOWNLOAD_HISTORY);
+    }
+    this.emitState();
+
+    let lastBroadcastAt = now;
+    if (typeof item.on === "function") {
+      item.on("updated", (_e, state) => {
+        record.receivedBytes =
+          typeof item.getReceivedBytes === "function" ? item.getReceivedBytes() : record.receivedBytes;
+        record.totalBytes =
+          typeof item.getTotalBytes === "function" ? item.getTotalBytes() : record.totalBytes;
+        record.state = state === "interrupted" ? "interrupted" : "progressing";
+        const ts = this.now();
+        record.updatedAt = ts;
+        if (ts - lastBroadcastAt >= 200 || state === "interrupted") {
+          lastBroadcastAt = ts;
+          this.emitState();
+        }
+      });
+      item.once("done", (_e, state) => {
+        record.receivedBytes =
+          typeof item.getReceivedBytes === "function" ? item.getReceivedBytes() : record.receivedBytes;
+        record.totalBytes =
+          typeof item.getTotalBytes === "function" ? item.getTotalBytes() : record.totalBytes;
+        record.state =
+          state === "completed"
+            ? "completed"
+            : state === "cancelled"
+              ? "cancelled"
+              : "interrupted";
+        record.updatedAt = this.now();
+        this.emitState();
+      });
     }
   }
 
@@ -640,6 +745,8 @@ export class DesktopBrowserManager {
       devtoolsOpen: false,
       loadError: null,
       crashed: null,
+      pendingDialog: null,
+      dialogWaiters: new Set<(dialog: BrowserPendingDialog) => void>(),
       consoleEntries: [],
       networkErrors: [],
       networkRequests: [],
@@ -659,10 +766,48 @@ export class DesktopBrowserManager {
 
     const wc = view.webContents;
     this.configureWindowOpenAndPopups(tab, wc, browserSession);
+    wc.on("before-input-event", (event, input) => {
+      const matched = matchBrowserShortcut(input);
+      if (!matched) return;
+      event.preventDefault();
+      if (matched === "focus_url" || matched === "find" || matched === "new_tab") {
+        const hostWin =
+          tab.attachedWin && !tab.attachedWin.isDestroyed()
+            ? tab.attachedWin
+            : this.host.getHostWindow();
+        if (hostWin && !hostWin.isDestroyed()) {
+          try {
+            hostWin.webContents.focus();
+          } catch {
+            // ignore
+          }
+        }
+        this.host.broadcastShortcut?.({ kind: matched, tabId: tab.tabId });
+        return;
+      }
+      if (matched === "close_tab") {
+        this.uiCloseTab(tab.tabId);
+      } else if (matched === "reload") {
+        void this.uiNavigate("reload", tab.tabId);
+      } else if (matched === "hard_reload") {
+        void this.uiNavigate("hard_reload", tab.tabId);
+      } else if (matched === "back") {
+        void this.uiNavigate("back", tab.tabId);
+      } else if (matched === "forward") {
+        void this.uiNavigate("forward", tab.tabId);
+      } else if (matched === "zoom_in") {
+        this.uiSetZoom(nextBrowserZoomStep(tab.zoomFactor, "in"), tab.tabId);
+      } else if (matched === "zoom_out") {
+        this.uiSetZoom(nextBrowserZoomStep(tab.zoomFactor, "out"), tab.tabId);
+      } else if (matched === "zoom_reset") {
+        this.uiSetZoom(1, tab.tabId);
+      }
+    });
 
     wc.on("did-start-loading", () => {
       tab.loading = true;
       tab.crashed = null;
+      tab.pendingDialog = null;
       this.emitState();
     });
     wc.on("did-start-navigation", (_e, _url, _isInPlace, isMainFrame) => {
@@ -1064,6 +1209,31 @@ export class DesktopBrowserManager {
             resourceType,
             timestamp: now,
           });
+        } else if (method === "Page.javascriptDialogOpening") {
+          const rawType = typeof params.type === "string" ? params.type : "alert";
+          const dialogType: BrowserPendingDialog["type"] =
+            rawType === "confirm" || rawType === "prompt" || rawType === "beforeunload"
+              ? rawType
+              : "alert";
+          const opened: BrowserPendingDialog = {
+            type: dialogType,
+            message: clampString(typeof params.message === "string" ? params.message : "", 600),
+            defaultPrompt:
+              typeof params.defaultPrompt === "string" ? params.defaultPrompt : undefined,
+            url: typeof params.url === "string" ? params.url : undefined,
+            openedAt: this.now(),
+          };
+          tab.pendingDialog = opened;
+          for (const notify of [...tab.dialogWaiters]) {
+            notify(opened);
+          }
+          tab.dialogWaiters.clear();
+          this.emitState();
+        } else if (method === "Page.javascriptDialogClosed") {
+          if (tab.pendingDialog !== null) {
+            tab.pendingDialog = null;
+            this.emitState();
+          }
         }
       });
 
@@ -1869,16 +2039,202 @@ export class DesktopBrowserManager {
     } else if (direction === "stop") {
       wc.stop();
       tab.loading = false;
-    } else if (direction === "reload") {
+    } else if (direction === "reload" || direction === "hard_reload") {
       const wasCrashed = tab.crashed !== null;
       tab.loadError = null;
       tab.crashed = null;
+      tab.pendingDialog = null;
       if (wasCrashed && tab.url && tab.url !== "about:blank") {
         void wc.loadURL(tab.url).catch(() => {});
+      } else if (direction === "hard_reload" && typeof wc.reloadIgnoringCache === "function") {
+        wc.reloadIgnoringCache();
       } else {
         wc.reload();
       }
     }
+    this.emitState();
+    return this.getState();
+  }
+
+  async uiCaptureScreenshot(tabId?: string): Promise<BrowserScreenshotResult> {
+    const tab = this.resolveTab(tabId, false);
+    tab.lastUsedAt = this.now();
+    return this.cmdScreenshot(tab, {
+      action: "screenshot",
+      tabId: tab.tabId,
+      fullPage: false,
+      maxWidth: 1600,
+      quality: 82,
+    });
+  }
+
+  async uiPickElement(tabId?: string): Promise<BrowserPickedElement | null> {
+    const tab = this.resolveTab(tabId, false);
+    tab.lastUsedAt = this.now();
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) return null;
+    try {
+      wc.focus();
+    } catch {
+      // ignore focus errors
+    }
+    const raw = (await wc.executeJavaScript(buildStartElementPickerScript(), true)) as
+      | Omit<BrowserPickedElement, "tabId" | "url">
+      | null
+      | undefined;
+    if (!raw || typeof raw !== "object" || typeof raw.selector !== "string") return null;
+    return {
+      tabId: tab.tabId,
+      url: wc.getURL() || tab.url,
+      tag: raw.tag,
+      selector: raw.selector,
+      text: raw.text,
+      rect: raw.rect,
+      styles: raw.styles ?? {},
+      attributes: raw.attributes ?? {},
+    };
+  }
+
+  async uiCancelPickElement(tabId?: string): Promise<void> {
+    const targetId = tabId ?? this.activeTabId;
+    if (!targetId) return;
+    const tab = this.tabs.get(targetId);
+    if (!tab || tab.view.webContents.isDestroyed()) return;
+    try {
+      await tab.view.webContents.executeJavaScript(buildCancelElementPickerScript(), true);
+    } catch {
+      // ignore if page navigated away
+    }
+  }
+
+  async uiClearSiteData(tabId?: string): Promise<BrowserStateSnapshot> {
+    const tab = this.resolveTab(tabId, false);
+    tab.lastUsedAt = this.now();
+    const rawUrl = tab.view.webContents.getURL() || tab.url;
+    const browserSession = session.fromPartition(BROWSER_PARTITION) as Session & {
+      clearStorageData?: (opts: { origin?: string; storages?: string[] }) => Promise<void>;
+      clearCache?: () => Promise<void>;
+    };
+    let origin: string | undefined;
+    try {
+      const parsed = new URL(rawUrl);
+      if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+        origin = parsed.origin;
+      }
+    } catch {
+      // ignore invalid URL
+    }
+    if (origin && typeof browserSession.clearStorageData === "function") {
+      await browserSession.clearStorageData({
+        origin,
+        storages: [
+          "cookies",
+          "localstorage",
+          "indexdb",
+          "serviceworkers",
+          "cachestorage",
+          "websql",
+        ],
+      });
+    }
+    if (typeof browserSession.clearCache === "function") {
+      await browserSession.clearCache().catch(() => {});
+    }
+    tab.consoleEntries = [];
+    tab.networkErrors = [];
+    tab.networkRequests = [];
+    tab.pendingRequests.clear();
+    if (origin && !tab.view.webContents.isDestroyed()) {
+      if (typeof tab.view.webContents.reloadIgnoringCache === "function") {
+        tab.view.webContents.reloadIgnoringCache();
+      } else {
+        tab.view.webContents.reload();
+      }
+    }
+    this.emitState();
+    return this.getState();
+  }
+
+  async uiDuplicateTab(tabId?: string): Promise<BrowserStateSnapshot> {
+    const source = this.resolveTab(tabId, false);
+    const targetUrl = source.view.webContents.getURL() || source.url || "about:blank";
+    const dup = this.createTab(
+      targetUrl,
+      source.viewportPreset,
+      {
+        conversationId: source.ownerConversationId,
+        cwd: source.ownerCwd,
+      },
+      { deviceEmulation: source.deviceEmulation },
+    );
+    dup.customViewport = source.customViewport ? { ...source.customViewport } : null;
+    this.activeTabId = dup.tabId;
+    this.applyViewportLayout(dup);
+    if (targetUrl && targetUrl !== "about:blank") {
+      void dup.view.webContents.loadURL(targetUrl).catch(() => {});
+    }
+    this.emitState();
+    return this.getState();
+  }
+
+  uiCloseOtherTabs(tabId?: string): BrowserStateSnapshot {
+    const keep = this.resolveTab(tabId, false);
+    const sameScope = (candidate: ManagedTab): boolean => {
+      if (keep.ownerConversationId !== null) {
+        return candidate.ownerConversationId === keep.ownerConversationId;
+      }
+      return true;
+    };
+    for (const tab of [...this.tabs.values()]) {
+      if (tab.tabId === keep.tabId) continue;
+      if (!sameScope(tab)) continue;
+      this.destroyTab(tab);
+    }
+    this.activeTabId = keep.tabId;
+    this.syncDockedAttachment();
+    this.emitState();
+    return this.getState();
+  }
+
+  async uiOpenDownload(id: string): Promise<void> {
+    const found = this.downloads.find((d) => d.id === id);
+    if (!found || !found.savePath) {
+      throw new Error("未找到对应的下载记录。");
+    }
+    const err = await shell.openPath(found.savePath);
+    if (err) {
+      throw new Error(`无法打开文件: ${err}`);
+    }
+  }
+
+  uiRevealDownload(id: string): void {
+    const found = this.downloads.find((d) => d.id === id);
+    if (!found || !found.savePath) return;
+    shell.showItemInFolder(found.savePath);
+  }
+
+  uiDismissDownload(id?: string): BrowserStateSnapshot {
+    if (!id) {
+      this.downloads.length = 0;
+    } else {
+      const idx = this.downloads.findIndex((d) => d.id === id);
+      if (idx >= 0) this.downloads.splice(idx, 1);
+    }
+    this.emitState();
+    return this.getState();
+  }
+
+  async uiHandleDialog(
+    accept: boolean,
+    opts?: { promptText?: string; tabId?: string },
+  ): Promise<BrowserStateSnapshot> {
+    const tab = this.resolveTab(opts?.tabId, false);
+    await this.cmdDialog(tab, {
+      action: "dialog",
+      accept,
+      promptText: opts?.promptText,
+      tabId: tab.tabId,
+    });
     this.emitState();
     return this.getState();
   }
@@ -2232,52 +2588,116 @@ export class DesktopBrowserManager {
     throw new Error("必须提供 ref（来自 browser_snapshot）或 selector。");
   }
 
+  private async ensureDomainEnabled(tab: ManagedTab, domain: CdpDomain): Promise<void> {
+    this.ensureDebuggerAttached(tab, []);
+    if (tab.enabledCdpDomains.has(domain)) return;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || !tab.debuggerAttached) return;
+    tab.enabledCdpDomains.add(domain);
+    try {
+      await wc.debugger.sendCommand(`${domain}.enable`);
+    } catch {
+      tab.enabledCdpDomains.delete(domain);
+    }
+  }
+
+  /**
+   * Race a CDP command (e.g. click/press/eval) against `Page.javascriptDialogOpening`.
+   * Chromium blocks `Input.dispatchMouseEvent` / `Runtime.evaluate` synchronously while a
+   * JS alert/confirm/prompt modal is open, so resolving on the dialog event prevents deadlock.
+   */
+  private async raceWithDialog<T>(
+    tab: ManagedTab,
+    op: Promise<T>,
+  ): Promise<{ kind: "result"; value: T } | { kind: "dialog"; dialog: BrowserPendingDialog }> {
+    if (tab.pendingDialog) {
+      void op.catch(() => {});
+      return { kind: "dialog", dialog: tab.pendingDialog };
+    }
+    let notifyRef: ((dialog: BrowserPendingDialog) => void) | null = null;
+    const dialogPromise = new Promise<{ kind: "dialog"; dialog: BrowserPendingDialog }>((resolve) => {
+      notifyRef = (dialog) => resolve({ kind: "dialog", dialog });
+      tab.dialogWaiters.add(notifyRef);
+    });
+    const opPromise = op.then((value) => ({ kind: "result" as const, value }));
+    try {
+      return await Promise.race([opPromise, dialogPromise]);
+    } finally {
+      if (notifyRef) tab.dialogWaiters.delete(notifyRef);
+    }
+  }
+
   private async dispatchClickAt(tab: ManagedTab, x: number, y: number, doubleClick = false): Promise<void> {
-    await this.sendCdp(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
-    const clickCount = doubleClick ? 2 : 1;
-    for (let i = 1; i <= clickCount; i++) {
-      await this.sendCdp(tab, "Input.dispatchMouseEvent", {
-        type: "mousePressed",
-        x,
-        y,
-        button: "left",
-        clickCount: i,
-      });
-      await this.sendCdp(tab, "Input.dispatchMouseEvent", {
-        type: "mouseReleased",
-        x,
-        y,
-        button: "left",
-        clickCount: i,
-      });
+    await this.withFocusEmulation(tab, async () => {
+      await this.sendCdp(tab, "Input.dispatchMouseEvent", { type: "mouseMoved", x, y });
+      const clickCount = doubleClick ? 2 : 1;
+      for (let i = 1; i <= clickCount; i++) {
+        await this.sendCdp(tab, "Input.dispatchMouseEvent", {
+          type: "mousePressed",
+          x,
+          y,
+          button: "left",
+          buttons: 1,
+          clickCount: i,
+        });
+        await this.sendCdp(tab, "Input.dispatchMouseEvent", {
+          type: "mouseReleased",
+          x,
+          y,
+          button: "left",
+          buttons: 0,
+          clickCount: i,
+        });
+      }
+    });
+  }
+
+  private async withFocusEmulation<T>(tab: ManagedTab, fn: () => Promise<T>): Promise<T> {
+    await this.sendCdp(tab, "Emulation.setFocusEmulationEnabled", { enabled: true }).catch(() => {});
+    try {
+      return await fn();
+    } finally {
+      await this.sendCdp(tab, "Emulation.setFocusEmulationEnabled", { enabled: false }).catch(() => {});
     }
   }
 
   private async dispatchKey(tab: ManagedTab, rawKey: string): Promise<void> {
-    const def = KEY_MAP[rawKey];
-    if (def) {
+    const parsed = parseKeyChord(rawKey);
+    if (!parsed) {
+      throw new Error(`不支持的按键名或组合键: ${rawKey}`);
+    }
+    await this.withFocusEmulation(tab, async () => {
+      if (parsed.insertOnly && parsed.text) {
+        await this.sendCdp(tab, "Input.insertText", { text: parsed.text });
+        return;
+      }
       await this.sendCdp(tab, "Input.dispatchKeyEvent", {
-        type: def.text ? "keyDown" : "rawKeyDown",
-        key: def.key,
-        code: def.code,
-        windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-        nativeVirtualKeyCode: def.windowsVirtualKeyCode,
-        ...(def.text ? { text: def.text, unmodifiedText: def.text } : {}),
+        type: parsed.text ? "keyDown" : "rawKeyDown",
+        key: parsed.key,
+        ...(parsed.code ? { code: parsed.code } : {}),
+        windowsVirtualKeyCode: parsed.windowsVirtualKeyCode,
+        nativeVirtualKeyCode: parsed.windowsVirtualKeyCode,
+        ...(parsed.modifiers ? { modifiers: parsed.modifiers } : {}),
+        ...(parsed.text ? { text: parsed.text, unmodifiedText: parsed.text } : {}),
+        ...(parsed.commands ? { commands: parsed.commands } : {}),
       });
       await this.sendCdp(tab, "Input.dispatchKeyEvent", {
         type: "keyUp",
-        key: def.key,
-        code: def.code,
-        windowsVirtualKeyCode: def.windowsVirtualKeyCode,
-        nativeVirtualKeyCode: def.windowsVirtualKeyCode,
+        key: parsed.key,
+        ...(parsed.code ? { code: parsed.code } : {}),
+        windowsVirtualKeyCode: parsed.windowsVirtualKeyCode,
+        nativeVirtualKeyCode: parsed.windowsVirtualKeyCode,
+        ...(parsed.modifiers ? { modifiers: parsed.modifiers } : {}),
       });
-      return;
-    }
-    if (rawKey.length === 1) {
-      await this.sendCdp(tab, "Input.insertText", { text: rawKey });
-      return;
-    }
-    throw new Error(`不支持的按键名: ${rawKey}`);
+    });
+  }
+
+  private assertNoPendingDialog(tab: ManagedTab): void {
+    if (!tab.pendingDialog) return;
+    const d = tab.pendingDialog;
+    throw new Error(
+      `当前页面存在未处理的 JS ${d.type} 弹窗（"${d.message}"），阻塞了页面操作。请先调用 browser_dialog 处理该弹窗。`,
+    );
   }
 
   // ── Agent MCP Command Execution ──
@@ -2307,6 +2727,8 @@ export class DesktopBrowserManager {
       select: "正在选择下拉选项…",
       upload: "正在上传文件…",
       press: "正在发送按键…",
+      drag: "正在拖拽元素…",
+      dialog: "正在处理页面弹窗…",
       scroll: "正在滚动页面…",
       navigate: "正在导航…",
       console: "正在读取控制台日志…",
@@ -2322,6 +2744,15 @@ export class DesktopBrowserManager {
     this.emitState();
 
     try {
+      if (
+        command.action !== "dialog" &&
+        command.action !== "console" &&
+        command.action !== "request_human" &&
+        command.action !== "viewport"
+      ) {
+        this.assertNoPendingDialog(tab);
+      }
+
       switch (command.action) {
         case "viewport":
           return await this.cmdViewport(tab, command);
@@ -2341,6 +2772,10 @@ export class DesktopBrowserManager {
           return await this.cmdUpload(tab, command);
         case "press":
           return await this.cmdPress(tab, command);
+        case "drag":
+          return await this.cmdDrag(tab, command);
+        case "dialog":
+          return await this.cmdDialog(tab, command);
         case "scroll":
           return await this.cmdScroll(tab, command);
         case "navigate":
@@ -2648,17 +3083,28 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "click" }>,
   ): Promise<BrowserActionResult> {
+    await this.ensureDomainEnabled(tab, "Page");
     const pos = await this.resolveElementCenter(tab, { ref: cmd.ref, selector: cmd.selector });
-    await this.dispatchClickAt(tab, pos.x, pos.y, cmd.doubleClick === true);
-    await new Promise((r) => setTimeout(r, 180));
+    const outcome = await this.raceWithDialog(
+      tab,
+      this.dispatchClickAt(tab, pos.x, pos.y, cmd.doubleClick === true),
+    );
+    if (outcome.kind === "result") {
+      await new Promise((r) => setTimeout(r, 180));
+    }
     tab.url = tab.view.webContents.getURL() || tab.url;
     tab.title = tab.view.webContents.getTitle() || tab.title;
+    const dialog = outcome.kind === "dialog" ? outcome.dialog : tab.pendingDialog;
+    const dialogNote = dialog
+      ? `（触发了 ${dialog.type} 弹窗: "${dialog.message}"，请调用 browser_dialog 处理）`
+      : "";
     return {
       ok: true,
       tabId: tab.tabId,
       url: tab.url,
       title: tab.title,
-      detail: `已点击 (${pos.x}, ${pos.y})`,
+      detail: `已点击 (${pos.x}, ${pos.y})${dialogNote}`,
+      ...(dialog ? { value: { pendingDialog: dialog } } : {}),
     };
   }
 
@@ -2783,7 +3229,9 @@ export class DesktopBrowserManager {
     }
 
     if (cmd.text) {
-      await this.sendCdp(tab, "Input.insertText", { text: cmd.text });
+      await this.withFocusEmulation(tab, () =>
+        this.sendCdp(tab, "Input.insertText", { text: cmd.text }),
+      );
     }
     if (cmd.submit) {
       await this.dispatchKey(tab, "Enter");
@@ -3064,14 +3512,119 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "press" }>,
   ): Promise<BrowserActionResult> {
-    await this.dispatchKey(tab, cmd.key);
-    await new Promise((r) => setTimeout(r, 120));
+    await this.ensureDomainEnabled(tab, "Page");
+    const outcome = await this.raceWithDialog(tab, this.dispatchKey(tab, cmd.key));
+    if (outcome.kind === "result") {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const dialog = outcome.kind === "dialog" ? outcome.dialog : tab.pendingDialog;
+    const dialogNote = dialog
+      ? `（触发了 ${dialog.type} 弹窗: "${dialog.message}"，请调用 browser_dialog 处理）`
+      : "";
     return {
       ok: true,
       tabId: tab.tabId,
       url: tab.view.webContents.getURL() || tab.url,
       title: tab.view.webContents.getTitle() || tab.title,
-      detail: `已发送按键 ${cmd.key}`,
+      detail: `已发送按键 ${cmd.key}${dialogNote}`,
+      ...(dialog ? { value: { pendingDialog: dialog } } : {}),
+    };
+  }
+
+  private async cmdDrag(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "drag" }>,
+  ): Promise<BrowserActionResult> {
+    if (!cmd.fromRef && !cmd.fromSelector) {
+      throw new Error("browser_drag 必须提供起点 fromRef 或 fromSelector。");
+    }
+    if (!cmd.toRef && !cmd.toSelector) {
+      throw new Error("browser_drag 必须提供终点 toRef 或 toSelector。");
+    }
+    this.ensureDebuggerAttached(tab, ["Page"]);
+    const from = await this.resolveElementCenter(tab, {
+      ref: cmd.fromRef,
+      selector: cmd.fromSelector,
+    });
+    const to = await this.resolveElementCenter(tab, {
+      ref: cmd.toRef,
+      selector: cmd.toSelector,
+    });
+    const steps = Math.max(2, Math.min(cmd.steps ?? 10, 30));
+
+    await this.sendCdp(tab, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: from.x,
+      y: from.y,
+    });
+    await this.sendCdp(tab, "Input.dispatchMouseEvent", {
+      type: "mousePressed",
+      x: from.x,
+      y: from.y,
+      button: "left",
+      buttons: 1,
+      clickCount: 1,
+    });
+    for (let i = 1; i <= steps; i++) {
+      const ratio = i / steps;
+      const nx = Math.round(from.x + (to.x - from.x) * ratio);
+      const ny = Math.round(from.y + (to.y - from.y) * ratio);
+      await this.sendCdp(tab, "Input.dispatchMouseEvent", {
+        type: "mouseMoved",
+        x: nx,
+        y: ny,
+        button: "left",
+        buttons: 1,
+      });
+      await new Promise((r) => setTimeout(r, 14));
+    }
+    await this.sendCdp(tab, "Input.dispatchMouseEvent", {
+      type: "mouseReleased",
+      x: to.x,
+      y: to.y,
+      button: "left",
+      buttons: 0,
+      clickCount: 1,
+    });
+    await new Promise((r) => setTimeout(r, 150));
+
+    tab.url = tab.view.webContents.getURL() || tab.url;
+    tab.title = tab.view.webContents.getTitle() || tab.title;
+    return {
+      ok: true,
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      detail: `已从 (${from.x}, ${from.y}) 拖拽至 (${to.x}, ${to.y})`,
+      value: { from: { x: from.x, y: from.y }, to: { x: to.x, y: to.y } },
+    };
+  }
+
+  private async cmdDialog(
+    tab: ManagedTab,
+    cmd: Extract<BrowserCommand, { action: "dialog" }>,
+  ): Promise<BrowserActionResult> {
+    const prevDialog = tab.pendingDialog;
+    await this.sendCdp(tab, "Page.handleJavaScriptDialog", {
+      accept: cmd.accept,
+      ...(cmd.promptText !== undefined ? { promptText: cmd.promptText } : {}),
+    });
+    tab.pendingDialog = null;
+    await new Promise((r) => setTimeout(r, 100));
+    tab.url = tab.view.webContents.getURL() || tab.url;
+    tab.title = tab.view.webContents.getTitle() || tab.title;
+    const actionText = cmd.accept ? "确定" : "取消";
+    const msgPart = prevDialog ? `（${prevDialog.type}: "${prevDialog.message}"）` : "";
+    return {
+      ok: true,
+      tabId: tab.tabId,
+      url: tab.url,
+      title: tab.title,
+      detail: `已${actionText}页面弹窗${msgPart}`,
+      value: {
+        accepted: cmd.accept,
+        ...(prevDialog ? { dialog: prevDialog } : {}),
+      },
     };
   }
 
@@ -3121,6 +3674,8 @@ export class DesktopBrowserManager {
       if (wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
     } else if (cmd.direction === "forward") {
       if (wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+    } else if (cmd.direction === "hard_reload" && typeof wc.reloadIgnoringCache === "function") {
+      wc.reloadIgnoringCache();
     } else {
       wc.reload();
     }

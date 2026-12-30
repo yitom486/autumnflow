@@ -86,8 +86,34 @@ interface Window {
       resumeHuman: () => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       getConsole: (tabId?: string) => Promise<import("../shared/browser-types").BrowserConsoleResult>;
       clearConsole: (tabId?: string) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      captureScreenshot?: (
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserScreenshotResult>;
+      pickElement?: (
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserPickedElement | null>;
+      cancelPickElement?: (tabId?: string) => Promise<void>;
+      clearSiteData?: (
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      duplicateTab?: (
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      closeOtherTabs?: (
+        tabId?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      openDownload?: (id: string) => Promise<void>;
+      revealDownload?: (id: string) => Promise<void>;
+      dismissDownload?: (
+        id?: string,
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
+      handleDialog?: (
+        accept: boolean,
+        opts?: { promptText?: string; tabId?: string },
+      ) => Promise<import("../shared/browser-types").BrowserStateSnapshot>;
       onState: (cb: (snapshot: import("../shared/browser-types").BrowserStateSnapshot) => void) => () => void;
       onFindResult?: (cb: (result: import("../shared/browser-types").BrowserFindResult) => void) => () => void;
+      onShortcut?: (cb: (action: import("../shared/browser-types").BrowserShortcutAction) => void) => () => void;
     };
   };
 }

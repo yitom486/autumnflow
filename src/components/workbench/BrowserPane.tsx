@@ -36,6 +36,11 @@ import {
   Minus,
   MessageSquareShare,
   Square,
+  Camera,
+  Crosshair,
+  Download,
+  Eraser,
+  FolderOpen,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { sendDropToComposer } from "@/lib/composer-bridge";
@@ -124,6 +129,10 @@ export const BrowserPane: React.FC = () => {
   const [showAllTabs, setShowAllTabs] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
   const [sentDiagnostics, setSentDiagnostics] = useState(false);
+  const [sentScreenshot, setSentScreenshot] = useState(false);
+  const [pickingElement, setPickingElement] = useState(false);
+  const [sentPickedElement, setSentPickedElement] = useState(false);
+  const [dialogPrompt, setDialogPrompt] = useState("");
   const [recentUrls, setRecentUrls] = useState<string[]>(() => loadRecentUrls());
   const [findOpen, setFindOpen] = useState(false);
   const [findQuery, setFindQuery] = useState("");
@@ -211,10 +220,42 @@ export const BrowserPane: React.FC = () => {
       if (!alive) return;
       setFindResult(result);
     });
+    const offShortcut = api.onShortcut?.((action) => {
+      if (!alive) return;
+      if (action.kind === "focus_url") {
+        requestAnimationFrame(() => {
+          urlInputRef.current?.focus();
+          urlInputRef.current?.select();
+        });
+      } else if (action.kind === "find") {
+        setFindOpen(true);
+        requestAnimationFrame(() => {
+          findInputRef.current?.focus();
+          findInputRef.current?.select();
+        });
+      } else if (action.kind === "new_tab") {
+        void api
+          .open("about:blank", {
+            newTab: true,
+            conversationId: useStudioStore.getState().activeConversationId,
+            cwd: useStudioStore.getState().currentWorkspace,
+          })
+          .then((next) => {
+            if (!alive) return;
+            setState(next);
+            requestAnimationFrame(() => {
+              urlInputRef.current?.focus();
+              urlInputRef.current?.select();
+            });
+          })
+          .catch(() => {});
+      }
+    });
     return () => {
       alive = false;
       off();
       offFind?.();
+      offShortcut?.();
       lastViewportSigRef.current = null;
       void api.setViewport({ visible: false, tabId: null, ownerId }).catch(() => {});
     };
@@ -235,7 +276,12 @@ export const BrowserPane: React.FC = () => {
 
   useEffect(() => {
     setFindResult(null);
+    setPickingElement(false);
   }, [activeTabId]);
+
+  useEffect(() => {
+    setDialogPrompt(activeTab?.pendingDialog?.defaultPrompt ?? "");
+  }, [activeTab?.pendingDialog?.openedAt, activeTab?.pendingDialog?.defaultPrompt]);
 
   const closeFindBar = useCallback(() => {
     setFindOpen(false);
@@ -527,6 +573,79 @@ export const BrowserPane: React.FC = () => {
     } catch {}
   };
 
+  const handleSendScreenshotToChat = async () => {
+    if (!api?.captureScreenshot || !activeTab) return;
+    setErrorMsg(null);
+    try {
+      const shot = await api.captureScreenshot(activeTab.tabId);
+      const bin = atob(shot.base64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const ext = shot.mimeType === "image/png" ? "png" : "jpg";
+      const file = new File([bytes], `browser-${activeTab.tabId}.${ext}`, {
+        type: shot.mimeType,
+      });
+      sendDropToComposer({
+        files: [file],
+        text: `内置浏览器当前页面截图（${shot.url}，${shot.width}×${shot.height}）：`,
+      });
+      setSentScreenshot(true);
+      setTimeout(() => setSentScreenshot(false), 1800);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleElementPicker = async () => {
+    if (!api?.pickElement || !activeTab) return;
+    if (pickingElement) {
+      setPickingElement(false);
+      await api.cancelPickElement?.(activeTab.tabId).catch(() => {});
+      return;
+    }
+    setErrorMsg(null);
+    setPickingElement(true);
+    try {
+      const picked = await api.pickElement(activeTab.tabId);
+      if (picked) {
+        const lines: string[] = [
+          `我在内置浏览器（${picked.url}）点选了页面元素：`,
+          `- Selector: \`${picked.selector}\` (\`<${picked.tag}>\`, ${picked.rect.width}×${picked.rect.height} at ${picked.rect.x},${picked.rect.y})`,
+        ];
+        if (picked.text) lines.push(`- 文本: ${JSON.stringify(picked.text)}`);
+        const attrPairs = Object.entries(picked.attributes);
+        if (attrPairs.length > 0) {
+          lines.push(`- 属性: ${attrPairs.map(([k, v]) => `${k}=${JSON.stringify(v)}`).join(", ")}`);
+        }
+        const stylePairs = Object.entries(picked.styles);
+        if (stylePairs.length > 0) {
+          lines.push(`- 关键样式: ${stylePairs.map(([k, v]) => `${k}: ${v}`).join("; ")}`);
+        }
+        sendDropToComposer({ text: lines.join("\n") });
+        setSentPickedElement(true);
+        setTimeout(() => setSentPickedElement(false), 1800);
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPickingElement(false);
+    }
+  };
+
+  const handleClearSiteData = async () => {
+    if (!api?.clearSiteData || !activeTab) return;
+    setErrorMsg(null);
+    try {
+      const next = await api.clearSiteData(activeTab.tabId);
+      setState(next);
+      setConsoleEntries([]);
+      setNetworkErrors([]);
+      setNetworkRequests([]);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const filteredConsoleEntries = useMemo(() => {
     if (consoleFilter === "network") return [];
     if (consoleFilter === "error") return consoleEntries.filter((e) => e.level === "error");
@@ -623,7 +742,14 @@ export const BrowserPane: React.FC = () => {
     >
       {/* Sub-tabs strip when >= 1 tab in scope or other sessions have open tabs */}
       {(visibleTabs.length > 0 || otherTabs.length > 0) && (
-        <div className="flex h-7 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-muted/30 px-1.5 text-[11px]">
+        <div
+          className="flex h-7 shrink-0 items-center gap-1 overflow-x-auto border-b border-border bg-muted/30 px-1.5 text-[11px]"
+          onDoubleClick={(e) => {
+            if (e.target === e.currentTarget) {
+              void handleOpenUrl("about:blank", true);
+            }
+          }}
+        >
           {visibleTabs.map((tab) => {
             const isSelected = tab.tabId === activeTab?.tabId;
             const isForeign =
@@ -634,6 +760,12 @@ export const BrowserPane: React.FC = () => {
                 role="button"
                 tabIndex={0}
                 onClick={() => void handleSelectTab(tab.tabId)}
+                onAuxClick={(e) => {
+                  if (e.button === 1) {
+                    e.preventDefault();
+                    void api.closeTab(tab.tabId).then(setState).catch(() => {});
+                  }
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" || e.key === " ") {
                     void handleSelectTab(tab.tabId);
@@ -725,13 +857,20 @@ export const BrowserPane: React.FC = () => {
           <button
             type="button"
             disabled={!activeTab}
-            onClick={() =>
+            onClick={(e) =>
               activeTab &&
               void api
-                .navigate(activeTab.loading ? "stop" : "reload", activeTab.tabId)
+                .navigate(
+                  activeTab.loading ? "stop" : e.shiftKey ? "hard_reload" : "reload",
+                  activeTab.tabId,
+                )
                 .then(setState)
             }
-            title={activeTab?.loading ? "停止加载" : "刷新"}
+            title={
+              activeTab?.loading
+                ? "停止加载"
+                : "刷新 (Ctrl+R) · Shift+点击 强制忽略缓存刷新 (Ctrl+Shift+R)"
+            }
             className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground disabled:opacity-35"
           >
             {activeTab?.loading ? (
@@ -873,6 +1012,61 @@ export const BrowserPane: React.FC = () => {
               <Plus className="h-3 w-3" />
             </button>
           </div>
+        )}
+
+        {/* 1-Click Send Screenshot & Pick Element to Chat */}
+        {activeTab && hasRealUrl && api.captureScreenshot && (
+          <button
+            type="button"
+            onClick={() => void handleSendScreenshotToChat()}
+            title="截取当前画面发给左侧对话"
+            className={cn(
+              "rounded-md border border-border p-1.5 transition-colors",
+              sentScreenshot
+                ? "border-success/40 bg-success/10 text-success"
+                : "text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            {sentScreenshot ? <Check className="h-3.5 w-3.5" /> : <Camera className="h-3.5 w-3.5" />}
+          </button>
+        )}
+
+        {activeTab && hasRealUrl && api.pickElement && (
+          <button
+            type="button"
+            onClick={() => void handleToggleElementPicker()}
+            title={
+              pickingElement
+                ? "正在取元素：点击页面任意元素发给对话（再点或按 Esc 取消）"
+                : "点选页面元素（选择器 + 尺寸 + 样式）发给对话"
+            }
+            className={cn(
+              "rounded-md border border-border p-1.5 transition-colors",
+              pickingElement
+                ? "border-primary/40 bg-primary/15 text-primary"
+                : sentPickedElement
+                  ? "border-success/40 bg-success/10 text-success"
+                  : "text-muted-foreground hover:bg-accent hover:text-foreground",
+            )}
+          >
+            {sentPickedElement ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Crosshair className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+
+        {/* Clear Site Cookies / Storage & Hard Reload */}
+        {activeTab && hasRealUrl && api.clearSiteData && (
+          <button
+            type="button"
+            onClick={() => void handleClearSiteData()}
+            title="清理当前站点 Cookie / 缓存并强制刷新"
+            className="hidden md:inline-flex rounded-md border border-border p-1.5 text-muted-foreground hover:bg-accent hover:text-foreground transition-colors"
+          >
+            <Eraser className="h-3.5 w-3.5" />
+          </button>
         )}
 
         {/* Find in Page */}
@@ -1036,6 +1230,53 @@ export const BrowserPane: React.FC = () => {
           >
             <X className="h-3.5 w-3.5" />
           </button>
+        </div>
+      )}
+
+      {/* Pending Native JS Dialog Banner (alert / confirm / prompt) */}
+      {activeTab?.pendingDialog && api.handleDialog && (
+        <div className="flex shrink-0 items-center gap-2 border-b border-primary/30 bg-primary/10 px-3 py-1.5 text-xs text-foreground">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-primary" />
+          <span className="truncate font-medium">
+            页面 {activeTab.pendingDialog.type} 弹窗：{activeTab.pendingDialog.message || "(空内容)"}
+          </span>
+          {activeTab.pendingDialog.type === "prompt" && (
+            <input
+              type="text"
+              value={dialogPrompt}
+              onChange={(e) => setDialogPrompt(e.target.value)}
+              placeholder="输入回复文本…"
+              className="h-6 w-36 rounded border border-border bg-background px-2 text-xs text-foreground outline-none focus:border-ring"
+            />
+          )}
+          <div className="ml-auto flex shrink-0 items-center gap-1.5">
+            {activeTab.pendingDialog.type !== "alert" && (
+              <button
+                type="button"
+                onClick={() =>
+                  void api.handleDialog?.(false, { tabId: activeTab.tabId }).then(setState)
+                }
+                className="rounded-md border border-border bg-background px-2 py-0.5 text-[11px] text-foreground hover:bg-accent"
+              >
+                取消
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() =>
+                void api
+                  .handleDialog?.(true, {
+                    promptText:
+                      activeTab.pendingDialog?.type === "prompt" ? dialogPrompt : undefined,
+                    tabId: activeTab.tabId,
+                  })
+                  .then(setState)
+              }
+              className="rounded-md bg-primary px-2.5 py-0.5 text-[11px] font-medium text-primary-foreground hover:bg-primary/90"
+            >
+              确定
+            </button>
+          </div>
         </div>
       )}
 
@@ -1203,6 +1444,96 @@ export const BrowserPane: React.FC = () => {
           </div>
         ) : null}
       </div>
+
+      {/* Compact Downloads Strip */}
+      {state.downloads && state.downloads.length > 0 && (
+        <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-t border-border bg-muted/30 px-2.5 py-1 text-[11px]">
+          <Download className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          {state.downloads.slice(0, 4).map((dl) => {
+            const pct =
+              dl.totalBytes > 0
+                ? Math.min(100, Math.round((dl.receivedBytes / dl.totalBytes) * 100))
+                : null;
+            return (
+              <div
+                key={dl.id}
+                className="flex shrink-0 items-center gap-1 rounded border border-border bg-background px-2 py-0.5"
+                title={dl.savePath}
+              >
+                <button
+                  type="button"
+                  disabled={dl.state !== "completed"}
+                  onClick={() => void api.openDownload?.(dl.id).catch(() => {})}
+                  className="max-w-40 truncate text-foreground hover:underline disabled:no-underline disabled:opacity-80"
+                >
+                  {dl.filename}
+                </button>
+                <span
+                  className={cn(
+                    "font-mono text-[10px] tabular-nums",
+                    dl.state === "completed"
+                      ? "text-success"
+                      : dl.state === "progressing"
+                        ? "text-primary"
+                        : "text-destructive",
+                  )}
+                >
+                  {dl.state === "completed"
+                    ? "完成"
+                    : dl.state === "progressing"
+                      ? pct !== null
+                        ? `${pct}%`
+                        : "下载中"
+                      : dl.state === "cancelled"
+                        ? "已取消"
+                        : "失败"}
+                </span>
+                {dl.state === "completed" && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => void api.revealDownload?.(dl.id)}
+                      title="在文件管理器中显示"
+                      className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <FolderOpen className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        sendDropToComposer({
+                          text: `浏览器刚下载的文件路径：\`${dl.savePath}\``,
+                        })
+                      }
+                      title="把文件路径发给对话"
+                      className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                    >
+                      <MessageSquareShare className="h-3 w-3" />
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => void api.dismissDownload?.(dl.id).then(setState)}
+                  title="关闭下载记录"
+                  className="rounded p-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                >
+                  <X className="h-2.5 w-2.5" />
+                </button>
+              </div>
+            );
+          })}
+          {state.downloads.length > 1 && (
+            <button
+              type="button"
+              onClick={() => void api.dismissDownload?.().then(setState)}
+              className="ml-auto shrink-0 rounded px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            >
+              清空
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Collapsible Console & Network Diagnostics Drawer */}
       {consoleOpen && activeTab && (

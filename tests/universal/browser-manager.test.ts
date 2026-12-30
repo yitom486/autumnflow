@@ -23,7 +23,10 @@ class MockWebContents extends EventEmitter {
     queueMicrotask(() => this.emit("did-finish-load"));
   });
   readonly reload = vi.fn();
+  readonly reloadIgnoringCache = vi.fn();
   readonly stop = vi.fn();
+  readonly focus = vi.fn();
+  readonly executeJavaScript = vi.fn(async () => null as unknown);
   private devtoolsOpen = false;
   readonly isDevToolsOpened = vi.fn(() => this.devtoolsOpen);
   readonly openDevTools = vi.fn(() => {
@@ -50,12 +53,14 @@ class MockWebContents extends EventEmitter {
   readonly debugger = Object.assign(new EventEmitter(), {
     attach: vi.fn(),
     detach: vi.fn(),
-    sendCommand: vi.fn(async (method: string): Promise<Record<string, unknown>> => {
-      if (method === "Runtime.evaluate") {
-        return { result: { value: this.currentUrl } };
-      }
-      return {};
-    }),
+    sendCommand: vi.fn(
+      async (method: string, _params?: Record<string, unknown>): Promise<Record<string, unknown>> => {
+        if (method === "Runtime.evaluate") {
+          return { result: { value: this.currentUrl } };
+        }
+        return {};
+      },
+    ),
   });
 
   isDestroyed(): boolean {
@@ -107,6 +112,7 @@ class MockBrowserWindow extends EventEmitter {
   zoomFactor = 1;
   readonly webContents = {
     getZoomFactor: () => this.zoomFactor,
+    focus: vi.fn(),
   };
   private contentSize: [number, number] = [1200, 800];
   setTitle = vi.fn();
@@ -135,9 +141,12 @@ class MockBrowserWindow extends EventEmitter {
 const createdViews: MockWebContentsView[] = [];
 const createdWindows: MockBrowserWindow[] = [];
 const mockOpenExternal = vi.fn(async () => {});
+const mockOpenPath = vi.fn(async () => "");
+const mockShowItemInFolder = vi.fn();
 const mockClipboardWriteText = vi.fn();
 
-const mockSession = {
+const mockSessionEmitter = new EventEmitter();
+const mockSession = Object.assign(mockSessionEmitter, {
   getUserAgent: vi.fn(
     () =>
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) autumnflow/0.3.22 Chrome/152.0.7977.130 Electron/44.4.3 Safari/537.36",
@@ -145,12 +154,15 @@ const mockSession = {
   setUserAgent: vi.fn(),
   setPermissionRequestHandler: vi.fn(),
   setPermissionCheckHandler: vi.fn(),
-};
+  clearStorageData: vi.fn(async () => {}),
+  clearCache: vi.fn(async () => {}),
+});
 const mockApp = {
   name: "autumnflow",
   userAgentFallback:
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) autumnflow/0.3.22 Chrome/152.0.7977.130 Electron/44.4.3 Safari/537.36",
   getLocale: vi.fn(() => "zh-CN"),
+  getPath: vi.fn(() => os.tmpdir()),
 };
 
 vi.mock("electron", () => ({
@@ -170,6 +182,8 @@ vi.mock("electron", () => ({
   },
   shell: {
     openExternal: mockOpenExternal,
+    openPath: mockOpenPath,
+    showItemInFolder: mockShowItemInFolder,
   },
   session: {
     fromPartition: vi.fn(() => mockSession),
@@ -189,14 +203,26 @@ const {
   buildAcceptLanguages,
   parsePopupWindowFeatures,
 } = await import("../../desktop/browser-manager");
+const {
+  CDP_MODIFIER_CONTROL,
+  CDP_MODIFIER_META,
+  CDP_MODIFIER_SHIFT,
+  matchBrowserShortcut,
+  parseKeyChord,
+} = await import("../../desktop/browser/keyboard");
 
 describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)", () => {
   beforeEach(() => {
     createdViews.length = 0;
     createdWindows.length = 0;
+    mockSessionEmitter.removeAllListeners();
     mockSession.setUserAgent.mockClear();
     mockSession.setPermissionRequestHandler.mockClear();
     mockSession.setPermissionCheckHandler.mockClear();
+    mockSession.clearStorageData.mockClear();
+    mockSession.clearCache.mockClear();
+    mockOpenPath.mockClear();
+    mockShowItemInFolder.mockClear();
     mockApp.userAgentFallback =
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) autumnflow/0.3.22 Chrome/152.0.7977.130 Electron/44.4.3 Safari/537.36";
   });
@@ -1244,6 +1270,201 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       // Closing parent tab destroys tracked child popup window
       manager.uiCloseTab("btab-1");
       expect(fakePopupWin.destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.dispose();
+    }
+  });
+
+  it("supports Wave 1 keyboard chords, in-page shortcuts, downloads, site-data clear, picker, drag, and JS dialogs", async () => {
+    expect(parseKeyChord("Control+a")).toMatchObject({
+      key: "a",
+      code: "KeyA",
+      modifiers: CDP_MODIFIER_CONTROL,
+    });
+    expect(parseKeyChord("Meta+Shift+k")).toMatchObject({
+      key: "K",
+      code: "KeyK",
+      modifiers: CDP_MODIFIER_META | CDP_MODIFIER_SHIFT,
+    });
+    expect(parseKeyChord("Shift+Tab")).toMatchObject({
+      key: "Tab",
+      code: "Tab",
+      modifiers: CDP_MODIFIER_SHIFT,
+    });
+    expect(
+      matchBrowserShortcut(
+        { type: "keyDown", key: "r", control: true, meta: false, alt: false, shift: true },
+        false,
+      ),
+    ).toBe("hard_reload");
+    expect(
+      matchBrowserShortcut(
+        { type: "keyDown", key: "l", control: true, meta: false, alt: false, shift: false },
+        false,
+      ),
+    ).toBe("focus_url");
+
+    const win = new MockBrowserWindow();
+    const shortcuts: Array<{ kind: string; tabId: string }> = [];
+    const manager = new DesktopBrowserManager(
+      {
+        getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+        broadcastState: () => {},
+        notifyAgentOpenedBrowser: () => {},
+        broadcastShortcut: (action) => shortcuts.push(action),
+      },
+      { sweepIntervalMs: 0 },
+    );
+
+    try {
+      await manager.executeCommand({
+        action: "open",
+        url: "http://localhost:5173/board",
+        conversationId: 40,
+      });
+      const view = createdViews[0]!;
+      const sendCdp = view.webContents.debugger.sendCommand;
+
+      // 1. In-page before-input-event shortcuts (Ctrl+L broadcasts, Ctrl+Shift+R hard reloads)
+      const prevent1 = vi.fn();
+      view.webContents.emit(
+        "before-input-event",
+        { preventDefault: prevent1 },
+        { type: "keyDown", key: "l", control: true, meta: false, alt: false, shift: false },
+      );
+      expect(prevent1).toHaveBeenCalledTimes(1);
+      expect(shortcuts).toEqual([{ kind: "focus_url", tabId: "btab-1" }]);
+
+      const prevent2 = vi.fn();
+      view.webContents.emit(
+        "before-input-event",
+        { preventDefault: prevent2 },
+        { type: "keyDown", key: "R", control: true, meta: false, alt: false, shift: true },
+      );
+      expect(prevent2).toHaveBeenCalledTimes(1);
+      expect(view.webContents.reloadIgnoringCache).toHaveBeenCalledTimes(1);
+
+      // 2. Downloads tracking via session will-download
+      const fakeDlItem = Object.assign(new EventEmitter(), {
+        getFilename: () => "export.csv",
+        getURL: () => "http://localhost:5173/export.csv",
+        getTotalBytes: () => 1000,
+        getReceivedBytes: () => 1000,
+        setSavePath: vi.fn(),
+      });
+      mockSessionEmitter.emit("will-download", {}, fakeDlItem, view.webContents);
+      fakeDlItem.emit("done", {}, "completed");
+      const dlState = manager.getState().downloads ?? [];
+      expect(dlState).toHaveLength(1);
+      expect(dlState[0]).toMatchObject({
+        tabId: "btab-1",
+        filename: "export.csv",
+        state: "completed",
+      });
+      await manager.uiOpenDownload(dlState[0]!.id);
+      expect(mockOpenPath).toHaveBeenCalledTimes(1);
+      manager.uiRevealDownload(dlState[0]!.id);
+      expect(mockShowItemInFolder).toHaveBeenCalledTimes(1);
+      manager.uiDismissDownload(dlState[0]!.id);
+      expect(manager.getState().downloads).toHaveLength(0);
+
+      // 3. Modifier chord via browser_press
+      sendCdp.mockClear();
+      await manager.executeCommand({
+        action: "press",
+        key: "Control+a",
+        conversationId: 40,
+      });
+      expect(sendCdp).toHaveBeenCalledWith(
+        "Input.dispatchKeyEvent",
+        expect.objectContaining({
+          type: "rawKeyDown",
+          key: "a",
+          code: "KeyA",
+          modifiers: CDP_MODIFIER_CONTROL,
+        }),
+      );
+
+      // 4. browser_drag dispatches mousePressed -> mouseMoved steps -> mouseReleased
+      sendCdp.mockImplementation(async (method: string, params?: Record<string, unknown>) => {
+        if (method === "Runtime.evaluate") {
+          const expr = String(params?.expression || "");
+          if (expr.includes("#card-1")) return { result: { value: { x: 100, y: 120, w: 80, h: 40 } } };
+          if (expr.includes("#col-2")) return { result: { value: { x: 400, y: 220, w: 200, h: 300 } } };
+        }
+        return {};
+      });
+      const dragRes = await manager.executeCommand({
+        action: "drag",
+        fromSelector: "#card-1",
+        toSelector: "#col-2",
+        steps: 3,
+        conversationId: 40,
+      });
+      expect(dragRes).toMatchObject({
+        ok: true,
+        value: { from: { x: 100, y: 120 }, to: { x: 400, y: 220 } },
+      });
+      const mouseTypes = sendCdp.mock.calls
+        .filter((c) => c[0] === "Input.dispatchMouseEvent")
+        .map((c) => (c[1] as { type?: string })?.type);
+      expect(mouseTypes[0]).toBe("mouseMoved");
+      expect(mouseTypes[1]).toBe("mousePressed");
+      expect(mouseTypes[mouseTypes.length - 1]).toBe("mouseReleased");
+
+      // 5. JS dialog capture -> blocks eval until browser_dialog handles it
+      view.webContents.debugger.emit("message", {}, "Page.javascriptDialogOpening", {
+        type: "confirm",
+        message: "确认删除该记录？",
+        url: "http://localhost:5173/board",
+      });
+      expect(manager.getState().tabs[0]?.pendingDialog).toMatchObject({
+        type: "confirm",
+        message: "确认删除该记录？",
+      });
+      await expect(
+        manager.executeCommand({
+          action: "eval",
+          expression: "1+1",
+          conversationId: 40,
+        }),
+      ).rejects.toThrow("browser_dialog");
+
+      const dlgRes = await manager.executeCommand({
+        action: "dialog",
+        accept: true,
+        conversationId: 40,
+      });
+      expect(dlgRes).toMatchObject({ ok: true, value: { accepted: true } });
+      expect(sendCdp).toHaveBeenCalledWith("Page.handleJavaScriptDialog", { accept: true });
+      expect(manager.getState().tabs[0]?.pendingDialog).toBeNull();
+
+      // 6. Clear site data, duplicate tab, close other tabs, and element picker
+      await manager.uiClearSiteData("btab-1");
+      expect(mockSession.clearStorageData).toHaveBeenCalledWith(
+        expect.objectContaining({ origin: "http://localhost:5173" }),
+      );
+      expect(mockSession.clearCache).toHaveBeenCalledTimes(1);
+
+      view.webContents.executeJavaScript.mockResolvedValueOnce({
+        tag: "button",
+        selector: "#save-btn",
+        text: "保存",
+        rect: { x: 10, y: 20, width: 88, height: 32 },
+        styles: { display: "inline-flex" },
+        attributes: { id: "save-btn" },
+      });
+      const picked = await manager.uiPickElement("btab-1");
+      expect(picked).toMatchObject({
+        tabId: "btab-1",
+        selector: "#save-btn",
+        tag: "button",
+      });
+
+      const dupState = await manager.uiDuplicateTab("btab-1");
+      expect(dupState.tabs).toHaveLength(2);
+      const afterCloseOthers = manager.uiCloseOtherTabs("btab-1");
+      expect(afterCloseOthers.tabs.map((t) => t.tabId)).toEqual(["btab-1"]);
     } finally {
       manager.dispose();
     }

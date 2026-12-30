@@ -166,10 +166,24 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   },
   {
     name: "browser_press",
-    title: "发送键盘按键",
-    summary: "向当前页面发送 Enter / Escape / Tab / 方向键等按键",
+    title: "发送键盘按键或组合键",
+    summary: "向当前页面发送单键或修饰组合键（如 Control+a、Shift+Tab、Meta+k）",
     description:
-      "【发送按键】向内置浏览器当前焦点发送按键事件（如 Enter、Escape、Tab、Backspace、ArrowDown、ArrowUp、PageDown、Space）。",
+      "【发送按键/组合键】向内置浏览器当前焦点发送单键（Enter、Escape、Tab、Backspace、方向键、F1–F12、Space）或组合键（如 Control+a、Control+c、Control+v、Shift+Tab、Meta+k、Alt+ArrowLeft）。",
+  },
+  {
+    name: "browser_drag",
+    title: "拖拽网页元素",
+    summary: "将指定元素平滑拖拽到目标元素位置（用于排序、看板、画布）",
+    description:
+      "【拖拽元素】按起点（fromRef / fromSelector）与终点（toRef / toSelector）执行平滑鼠标拖拽，适用于列表排序、看板卡片拖放与滑块/画布组件调试（严禁用于绕过验证码）。",
+  },
+  {
+    name: "browser_dialog",
+    title: "处理网页原生弹窗",
+    summary: "接受或取消页面的 alert / confirm / prompt / beforeunload 弹窗",
+    description:
+      "【JS 弹窗处理】接受（accept: true）或取消（accept: false）当前页面弹出的原生 alert / confirm / prompt / beforeunload 对话框，并可为 prompt 填入文本，防止模态弹窗阻塞后续自动化。",
   },
   {
     name: "browser_scroll",
@@ -181,9 +195,9 @@ export const STUDIO_UI_TOOLS: StudioToolDescriptor[] = [
   {
     name: "browser_navigate",
     title: "浏览器导航",
-    summary: "后退、前进或刷新当前网页",
+    summary: "后退、前进、刷新或强制忽略缓存硬刷新当前网页",
     description:
-      "【页面导航】控制内置浏览器执行 back（后退）、forward（前进）或 reload（刷新）。",
+      "【页面导航】控制内置浏览器执行 back（后退）、forward（前进）、reload（刷新）或 hard_reload（忽略缓存硬刷新）。",
   },
   {
     name: "browser_console",

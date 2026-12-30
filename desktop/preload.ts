@@ -85,8 +85,10 @@ contextBridge.exposeInMainWorld("autumnflow", {
         cwd?: string | null;
       },
     ): Promise<unknown> => ipcRenderer.invoke("browser:open", url, opts),
-    navigate: (direction: "back" | "forward" | "reload" | "stop", tabId?: string): Promise<unknown> =>
-      ipcRenderer.invoke("browser:navigate", direction, tabId),
+    navigate: (
+      direction: "back" | "forward" | "reload" | "hard_reload" | "stop",
+      tabId?: string,
+    ): Promise<unknown> => ipcRenderer.invoke("browser:navigate", direction, tabId),
     toggleDevTools: (tabId?: string): Promise<unknown> =>
       ipcRenderer.invoke("browser:toggleDevTools", tabId),
     setZoom: (zoomFactor: number, tabId?: string): Promise<unknown> =>
@@ -111,6 +113,28 @@ contextBridge.exposeInMainWorld("autumnflow", {
     resumeHuman: (): Promise<unknown> => ipcRenderer.invoke("browser:resumeHuman"),
     getConsole: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:getConsole", tabId),
     clearConsole: (tabId?: string): Promise<unknown> => ipcRenderer.invoke("browser:clearConsole", tabId),
+    captureScreenshot: (tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:captureScreenshot", tabId),
+    pickElement: (tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:pickElement", tabId),
+    cancelPickElement: (tabId?: string): Promise<void> =>
+      ipcRenderer.invoke("browser:cancelPickElement", tabId),
+    clearSiteData: (tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:clearSiteData", tabId),
+    duplicateTab: (tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:duplicateTab", tabId),
+    closeOtherTabs: (tabId?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:closeOtherTabs", tabId),
+    openDownload: (id: string): Promise<void> =>
+      ipcRenderer.invoke("browser:openDownload", id),
+    revealDownload: (id: string): Promise<void> =>
+      ipcRenderer.invoke("browser:revealDownload", id),
+    dismissDownload: (id?: string): Promise<unknown> =>
+      ipcRenderer.invoke("browser:dismissDownload", id),
+    handleDialog: (
+      accept: boolean,
+      opts?: { promptText?: string; tabId?: string },
+    ): Promise<unknown> => ipcRenderer.invoke("browser:handleDialog", accept, opts),
     onState: (cb: (snapshot: unknown) => void): (() => void) => {
       const h = (_: unknown, snapshot: unknown) => cb(snapshot);
       ipcRenderer.on("browser:state", h);
@@ -120,6 +144,11 @@ contextBridge.exposeInMainWorld("autumnflow", {
       const h = (_: unknown, result: unknown) => cb(result);
       ipcRenderer.on("browser:findResult", h);
       return () => ipcRenderer.removeListener("browser:findResult", h);
+    },
+    onShortcut: (cb: (action: unknown) => void): (() => void) => {
+      const h = (_: unknown, action: unknown) => cb(action);
+      ipcRenderer.on("browser:shortcut", h);
+      return () => ipcRenderer.removeListener("browser:shortcut", h);
     },
   },
 });
