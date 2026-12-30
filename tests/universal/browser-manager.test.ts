@@ -137,7 +137,24 @@ const createdWindows: MockBrowserWindow[] = [];
 const mockOpenExternal = vi.fn(async () => {});
 const mockClipboardWriteText = vi.fn();
 
+const mockSession = {
+  getUserAgent: vi.fn(
+    () =>
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) autumnflow/0.3.22 Chrome/152.0.7977.130 Electron/44.4.3 Safari/537.36",
+  ),
+  setUserAgent: vi.fn(),
+  setPermissionRequestHandler: vi.fn(),
+  setPermissionCheckHandler: vi.fn(),
+};
+const mockApp = {
+  name: "autumnflow",
+  userAgentFallback:
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) autumnflow/0.3.22 Chrome/152.0.7977.130 Electron/44.4.3 Safari/537.36",
+  getLocale: vi.fn(() => "zh-CN"),
+};
+
 vi.mock("electron", () => ({
+  app: mockApp,
   BrowserWindow: MockBrowserWindow,
   WebContentsView: class extends MockWebContentsView {
     constructor() {
@@ -155,7 +172,7 @@ vi.mock("electron", () => ({
     openExternal: mockOpenExternal,
   },
   session: {
-    fromPartition: vi.fn(() => ({})),
+    fromPartition: vi.fn(() => mockSession),
   },
   nativeImage: {
     createFromBuffer: vi.fn(() => ({
@@ -166,12 +183,22 @@ vi.mock("electron", () => ({
   },
 }));
 
-const { DesktopBrowserManager } = await import("../../desktop/browser-manager");
+const {
+  DesktopBrowserManager,
+  sanitizeDesktopUserAgent,
+  buildAcceptLanguages,
+  parsePopupWindowFeatures,
+} = await import("../../desktop/browser-manager");
 
 describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)", () => {
   beforeEach(() => {
     createdViews.length = 0;
     createdWindows.length = 0;
+    mockSession.setUserAgent.mockClear();
+    mockSession.setPermissionRequestHandler.mockClear();
+    mockSession.setPermissionCheckHandler.mockClear();
+    mockApp.userAgentFallback =
+      "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) autumnflow/0.3.22 Chrome/152.0.7977.130 Electron/44.4.3 Safari/537.36";
   });
 
   it("isolates background conversation tabs without hijacking the active docked view or closing foreign tabs", async () => {
@@ -1073,6 +1100,152 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
     } finally {
       manager.dispose();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("sanitizes Electron UA, allows sandboxed window.open popups, guards permissions, and detaches CDP on request_human", async () => {
+    expect(
+      sanitizeDesktopUserAgent(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 autumnflow/0.3.22 Chrome/152.0.7977.130 Electron/44.4.3 Safari/537.36",
+        "autumnflow",
+      ),
+    ).toBe("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/152.0.7977.130 Safari/537.36");
+    expect(buildAcceptLanguages("zh-CN")).toBe("zh-CN,zh,en-US,en");
+    expect(buildAcceptLanguages("en-US")).toBe("en-US,en");
+    expect(
+      parsePopupWindowFeatures({
+        url: "https://oauth.example.com/auth",
+        disposition: "new-window",
+        features: "width=460,height=620,popup=yes",
+      }),
+    ).toEqual({ isPopup: true, width: 460, height: 620 });
+    expect(
+      parsePopupWindowFeatures({
+        url: "https://docs.example.com/guide",
+        disposition: "foreground-tab",
+        features: "",
+      }),
+    ).toEqual({ isPopup: false, width: 520, height: 680 });
+
+    const win = new MockBrowserWindow();
+    const manager = new DesktopBrowserManager(
+      {
+        getHostWindow: () => win as unknown as import("electron").BrowserWindow,
+        broadcastState: () => {},
+        notifyAgentOpenedBrowser: () => {},
+      },
+      { sweepIntervalMs: 0 },
+    );
+
+    try {
+      await manager.executeCommand({
+        action: "open",
+        url: "https://example.com/",
+        conversationId: 33,
+      });
+      const view = createdViews[0]!;
+
+      // 1. Session configured once with clean Chromium UA, clean locale list, and safe permission handler
+      expect(mockSession.setUserAgent).toHaveBeenCalledWith(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.7977.130 Safari/537.36",
+        "zh-CN,zh,en-US,en",
+      );
+      expect(mockApp.userAgentFallback).not.toContain("Electron/");
+      expect(mockApp.userAgentFallback).not.toContain("autumnflow/");
+
+      const permHandler = mockSession.setPermissionRequestHandler.mock.calls[0]?.[0] as
+        | ((wc: unknown, perm: string, cb: (ok: boolean) => void) => void)
+        | undefined;
+      expect(permHandler).toBeDefined();
+      const results: Record<string, boolean> = {};
+      for (const perm of ["storage-access", "clipboard-sanitized-write", "fullscreen", "geolocation", "media"]) {
+        permHandler?.(view.webContents, perm, (ok) => {
+          results[perm] = ok;
+        });
+      }
+      expect(results).toEqual({
+        "storage-access": true,
+        "clipboard-sanitized-write": true,
+        fullscreen: true,
+        geolocation: false,
+        media: false,
+      });
+
+      // 2. setWindowOpenHandler allows sandboxed popup windows (including about:blank),
+      // opens regular target=_blank links as tabs, and blocks dangerous schemes.
+      const windowOpenHandler = view.webContents.setWindowOpenHandler.mock.calls[0]?.[0] as
+        | ((details: { url: string; disposition: string; features: string }) => {
+            action: string;
+            overrideBrowserWindowOptions?: {
+              width?: number;
+              height?: number;
+              webPreferences?: { sandbox?: boolean; contextIsolation?: boolean; nodeIntegration?: boolean };
+            };
+          })
+        | undefined;
+      expect(windowOpenHandler).toBeDefined();
+
+      const popupDecision = windowOpenHandler!({
+        url: "https://auth.example.com/verify",
+        disposition: "new-window",
+        features: "width=480,height=640",
+      });
+      expect(popupDecision.action).toBe("allow");
+      expect(popupDecision.overrideBrowserWindowOptions).toMatchObject({
+        width: 480,
+        height: 640,
+        webPreferences: { sandbox: true, contextIsolation: true, nodeIntegration: false },
+      });
+
+      const blankPopupDecision = windowOpenHandler!({
+        url: "",
+        disposition: "foreground-tab",
+        features: "popup=yes",
+      });
+      expect(blankPopupDecision.action).toBe("allow");
+
+      const blockedDecision = windowOpenHandler!({
+        url: "javascript:alert(1)",
+        disposition: "new-window",
+        features: "width=400,height=400",
+      });
+      expect(blockedDecision.action).toBe("deny");
+
+      const tabDecision = windowOpenHandler!({
+        url: "https://example.com/docs",
+        disposition: "foreground-tab",
+        features: "",
+      });
+      expect(tabDecision.action).toBe("deny");
+      expect(createdViews).toHaveLength(2);
+
+      // 3. did-create-window popup is tracked and destroyed when parent tab closes
+      const fakePopupWc = new MockWebContents();
+      const fakePopupWin = Object.assign(new MockBrowserWindow(), {
+        webContents: fakePopupWc,
+        focus: vi.fn(),
+      });
+      view.webContents.emit("did-create-window", fakePopupWin);
+      expect(fakePopupWin.focus).toHaveBeenCalledTimes(1);
+      expect(fakePopupWc.setUserAgent).toHaveBeenCalledWith(
+        expect.not.stringContaining("Electron/"),
+      );
+
+      // 4. browser_request_human detaches CDP debugger cleanly for human takeover
+      view.webContents.debugger.detach.mockClear();
+      await manager.executeCommand({
+        action: "request_human",
+        tabId: "btab-1",
+        reason: "请完成页面安全验证",
+        conversationId: 33,
+      });
+      expect(view.webContents.debugger.detach).toHaveBeenCalledTimes(1);
+
+      // Closing parent tab destroys tracked child popup window
+      manager.uiCloseTab("btab-1");
+      expect(fakePopupWin.destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.dispose();
     }
   });
 });

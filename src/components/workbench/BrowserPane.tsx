@@ -1046,6 +1046,17 @@ export const BrowserPane: React.FC = () => {
           <span className="flex-1 truncate">
             需要你手动操作：{state.pauseReason || "请直接在下方页面中完成登录或验证"}
           </span>
+          {activeTab && !activeTab.poppedOut && (
+            <button
+              type="button"
+              onClick={() => void api.togglePopout(activeTab.tabId).then(setState)}
+              title="弹出到独立大窗口完成登录或验证"
+              className="flex shrink-0 items-center gap-1 rounded-md border border-border bg-background/80 px-2 py-1 text-[11px] text-foreground hover:bg-accent"
+            >
+              <ExternalLink className="h-3 w-3" />
+              <span>独立窗口</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void api.resumeHuman().then(setState)}

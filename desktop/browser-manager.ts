@@ -8,8 +8,8 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { BrowserWindow, Menu, WebContentsView, clipboard, nativeImage, session, shell } from "electron";
-import type { MenuItemConstructorOptions, WebContents } from "electron";
+import { app, BrowserWindow, Menu, WebContentsView, clipboard, nativeImage, session, shell } from "electron";
+import type { HandlerDetails, MenuItemConstructorOptions, Session, WebContents } from "electron";
 import WebSocket from "ws";
 import {
   BROWSER_VIEWPORT_PROFILES,
@@ -57,7 +57,80 @@ const DEFAULT_SCREENSHOT_CDP_TIMEOUT_MS = 15_000;
 const REPAINT_RESTORE_DELAY_MS = 24;
 const DEFAULT_POPOUT_WIDTH = 1160;
 const DEFAULT_POPOUT_HEIGHT = 780;
+const DEFAULT_POPUP_WIDTH = 520;
+const DEFAULT_POPUP_HEIGHT = 680;
 const API_RESOURCE_TYPES = new Set(["Fetch", "XHR", "Document"]);
+const ALLOWED_BROWSER_PERMISSIONS = new Set([
+  "clipboard-read",
+  "clipboard-sanitized-write",
+  "fullscreen",
+  "pointerLock",
+  "storage-access",
+  "top-level-storage-access",
+]);
+
+/** Strip Electron / app-name identifiers from the embedded browser's default User-Agent
+ *  so OAuth providers and standard web apps recognize it as a standard Chromium browser. */
+export function sanitizeDesktopUserAgent(rawUa: string, appName?: string): string {
+  let cleaned = rawUa
+    .replace(/\s*Electron\/[^\s]+/gi, "")
+    .replace(/\s+autumnflow(?:-[^\s/]*)?\/[^\s]+/gi, "");
+  if (appName && appName.trim()) {
+    const escaped = appName.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    cleaned = cleaned.replace(new RegExp(`\\s+${escaped}\\/[^\\s]+`, "gi"), "");
+  }
+  return cleaned.replace(/\s{2,}/g, " ").trim();
+}
+
+/** Build a clean comma-separated language list for Electron's `session.setUserAgent`.
+ *  Electron/Chromium appends `;q=` weights automatically; passing `;q=` would double them. */
+export function buildAcceptLanguages(locale?: string): string {
+  const normalized = (locale || "").trim().replace(/_/g, "-");
+  if (!normalized) return "zh-CN,zh,en-US,en";
+  const tags: string[] = [normalized];
+  const base = normalized.split("-")[0];
+  if (base && base.toLowerCase() !== normalized.toLowerCase()) {
+    tags.push(base);
+  }
+  if (!tags.some((t) => t.toLowerCase() === "en-us")) tags.push("en-US");
+  if (!tags.some((t) => t.toLowerCase() === "en")) tags.push("en");
+  return tags.join(",");
+}
+
+export interface ParsedPopupFeatures {
+  isPopup: boolean;
+  width: number;
+  height: number;
+}
+
+/** Detect whether `window.open` is requesting a popup dialog (OAuth, login, verification)
+ *  rather than a regular new tab, and extract clamped popup dimensions. */
+export function parsePopupWindowFeatures(
+  details: Pick<HandlerDetails, "url" | "disposition" | "features">,
+): ParsedPopupFeatures {
+  const rawUrl = (details.url || "").trim();
+  const features = details.features || "";
+  const isBlankPopup = rawUrl === "" || rawUrl === "about:blank";
+  const hasFeatureHints =
+    /\b(popup|width|height|left|top|innerwidth|innerheight|menubar|toolbar|location|status)\b/i.test(
+      features,
+    );
+  const isPopup = isBlankPopup || details.disposition === "new-window" || hasFeatureHints;
+
+  const parseDim = (pattern: RegExp, fallback: number, min: number, max: number): number => {
+    const m = pattern.exec(features);
+    if (!m) return fallback;
+    const n = Number.parseInt(m[1] || "", 10);
+    if (!Number.isFinite(n) || n <= 0) return fallback;
+    return Math.max(min, Math.min(n, max));
+  };
+
+  return {
+    isPopup,
+    width: parseDim(/\b(?:inner)?width\s*=\s*(\d+)/i, DEFAULT_POPUP_WIDTH, 360, 1200),
+    height: parseDim(/\b(?:inner)?height\s*=\s*(\d+)/i, DEFAULT_POPUP_HEIGHT, 360, 920),
+  };
+}
 
 interface PendingNetworkRequest {
   url: string;
@@ -100,6 +173,8 @@ interface ManagedTab {
   tabId: string;
   view: WebContentsView;
   popoutWin: BrowserWindow | null;
+  /** Child popup windows opened via `window.open` (OAuth, login, verification dialogs). */
+  popupWindows: Set<BrowserWindow>;
   /** Window whose contentView currently holds `view` as a docked child. */
   attachedWin: BrowserWindow | null;
   /** Last visibility state applied to the docked view (tracks hidden -> visible repaint transitions). */
@@ -238,6 +313,8 @@ export class DesktopBrowserManager {
   private readonly idleTabTtlMs: number;
   private readonly screenshotTimeoutMs: number;
   private readonly now: () => number;
+  private sessionConfigured = false;
+  private configuredDesktopUa = "";
   private tabSeq = 0;
   private activeTabId: string | null = null;
   private pausedForHuman = false;
@@ -325,6 +402,175 @@ export class DesktopBrowserManager {
     this.host.broadcastState(this.getState());
   }
 
+  // ── Session Hygiene & Popup Window Support ──
+
+  private ensureBrowserSessionConfigured(browserSession: Session): void {
+    if (this.sessionConfigured) return;
+    this.sessionConfigured = true;
+
+    const appLike = app as
+      | (typeof app & {
+          name?: string;
+          userAgentFallback?: string;
+          getLocale?: () => string;
+        })
+      | undefined;
+    const sessionLike = browserSession as Session & {
+      getUserAgent?: () => string;
+      setUserAgent?: (ua: string, acceptLanguages?: string) => void;
+      setPermissionRequestHandler?: (
+        handler: ((wc: WebContents, permission: string, callback: (granted: boolean) => void) => void) | null,
+      ) => void;
+      setPermissionCheckHandler?: (
+        handler: ((wc: WebContents | null, permission: string) => boolean) | null,
+      ) => void;
+    };
+
+    const rawSessionUa =
+      typeof sessionLike.getUserAgent === "function"
+        ? sessionLike.getUserAgent()
+        : typeof appLike?.userAgentFallback === "string"
+          ? appLike.userAgentFallback
+          : "";
+    if (rawSessionUa) {
+      const cleanUa = sanitizeDesktopUserAgent(rawSessionUa, appLike?.name);
+      this.configuredDesktopUa = cleanUa;
+      const acceptLanguages = buildAcceptLanguages(
+        typeof appLike?.getLocale === "function" ? appLike.getLocale() : undefined,
+      );
+      if (typeof sessionLike.setUserAgent === "function") {
+        try {
+          sessionLike.setUserAgent(cleanUa, acceptLanguages);
+        } catch {
+          // ignore session transition errors
+        }
+      }
+      if (typeof appLike?.userAgentFallback === "string" && appLike.userAgentFallback) {
+        try {
+          appLike.userAgentFallback = sanitizeDesktopUserAgent(
+            appLike.userAgentFallback,
+            appLike.name,
+          );
+        } catch {
+          // ignore read-only mock properties
+        }
+      }
+    }
+
+    if (typeof sessionLike.setPermissionRequestHandler === "function") {
+      try {
+        sessionLike.setPermissionRequestHandler((_wc, permission, callback) => {
+          callback(ALLOWED_BROWSER_PERMISSIONS.has(permission));
+        });
+      } catch {
+        // ignore if unsupported in mock
+      }
+    }
+
+    if (typeof sessionLike.setPermissionCheckHandler === "function") {
+      try {
+        sessionLike.setPermissionCheckHandler((_wc, permission) =>
+          ALLOWED_BROWSER_PERMISSIONS.has(permission),
+        );
+      } catch {
+        // ignore if unsupported in mock
+      }
+    }
+  }
+
+  private configureWindowOpenAndPopups(
+    tab: ManagedTab,
+    wc: WebContents,
+    browserSession: Session,
+  ): void {
+    wc.setWindowOpenHandler((details) => {
+      const rawUrl = (details.url || "").trim();
+      const isBlank = rawUrl === "" || rawUrl === "about:blank";
+      const parsed = parsePopupWindowFeatures(details);
+
+      if (!isBlank) {
+        const checked = validateBrowserUrl(rawUrl);
+        if (!checked.ok) {
+          return { action: "deny" };
+        }
+        if (!parsed.isPopup) {
+          const child = this.createTab(checked.url, tab.viewportPreset, {
+            conversationId: tab.ownerConversationId,
+            cwd: tab.ownerCwd,
+          });
+          if (!this.hasForeignDockedPane(child.ownerConversationId)) {
+            this.activeTabId = child.tabId;
+          }
+          this.syncDockedAttachment();
+          void child.view.webContents.loadURL(checked.url).catch(() => {});
+          this.emitState();
+          return { action: "deny" };
+        }
+      } else if (!parsed.isPopup) {
+        return { action: "deny" };
+      }
+
+      const ownerWin =
+        tab.popoutWin && !tab.popoutWin.isDestroyed()
+          ? tab.popoutWin
+          : tab.attachedWin && !tab.attachedWin.isDestroyed()
+            ? tab.attachedWin
+            : this.host.getHostWindow();
+
+      return {
+        action: "allow",
+        overrideBrowserWindowOptions: {
+          width: parsed.width,
+          height: parsed.height,
+          minWidth: 340,
+          minHeight: 320,
+          autoHideMenuBar: true,
+          show: true,
+          ...(ownerWin && !ownerWin.isDestroyed() ? { parent: ownerWin } : {}),
+          webPreferences: {
+            session: browserSession,
+            sandbox: true,
+            contextIsolation: true,
+            nodeIntegration: false,
+            spellcheck: false,
+          },
+        },
+      };
+    });
+
+    wc.on("did-create-window", (childWin) => {
+      tab.popupWindows.add(childWin);
+      const childWc = childWin.webContents as WebContents & {
+        setUserAgent?: (ua: string) => void;
+      };
+      const ua = this.targetUserAgentForTab(tab) || this.configuredDesktopUa;
+      if (typeof childWc.setUserAgent === "function" && ua) {
+        try {
+          childWc.setUserAgent(ua);
+        } catch {
+          // ignore
+        }
+      }
+      childWin.webContents.on("will-navigate", (event, navUrl) => {
+        const trimmed = (navUrl || "").trim();
+        if (trimmed && trimmed !== "about:blank" && !validateBrowserUrl(trimmed).ok) {
+          event.preventDefault();
+        }
+      });
+      this.configureWindowOpenAndPopups(tab, childWin.webContents, browserSession);
+      childWin.on("closed", () => {
+        tab.popupWindows.delete(childWin);
+      });
+      try {
+        if (!childWin.isDestroyed()) {
+          childWin.focus();
+        }
+      } catch {
+        // ignore
+      }
+    });
+  }
+
   // ── Tab Lifecycle & Layout ──
 
   private createTab(
@@ -335,6 +581,7 @@ export class DesktopBrowserManager {
   ): ManagedTab {
     const tabId = `btab-${++this.tabSeq}`;
     const browserSession = session.fromPartition(BROWSER_PARTITION);
+    this.ensureBrowserSessionConfigured(browserSession);
     const view = new WebContentsView({
       webPreferences: {
         session: browserSession,
@@ -350,14 +597,28 @@ export class DesktopBrowserManager {
     // when running headlessly before any pane mounts.
     const initialLayout = this.resolveInitialTabLayout(viewport, null, deviceEmulation);
     view.setBounds(initialLayout.bounds);
-    const wcWithUa = view.webContents as WebContents & { getUserAgent?: () => string };
-    const defaultUserAgent =
+    const wcWithUa = view.webContents as WebContents & {
+      getUserAgent?: () => string;
+      setUserAgent?: (ua: string) => void;
+    };
+    const rawTabUa =
       typeof wcWithUa.getUserAgent === "function" ? wcWithUa.getUserAgent() : "";
+    const defaultUserAgent =
+      this.configuredDesktopUa ||
+      (rawTabUa ? sanitizeDesktopUserAgent(rawTabUa, (app as { name?: string } | undefined)?.name) : "");
+    if (defaultUserAgent && rawTabUa && defaultUserAgent !== rawTabUa && typeof wcWithUa.setUserAgent === "function") {
+      try {
+        wcWithUa.setUserAgent(defaultUserAgent);
+      } catch {
+        // ignore
+      }
+    }
 
     const tab: ManagedTab = {
       tabId,
       view,
       popoutWin: null,
+      popupWindows: new Set<BrowserWindow>(),
       attachedWin: null,
       dockedVisible: false,
       lastDockedBounds: null,
@@ -397,22 +658,7 @@ export class DesktopBrowserManager {
     };
 
     const wc = view.webContents;
-    wc.setWindowOpenHandler(({ url }) => {
-      const checked = validateBrowserUrl(url);
-      if (checked.ok) {
-        const child = this.createTab(checked.url, tab.viewportPreset, {
-          conversationId: tab.ownerConversationId,
-          cwd: tab.ownerCwd,
-        });
-        if (!this.hasForeignDockedPane(child.ownerConversationId)) {
-          this.activeTabId = child.tabId;
-        }
-        this.syncDockedAttachment();
-        void child.view.webContents.loadURL(checked.url).catch(() => {});
-        this.emitState();
-      }
-      return { action: "deny" };
-    });
+    this.configureWindowOpenAndPopups(tab, wc, browserSession);
 
     wc.on("did-start-loading", () => {
       tab.loading = true;
@@ -527,6 +773,7 @@ export class DesktopBrowserManager {
   private isTabProtected(tab: ManagedTab): boolean {
     if (tab.dockedVisible) return true;
     if (tab.popoutWin && !tab.popoutWin.isDestroyed()) return true;
+    if (tab.popupWindows.size > 0) return true;
     if (tab.agentControlled || tab.loading) return true;
     if (this.pausedForHuman && this.pauseTabId === tab.tabId) return true;
     return false;
@@ -1901,6 +2148,12 @@ export class DesktopBrowserManager {
       } catch {}
       pop.destroy();
     }
+    for (const popup of [...tab.popupWindows]) {
+      try {
+        if (!popup.isDestroyed()) popup.destroy();
+      } catch {}
+    }
+    tab.popupWindows.clear();
     try {
       if (tab.debuggerAttached && !tab.view.webContents.isDestroyed()) {
         tab.view.webContents.debugger.detach();
@@ -3149,6 +3402,10 @@ export class DesktopBrowserManager {
     tab: ManagedTab,
     cmd: Extract<BrowserCommand, { action: "request_human" }>,
   ): BrowserActionResult {
+    // Detach any active CDP debugger while handing control to the user so interactive login,
+    // 2FA, or human-verification flows run without an attached DevTools session; subsequent
+    // agent commands lazily re-attach on demand.
+    this.resetDebugger(tab);
     if (!this.hasForeignDockedPane(tab.ownerConversationId)) {
       this.activeTabId = tab.tabId;
     }
