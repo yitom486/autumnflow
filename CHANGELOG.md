@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.23] - 2026-12-30
+
+### Added
+- **内置浏览器操作体验与认证弹窗全面升级**：
+  - 支持真正的沙箱 `window.open` 子弹窗（识别 `new-window`、`about:blank` 脚本弹窗及尺寸特性，完整保留 `window.opener` 与 `postMessage` 通道，支持嵌套弹窗与父标签关闭自动回收）；清理内置浏览器会话及子弹窗的标准 Chromium `User-Agent` 与 `Accept-Language`，配置 `storage-access` / 剪贴板 / 全屏等安全权限；`browser_request_human` 交给人手接管时自动卸载已挂载的 CDP 调试器，并在接管横幅新增一键「独立窗口」按钮。
+  - 新增网页获焦后的完整快捷键体系（通过 `before-input-event` 统一接管 `Ctrl/Cmd+L`、`Ctrl/Cmd+F`、`Ctrl/Cmd+T/W`、`Ctrl/Cmd+R`/`F5`、`Ctrl/Cmd+Shift+R` 忽略缓存硬刷新、`Alt+←/→`、`Ctrl/Cmd+=/-/0` 缩放），标签栏支持中键关闭与双击空白新建。
+  - 工具栏新增一键「发截图给对话」（复用原生 `capturePage()` 零 CDP 副作用）与「点选页面元素发给对话」（悬停高亮 DOM 盒模型并提取唯一选择器、尺寸、文本、属性与计算样式）、清理当前站点 Cookie/缓存、刷新按钮 `Shift+点击` 硬刷新，以及 `will-download` 底部紧凑下载管理条（进度、打开文件、目录定位、复制路径发给对话）。
+  - 日志抽屉顶部新增内置浏览器代理状态显示与一键切换「跟随系统代理 ↔ 直连」，「网络」页签支持点击任意请求展开查看响应体并一键发给对话。
+- **Browser MCP 深度自动化与前后端联调能力补齐**：
+  - 新增 `browser_dialog` 与 `Page.javascriptDialogOpening` 防死锁接管（自动捕获 `alert`/`confirm`/`prompt`/`beforeunload` 并在 UI 弹出操作条）、`browser_drag` 平滑拖拽与 `browser_press` 修饰组合键（支持 `Control+a`、`Meta+k`、`Shift+Tab` 等及 Blink 编辑命令与无焦点模拟保护）；`browser_navigate` 补齐 `hard_reload`。
+  - 新增只读工具 `browser_network_body` 按需读取 Fetch/XHR 响应体（自动截断与二进制摘要）；`browser_wait_for` 新增 `urlIncludes` 与 `networkIdle` / `idleMs` 条件；`browser_snapshot` 自动发现并列出子 `Frames`，`snapshot` / `click` / `hover` / `type` / `select` / `eval` 全面支持 `frame` 参数穿透操作子 `iframe`。
+
 ## [0.3.22] - 2026-12-29
 
 ### Added
@@ -839,7 +851,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.22...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.23...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -885,3 +897,4 @@
 [0.3.17]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.17
 [0.3.18]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.18
 [0.3.22]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.22
+[0.3.23]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.23
