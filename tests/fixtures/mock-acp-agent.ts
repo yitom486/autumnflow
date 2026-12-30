@@ -962,7 +962,7 @@ const app = acp
         },
       });
 
-      // 2. Message chunk #1
+      // 2. Message chunk #1 (pre-tool narration — folds into progressText on turn settlement)
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId,
         update: {
@@ -971,19 +971,7 @@ const app = acp
         },
       });
 
-      // 3. Image block verification if present
-      if (imageBlocks.length > 0) {
-        const img = imageBlocks[0];
-        await ctx.client.notify(acp.methods.client.session.update, {
-          sessionId,
-          update: {
-            sessionUpdate: "agent_message_chunk",
-            content: { type: "text", text: `[Verified image mime=${img.mimeType || "unknown"}, dataLength=${(img.data || "").length}] ` },
-          },
-        });
-      }
-
-      // 4. Plan entry
+      // 3. Plan entry
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId,
         update: {
@@ -995,7 +983,7 @@ const app = acp
         },
       });
 
-      // 5. Tool Call (pending)
+      // 4. Tool Call (pending)
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId,
         update: {
@@ -1009,7 +997,7 @@ const app = acp
 
       await new Promise((r) => setTimeout(r, 20));
 
-      // 6. Tool Call Update (completed) with valid ToolCallContent array
+      // 5. Tool Call Update (completed) with valid ToolCallContent array
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId,
         update: {
@@ -1025,7 +1013,17 @@ const app = acp
         },
       });
 
-      // 7. Message chunk #2 (final response text)
+      // 6. Message chunk #2 (final response text, including image verification summary when present)
+      if (imageBlocks.length > 0) {
+        const img = imageBlocks[0];
+        await ctx.client.notify(acp.methods.client.session.update, {
+          sessionId,
+          update: {
+            sessionUpdate: "agent_message_chunk",
+            content: { type: "text", text: `[Verified image mime=${img.mimeType || "unknown"}, dataLength=${(img.data || "").length}] ` },
+          },
+        });
+      }
       await ctx.client.notify(acp.methods.client.session.update, {
         sessionId,
         update: {

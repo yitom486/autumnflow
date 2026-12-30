@@ -1108,11 +1108,17 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
       timeout: 10_000,
     });
     await expect(page.getByText("args/blocks/0/name: missing")).toHaveCount(0);
-    await expect(page.locator('[data-from="assistant"]').last()).toContainText("Verified image", { timeout: 15_000 });
-    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+    const imageReply = page.locator('[data-from="assistant"]').last();
+    await expect(imageReply).toContainText("Verified image", { timeout: 15_000 });
+    await expect(imageReply).toContainText(
       "All stream segments delivered successfully.",
       { timeout: 15_000 },
     );
+    // Settled reply folds pre-tool narration into `阶段推进记录 (已收拢)` and freezes stale `in_progress` plan steps.
+    await expect(imageReply).toContainText("阶段推进记录 (已收拢)");
+    await expect(imageReply.locator('[data-slot="message-body"]')).not.toContainText("Hello from Mock ACP Agent!");
+    await expect(imageReply.locator('[data-slot="execution-plan"] [data-slot="todo-status-spinner"]')).toHaveCount(0);
+    await expect(imageReply.locator('[data-slot="execution-plan"]')).toContainText("已暂停");
 
     // 6. Existing conversation locks its runtime inside agent-chip popover; switching requires starting a new session.
     await page.getByTestId("agent-chip").click();
