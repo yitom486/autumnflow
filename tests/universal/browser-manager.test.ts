@@ -1312,6 +1312,30 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
         false,
       ),
     ).toBe("focus_url");
+    expect(
+      matchBrowserShortcut(
+        { type: "keyDown", key: "r", control: false, meta: true, alt: false, shift: true },
+        true,
+      ),
+    ).toBe("hard_reload");
+    expect(
+      matchBrowserShortcut(
+        { type: "keyDown", key: "l", control: false, meta: true, alt: false, shift: false },
+        true,
+      ),
+    ).toBe("focus_url");
+    expect(
+      matchBrowserShortcut(
+        { type: "keyDown", key: "[", control: false, meta: true, alt: false, shift: false },
+        true,
+      ),
+    ).toBe("back");
+    expect(
+      matchBrowserShortcut(
+        { type: "keyDown", key: "l", control: true, meta: false, alt: false, shift: false },
+        true,
+      ),
+    ).toBeNull();
 
     const win = new MockBrowserWindow();
     const shortcuts: Array<{ kind: string; tabId: string }> = [];
@@ -1334,12 +1358,14 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       const view = createdViews[0]!;
       const sendCdp = view.webContents.debugger.sendCommand;
 
-      // 1. In-page before-input-event shortcuts (Ctrl+L broadcasts, Ctrl+Shift+R hard reloads)
+      // 1. In-page before-input-event shortcuts (Cmd on macOS, Ctrl on Linux/Windows)
+      const isMac = process.platform === "darwin";
+      const primaryMod = { control: !isMac, meta: isMac, alt: false };
       const prevent1 = vi.fn();
       view.webContents.emit(
         "before-input-event",
         { preventDefault: prevent1 },
-        { type: "keyDown", key: "l", control: true, meta: false, alt: false, shift: false },
+        { type: "keyDown", key: "l", ...primaryMod, shift: false },
       );
       expect(prevent1).toHaveBeenCalledTimes(1);
       expect(shortcuts).toEqual([{ kind: "focus_url", tabId: "btab-1" }]);
@@ -1348,7 +1374,7 @@ describe("DesktopBrowserManager (session isolation & WebContentsView lifecycle)"
       view.webContents.emit(
         "before-input-event",
         { preventDefault: prevent2 },
-        { type: "keyDown", key: "R", control: true, meta: false, alt: false, shift: true },
+        { type: "keyDown", key: "R", ...primaryMod, shift: true },
       );
       expect(prevent2).toHaveBeenCalledTimes(1);
       expect(view.webContents.reloadIgnoringCache).toHaveBeenCalledTimes(1);
