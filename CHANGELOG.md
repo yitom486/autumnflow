@@ -12,6 +12,20 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.24] - 2026-12-30
+
+### Added
+- **回答过程自动收拢与主屏精简展示**：
+  - 回合流式输出期间保持实时单调展示中间播报，便于随时观察进展与插话；回合结算时按上游语义自动拆分——识别 Codex 显式 `messagePhase`（`commentary` / `final_answer`）以及其他运行时在非生成式工具调用之前产生的过渡段落，统一收拢进「工作记录 · 阶段推进记录 (已收拢)」，主回复区与「复制最终结论」只保留最终结论（含内联生成式卡片与纯文本多段答复绝不误收拢，中断/取消无结论时自动兜底保留正文）。
+  - 会话导入与历史回放（`foldReplayedUpdatesToEntries`）同步接入同一分段收拢管线。
+
+### Fixed
+- **修复执行计划结束后仍持续旋转及 Codex 计划同步丢状态问题**：
+  - 服务端计划解析器全面兼容 ACP `entries`、Codex `turn/plan/updated`（`plan[].step` 及驼峰 `inProgress` 状态）与 `update_plan` 工具输入，并忽略无数组的 `item/plan/delta` 文本分片防止覆盖清空已有清单，同时随当前进行中步骤自动推进阶段聚焦摘要。
+  - 回合结算与宿主重启恢复新增 `finalizeSettledPlan`，将未完成仍处于 `in_progress` 的步骤如实冻结为 `paused`（`done` / `interrupted`，不误标为已完成）或 `cancelled`（`cancelled` / `error`）；`TodoList` 新增静态 `paused` 态与 `active` 开关（彻底消除历史/已暂停回合的无限旋转与扫光），并修复运行中已完成 100% 计划在回合结束时的自动折叠时机。
+- **修复 macOS 平台浏览器快捷键单元测试**：
+  - 修正内置浏览器 `before-input-event` 单元测试按运行平台发送对应主修饰键（macOS 为 `Cmd`、Linux/Windows 为 `Ctrl`），补齐 macOS 快捷键单测覆盖，恢复三端完整发版构建。
+
 ## [0.3.23] - 2026-12-30
 
 ### Added
