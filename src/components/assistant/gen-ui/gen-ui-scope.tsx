@@ -9,17 +9,21 @@ import React, {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
 import { GenUiScopeProvider } from "@yitom/genui-react/scope";
+import type { GenUiDataSource, GenUiTools } from "@yitom/genui-core";
 import type { GenerativeCardAction, PresentGenUi } from "@/lib/present-result";
 
 export interface GenUiCanvasEntry {
   card: PresentGenUi;
   scopeOverride?: string;
+  tools?: GenUiTools;
+  dataSource?: GenUiDataSource;
   onAction?: (action: GenerativeCardAction) => void | Promise<void>;
 }
 
@@ -27,6 +31,25 @@ export interface GenUiCanvasEntry {
 export class MessageGenUiPatchRegistry {
   private readonly patchHistory = new Map<string, string[]>();
   private readonly patchListeners = new Map<string, Set<() => void>>();
+  private readonly cleanupCallbacks = new Set<() => void>();
+
+  onDispose(fn: () => void): () => void {
+    this.cleanupCallbacks.add(fn);
+    return () => {
+      this.cleanupCallbacks.delete(fn);
+    };
+  }
+
+  dispose(): void {
+    for (const fn of this.cleanupCallbacks) {
+      try {
+        fn();
+      } catch {
+        // ignore cleanup errors on unmount
+      }
+    }
+    this.cleanupCallbacks.clear();
+  }
 
   registerPatchInstance(targetId: string, instanceId: string): () => void {
     let stack = this.patchHistory.get(targetId);
@@ -102,6 +125,12 @@ export const GenUiHostProvider: React.FC<{
   if (!registryRef.current) {
     registryRef.current = new MessageGenUiPatchRegistry();
   }
+  useEffect(() => {
+    const registry = registryRef.current;
+    return () => {
+      registry?.dispose();
+    };
+  }, []);
   const [activeCanvas, setActiveCanvas] = useState<GenUiCanvasEntry | null>(null);
 
   const openCanvas = useCallback((entry: GenUiCanvasEntry) => {

@@ -8,6 +8,7 @@ import {
   GenUiCanvasDialog,
   GenUiToolCard,
 } from "../../src/components/assistant/gen-ui/GenUiCard";
+import { preloadAutumnFlowGenUiComponent } from "../../src/components/assistant/gen-ui/gen-ui-autumnflow-catalog";
 import { GenUiHostProvider } from "../../src/components/assistant/gen-ui/gen-ui-scope";
 import { sanitizeInlineSvg } from "../../src/components/assistant/gen-ui/gen-ui-svg-sanitize";
 import { AcpGenerativeToolCard } from "../../src/components/assistant/toolkit";
@@ -436,6 +437,9 @@ describe("Declarative GenUI rendering & interactions", () => {
         </GenUiHostProvider>,
       );
     });
+    await act(async () => {
+      await vi.dynamicImportSettled();
+    });
 
     // Heatmap + InlineSlider + SvgVisual copy/export buttons
     expect(host.querySelector('[data-slot="gen-ui-heatmap"]')).not.toBeNull();
@@ -694,6 +698,79 @@ describe("Declarative GenUI rendering & interactions", () => {
     });
     expect(host.textContent).toContain("1024 级");
     expect(host.textContent).toContain("63% / 10");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
+
+  it("supports @yitom/genui-react 0.2.0 extension preload, shared reads for the same card and cache isolation between different card IDs", async () => {
+    await preloadAutumnFlowGenUiComponent("Heatmap");
+
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    const fetchStats = vi.fn(async ({ buttonId }: { buttonId: string }) => {
+      await pending;
+      return { summary: buttonId === "cache-a" ? "42 nodes" : "17 nodes" };
+    });
+    const tools = { queries: { fetchStats } };
+    const dataSource = {
+      toolName: "fetchStats",
+      resultKey: "stats",
+      args: { region: "hk" },
+    };
+
+    const makeCard = (id: string, title: string): PresentGenUi => ({
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      id,
+      kind: "gen-ui",
+      title,
+      spec: {
+        root: "stack",
+        elements: {
+          stack: { type: "Stack", children: ["label", "m"] },
+          label: { type: "Text", props: { content: title } },
+          m: { type: "Metric", props: { label: "在线节点", value: "{{stats.summary}}" } },
+        },
+      },
+    });
+
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-020-cache">
+          <GenUiCard result={makeCard("cache-a", "节点看板 A")} tools={tools} dataSource={dataSource} />
+          <GenUiCard result={makeCard("cache-a", "节点看板 A 副本")} tools={tools} dataSource={dataSource} />
+          <GenUiCard result={makeCard("cache-b", "节点看板 B")} tools={tools} dataSource={dataSource} />
+          <GenUiCanvasDialog />
+        </GenUiHostProvider>,
+      );
+    });
+    await act(async () => {
+      finish();
+      await pending;
+    });
+
+    expect(fetchStats.mock.calls.map(([request]) => request.buttonId).sort()).toEqual(["cache-a", "cache-b"]);
+    const cards = host.querySelectorAll("[data-gen-ui-card]");
+    expect(cards).toHaveLength(3);
+    expect(cards[0]!.textContent).toContain("42 nodes");
+    expect(cards[1]!.textContent).toContain("42 nodes");
+    expect(cards[2]!.textContent).toContain("17 nodes");
+
+    // Expanding card A into Wide Canvas Dialog forwards tools/dataSource and reuses the host GenUiQueryCache (0 extra calls).
+    const expandBtn = cards[0]!.querySelector('button[title="在宽画布中展开"]') as HTMLButtonElement | null;
+    expect(expandBtn).not.toBeNull();
+    await act(async () => {
+      expandBtn!.click();
+    });
+    const dialog = document.body.querySelector('[data-slot="dialog-content"]');
+    expect(dialog).not.toBeNull();
+    expect(dialog!.textContent).toContain("42 nodes");
+    expect(fetchStats).toHaveBeenCalledTimes(2);
 
     await act(async () => {
       root.unmount();

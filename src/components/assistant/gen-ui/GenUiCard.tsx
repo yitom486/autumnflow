@@ -1,9 +1,10 @@
 /**
  * AutumnFlow Declarative Generative UI Host Shell powered by `@yitom/genui-react`
- * & `@yitom/genui-core` (0.1.9).
+ * & `@yitom/genui-core` (0.2.0).
  *
  * Bridges AutumnFlow's message host features cleanly onto the standalone package:
- * - 33 built-in components + 14 interactive SVG charts + AutumnFlow extensions (`Heatmap`, BeUI `Slider`, 48KB `SvgVisual` export, option-card `Compare`, Mermaid `Diagram`)
+ * - 33 built-in components + 14 interactive SVG charts + AutumnFlow extensions (lazy `Heatmap` via `createLazyGenUiCatalog`, BeUI `Slider`, 48KB `SvgVisual` export, option-card `Compare`, Mermaid `Diagram`)
+ * - Per-message `GenUiQueryCache` for host `tools` / `dataSource` deduplication across inline cards & Wide Canvas Dialog
  * - 0ms bidirectional `sharedScope` sync across inline cards & Wide Canvas Dialog via `@yitom/genui-react/scope`
  * - `patch_gen_ui` auto-collapse of superseded cards
  * - Auto-repair (`repairGenUiSpec`) + strict calculation diagnostics (`strictComputed`)
@@ -14,7 +15,9 @@ import { ChevronDown, ChevronRight, LayoutGrid, Maximize2 } from "lucide-react";
 import "katex/dist/katex.min.css";
 import {
   GenUiCard as PackageGenUiCard,
+  type GenUiDataSource,
   type GenUiSubmission,
+  type GenUiTools,
   type PresentGenUi as PackagePresentGenUi,
 } from "@yitom/genui-react";
 import { useGenUiScope } from "@yitom/genui-react/scope";
@@ -29,6 +32,7 @@ import {
 import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import {
   GEN_UI_MAX_SUBMIT_BYTES,
+  GenUiQueryCache,
   normalizeGenUiChrome,
   normalizeGenUiSpec,
   repairAndValidateGenUiSpec,
@@ -48,9 +52,31 @@ import {
 import {
   AUTUMNFLOW_FRAMED_TYPES,
   AUTUMNFLOW_GEN_UI_CATALOG,
+  preloadAutumnFlowGenUiExtensions,
   renderAutumnFlowMermaid,
 } from "./gen-ui-autumnflow-catalog";
-import { useGenUiHost, useGenUiSuperseded } from "./gen-ui-scope";
+import {
+  useGenUiHost,
+  useGenUiSuperseded,
+  type MessageGenUiPatchRegistry,
+} from "./gen-ui-scope";
+
+const HOST_QUERY_CACHE_TTL_MS = 30_000;
+const hostQueryCaches = new WeakMap<MessageGenUiPatchRegistry, GenUiQueryCache>();
+
+function getHostQueryCache(registry: MessageGenUiPatchRegistry): GenUiQueryCache {
+  let cache = hostQueryCaches.get(registry);
+  if (!cache) {
+    cache = new GenUiQueryCache(HOST_QUERY_CACHE_TTL_MS, 32);
+    hostQueryCaches.set(registry, cache);
+    const owned = cache;
+    registry.onDispose(() => {
+      owned.clear();
+      hostQueryCaches.delete(registry);
+    });
+  }
+  return cache;
+}
 
 export interface GenUiCardProps {
   result: PresentGenUi;
@@ -58,6 +84,10 @@ export interface GenUiCardProps {
   patchedFromId?: string;
   streaming?: boolean;
   onAction?: (action: GenerativeCardAction) => void | Promise<void>;
+  /** Optional host-configured `0.2.0` read/mutation tools (auto-wired with per-message `GenUiQueryCache`). */
+  tools?: GenUiTools;
+  /** Optional host-only `0.2.0` reactive dataSource binding. */
+  dataSource?: GenUiDataSource;
   /** Override `spec.sharedScope` (used by Wide Canvas Dialog to stay synced with inline card). */
   scopeOverride?: string;
   /** True when rendered inside the Wide Canvas Dialog (disables nested expand button). */
@@ -148,6 +178,8 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
   patchedFromId,
   streaming = false,
   onAction,
+  tools,
+  dataSource,
   scopeOverride,
   inCanvas = false,
   className,
@@ -157,6 +189,18 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
   const instanceId = useId();
   const effectiveOnAction = onAction ?? host.onGenerativeAction;
   const [showSuperseded, setShowSuperseded] = useState(false);
+
+  // Eagerly preload any lazy host extension components (`0.2.0` createLazyGenUiCatalog) referenced in this spec.
+  useEffect(() => {
+    preloadAutumnFlowGenUiExtensions(result.spec);
+  }, [result.spec]);
+
+  // Attach host-owned per-message `GenUiQueryCache` when caller supplies `tools` without a custom cache.
+  const effectiveTools = useMemo<GenUiTools | undefined>(() => {
+    if (!tools) return undefined;
+    if (tools.queryCache) return tools;
+    return { ...tools, queryCache: getHostQueryCache(host.scopeStore) };
+  }, [host.scopeStore, tools]);
 
   // Register `patch_gen_ui` replacement so earlier instances of the same card id collapse cleanly.
   useEffect(() => {
@@ -345,6 +389,8 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
                   host.openCanvas({
                     card: result,
                     scopeOverride: effectiveScope,
+                    tools,
+                    dataSource,
                     onAction: effectiveOnAction,
                   })
                 }
@@ -368,6 +414,8 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
         catalog={AUTUMNFLOW_GEN_UI_CATALOG}
         framedTypes={AUTUMNFLOW_FRAMED_TYPES}
         renderMermaid={renderAutumnFlowMermaid}
+        tools={effectiveTools}
+        dataSource={dataSource}
         zoomable={false}
         renderHeaderActions={renderHeaderActions}
         onSubmit={effectiveOnAction ? handleSubmit : undefined}
@@ -554,6 +602,8 @@ export const GenUiCanvasDialog: React.FC = () => {
             <GenUiCard
               result={{ ...activeCanvas.card, chrome: "bare" }}
               scopeOverride={activeCanvas.scopeOverride}
+              tools={activeCanvas.tools}
+              dataSource={activeCanvas.dataSource}
               onAction={activeCanvas.onAction}
               inCanvas
               className="my-0"

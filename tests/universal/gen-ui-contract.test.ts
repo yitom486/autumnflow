@@ -4,6 +4,8 @@ import { describe, expect, it } from "vitest";
 import {
   GEN_UI_MAX_SVG_BYTES,
   applyGenUiPatch,
+  buildAutumnFlowGenUiPrompt,
+  createAutumnFlowGenUiLibrary,
   normalizeGenUiSpec,
   repairAndValidateGenUiSpec,
   type PresentGenUiSpecEnvelope,
@@ -478,6 +480,31 @@ describe("GenUI safe expression evaluator", () => {
     expect(hasExtendedGenUiExprSyntax("2**bits")).toBe(true);
     expect(hasExtendedGenUiExprSyntax("pct(a, b, 1)")).toBe(true);
     expect(hasExtendedGenUiExprSyntax("workers * 50")).toBe(false);
+  });
+
+  it("prunes extension components from model prompts and validation via @yitom/genui-core 0.2.0", () => {
+    const fullLib = createAutumnFlowGenUiLibrary(["Heatmap"]);
+    const builtinOnlyLib = createAutumnFlowGenUiLibrary([]);
+
+    expect(fullLib.toolDescription).toContain("Heatmap");
+    expect(fullLib.promptFor({ intent: "dashboard", channel: "tool" })).toContain("Heatmap");
+    expect(buildAutumnFlowGenUiPrompt({ intent: "dashboard", channel: "inline" })).toContain(
+      "Heatmap",
+    );
+
+    expect(builtinOnlyLib.toolDescription).not.toContain("Heatmap");
+    expect(builtinOnlyLib.promptFor({ intent: "dashboard", channel: "tool" })).not.toContain(
+      "Heatmap",
+    );
+
+    const hmSpec = normalizeGenUiSpec({
+      root: "h",
+      elements: { h: { type: "Heatmap", props: { values: [[1, 2], [3, 4]] } } },
+    });
+    expect(hmSpec.ok).toBe(true);
+    if (!hmSpec.ok) return;
+    expect(fullLib.validate(hmSpec.value)).toHaveLength(0);
+    expect(builtinOnlyLib.validate(hmSpec.value).length).toBeGreaterThan(0);
   });
 });
 

@@ -11,6 +11,10 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+- **升级至 `@yitom/genui-core@0.2.0` 与 `@yitom/genui-react@0.2.0`**：
+  - 接入宿主扩展按需配置与模型提示词自动裁剪：`shared/gen-ui.ts` 导出 `selectGenUiDefinitions`、`createAutumnFlowGenUiLibrary` 与 `buildAutumnFlowGenUiPrompt`，`present_gen_ui` MCP 工具说明改为自动派生自 `AUTUMNFLOW_GEN_UI_LIBRARY.toolDescription`，消除手工同步清单。
+  - `Heatmap` 扩展组件抽离为独立懒加载 chunk（`createLazyGenUiCatalog` + `preloadAutumnFlowGenUiExtensions`），主 GenUI 卡片加载时不阻塞首屏，命中热力图时自动预加载与并发去重。
+  - 接入单消息级 `GenUiQueryCache` 请求复用与宽画布 `tools` / `dataSource` 透传：同卡展开宽画布或重复查询直接命中缓存且不同卡 ID 严格隔离，随消息宿主卸载自动清理。
 
 ### Fixed
 - **根治 Linux 系统包（deb/rpm/pacman）「重启并更新」窗口消失不重启问题**：

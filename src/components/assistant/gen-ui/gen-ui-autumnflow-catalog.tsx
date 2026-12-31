@@ -14,15 +14,21 @@ import React, { Suspense, lazy } from "react";
 import { Check, XCircle } from "lucide-react";
 import {
   DEFAULT_GEN_UI_CATALOG,
+  createLazyGenUiCatalog,
   type GenUiCatalog,
   type GenUiComponentProps,
 } from "@yitom/genui-react";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { InlineSlider } from "@/components/motion/range-slider-inline";
+import {
+  AUTUMNFLOW_GEN_UI_LIBRARY,
+  type AutumnFlowGenUiExtensionName,
+  type GenUiSpec,
+} from "../../../../shared/gen-ui";
 import { resolveGenUiValue } from "../../../../shared/gen-ui-expr";
 import { asArray, asNum, asRecord, asStr } from "./gen-ui-primitives";
-import { HeatmapView, SvgVisualView } from "./gen-ui-visuals";
+import { SvgVisualView } from "./gen-ui-visuals";
 
 const AcpMermaidDiagram = lazy(() => import("../AcpMermaidDiagram"));
 
@@ -41,30 +47,6 @@ export function renderAutumnFlowMermaid(source: string): React.ReactNode {
   );
 }
 
-function resolveDeepWithExtendedExpr(
-  value: unknown,
-  scope: Record<string, unknown>,
-  options?: { escapeXml?: boolean },
-  depth = 0,
-): unknown {
-  if (depth > 8) return value;
-  if (typeof value === "string") {
-    return resolveGenUiValue(value, scope, options);
-  }
-  if (Array.isArray(value)) {
-    return value.map((item) => resolveDeepWithExtendedExpr(item, scope, options, depth + 1));
-  }
-  const rec = asRecord(value);
-  if (rec) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(rec)) {
-      out[k] = resolveDeepWithExtendedExpr(v, scope, options, depth + 1);
-    }
-    return out;
-  }
-  return value;
-}
-
 function resolveStr(
   raw: unknown,
   scope: Record<string, unknown>,
@@ -76,13 +58,32 @@ function resolveStr(
   return asStr(raw, fallback);
 }
 
-const AutumnFlowHeatmapComp: React.FC<GenUiComponentProps> = ({ props, runtime }) => {
-  const resolved = resolveDeepWithExtendedExpr(props, runtime.resolvedState) as Record<
-    string,
-    unknown
-  >;
-  return <HeatmapView props={resolved} />;
-};
+const lazyExtensionCatalog = createLazyGenUiCatalog(AUTUMNFLOW_GEN_UI_LIBRARY, {
+  Heatmap: () => import("./gen-ui-heatmap"),
+});
+
+/** Preload a registered lazy AutumnFlow GenUI extension chunk (deduplicated by `@yitom/genui-react` 0.2.0). */
+export function preloadAutumnFlowGenUiComponent(
+  name: AutumnFlowGenUiExtensionName,
+): Promise<void> {
+  return lazyExtensionCatalog.preload(name);
+}
+
+function isAutumnFlowExtensionName(name: string): name is AutumnFlowGenUiExtensionName {
+  return Object.hasOwn(AUTUMNFLOW_GEN_UI_LIBRARY.definitions, name);
+}
+
+/** Eagerly warm up any lazy host extension components referenced by `spec`. */
+export function preloadAutumnFlowGenUiExtensions(spec: GenUiSpec): void {
+  const seen = new Set<string>();
+  for (const el of Object.values(spec.elements)) {
+    if (seen.has(el.type)) continue;
+    if (isAutumnFlowExtensionName(el.type)) {
+      seen.add(el.type);
+      void lazyExtensionCatalog.preload(el.type).catch(() => {});
+    }
+  }
+}
 
 const AutumnFlowSliderComp: React.FC<GenUiComponentProps> = ({ id, props, runtime }) => {
   const fieldId = asStr(props.id, id);
@@ -386,7 +387,7 @@ const AutumnFlowChartComp: React.FC<GenUiComponentProps> = (componentProps) => {
 
 export const AUTUMNFLOW_GEN_UI_CATALOG: GenUiCatalog = {
   ...DEFAULT_GEN_UI_CATALOG,
-  Heatmap: AutumnFlowHeatmapComp,
+  ...lazyExtensionCatalog.catalog,
   Slider: AutumnFlowSliderComp,
   SvgVisual: AutumnFlowSvgVisualComp,
   Compare: AutumnFlowCompareComp,

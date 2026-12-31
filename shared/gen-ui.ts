@@ -11,47 +11,127 @@
  */
 
 import {
+  GEN_UI_MAX_ACTIONS,
   GEN_UI_MAX_ARRAY_ITEMS,
   GEN_UI_MAX_OBJECT_FIELDS,
   GEN_UI_MAX_TEXT_CHARS,
+  GenUiQueryCache,
+  buildGenUiActionsPrompt,
   buildGenUiPrompt,
   createGenUiLibrary,
   genUiExample,
+  prepareGenUiActions,
+  prepareGenUiDataSource,
   repairGenUiSpec,
+  selectGenUiDefinitions,
+  type GenUiActionHandler,
+  type GenUiActionPlan,
+  type GenUiActionRequest,
+  type GenUiActionResult,
+  type GenUiActionStep,
   type GenUiArrayTruncation,
+  type GenUiComponentDefinition,
+  type GenUiDataSource,
+  type GenUiDataSourcePlan,
+  type GenUiDefinitions,
+  type GenUiLibrary,
   type GenUiLimitOptions,
+  type GenUiPromptOptions,
+  type GenUiPropsOf,
   type GenUiRepair,
+  type GenUiStreamFormat,
+  type GenUiTools,
   type GenUiTruncation,
 } from "@yitom/genui-core";
 
 export {
+  GEN_UI_MAX_ACTIONS,
   GEN_UI_MAX_ARRAY_ITEMS,
   GEN_UI_MAX_OBJECT_FIELDS,
   GEN_UI_MAX_TEXT_CHARS,
+  GenUiQueryCache,
+  buildGenUiActionsPrompt,
   buildGenUiPrompt,
   createGenUiLibrary,
   genUiExample,
+  prepareGenUiActions,
+  prepareGenUiDataSource,
   repairGenUiSpec,
+  selectGenUiDefinitions,
+  type GenUiActionHandler,
+  type GenUiActionPlan,
+  type GenUiActionRequest,
+  type GenUiActionResult,
+  type GenUiActionStep,
   type GenUiArrayTruncation,
+  type GenUiComponentDefinition,
+  type GenUiDataSource,
+  type GenUiDataSourcePlan,
+  type GenUiDefinitions,
+  type GenUiLibrary,
   type GenUiLimitOptions,
+  type GenUiPromptOptions,
+  type GenUiPropsOf,
   type GenUiRepair,
+  type GenUiStreamFormat,
+  type GenUiTools,
   type GenUiTruncation,
 };
 
-/** AutumnFlow's canonical `@yitom/genui-core` component library (33 built-ins + Heatmap). */
-export const AUTUMNFLOW_GEN_UI_LIBRARY = createGenUiLibrary({
+/** Host-registered extension component definitions shared by prompts, validation, and lazy React loaders. */
+export const AUTUMNFLOW_GEN_UI_DEFINITIONS = {
   Heatmap: {
     description: "2D numeric matrix heatmap with diverging or sequential color scales",
     props: {
-      values: { type: "array" },
+      values: { type: "array", optional: true },
+      matrix: { type: "array", optional: true },
+      data: { type: "array", optional: true },
       title: { type: "string", optional: true },
       rowLabels: { type: "array", optional: true },
       colLabels: { type: "array", optional: true },
       scale: { type: "string", optional: true },
       caption: { type: "string", optional: true },
+      columns: { type: "number", optional: true },
+      cols: { type: "number", optional: true },
+      showValues: { type: "boolean", optional: true },
+      precision: { type: "number", optional: true },
+      min: { type: "number", optional: true },
+      max: { type: "number", optional: true },
     },
   },
-});
+} as const satisfies GenUiDefinitions;
+
+export type AutumnFlowGenUiExtensionName = keyof typeof AUTUMNFLOW_GEN_UI_DEFINITIONS;
+
+export const AUTUMNFLOW_DEFAULT_GEN_UI_EXTENSIONS = [
+  "Heatmap",
+] as const satisfies readonly AutumnFlowGenUiExtensionName[];
+
+/** Build a pruned `@yitom/genui-core` 0.2.0 library for a chosen subset of host extensions. */
+export function createAutumnFlowGenUiLibrary(): ReturnType<
+  typeof createGenUiLibrary<
+    Pick<
+      typeof AUTUMNFLOW_GEN_UI_DEFINITIONS,
+      (typeof AUTUMNFLOW_DEFAULT_GEN_UI_EXTENSIONS)[number]
+    >
+  >
+>;
+export function createAutumnFlowGenUiLibrary<const K extends AutumnFlowGenUiExtensionName>(
+  include: readonly K[],
+): ReturnType<typeof createGenUiLibrary<Pick<typeof AUTUMNFLOW_GEN_UI_DEFINITIONS, K>>>;
+export function createAutumnFlowGenUiLibrary(
+  include: readonly AutumnFlowGenUiExtensionName[] = AUTUMNFLOW_DEFAULT_GEN_UI_EXTENSIONS,
+) {
+  return createGenUiLibrary(selectGenUiDefinitions(AUTUMNFLOW_GEN_UI_DEFINITIONS, include));
+}
+
+/** AutumnFlow's canonical `@yitom/genui-core` 0.2.0 component library (33 built-ins + selected extensions). */
+export const AUTUMNFLOW_GEN_UI_LIBRARY = createAutumnFlowGenUiLibrary();
+
+/** Generate a pruned model prompt tailored to the requested intent & AutumnFlow's active extensions. */
+export function buildAutumnFlowGenUiPrompt(options: GenUiPromptOptions): string {
+  return AUTUMNFLOW_GEN_UI_LIBRARY.promptFor(options);
+}
 
 export function repairAndValidateGenUiSpec(spec: GenUiSpec): {
   spec: GenUiSpec;
