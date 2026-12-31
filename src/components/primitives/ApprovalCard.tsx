@@ -138,6 +138,7 @@ export default function ApprovalCard({
   onDismiss,
   resettable = true,
   externallyManaged = false,
+  showDismissButton = true,
   className,
 }: {
   questions: ApprovalQuestion[];
@@ -148,6 +149,8 @@ export default function ApprovalCard({
   resettable?: boolean;
   /** Keep actions visible until the owner confirms success/removes the request. */
   externallyManaged?: boolean;
+  /** Show top-right close button (disabled for persistent permission/question prompts). */
+  showDismissButton?: boolean;
   className?: string;
 }) {
   const t = { ...DEFAULT_LABELS, ...labels };
@@ -290,17 +293,19 @@ export default function ApprovalCard({
   return (
     <div className={`w-full ${className || "max-w-95"}`}>
       <div className="relative overflow-hidden rounded-card bg-surface shadow-card border border-line" style={{ animation: "fade-up 380ms cubic-bezier(0.23,1,0.32,1) both" }}>
-        <button
-          type="button"
-          aria-label="Dismiss"
-          onClick={() => {
-            if (!externallyManaged) setOpen(false);
-            onDismiss?.();
-          }}
-          className="primitive-icon-button absolute right-2.5 top-2.5 z-10 text-ink-3 transition-colors duration-100 hover:bg-hover hover:text-ink cursor-pointer"
-        >
-          <Ico size={14} sw={2.2} path={<path d="M18 6L6 18M6 6l12 12" />} />
-        </button>
+        {showDismissButton && (
+          <button
+            type="button"
+            aria-label="Dismiss"
+            onClick={() => {
+              if (!externallyManaged) setOpen(false);
+              onDismiss?.();
+            }}
+            className="primitive-icon-button absolute right-2.5 top-2.5 z-10 text-ink-3 transition-colors duration-100 hover:bg-hover hover:text-ink cursor-pointer"
+          >
+            <Ico size={14} sw={2.2} path={<path d="M18 6L6 18M6 6l12 12" />} />
+          </button>
+        )}
         <div className="p-3.5">
           <div
             className="overflow-hidden"

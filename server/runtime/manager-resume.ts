@@ -94,6 +94,15 @@ export async function resumePersistedWork(
     // Keep the item visible and require an explicit decision before replay.
     if (inbox?.steeringId) await host.kernel.finishSteer(convId, inbox.steeringId, false);
     const nextQueued = inbox?.items[0] ?? null;
+
+    // Never auto-resume or drain ahead of a persisted permission confirmation:
+    // the permission waits for explicit user approval/rejection (up to 24h).
+    const interactions = await host.kernel.snapshotInteractions(convId);
+    if ((interactions?.permissions.length ?? 0) > 0) {
+      if (nextQueued) report.deferredInboxConversations.push(convId);
+      continue;
+    }
+
     const bgItems = host.backgroundTasks.getState(convId).items;
     const interruptedBgTasks = bgItems.filter(
       (item) =>

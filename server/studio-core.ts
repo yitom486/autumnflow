@@ -73,10 +73,11 @@ export async function startStudioCore(
       if (
         recovery.recoveredConversations.length > 0 ||
         recovery.recoveredBackgroundTaskConversations.length > 0 ||
+        recovery.preservedPermissionConversations.length > 0 ||
         recovery.preservedInboxItems > 0
       ) {
         console.log(
-          `[StudioCore] Restart recovery: settled ${recovery.recoveredConversations.length} interrupted turn(s), reconciled ${recovery.recoveredBackgroundTaskConversations.length} conversation(s) with interrupted background task(s), preserved ${recovery.preservedInboxItems} queued inbox item(s).`,
+          `[StudioCore] Restart recovery: settled ${recovery.recoveredConversations.length} interrupted turn(s), reconciled ${recovery.recoveredBackgroundTaskConversations.length} conversation(s) with interrupted background task(s), preserved ${recovery.preservedPermissionConversations.length} conversation(s) with pending permission(s), preserved ${recovery.preservedInboxItems} queued inbox item(s).`,
         );
       }
 

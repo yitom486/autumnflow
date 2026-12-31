@@ -49,14 +49,16 @@ afterEach(() => {
 });
 
 describe("interaction panel", () => {
-  it("renders the pending approval as an inline dialog", async () => {
+  it("renders the pending approval as a simplified inline dialog without redundant outer chrome", async () => {
     const view = await render({ permissions: [permission()] });
     try {
       const dialog = document.querySelector('[role="dialog"]');
       expect(dialog).toBeTruthy();
-      expect(dialog?.textContent).toContain("等待你的选择");
+      expect(dialog?.getAttribute("aria-label")).toBe("等待你的选择");
       expect(dialog?.className).toContain("max-w-[640px]");
       expect(dialog?.className).not.toContain("fixed");
+      expect(dialog?.textContent).not.toContain("按 Esc 可快速取消");
+      expect(dialog?.textContent).not.toContain("智能体正在等待你的选择");
       // The card is rendered above the composer in the same document.
       expect(document.body.textContent).toContain("写入文件");
     } finally {
@@ -107,10 +109,17 @@ describe("interaction panel", () => {
     }
   });
 
-  it("refuses the request when the deny option or dismiss/cancel controls are clicked", async () => {
+  it("renders a single reject button without duplicate cancel or dismiss controls and normalizes generic English labels", async () => {
     const view = await render({ permissions: [permission()] });
     try {
       expect(document.body.textContent).toContain("【安全授权】执行 [edit] 写入文件");
+      // No top-right accidental Dismiss × button and no duplicate "拒绝" cancel button.
+      expect(document.querySelector('button[aria-label="Dismiss"]')).toBeNull();
+      const duplicateCancel = Array.from(document.querySelectorAll("button")).find(
+        (b) => (b.textContent || "").trim() === "拒绝",
+      );
+      expect(duplicateCancel).toBeUndefined();
+
       const deny = Array.from(document.querySelectorAll("button")).find(
         (b) => (b.textContent || "").trim() === "拒绝执行",
       );
@@ -120,27 +129,34 @@ describe("interaction panel", () => {
         expect.objectContaining({ permissionId: "perm-1" }),
         "reject_once",
       );
-
-      const cancelBtn = Array.from(document.querySelectorAll("button")).find(
-        (b) => (b.textContent || "").trim() === "拒绝",
-      );
-      expect(cancelBtn).toBeTruthy();
-      await act(async () => (cancelBtn as HTMLButtonElement).click());
-      expect(view.onRespondPermission).toHaveBeenLastCalledWith(
-        expect.objectContaining({ permissionId: "perm-1" }),
-        null,
-      );
-
-      const dismissBtn = document.querySelector('button[aria-label="Dismiss"]');
-      expect(dismissBtn).toBeTruthy();
-      await act(async () => (dismissBtn as HTMLButtonElement).click());
-      expect(view.onRespondPermission).toHaveBeenLastCalledWith(
-        expect.objectContaining({ permissionId: "perm-1" }),
-        null,
-      );
     } finally {
       await act(async () => view.root.unmount());
       view.host.remove();
+    }
+
+    // Provider-default English labels ("Approve once" / "Cancel") localize cleanly to 2 buttons.
+    const codexView = await render({
+      permissions: [
+        permission({
+          permissionId: "perm-codex",
+          options: [
+            { optionId: "approved", name: "Approve once", kind: "allow_once" },
+            { optionId: "abort", name: "Cancel", kind: "reject_once" },
+          ],
+          persistenceState: "persisted",
+          expiresAt: Date.now() + 24 * 60 * 60 * 1000,
+        }),
+      ],
+    });
+    try {
+      const buttons = Array.from(document.querySelectorAll("button")).map((b) =>
+        (b.textContent || "").trim(),
+      );
+      expect(buttons).toEqual(["允许一次", "拒绝"]);
+      expect(document.body.textContent).toContain("跨重启保留 · 剩余 24h");
+    } finally {
+      await act(async () => codexView.root.unmount());
+      codexView.host.remove();
     }
   });
 
@@ -267,20 +283,18 @@ describe("interaction panel", () => {
     }
   });
 
-  it("focuses the inline dialog for keyboard users and cancels on Escape without stealing non-empty composer focus", async () => {
+  it("focuses the inline dialog without cancelling on Escape and preserves non-empty composer focus", async () => {
     const view = await render({ permissions: [permission({ permissionId: "perm-kbd" })] });
     try {
       const dialog = document.querySelector('[role="dialog"]') as HTMLElement;
       expect(dialog).toBeTruthy();
       expect(document.activeElement).toBe(dialog);
 
+      // Escape must never accidentally dismiss or cancel a super-persistent permission.
       await act(async () => {
         dialog.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       });
-      expect(view.onRespondPermission).toHaveBeenCalledWith(
-        expect.objectContaining({ permissionId: "perm-kbd" }),
-        null,
-      );
+      expect(view.onRespondPermission).not.toHaveBeenCalled();
     } finally {
       await act(async () => view.root.unmount());
       view.host.remove();

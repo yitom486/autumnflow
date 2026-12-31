@@ -2,7 +2,9 @@ import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context"
 import type { Session } from "@earendil-works/pi-durable";
 import {
   emptyLiveTurnState,
+  isPendingPermissionExpired,
   mergeDurableUsage,
+  resolvePermissionExpiresAt,
   type ConversationMetaState,
   type TranscriptEntryView,
   type TurnEntryData,
@@ -42,13 +44,20 @@ export async function recoverKernelAfterRestart(
 ): Promise<RestartRecoveryReport> {
   const recoveredConversations: number[] = [];
   const recoveredBackgroundTaskConversations: number[] = [];
+  const preservedPermissionConversations: number[] = [];
   let preservedInboxItems = 0;
 
   const catalog = await session.snapshot(ConversationCatalogDoc, ctx);
   if (!catalog) {
-    return { recoveredConversations, preservedInboxItems, recoveredBackgroundTaskConversations };
+    return {
+      recoveredConversations,
+      preservedInboxItems,
+      recoveredBackgroundTaskConversations,
+      preservedPermissionConversations,
+    };
   }
 
+  const checkNow = now();
   for (const row of Object.values(catalog.byId)) {
     const convId = asConversationId(row.conversationId);
     const live = await session.snapshot(LiveTurnDoc, convId, ctx);
@@ -57,15 +66,33 @@ export async function recoverKernelAfterRestart(
     const bgTasks = await session.snapshot(BackgroundTasksDoc, convId, ctx);
     preservedInboxItems += inbox?.items.length ?? 0;
 
+    const existingPermissions = interactions?.permissions ?? [];
+    const unexpiredPermissions = existingPermissions.filter(
+      (p) => !isPendingPermissionExpired(p, checkNow),
+    );
+    const hasUnexpiredPermissions = unexpiredPermissions.length > 0;
     const needsLiveRecovery = Boolean(live?.active);
-    const needsInteractionClear =
-      (interactions?.permissions.length ?? 0) > 0 || (interactions?.elicitations.length ?? 0) > 0;
+    const needsPermissionReconcile =
+      existingPermissions.length !== unexpiredPermissions.length ||
+      unexpiredPermissions.some(
+        (p) => p.persistenceState !== "persisted" || typeof p.expiresAt !== "number",
+      );
+    const needsElicitationClear = (interactions?.elicitations.length ?? 0) > 0;
     const needsBgRecovery = Boolean(
       bgTasks?.items.some((item) => item.status === "running"),
     );
-    const needsCatalogFix = row.running || row.awaitingInteraction;
+    const needsCatalogFix = row.running || row.awaitingInteraction !== hasUnexpiredPermissions;
 
-    if (!needsLiveRecovery && !needsInteractionClear && !needsBgRecovery && !needsCatalogFix) {
+    if (
+      !needsLiveRecovery &&
+      !needsPermissionReconcile &&
+      !needsElicitationClear &&
+      !needsBgRecovery &&
+      !needsCatalogFix
+    ) {
+      if (hasUnexpiredPermissions) {
+        preservedPermissionConversations.push(row.conversationId);
+      }
       continue;
     }
 
@@ -78,6 +105,19 @@ export async function recoverKernelAfterRestart(
       const inboxDraft = await tx.doc(InboxDoc, convId);
       const catDraft = await tx.doc(ConversationCatalogDoc);
 
+      const survivingPermissions = interDraft.permissions
+        .filter((p) => !isPendingPermissionExpired(p, ts))
+        .map((p) => ({
+          ...p,
+          expiresAt: resolvePermissionExpiresAt(p),
+          persistenceState: "persisted" as const,
+        }));
+      interDraft.permissions = survivingPermissions;
+      interDraft.elicitations = [];
+      if (survivingPermissions.length > 0) {
+        preservedPermissionConversations.push(row.conversationId);
+      }
+
       delete inboxDraft.interruptFor;
       if (liveDraft.active && liveDraft.turnId) {
         const turnData: TurnEntryData = {
@@ -87,7 +127,9 @@ export async function recoverKernelAfterRestart(
           status: "interrupted",
           stopReason: "interrupted",
           errorMessage:
-            "宿主进程在本轮完成前异常退出；已保留中断前的全部进度，重启后将自动接续或可手动「继续执行」。",
+            survivingPermissions.length > 0
+              ? "宿主进程重启或更新，本轮中断；待确认的权限请求已保留（最长 24 小时），确认后将自动继续执行。"
+              : "宿主进程在本轮完成前异常退出；已保留中断前的全部进度，重启后将自动接续或可手动「继续执行」。",
           errorKind: "interrupted",
           errorNextAction: "retry",
           text: liveDraft.text,
@@ -155,13 +197,10 @@ export async function recoverKernelAfterRestart(
         }
       }
 
-      interDraft.permissions = [];
-      interDraft.elicitations = [];
-
       const key = String(row.conversationId);
       if (catDraft.byId[key]) {
         catDraft.byId[key].running = false;
-        catDraft.byId[key].awaitingInteraction = false;
+        catDraft.byId[key].awaitingInteraction = survivingPermissions.length > 0;
         catDraft.byId[key].queuedCount = inboxDraft.items.length;
         if (needsLiveRecovery) {
           catDraft.byId[key].lastTurnStatus = "interrupted";
@@ -175,6 +214,7 @@ export async function recoverKernelAfterRestart(
     recoveredConversations,
     preservedInboxItems,
     recoveredBackgroundTaskConversations,
+    preservedPermissionConversations,
   };
 }
 

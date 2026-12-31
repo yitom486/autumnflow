@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from "react";
-import { Server, ShieldAlert, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Clock, Server, ShieldCheck, TriangleAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
   ToolApproval,
@@ -122,6 +122,37 @@ function isActivelyTypingInField(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable && (el.textContent?.trim().length ?? 0) > 0;
 }
 
+function formatRemainingPermissionTtl(
+  expiresAt: number | undefined,
+  nowMs: number,
+): string | null {
+  if (typeof expiresAt !== "number" || !Number.isFinite(expiresAt)) return null;
+  const remainingMs = expiresAt - nowMs;
+  if (remainingMs <= 0) return "即将过期";
+  if (remainingMs >= 60 * 60 * 1000) {
+    const hours = Math.min(24, Math.ceil(remainingMs / (60 * 60 * 1000)));
+    return `剩余 ${hours}h`;
+  }
+  const mins = Math.max(1, Math.ceil(remainingMs / (60 * 1000)));
+  return `剩余 ${mins}m`;
+}
+
+function normalizePermissionOptionLabel(name: string, kind?: string): string {
+  const trimmed = name.trim();
+  if (!trimmed) {
+    if (kind === "allow_always") return "本会话始终允许";
+    if (kind === "reject_once" || kind === "reject_always") return "拒绝";
+    return "允许一次";
+  }
+  if (/^(?:approve|allow)(?:\s+once)?$/i.test(trimmed)) return "允许一次";
+  if (/^(?:always\s+allow|allow\s+always|(?:approve|allow)\s+for\s+session)$/i.test(trimmed)) {
+    return "本会话始终允许";
+  }
+  if (/^(?:cancel|deny|reject(?:\s+once)?|decline|abort)$/i.test(trimmed)) return "拒绝";
+  if (/^(?:reject\s+always|always\s+reject|always\s+deny)$/i.test(trimmed)) return "始终拒绝";
+  return trimmed;
+}
+
 export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   permissions,
   elicitations,
@@ -132,9 +163,19 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
 }) => {
   const panelRef = React.useRef<HTMLElement | null>(null);
   const previousFocusRef = React.useRef<HTMLElement | null>(null);
-  const hasItems = permissions.length > 0 || elicitations.length > 0;
+  const totalCount = permissions.length + elicitations.length;
+  const hasItems = totalCount > 0;
+  const hasExpiryTracking = permissions.some((p) => typeof p.expiresAt === "number");
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const activeKey =
     permissions[0]?.permissionId ?? elicitations[0]?.elicitationId ?? null;
+
+  React.useEffect(() => {
+    if (!hasExpiryTracking) return;
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(timer);
+  }, [hasExpiryTracking]);
 
   React.useEffect(() => {
     if (!activeKey) {
@@ -159,23 +200,6 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
     }
   }, [activeKey]);
 
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLElement>) => {
-    if (e.key !== "Escape") return;
-    const firstPerm = permissions.find((item) => respondingId !== item.permissionId);
-    if (firstPerm) {
-      e.preventDefault();
-      e.stopPropagation();
-      onRespondPermission(firstPerm, null);
-      return;
-    }
-    const firstElic = elicitations.find((item) => respondingId !== item.elicitationId);
-    if (firstElic) {
-      e.preventDefault();
-      e.stopPropagation();
-      onRespondElicitation(firstElic, { action: "cancel" });
-    }
-  };
-
   if (!hasItems) return null;
 
   return (
@@ -186,24 +210,21 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
       aria-modal="false"
       aria-live="polite"
       tabIndex={-1}
-      onKeyDown={handleKeyDown}
-      className="mx-auto w-full max-w-[640px] outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-xl"
+      className="mx-auto w-full max-w-[640px] outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-2xl"
     >
-      <div className="max-h-[min(52vh,520px)] space-y-2 overflow-y-auto rounded-xl border border-border bg-card/95 p-3 text-foreground shadow-lg">
-        <div className="flex items-start gap-2 border-b border-border pb-2">
-          <ShieldAlert className="mt-0.5 size-4 shrink-0 text-warning" />
-          <div className="min-w-0">
-            <h2 className="text-[12.5px] font-bold">智能体正在等待你的选择</h2>
-            <p className="text-[11px] text-muted-foreground">
-              批准、拒绝或填写后本轮继续；按 Esc 可快速取消，多窗口同步生效。
-            </p>
+      <div className="max-h-[min(52vh,520px)] space-y-2 overflow-y-auto">
+        {totalCount > 1 && (
+          <div className="flex items-center justify-between px-1 text-[11px] font-medium text-muted-foreground">
+            <span>待确认 {totalCount} 项</span>
+            <span>需手动确认或取消会话后关闭</span>
           </div>
-        </div>
+        )}
 
         {permissions.map((p) => (
           <PermissionPrompt
             key={p.permissionId}
             p={p}
+            nowMs={nowMs}
             busy={respondingId === p.permissionId}
             onRespond={onRespondPermission}
             onTrustMcpTool={onTrustMcpTool}
@@ -412,11 +433,13 @@ function CommandPreviewValue({ command }: { command: string }) {
 
 function PermissionPrompt({
   p,
+  nowMs,
   onRespond,
   onTrustMcpTool,
   busy,
 }: {
   p: PendingPermission;
+  nowMs: number;
   onRespond: InteractionPanelProps["onRespondPermission"];
   onTrustMcpTool?: InteractionPanelProps["onTrustMcpTool"];
   busy: boolean;
@@ -498,11 +521,47 @@ function PermissionPrompt({
         value: pathText,
       });
     }
+    if (opsRisk?.rollbackHint) {
+      params.push({
+        id: "rollback",
+        label: "回滚建议",
+        value: opsRisk.rollbackHint,
+      });
+    }
     return params;
-  }, [commandText, pathText]);
+  }, [commandText, pathText, opsRisk?.rollbackHint]);
 
   const fullTitle = `【安全授权】执行 ${kindPrefix}${toolTitle}`;
   const titleIsLong = isLongPreviewText(fullTitle).isLong;
+  const remainingTtl = formatRemainingPermissionTtl(p.expiresAt, nowMs);
+  const isPersisted = p.persistenceState === "persisted";
+  const pendingBadgeLabel = isPersisted
+    ? remainingTtl
+      ? `跨重启保留 · ${remainingTtl}`
+      : "跨重启保留"
+    : remainingTtl
+      ? `待确认 · ${remainingTtl}`
+      : "等待授权";
+  const allowOnceLabel = toolApprovalOptions?.allowOnce
+    ? normalizePermissionOptionLabel(
+        toolApprovalOptions.allowOnce.name,
+        toolApprovalOptions.allowOnce.kind,
+      )
+    : "允许一次";
+  const allowAlwaysLabel = toolApprovalOptions?.allowAlways
+    ? normalizePermissionOptionLabel(
+        toolApprovalOptions.allowAlways.name,
+        toolApprovalOptions.allowAlways.kind,
+      )
+    : "本会话始终允许";
+  const denyLabel = toolApprovalOptions?.reject
+    ? normalizePermissionOptionLabel(
+        toolApprovalOptions.reject.name,
+        toolApprovalOptions.reject.kind,
+      )
+    : "拒绝";
+  const displayToolSubtitle =
+    toolName && toolName !== toolKind && toolName !== toolTitle ? toolName : undefined;
 
   const handlePermissionDecision = (
     optionId: string | null,
@@ -540,54 +599,53 @@ function PermissionPrompt({
     : [fallbackQuestion];
 
   return (
-    <fieldset disabled={busy} aria-busy={busy} className="min-w-0 space-y-2">
+    <fieldset
+      disabled={busy}
+      aria-busy={busy}
+      data-persistence-state={p.persistenceState ?? "live"}
+      className="min-w-0 space-y-1.5"
+    >
       {opsRisk && (
         <div
           role="alert"
           data-ops-risk={opsRisk.level}
           className={
             isHighRisk
-              ? "space-y-1 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-              : "space-y-1 rounded-lg border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning"
+              ? "space-y-0.5 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
+              : "space-y-0.5 rounded-xl border border-warning/40 bg-warning/10 px-3 py-1.5 text-xs text-warning"
           }
         >
           <div className="flex flex-wrap items-center gap-1.5">
-            <TriangleAlert className="w-4 h-4 shrink-0" />
+            <TriangleAlert className="size-3.5 shrink-0" />
             <span className="font-semibold">
               {isHighRisk ? "高危运维操作" : "中危运维提醒"}：{opsRisk.actionLabel}
             </span>
             {opsRisk.targetHost && (
               <span className="inline-flex items-center gap-1 rounded border border-border bg-card/80 px-1.5 py-0.5 font-mono text-[11px] text-foreground">
-                <Server className="w-3 h-3 shrink-0 text-muted-foreground" />
+                <Server className="size-3 shrink-0 text-muted-foreground" />
                 {opsRisk.targetHost}
               </span>
             )}
           </div>
-          <div className="text-foreground/90 leading-relaxed">
+          <div className="text-[11.5px] leading-snug text-foreground/90">
             <span className="font-medium text-muted-foreground">影响范围：</span>
             {opsRisk.impactScope}
           </div>
-          {opsRisk.rollbackHint && (
-            <div className="text-muted-foreground leading-relaxed">
-              <span className="font-medium">回滚建议：</span>
-              {opsRisk.rollbackHint}
-            </div>
-          )}
         </div>
       )}
 
       {p.securityWarning && (p.securityWarning.title || p.securityWarning.message) && (
         <div
           role="alert"
-          className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+          className="flex items-start gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-1.5 text-xs text-destructive"
         >
-          <TriangleAlert className="w-4 h-4 mt-0.5 shrink-0" />
+          <TriangleAlert className="mt-0.5 size-3.5 shrink-0" />
           <div className="space-y-0.5">
             {p.securityWarning.title && (
               <div className="font-semibold">{p.securityWarning.title}</div>
             )}
             {p.securityWarning.message && (
-              <div className="leading-relaxed">
+              <div className="leading-snug">
                 <CollapsiblePermissionText text={p.securityWarning.message} />
               </div>
             )}
@@ -597,19 +655,19 @@ function PermissionPrompt({
 
       {toolApprovalOptions ? (
         <ToolApproval
-          tool={toolName || (toolKind ? `${toolKind}` : toolTitle)}
+          compact
+          tool={displayToolSubtitle}
           title={<CollapsiblePermissionText text={fullTitle} testId="toggle-permission-title" />}
           description={descriptionText ? <CollapsiblePermissionText text={descriptionText} /> : undefined}
           parameters={toolApprovalParameters}
           defaultOpen={toolApprovalParameters.length > 0 && !isHighRisk && !titleIsLong}
           status={busy ? "approving" : "pending"}
-          cancelLabel="拒绝"
           labels={{
             viewDetails: "查看参数详情",
-            allowOnce: toolApprovalOptions.allowOnce?.name || "批准执行",
-            alwaysAllow: toolApprovalOptions.allowAlways?.name || "本会话始终允许",
-            deny: toolApprovalOptions.reject?.name || "拒绝",
-            pending: "等待授权",
+            allowOnce: allowOnceLabel,
+            alwaysAllow: allowAlwaysLabel,
+            deny: denyLabel,
+            pending: pendingBadgeLabel,
             approving: "提交中…",
             approved: "已批准",
             denied: "已拒绝",
@@ -622,7 +680,7 @@ function PermissionPrompt({
               ? () =>
                   handlePermissionDecision(
                     toolApprovalOptions.allowOnce!.optionId,
-                    toolApprovalOptions.allowOnce!.name,
+                    allowOnceLabel,
                     toolApprovalOptions.allowOnce!.kind,
                   )
               : undefined
@@ -632,7 +690,7 @@ function PermissionPrompt({
               ? () =>
                   handlePermissionDecision(
                     toolApprovalOptions.allowAlways!.optionId,
-                    toolApprovalOptions.allowAlways!.name,
+                    allowAlwaysLabel,
                     toolApprovalOptions.allowAlways!.kind,
                   )
               : undefined
@@ -640,93 +698,98 @@ function PermissionPrompt({
           onDeny={() =>
             handlePermissionDecision(
               toolApprovalOptions.reject?.optionId ?? null,
-              toolApprovalOptions.reject?.name ?? "拒绝",
+              denyLabel,
               toolApprovalOptions.reject?.kind ?? "reject_once",
             )
           }
-          onDismiss={() => {
-            setPendingHighRiskChoice(null);
-            onRespond(p, null);
-          }}
-          className="w-full"
+          className="w-full border-border bg-card shadow-lg"
         />
       ) : (
-        <ApprovalCard
-          externallyManaged
-          questions={cardQuestions}
-          labels={{
-            skip: "拒绝",
-            continue: isQuestion ? "下一题" : "授权执行",
-            send: busy ? "提交中…" : isQuestion ? "提交回答" : "批准执行",
-            customPlaceholder: isQuestion ? "补充自定义回答（可选）…" : "说明或参数补充（可选）…",
-            sentMessage: "请求已处理",
-          }}
-          onSubmitted={(answers, customAnswers) => {
-            if (hasStructuredQuestions) {
-              const answersMap: Record<string, string[]> = {};
-              let firstSelectedValue: string | null = null;
-              for (let qi = 0; qi < structuredSpecs.length; qi += 1) {
-                const spec = structuredSpecs[qi];
-                const pickedIndices = answers[qi] ?? [];
-                const values: string[] = [];
-                for (const idx of pickedIndices) {
-                  const item = spec.card.options[idx];
-                  const val =
-                    typeof item === "string" ? item : item?.value || item?.label || "";
-                  if (val) values.push(val);
+        <div className="space-y-1">
+          {(isPersisted || remainingTtl) && (
+            <div className="flex items-center justify-end gap-1 px-1 font-mono text-[11px] tabular-nums text-warning">
+              <Clock className="size-3 shrink-0" />
+              <span>{pendingBadgeLabel}</span>
+            </div>
+          )}
+          <ApprovalCard
+            externallyManaged
+            showDismissButton={false}
+            questions={cardQuestions}
+            labels={{
+              skip: "拒绝",
+              continue: isQuestion ? "下一题" : "授权执行",
+              send: busy ? "提交中…" : isQuestion ? "提交回答" : "批准执行",
+              customPlaceholder: isQuestion ? "补充自定义回答（可选）…" : "说明或参数补充（可选）…",
+              sentMessage: "请求已处理",
+            }}
+            onSubmitted={(answers, customAnswers) => {
+              if (hasStructuredQuestions) {
+                const answersMap: Record<string, string[]> = {};
+                let firstSelectedValue: string | null = null;
+                for (let qi = 0; qi < structuredSpecs.length; qi += 1) {
+                  const spec = structuredSpecs[qi];
+                  const pickedIndices = answers[qi] ?? [];
+                  const values: string[] = [];
+                  for (const idx of pickedIndices) {
+                    const item = spec.card.options[idx];
+                    const val =
+                      typeof item === "string" ? item : item?.value || item?.label || "";
+                    if (val) values.push(val);
+                  }
+                  const freeText = customAnswers[qi]?.trim();
+                  if (freeText) values.push(freeText);
+                  if (values.length > 0) {
+                    answersMap[spec.answerKey] = values;
+                    if (!firstSelectedValue) firstSelectedValue = values[0];
+                  }
                 }
-                const freeText = customAnswers[qi]?.trim();
-                if (freeText) values.push(freeText);
-                if (values.length > 0) {
-                  answersMap[spec.answerKey] = values;
-                  if (!firstSelectedValue) firstSelectedValue = values[0];
-                }
+                const optionId =
+                  p.options?.[0]?.optionId || firstSelectedValue || "allow_once";
+                setPendingHighRiskChoice(null);
+                onRespond(p, optionId, {
+                  answers: Object.keys(answersMap).length > 0 ? answersMap : undefined,
+                });
+                return;
               }
+
+              const selectedIdx = answers[0]?.[0] ?? 0;
+              const opt = options[selectedIdx];
+              const rawOpt = p.options?.[selectedIdx];
               const optionId =
-                p.options?.[0]?.optionId || firstSelectedValue || "allow_once";
+                typeof opt === "string"
+                  ? opt
+                  : opt?.value || rawOpt?.optionId || null;
+              const label =
+                typeof opt === "string"
+                  ? opt
+                  : opt?.label || rawOpt?.name || optionId || "批准执行";
+              const freeText = customAnswers[0]?.trim();
+
+              if (opsRisk?.requiresConfirmTap && optionId && !isRejectChoice(optionId, rawOpt?.kind)) {
+                setPendingHighRiskChoice({ optionId, label });
+                return;
+              }
               setPendingHighRiskChoice(null);
-              onRespond(p, optionId, {
-                answers: Object.keys(answersMap).length > 0 ? answersMap : undefined,
-              });
-              return;
-            }
-
-            const selectedIdx = answers[0]?.[0] ?? 0;
-            const opt = options[selectedIdx];
-            const rawOpt = p.options?.[selectedIdx];
-            const optionId =
-              typeof opt === "string"
-                ? opt
-                : opt?.value || rawOpt?.optionId || null;
-            const label =
-              typeof opt === "string"
-                ? opt
-                : opt?.label || rawOpt?.name || optionId || "批准执行";
-            const freeText = customAnswers[0]?.trim();
-
-            if (opsRisk?.requiresConfirmTap && optionId && !isRejectChoice(optionId, rawOpt?.kind)) {
-              setPendingHighRiskChoice({ optionId, label });
-              return;
-            }
-            setPendingHighRiskChoice(null);
-            if (isQuestion && (freeText || optionId)) {
-              const values = [
-                ...(optionId ? [optionId] : []),
-                ...(freeText ? [freeText] : []),
-              ];
-              onRespond(p, optionId || freeText || null, {
-                answers: { [String(toolTitle)]: values },
-              });
-              return;
-            }
-            onRespond(p, optionId);
-          }}
-          onDismiss={() => {
-            setPendingHighRiskChoice(null);
-            onRespond(p, null);
-          }}
-          className="w-full max-w-full"
-        />
+              if (isQuestion && (freeText || optionId)) {
+                const values = [
+                  ...(optionId ? [optionId] : []),
+                  ...(freeText ? [freeText] : []),
+                ];
+                onRespond(p, optionId || freeText || null, {
+                  answers: { [String(toolTitle)]: values },
+                });
+                return;
+              }
+              onRespond(p, optionId);
+            }}
+            onDismiss={() => {
+              setPendingHighRiskChoice(null);
+              onRespond(p, null);
+            }}
+            className="w-full max-w-full"
+          />
+        </div>
       )}
 
       {pendingHighRiskChoice && opsRisk?.requiresConfirmTap && (

@@ -7,6 +7,7 @@ import {
 } from "@yitom/acp-client";
 import { analyzePermissionOpsRisk } from "../../shared/ops-risk";
 import {
+  DEFAULT_PERMISSION_TTL_MS,
   toStrictJson,
   type HostApprovalMode,
   type JsonValue,
@@ -149,7 +150,10 @@ interface PendingPermissionResolver {
   conversationId: number;
   agentId: string;
   sessionId: string;
-  resolve: (outcome: AcpPermissionOutcome) => void;
+  resolve: (
+    outcome: AcpPermissionOutcome,
+    options?: { preserveDurable?: boolean },
+  ) => void;
 }
 
 interface PendingElicitationResolver {
@@ -162,32 +166,36 @@ interface PendingElicitationResolver {
   resolve: (response: AcpElicitationResponse) => void;
 }
 
-function resolvePermissionTimeoutMs(): number {
+export function resolvePermissionTimeoutMs(): number {
   const raw = process.env.ACP_PERMISSION_TIMEOUT_MS;
-  if (!raw) return 300_000;
+  if (!raw) return DEFAULT_PERMISSION_TTL_MS;
   const parsed = Number.parseInt(raw, 10);
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : 300_000;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_PERMISSION_TTL_MS;
 }
 
 export interface InteractionBrokerDeps {
   kernel: AutumnFlowDurableKernel;
   resolveConversationId: (agentId: string, sessionId: string | undefined) => number | null;
+  /** Notified when an in-flight permission is preserved durably across disconnect/abort. */
+  onPermissionPreserved?: (conversationId: number) => void;
 }
 
 /**
  * Coordinates in-flight ACP permission & elicitation requests with Durable
- * `PendingInteractionsDoc`, supporting multi-window Chord resolution and clean
- * abort/cancellation semantics.
+ * `PendingInteractionsDoc`, supporting multi-window Chord resolution, 24h
+ * cross-restart durable persistence, and explicit cancellation semantics.
  */
 export class InteractionBroker {
   private readonly kernel: AutumnFlowDurableKernel;
   private readonly resolveConversationId: InteractionBrokerDeps["resolveConversationId"];
+  private readonly onPermissionPreserved?: InteractionBrokerDeps["onPermissionPreserved"];
   private readonly pendingPermissions = new Map<string, PendingPermissionResolver>();
   private readonly pendingElicitations = new Map<string, PendingElicitationResolver>();
 
   constructor(deps: InteractionBrokerDeps) {
     this.kernel = deps.kernel;
     this.resolveConversationId = deps.resolveConversationId;
+    this.onPermissionPreserved = deps.onPermissionPreserved;
   }
 
   get pendingPermissionCount(): number {
@@ -268,6 +276,8 @@ export class InteractionBroker {
       }
     }
 
+    const createdAt = this.kernel.now();
+    const timeoutMs = resolvePermissionTimeoutMs();
     const state: PendingPermissionState = {
       permissionId,
       agentId,
@@ -281,7 +291,9 @@ export class InteractionBroker {
         ? payload.params.options.map((opt) => toStrictJson(opt))
         : [],
       ...(structuredQuestions.length > 0 ? { questions: structuredQuestions } : {}),
-      createdAt: this.kernel.now(),
+      createdAt,
+      expiresAt: createdAt + timeoutMs,
+      persistenceState: "live",
     };
 
     await this.kernel.addPermission(convId, state);
@@ -289,7 +301,10 @@ export class InteractionBroker {
     return new Promise<AcpPermissionOutcome>((resolve) => {
       let settled = false;
       let timer: ReturnType<typeof setTimeout> | null = null;
-      const finish = (outcome: AcpPermissionOutcome) => {
+      const finish = (
+        outcome: AcpPermissionOutcome,
+        options?: { preserveDurable?: boolean },
+      ) => {
         if (settled) return;
         settled = true;
         if (timer) {
@@ -298,21 +313,29 @@ export class InteractionBroker {
         }
         payload.signal.removeEventListener("abort", onAbort);
         this.pendingPermissions.delete(permissionId);
-        void this.kernel.removePermission(convId, permissionId).catch(() => {});
+        if (options?.preserveDurable) {
+          this.onPermissionPreserved?.(convId);
+          void this.kernel.markPermissionsPersisted(convId).catch(() => {});
+        } else {
+          void this.kernel.removePermission(convId, permissionId).catch(() => {});
+        }
         resolve(outcome);
       };
 
-      const onAbort = () => finish({ outcome: "cancelled" });
+      // An external signal abort (e.g. subprocess exit or host shutdown) detaches
+      // the live ACP call while preserving the durable permission up to its 24h TTL.
+      // Explicit user cancellation goes through `cancelPendingForConversation(..., { preserveDurablePermissions: false })`
+      // before the signal aborts, so `settled` is already true in that path.
+      const onAbort = () => finish({ outcome: "cancelled" }, { preserveDurable: true });
       if (payload.signal.aborted) {
-        finish({ outcome: "cancelled" });
+        finish({ outcome: "cancelled" }, { preserveDurable: true });
         return;
       }
       payload.signal.addEventListener("abort", onAbort, { once: true });
 
-      const timeoutMs = resolvePermissionTimeoutMs();
       if (timeoutMs > 0) {
         timer = setTimeout(() => {
-          finish({ outcome: "cancelled" });
+          finish({ outcome: "cancelled" }, { preserveDurable: false });
         }, timeoutMs);
         timer.unref?.();
       }
@@ -486,10 +509,14 @@ export class InteractionBroker {
     return false;
   }
 
-  cancelPendingForConversation(conversationId: number): void {
+  cancelPendingForConversation(
+    conversationId: number,
+    options?: { preserveDurablePermissions?: boolean },
+  ): void {
+    const preserveDurable = Boolean(options?.preserveDurablePermissions);
     for (const [, pending] of [...this.pendingPermissions.entries()]) {
       if (pending.conversationId === conversationId) {
-        pending.resolve({ outcome: "cancelled" });
+        pending.resolve({ outcome: "cancelled" }, { preserveDurable });
       }
     }
     for (const [elicitId, pending] of [...this.pendingElicitations.entries()]) {
@@ -501,12 +528,16 @@ export class InteractionBroker {
     }
   }
 
-  cancelPendingForAgent(agentId: string): void {
-    for (const [permId, pending] of [...this.pendingPermissions.entries()]) {
+  cancelPendingForAgent(
+    agentId: string,
+    options?: { preserveDurablePermissions?: boolean },
+  ): number[] {
+    const preserveDurable = Boolean(options?.preserveDurablePermissions);
+    const affectedConversations = new Set<number>();
+    for (const [, pending] of [...this.pendingPermissions.entries()]) {
       if (pending.agentId === agentId) {
-        this.pendingPermissions.delete(permId);
-        pending.resolve({ outcome: "cancelled" });
-        void this.kernel.removePermission(pending.conversationId, permId).catch(() => {});
+        affectedConversations.add(pending.conversationId);
+        pending.resolve({ outcome: "cancelled" }, { preserveDurable });
       }
     }
     for (const [elicitId, pending] of [...this.pendingElicitations.entries()]) {
@@ -516,10 +547,152 @@ export class InteractionBroker {
         void this.kernel.removeElicitation(pending.conversationId, elicitId).catch(() => {});
       }
     }
+    return [...affectedConversations];
   }
 
   clear(): void {
     this.pendingPermissions.clear();
     this.pendingElicitations.clear();
   }
+}
+
+function asObjectRecord(value: unknown): Record<string, unknown> | null {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+export function resolvePermissionOptionLabel(
+  permission: PendingPermissionState,
+  optionId: string,
+): string {
+  for (const rawOpt of permission.options) {
+    const rec = asObjectRecord(rawOpt);
+    if (!rec) continue;
+    const id =
+      typeof rec.optionId === "string"
+        ? rec.optionId
+        : typeof rec.id === "string"
+          ? rec.id
+          : null;
+    if (id === optionId) {
+      if (typeof rec.name === "string" && rec.name.trim()) return rec.name.trim();
+      return optionId;
+    }
+  }
+  return optionId;
+}
+
+export function isRejectedPermissionOutcome(
+  permission: PendingPermissionState,
+  outcome: AcpPermissionOutcome,
+): boolean {
+  if (outcome.outcome !== "selected") return true;
+  const selectedId = outcome.optionId;
+  for (const rawOpt of permission.options) {
+    const rec = asObjectRecord(rawOpt);
+    if (!rec) continue;
+    const id =
+      typeof rec.optionId === "string"
+        ? rec.optionId
+        : typeof rec.id === "string"
+          ? rec.id
+          : null;
+    if (id !== selectedId) continue;
+    const kind = typeof rec.kind === "string" ? rec.kind.trim().toLowerCase() : "";
+    if (kind === "reject_once" || kind === "reject_always") return true;
+    if (kind === "allow_once" || kind === "allow_always") return false;
+  }
+  return /^(?:reject|deny|cancel|refuse|decline|abort)/i.test(selectedId);
+}
+
+export function summarizePendingPermission(permission: PendingPermissionState): string {
+  const tool = asObjectRecord(permission.toolCall);
+  const rawTitle =
+    (typeof tool?.title === "string" && tool.title.trim()) ||
+    (typeof tool?.name === "string" && tool.name.trim()) ||
+    permission.permissionId;
+  const oneLine = rawTitle.replace(/\s+/g, " ").trim();
+  const chars = Array.from(oneLine);
+  return chars.length > 120 ? `${chars.slice(0, 120).join("")}…` : oneLine;
+}
+
+function extractAnswersFromOutcome(
+  outcome: AcpPermissionOutcome,
+): Record<string, string[]> | null {
+  const rec = asObjectRecord(outcome);
+  const rawAnswers = asObjectRecord(rec?.answers);
+  if (!rawAnswers) return null;
+  const out: Record<string, string[]> = {};
+  for (const [k, v] of Object.entries(rawAnswers)) {
+    if (Array.isArray(v)) {
+      const items = v.filter((item): item is string => typeof item === "string" && item.trim().length > 0);
+      if (items.length > 0) out[k] = items;
+    } else if (typeof v === "string" && v.trim()) {
+      out[k] = [v.trim()];
+    }
+  }
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export function buildPersistedPermissionResumePrompt(
+  permission: PendingPermissionState,
+  outcome: Extract<AcpPermissionOutcome, { outcome: "selected" }>,
+): {
+  prompt: string;
+  displayText: string;
+  optionLabel: string;
+  summary: string;
+} {
+  const summary = summarizePendingPermission(permission);
+  const optionLabel = resolvePermissionOptionLabel(permission, outcome.optionId);
+  const tool = asObjectRecord(permission.toolCall);
+  const rawInput = asObjectRecord(tool?.rawInput);
+  const command =
+    (typeof tool?.command === "string" && tool.command.trim()) ||
+    (typeof rawInput?.command === "string" && rawInput.command.trim()) ||
+    "";
+  const targetPath =
+    (typeof tool?.path === "string" && tool.path.trim()) ||
+    (typeof rawInput?.path === "string" && rawInput.path.trim()) ||
+    "";
+  const answers = extractAnswersFromOutcome(outcome);
+
+  if (permission.kind === "question" || answers) {
+    const answerLines = answers
+      ? Object.entries(answers).map(([q, vals]) => `- ${q}：${vals.join("、")}`)
+      : [`- 已选择：${optionLabel}（${outcome.optionId}）`];
+    const prompt = [
+      "用户在应用重启或更新后已回复此前等待确认的问题，请基于当前会话上下文与用户的明确选择继续完成未完成的任务：",
+      `- 原问题：${summary}`,
+      ...answerLines,
+      "请直接基于上述选择继续执行，不要重复询问已经回答的问题。",
+    ].join("\n");
+    return {
+      prompt,
+      displayText: `已回复重启前保留的问题（${optionLabel}），继续执行`,
+      optionLabel,
+      summary,
+    };
+  }
+
+  const details: string[] = [
+    "用户在应用重启或更新后已明确确认并批准此前等待授权的操作，请基于当前会话上下文继续执行未完成的任务：",
+    `- 授权决定：${optionLabel}（${outcome.optionId}）`,
+    `- 待执行操作：${summary}`,
+  ];
+  if (command) {
+    details.push(`- 命令：${command.slice(0, 1500)}`);
+  }
+  if (targetPath) {
+    details.push(`- 路径：${targetPath}`);
+  }
+  details.push("请立即继续执行并完成该步骤及后续任务，不要重复已完成的步骤。");
+
+  return {
+    prompt: details.join("\n"),
+    displayText: `已批准重启前保留的权限（${optionLabel}），继续执行`,
+    optionLabel,
+    summary,
+  };
 }

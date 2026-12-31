@@ -3,6 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_PERMISSION_TTL_MS } from "../../shared/durable-types";
 import { AutumnFlowDurableKernel } from "../../server/durable";
 import {
   BUILTIN_AGENT_PROFILES,
@@ -853,4 +854,158 @@ describe("RuntimeManager + AcpClientEngine + Durable Kernel black-box integratio
       "full-access",
     );
   }, 20000);
+
+  it("persists pending permissions for 24h across shutdown/restart, keeps queued prompts without cancelling, and resumes on approval or clears on reject/cancel", async () => {
+    const persistDir = await fsp.mkdtemp(path.join(os.tmpdir(), "af-perm-persist-"));
+    const dbPath = path.join(persistDir, "persist.sqlite");
+    const spoolDir = path.join(persistDir, "spools");
+
+    const kernel1 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+    const manager1 = new RuntimeManager(kernel1);
+    let approveConvId = 0;
+    let rejectConvId = 0;
+    let cancelConvId = 0;
+    let approvePermId = "";
+    let rejectPermId = "";
+
+    try {
+      await kernel1.upsertCustomAgent(mockAgent());
+      await manager1.init();
+
+      // Conv 1: will be approved AFTER restart
+      const c1 = await manager1.createConversation({
+        agentId: "mock-acp",
+        cwd: workspaceA,
+        openImmediately: true,
+      });
+      approveConvId = c1.conversationId;
+      await manager1.sendMessage(approveConvId, { text: "trigger_permission" });
+      await waitUntil(async () => ((await kernel1.snapshotInteractions(approveConvId))?.permissions.length ?? 0) === 1);
+
+      const livePerm = (await kernel1.snapshotInteractions(approveConvId))!.permissions[0];
+      approvePermId = livePerm.permissionId;
+      expect(livePerm.persistenceState).toBe("live");
+      expect(livePerm.expiresAt).toBe(livePerm.createdAt + DEFAULT_PERMISSION_TTL_MS);
+
+      // Typing a follow-up while awaiting permission MUST queue without cancelling the permission!
+      const queuedFollowup = await manager1.sendMessage(approveConvId, {
+        text: "follow-up-after-approval",
+      });
+      expect(queuedFollowup.outcome).toBe("queued");
+      await new Promise((r) => setTimeout(r, 300));
+      expect((await kernel1.snapshotInteractions(approveConvId))?.permissions).toHaveLength(1);
+
+      // Conv 2: will be rejected AFTER restart
+      const c2 = await manager1.createConversation({
+        agentId: "mock-acp",
+        cwd: workspaceA,
+        openImmediately: true,
+      });
+      rejectConvId = c2.conversationId;
+      await manager1.sendMessage(rejectConvId, { text: "trigger_permission" });
+      await waitUntil(async () => ((await kernel1.snapshotInteractions(rejectConvId))?.permissions.length ?? 0) === 1);
+      rejectPermId = (await kernel1.snapshotInteractions(rejectConvId))!.permissions[0].permissionId;
+
+      // Conv 3: will be explicitly cancelled via cancelTurn() AFTER restart
+      const c3 = await manager1.createConversation({
+        agentId: "mock-acp",
+        cwd: workspaceA,
+        openImmediately: true,
+      });
+      cancelConvId = c3.conversationId;
+      await manager1.sendMessage(cancelConvId, { text: "trigger_permission" });
+      await waitUntil(async () => ((await kernel1.snapshotInteractions(cancelConvId))?.permissions.length ?? 0) === 1);
+
+      // Graceful shutdown (same path as app update / restart!)
+      await manager1.shutdown();
+    } finally {
+      await kernel1.close();
+    }
+
+    // Boot #2: verify all 3 permissions survived shutdown, boot auto-resume does NOT bypass them
+    const kernel2 = await AutumnFlowDurableKernel.open({ dbPath, toolOutputsDir: spoolDir });
+    const manager2 = new RuntimeManager(kernel2);
+    try {
+      const recovery = await kernel2.recoverAfterRestart();
+      expect(recovery.preservedPermissionConversations).toEqual(
+        expect.arrayContaining([approveConvId, rejectConvId, cancelConvId]),
+      );
+
+      await manager2.init();
+      const resumed = await manager2.resumePersistedWork({
+        recoveredConversations: recovery.recoveredConversations,
+      });
+      // None of the permission-waiting conversations may be auto-resumed or drained prematurely.
+      expect(resumed.resumedConversations).not.toContain(approveConvId);
+      expect(resumed.resumedConversations).not.toContain(rejectConvId);
+      expect(resumed.drainedConversations).not.toContain(approveConvId);
+      expect(resumed.deferredInboxConversations).toContain(approveConvId);
+
+      const persisted1 = (await kernel2.snapshotInteractions(approveConvId))!.permissions[0];
+      expect(persisted1.permissionId).toBe(approvePermId);
+      expect(persisted1.persistenceState).toBe("persisted");
+      expect((await kernel2.snapshotCatalog())?.byId[String(approveConvId)]?.awaitingInteraction).toBe(
+        true,
+      );
+
+      // 1) Approving persisted permission removes it, launches continuation turn, then drains queued inbox!
+      const approved = await manager2.respondPermission(approveConvId, approvePermId, {
+        outcome: "selected",
+        optionId: "allow",
+      });
+      expect(approved).toBe(true);
+      expect((await kernel2.snapshotInteractions(approveConvId))?.permissions).toHaveLength(0);
+
+      await waitUntil(async () => {
+        const win = await kernel2.readEntriesWindow(approveConvId, { limit: 30 });
+        const turns = win.entries.filter((e) => e.kind === "af.turn" && e.data.status === "done");
+        return turns.length >= 2;
+      }, 15_000);
+
+      const win1 = await kernel2.readEntriesWindow(approveConvId, { limit: 30 });
+      const permResumeUser = win1.entries.find(
+        (e) => e.kind === "af.user" && e.data.requestId === `perm-resume-${approvePermId}`,
+      );
+      expect(permResumeUser?.kind).toBe("af.user");
+      if (permResumeUser?.kind === "af.user") {
+        expect(permResumeUser.data.text).toContain("明确确认并批准");
+      }
+      const drainedUser = win1.entries.find(
+        (e) => e.kind === "af.user" && e.data.text === "follow-up-after-approval",
+      );
+      expect(drainedUser).toBeTruthy();
+
+      // 2) Rejecting persisted permission removes it without launching a continuation turn
+      const rejected = await manager2.respondPermission(rejectConvId, rejectPermId, {
+        outcome: "selected",
+        optionId: "reject",
+      });
+      expect(rejected).toBe(true);
+      expect((await kernel2.snapshotInteractions(rejectConvId))?.permissions).toHaveLength(0);
+      expect((await kernel2.snapshotCatalog())?.byId[String(rejectConvId)]?.awaitingInteraction).toBe(
+        false,
+      );
+      const win2 = await kernel2.readEntriesWindow(rejectConvId, { limit: 20 });
+      expect(
+        win2.entries.some(
+          (e) => e.kind === "af.system" && e.data.text.includes("已拒绝重启前保留的权限请求"),
+        ),
+      ).toBe(true);
+      expect(win2.entries.some((e) => e.kind === "af.user" && e.data.requestId?.startsWith("perm-resume-"))).toBe(
+        false,
+      );
+
+      // 3) Explicit cancelTurn() clears persisted permission even when no turn is running
+      expect((await kernel2.snapshotInteractions(cancelConvId))?.permissions).toHaveLength(1);
+      await manager2.cancelTurn(cancelConvId);
+      expect((await kernel2.snapshotInteractions(cancelConvId))?.permissions).toHaveLength(0);
+      expect((await kernel2.snapshotCatalog())?.byId[String(cancelConvId)]?.awaitingInteraction).toBe(
+        false,
+      );
+    } finally {
+      await manager2.shutdown();
+      await kernel2.close();
+      await fsp.rm(persistDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }, 25000);
 });

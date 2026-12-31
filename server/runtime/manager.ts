@@ -43,6 +43,7 @@ import { dangerousRootReason } from "../universal/security";
 import type { Observation } from "@earendil-works/pi-durable";
 import {
   extractModeFromConfigOptions,
+  isPendingPermissionExpired,
   queuedSteerRequestId,
   syncMetaModeId,
   toStrictJson,
@@ -75,7 +76,12 @@ import {
   type AgentRuntimeStatusView,
 } from "./agent-runtime";
 import type { BackgroundTasksListener } from "./background-tasks";
-import { InteractionBroker } from "./interaction-broker";
+import {
+  InteractionBroker,
+  buildPersistedPermissionResumePrompt,
+  isRejectedPermissionOutcome,
+  summarizePendingPermission,
+} from "./interaction-broker";
 import {
   foldReplayedUpdatesToEntries,
   normalizePromptBlocks,
@@ -129,6 +135,8 @@ interface ActiveTurnHandle {
   cancelled: boolean;
   /** True when cancellation came from daemon/host shutdown rather than an explicit user stop. */
   interruptedByShutdown?: boolean;
+  /** True when an in-flight permission was detached due to shutdown/runtime loss and should stay persisted. */
+  preservePendingPermissionsOnSettle?: boolean;
   promise: Promise<void>;
 }
 
@@ -250,6 +258,12 @@ export class RuntimeManager {
       kernel,
       resolveConversationId: (agentId, sessionId) =>
         this.resolveConversationIdForSession(agentId, sessionId),
+      onPermissionPreserved: (conversationId) => {
+        const active = this.activeTurns.get(conversationId);
+        if (active && (!active.cancelled || active.interruptedByShutdown)) {
+          active.preservePendingPermissionsOnSettle = true;
+        }
+      },
     });
     this.sessionOps = new ConversationSessionOps({
       kernel,
@@ -316,27 +330,33 @@ export class RuntimeManager {
       this.registerRuntime(customRecordToProfile(rec));
     }
 
-    // 4. Hydrate persisted BackgroundTasksDoc snapshots (including crash-interrupted tasks).
+    // 4. Hydrate persisted BackgroundTasksDoc snapshots (including crash-interrupted tasks)
+    // and prune any persisted permissions that exceeded their 24h TTL while offline.
     await this.backgroundTracker.hydratePersistedTasks();
+    await this.kernel.pruneExpiredPermissions().catch((err) => {
+      console.warn("[RuntimeManager] Boot expired permission prune failed:", err);
+    });
 
-    // 5. Start periodic idle resource reclamation (idle remote sessions & idle agent subprocesses).
+    // 5. Start periodic idle resource reclamation & 24h persisted permission TTL sweep.
     this.startIdleSweeper();
   }
 
   private startIdleSweeper(): void {
     if (this.idleSweepTimer || this.sweepIntervalMs <= 0) return;
-    if (
-      this.runtimeIdleTtlMs <= 0 &&
-      this.sessionIdleTtlMs <= 0 &&
-      this.maxOpenSessionsPerRuntime <= 0
-    ) {
-      return;
-    }
+    const reapIdleEnabled =
+      this.runtimeIdleTtlMs > 0 ||
+      this.sessionIdleTtlMs > 0 ||
+      this.maxOpenSessionsPerRuntime > 0;
     this.idleSweepTimer = setInterval(() => {
       if (this.shuttingDown) return;
-      void this.reapIdleResources().catch((err) => {
-        console.warn("[RuntimeManager] Idle resource sweep failed:", err);
+      void this.kernel.pruneExpiredPermissions().catch((err) => {
+        console.warn("[RuntimeManager] Expired permission sweep failed:", err);
       });
+      if (reapIdleEnabled) {
+        void this.reapIdleResources().catch((err) => {
+          console.warn("[RuntimeManager] Idle resource sweep failed:", err);
+        });
+      }
     }, this.sweepIntervalMs);
     this.idleSweepTimer.unref?.();
   }
@@ -588,7 +608,15 @@ export class RuntimeManager {
       }
     }
     this.emitAttachedSessions();
-    this.interactions.cancelPendingForAgent(agentId);
+    const affectedConversations = this.interactions.cancelPendingForAgent(agentId, {
+      preserveDurablePermissions: true,
+    });
+    for (const convId of affectedConversations) {
+      const active = this.activeTurns.get(convId);
+      if (active && (!active.cancelled || active.interruptedByShutdown)) {
+        active.preservePendingPermissionsOnSettle = true;
+      }
+    }
   }
 
   // ── Runtime Catalog & Custom Agents ──
@@ -1267,32 +1295,9 @@ export class RuntimeManager {
           await this.cancelTurn(conversationId);
         return admitted;
       }
-      // Typing a new message while the active turn is blocked on an approval/form
-      // cancels that pending interaction so the blocked turn can settle and drain the queue.
-      // Yield briefly so Chord delivers the queued InboxDoc frame before the blocked turn drains.
-      if (
-        input.delivery !== "queue" &&
-        !admitted.duplicate &&
-        !this.draining &&
-        active &&
-        this.interactions.hasPendingForConversation(conversationId)
-      ) {
-        const timer = setTimeout(() => {
-          void this.kernel
-            .snapshotInbox(conversationId)
-            .then((inbox) => {
-              if (
-                this.activeTurns.get(conversationId) === active &&
-                !inbox?.paused &&
-                inbox?.items.some((item) => item.submissionId === admitted.submissionId)
-              ) {
-                this.cancelPendingForConversation(conversationId);
-              }
-            })
-            .catch((err) => console.warn("[RuntimeManager] queue check failed", err));
-        }, 200);
-        timer.unref?.();
-      }
+      // Pending permissions stay super-persistent until the user explicitly approves,
+      // denies, or cancels the session — typing a follow-up queues cleanly without
+      // cancelling the pending confirmation.
       return admitted;
     }
 
@@ -1489,7 +1494,12 @@ export class RuntimeManager {
             : null;
       }
     } finally {
-      this.cancelPendingForConversation(conversationId);
+      const preservePendingPermissions =
+        Boolean(handle.interruptedByShutdown) ||
+        (status === "error" && Boolean(handle.preservePendingPermissionsOnSettle));
+      this.cancelPendingForConversation(conversationId, {
+        preserveDurablePermissions: preservePendingPermissions,
+      });
       await projector.flush().catch(() => {});
       const textPartition = projector.getSettledTextPartition();
       projector.dispose();
@@ -1540,6 +1550,7 @@ export class RuntimeManager {
               errorNextAction,
               settledText: textPartition.text,
               settledProgressText: textPartition.progressText,
+              preservePendingPermissions,
               shouldStartNext: () => !this.draining,
             }),
         );
@@ -1620,11 +1631,21 @@ export class RuntimeManager {
     conversationId: number,
     options: { reason?: "cancelled" | "interrupted" } = {},
   ): Promise<void> {
+    const isShutdownInterrupt = options.reason === "interrupted";
     const active = this.activeTurns.get(conversationId);
-    if (!active) return;
+    if (!active) {
+      // Explicit user cancellation also clears any post-restart persisted permissions.
+      if (!isShutdownInterrupt) {
+        await this.kernel.clearInteractions(conversationId).catch(() => {});
+      }
+      return;
+    }
     active.cancelled = true;
-    if (options.reason === "interrupted") {
+    if (isShutdownInterrupt) {
       active.interruptedByShutdown = true;
+      active.preservePendingPermissionsOnSettle = true;
+    } else {
+      active.preservePendingPermissionsOnSettle = false;
     }
     await this.kernel
       .patchLiveTurn(
@@ -1632,17 +1653,18 @@ export class RuntimeManager {
         (live) => {
           if (live.active && live.turnId === active.turnId) {
             live.status = "cancelling";
-            live.statusHint =
-              options.reason === "interrupted"
-                ? "后台服务正在重启，正在保存本轮进度…"
-                : "正在取消本轮…";
+            live.statusHint = isShutdownInterrupt
+              ? "后台服务正在重启，正在保存本轮进度…"
+              : "正在取消本轮…";
           }
         },
         "immediate",
       )
       .catch(() => {});
 
-    this.cancelPendingForConversation(conversationId);
+    this.cancelPendingForConversation(conversationId, {
+      preserveDurablePermissions: isShutdownInterrupt,
+    });
     const extSessionId = this.openedSessions.get(conversationId);
     if (extSessionId && this.runtimes.has(active.agentId)) {
       await this.getRuntime(active.agentId)
@@ -1907,12 +1929,86 @@ export class RuntimeManager {
     }
   }
 
-  respondPermission(
+  async respondPermission(
     conversationId: number,
     permissionId: string,
     outcome: AcpPermissionOutcome,
   ): Promise<boolean> {
-    return this.interactions.respondPermission(conversationId, permissionId, outcome);
+    if (await this.interactions.respondPermission(conversationId, permissionId, outcome)) {
+      return true;
+    }
+
+    // No in-memory resolver: handle a durable permission preserved across restart/update/crash.
+    const interactions = await this.kernel.snapshotInteractions(conversationId);
+    const persisted = interactions?.permissions.find((p) => p.permissionId === permissionId);
+    if (!persisted) return false;
+
+    const now = this.kernel.now();
+    await this.kernel.removePermission(conversationId, permissionId);
+
+    if (isPendingPermissionExpired(persisted, now)) {
+      await this.kernel.appendNotice(conversationId, {
+        kind: "info",
+        message: "该权限确认已超过 24 小时有效期，已自动失效。",
+        detail: null,
+        resetsAt: null,
+      });
+      return false;
+    }
+
+    if (outcome.outcome !== "selected" || isRejectedPermissionOutcome(persisted, outcome)) {
+      const summary = summarizePendingPermission(persisted);
+      await this.kernel.appendSystem(conversationId, {
+        kind: "permission",
+        text: `已拒绝重启前保留的权限请求：${summary}`,
+      });
+      const remaining = await this.kernel.snapshotInteractions(conversationId);
+      if (
+        !this.draining &&
+        !this.activeTurns.has(conversationId) &&
+        (remaining?.permissions.length ?? 0) === 0
+      ) {
+        void this.resumeQueue(conversationId);
+      }
+      return true;
+    }
+
+    const meta = await this.kernel.snapshotMeta(conversationId);
+    if (!meta || !this.runtimes.has(meta.agentId)) {
+      return false;
+    }
+
+    const resume = buildPersistedPermissionResumePrompt(persisted, outcome);
+    await this.kernel.appendSystem(conversationId, {
+      kind: "permission",
+      text: `已批准重启前保留的权限请求（${resume.optionLabel}）：${resume.summary}，正在继续执行…`,
+    });
+
+    const blocks: DurablePromptBlock[] = [{ type: "text", text: resume.prompt }];
+    const admitted = await this.kernel.admitPrompt(
+      conversationId,
+      {
+        requestId: `perm-resume-${permissionId}`,
+        text: resume.prompt,
+        displayText: resume.displayText,
+        blocks,
+        images: [],
+      },
+      () => this.draining,
+    );
+    if (admitted.outcome === "started" && !admitted.duplicate) {
+      this.launchTurn(
+        conversationId,
+        meta.agentId,
+        admitted.turnId,
+        { text: resume.prompt, blocks },
+        {
+          model: null,
+          approvalMode: meta.approvalMode ?? null,
+        },
+      );
+    }
+    return true;
   }
 
   respondElicitation(
@@ -1923,8 +2019,11 @@ export class RuntimeManager {
     return this.interactions.respondElicitation(conversationId, elicitationId, response);
   }
 
-  private cancelPendingForConversation(conversationId: number): void {
-    this.interactions.cancelPendingForConversation(conversationId);
+  private cancelPendingForConversation(
+    conversationId: number,
+    options?: { preserveDurablePermissions?: boolean },
+  ): void {
+    this.interactions.cancelPendingForConversation(conversationId, options);
   }
 
   // ── Durable Boot Recovery, Drain & Graceful Shutdown ──

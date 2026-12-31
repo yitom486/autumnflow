@@ -310,12 +310,17 @@ export function projectTranscriptMessages(transcript: TranscriptWindowDto | unde
   if (!transcript?.entries || transcript.entries.length === 0) return [];
   const cached = transcriptMessagesCache.get(transcript);
   if (cached) return cached;
-  // Auto-resume prompts are internal continuation instructions. They stay in
-  // the durable transcript for circuit-breaking/forking, but must not render
-  // as user chat bubbles.
+  // Auto-resume and permission-continuation prompts are internal instructions.
+  // They stay in the durable transcript for circuit-breaking/forking, but must
+  // not render as user-authored chat bubbles.
   const messages = transcript.entries
     .filter(
-      (entry) => !(entry.kind === "af.user" && entry.data.requestId?.startsWith("auto-resume-")),
+      (entry) =>
+        !(
+          entry.kind === "af.user" &&
+          (entry.data.requestId?.startsWith("auto-resume-") ||
+            entry.data.requestId?.startsWith("perm-resume-"))
+        ),
     )
     .map(entryToMessageCached);
   transcriptMessagesCache.set(transcript, messages);
@@ -558,6 +563,8 @@ export function interactionsToPending(
     options: p.options as unknown as PermissionOption[],
     ...(Array.isArray(p.questions) && p.questions.length > 0 ? { questions: p.questions } : {}),
     createdAt: p.createdAt,
+    ...(typeof p.expiresAt === "number" ? { expiresAt: p.expiresAt } : {}),
+    ...(p.persistenceState ? { persistenceState: p.persistenceState } : {}),
   }));
   const elicitations: PendingElicitation[] = interactions.elicitations.map((e) => {
     const raw =

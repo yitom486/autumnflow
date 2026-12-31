@@ -31,7 +31,9 @@ import { StoreStorage } from "@earendil-works/pi-durable/storage/store";
 import { resolveAppHome } from "../universal/app-paths";
 import {
   emptyLiveTurnState,
+  isPendingPermissionExpired,
   mergeDurableUsage,
+  resolvePermissionExpiresAt,
   toStrictJson,
   type AgentPreferencePatch,
   type AgentPreferenceRecord,
@@ -112,6 +114,8 @@ import {
   addPendingElicitation,
   addPendingPermission,
   clearPendingInteractions,
+  markPendingPermissionsPersisted,
+  pruneExpiredPendingPermissions,
   removePendingElicitation,
   removePendingPermission,
   updatePendingElicitationStatus,
@@ -838,8 +842,30 @@ export class AutumnFlowDurableKernel {
         metaDraft.lastMessageAt = ts;
       }
 
+      const turnStartedAt = liveDraft.startedAt ?? ts;
       Object.assign(liveDraft, emptyLiveTurnState());
-      interDraft.permissions = [];
+      if (input.status === "cancelled") {
+        // Explicit user cancellation clears all pending permissions for this conversation.
+        interDraft.permissions = [];
+      } else if (input.status === "interrupted" || input.preservePendingPermissions) {
+        // Shutdown / update / runtime interruption preserves unexpired permissions for up to 24h.
+        interDraft.permissions = interDraft.permissions
+          .filter((p) => !isPendingPermissionExpired(p, ts))
+          .map((p) => ({
+            ...p,
+            expiresAt: resolvePermissionExpiresAt(p),
+            persistenceState: "persisted" as const,
+          }));
+      } else {
+        // Normal completion or error drops live permissions from this turn, but never
+        // discards an earlier persisted permission still waiting for user confirmation.
+        interDraft.permissions = interDraft.permissions.filter(
+          (p) =>
+            p.persistenceState === "persisted" &&
+            p.createdAt < turnStartedAt &&
+            !isPendingPermissionExpired(p, ts),
+        );
+      }
       // Preserve accepted URL elicitations until `elicitation/complete` arrives or the user dismisses them.
       interDraft.elicitations = interDraft.elicitations.filter(
         (e) => e.mode === "url" && e.status === "accepted",
@@ -848,7 +874,8 @@ export class AutumnFlowDurableKernel {
       const catRow = catDraft.byId[String(conversationId)];
       if (catRow) {
         catRow.running = false;
-        catRow.awaitingInteraction = interDraft.elicitations.length > 0;
+        catRow.awaitingInteraction =
+          interDraft.permissions.length > 0 || interDraft.elicitations.length > 0;
         catRow.lastTurnStatus = input.status;
         catRow.queuedCount = inboxDraft.items.length;
         catRow.updatedAt = ts;
@@ -860,7 +887,9 @@ export class AutumnFlowDurableKernel {
       const interrupt = inboxDraft.interruptFor === input.turnId && input.status !== "interrupted";
       delete inboxDraft.interruptFor;
       const nextTurn =
-        (input.status === "done" || interrupt) && input.shouldStartNext?.()
+        interDraft.permissions.length === 0 &&
+        (input.status === "done" || interrupt) &&
+        input.shouldStartNext?.()
           ? await this.startInboxHead(tx, convId, liveDraft, interrupt)
           : null;
       return { turnEntryId: Number(entry.id), nextTurn };
@@ -976,6 +1005,19 @@ export class AutumnFlowDurableKernel {
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<void> {
     return removePendingPermission(this.session, conversationId, permissionId, ctx);
+  }
+
+  markPermissionsPersisted(
+    conversationId: number,
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<number> {
+    return markPendingPermissionsPersisted(this.session, conversationId, this.now(), ctx);
+  }
+
+  pruneExpiredPermissions(
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<Array<{ conversationId: number; permissionId: string }>> {
+    return pruneExpiredPendingPermissions(this.session, this.now(), ctx);
   }
 
   addElicitation(

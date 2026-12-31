@@ -20,16 +20,16 @@ test.describe("interaction panel", () => {
       // It is not the inline approval strip of the tool card any more.
       await expect(page.locator('[aria-label="待处理授权与提问"]')).toHaveCount(0);
 
-      await panel.getByRole("button", { name: "拒绝", exact: true }).click();
+      await panel.getByRole("button", { name: "拒绝本次操作", exact: true }).click();
       // The card is gone right away and the turn continues.
       await expect(panel).toHaveCount(0, { timeout: 5000 });
-      await expect(page.getByText("ACP_PERMISSION_RESULT", { exact: false }).first()).toContainText("cancelled");
+      await expect(page.getByText("ACP_PERMISSION_RESULT", { exact: false }).first()).toContainText('"optionId":"reject"');
     } finally {
       await launched.cleanup();
     }
   });
 
-  test("typing while the agent waits for an approval queues the prompt and unblocks the turn", async ({}, info) => {
+  test("typing while the agent waits for an approval queues the prompt without dismissing the permission", async ({}, info) => {
     const launched = await launchElectronApp();
     const { page } = launched;
     try {
@@ -40,16 +40,17 @@ test.describe("interaction panel", () => {
       const panel = page.getByRole("dialog", { name: "等待你的选择" });
       await expect(panel).toBeVisible({ timeout: 20000 });
 
-      // The turn is blocked, so this message has to queue.
+      // The turn is blocked, so this message queues while the permission stays pinned.
       await input.fill("排队等着");
       await input.press("Enter");
       const queue = page.locator('[data-testid="composer-queue"]');
       await expect(queue).toBeVisible({ timeout: 10000 });
       await expect(queue.getByText("排队等着", { exact: true })).toBeVisible();
-      // Typing a new message is also a way out: the request is refused so the
-      // agent is not left waiting.
+      await expect(panel).toBeVisible();
+
+      // Explicit rejection dismisses the permission and lets the queued prompt drain.
+      await panel.getByRole("button", { name: "拒绝本次操作", exact: true }).click();
       await expect(panel).toHaveCount(0, { timeout: 5000 });
-      // The queued prompt runs once the unblocked turn is done.
       await expect(page.getByText("排队等着", { exact: true })).toBeVisible({ timeout: 20000 });
     } finally {
       await launched.cleanup();

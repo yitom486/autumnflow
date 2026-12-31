@@ -68,8 +68,8 @@ export interface ToolApprovalCodeProps {
 }
 
 export interface ToolApprovalProps {
-  /** Tool name shown in monospace under the title. */
-  tool: ReactNode;
+  /** Optional tool name shown in monospace under the title. */
+  tool?: ReactNode;
   /** Heading for the request. Default: "Allow this tool to run?" */
   title?: ReactNode;
   /** Short explanation of what the tool will do. */
@@ -94,6 +94,8 @@ export interface ToolApprovalProps {
   onDismiss?: () => void;
   /** Optional quiet cancel button label shown alongside custom deny labels. */
   cancelLabel?: string;
+  /** High-density compact layout for inline desktop overlays. */
+  compact?: boolean;
   /** Override any built-in string. */
   labels?: Partial<ToolApprovalMessages>;
   /** Classes merged onto the root element. */
@@ -146,6 +148,7 @@ export function ToolApproval({
   onDeny,
   onDismiss,
   cancelLabel,
+  compact = false,
   labels,
   className,
 }: ToolApprovalProps) {
@@ -175,11 +178,12 @@ export function ToolApproval({
         className,
       )}
     >
-      <div className="flex items-start gap-3 p-4">
+      <div className={cn("flex items-start gap-2.5", compact ? "px-3.5 py-3" : "gap-3 p-4")}>
         <span
           aria-hidden="true"
           className={cn(
-            "mt-0.5 grid size-8 shrink-0 place-items-center rounded-full border border-border/60 bg-background text-muted-foreground",
+            "mt-0.5 grid shrink-0 place-items-center rounded-full border border-border/60 bg-background text-muted-foreground",
+            compact ? "size-7" : "size-8",
             error && "text-destructive",
           )}
         >
@@ -187,31 +191,33 @@ export function ToolApproval({
               shield, then spinner, then check or cross. */}
           <IconSwap id={busy ? "busy" : status}>
               {busy ? (
-                <LoaderCircle className={cn("size-4", !reduce && "animate-spin")} />
+                <LoaderCircle className={cn(compact ? "size-3.5" : "size-4", !reduce && "animate-spin")} />
               ) : error ? (
-                <CircleAlert className="size-4" />
+                <CircleAlert className={compact ? "size-3.5" : "size-4"} />
               ) : status === "denied" ? (
-                <X className="size-4" />
+                <X className={compact ? "size-3.5" : "size-4"} />
               ) : status === "approved" || status === "complete" ? (
-                <Check className="size-4" />
+                <Check className={compact ? "size-3.5" : "size-4"} />
               ) : (
-                <ShieldCheck className="size-4" />
+                <ShieldCheck className={compact ? "size-3.5" : "size-4"} />
               )}
           </IconSwap>
         </span>
 
         <div className="min-w-0 flex-1">
-          <div className="flex min-w-0 items-start justify-between gap-3">
+          <div className="flex min-w-0 items-start justify-between gap-2.5">
             <div className="min-w-0">
-              <div className="font-medium text-foreground">{title ?? t("title")}</div>
-              <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
-                {tool}
-              </div>
+              <div className="font-medium leading-snug text-foreground">{title ?? t("title")}</div>
+              {tool ? (
+                <div className="mt-0.5 truncate font-mono text-xs text-muted-foreground">
+                  {tool}
+                </div>
+              ) : null}
             </div>
             <div className="flex shrink-0 items-center gap-1.5">
               <span
                 className={cn(
-                  "relative shrink-0 overflow-hidden rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
+                  "relative shrink-0 overflow-hidden rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums transition-colors",
                   getStatusBadgeClass(status),
                 )}
               >
@@ -270,7 +276,7 @@ export function ToolApproval({
         id={detailsId}
         open={currentOpen}
       >
-        <dl className="mx-4 mb-4 grid gap-2 rounded-xl border border-border/50 bg-background/70 p-3">
+        <dl className={cn("grid gap-2 rounded-xl border border-border/50 bg-background/70 p-3", compact ? "mx-3.5 mb-3" : "mx-4 mb-4")}>
           {parameters.map((parameter) => (
             <div
               key={parameter.id}
@@ -292,7 +298,7 @@ export function ToolApproval({
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0 }}
             transition={{ duration: reduce ? 0.12 : 0.22, ease: EASE_OUT }}
-            className="flex flex-wrap items-center gap-2 border-t border-border/60 px-4 py-3"
+            className={cn("flex flex-wrap items-center gap-2 border-t border-border/60", compact ? "px-3.5 py-2.5" : "px-4 py-3")}
           >
             <motion.button
               type="button"

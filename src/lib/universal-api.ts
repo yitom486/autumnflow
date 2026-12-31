@@ -263,6 +263,10 @@ export interface PendingPermission {
   /** Structured provider/dialect questions (AskUserQuestion / cursor/ask_question / Codex). */
   questions?: unknown[];
   createdAt?: number;
+  /** Epoch ms when this pending permission expires (up to 24h). */
+  expiresAt?: number;
+  /** `"live"` while in-process; `"persisted"` after app restart/update/crash. */
+  persistenceState?: "live" | "persisted";
 }
 
 export type PendingElicitation = import("../../shared/elicitation").ElicitationItem;

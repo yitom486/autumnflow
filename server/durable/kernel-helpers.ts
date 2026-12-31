@@ -90,12 +90,18 @@ export interface SettleTurnInput {
   settledProgressText?: string | null;
   finalUsage?: Partial<NonNullable<TurnEntryData["usage"]>> | null;
   shouldStartNext?: () => boolean;
+  /**
+   * Keep unexpired pending permissions in `PendingInteractionsDoc` marked as
+   * `"persisted"` (used when a turn is interrupted by shutdown/update or runtime loss).
+   */
+  preservePendingPermissions?: boolean;
 }
 
 export interface RestartRecoveryReport {
   recoveredConversations: number[];
   preservedInboxItems: number;
   recoveredBackgroundTaskConversations: number[];
+  preservedPermissionConversations: number[];
 }
 
 export interface OrphanConversationRepairReport {

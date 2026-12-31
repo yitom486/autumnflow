@@ -515,6 +515,8 @@ const PendingPermissionSchema = obj({
   options: arr(jsonSchema),
   questions: opt(arr(jsonSchema)),
   createdAt: num(),
+  expiresAt: opt(num()),
+  persistenceState: opt(oneOf("live", "persisted")),
 });
 
 const PendingElicitationSchema = obj({

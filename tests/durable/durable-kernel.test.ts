@@ -3,6 +3,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { AutumnFlowDurableKernel, TurnEventProjector } from "../../server/durable";
+import { DEFAULT_PERMISSION_TTL_MS } from "../../shared/durable-types";
 import { durableUsageToUsageState } from "../../src/lib/durable-view-adapter";
 
 describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () => {
@@ -79,6 +80,7 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     });
     await projector.flush();
 
+    const permCreatedAt = clock;
     await kernel1.addPermission(conversationId, {
       permissionId: "perm-1",
       agentId: "codex",
@@ -88,7 +90,7 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
       securityWarning: null,
       toolCall: { toolCallId: "tc-1", title: "run npm test" },
       options: [{ optionId: "allow", name: "Allow" }],
-      createdAt: clock,
+      createdAt: permCreatedAt,
     });
 
     const queued = await kernel1.enqueueSubmission(conversationId, {
@@ -116,14 +118,23 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     });
     const recovery = await kernel2.recoverAfterRestart();
     expect(recovery.recoveredConversations).toEqual([conversationId]);
+    expect(recovery.preservedPermissionConversations).toEqual([conversationId]);
     expect(recovery.preservedInboxItems).toBe(1);
 
     const live = await kernel2.snapshotLive(conversationId);
     expect(live?.active).toBe(false);
     expect(live?.status).toBe("idle");
 
+    // Unexpired pending permissions survive crash/restart recovery as "persisted" (24h TTL).
     const interactions = await kernel2.snapshotInteractions(conversationId);
-    expect(interactions?.permissions).toHaveLength(0);
+    expect(interactions?.permissions).toHaveLength(1);
+    expect(interactions?.permissions[0]).toMatchObject({
+      permissionId: "perm-1",
+      persistenceState: "persisted",
+      expiresAt: permCreatedAt + DEFAULT_PERMISSION_TTL_MS,
+    });
+    const catalog = await kernel2.snapshotCatalog();
+    expect(catalog?.byId[String(conversationId)]?.awaitingInteraction).toBe(true);
 
     const inbox = await kernel2.snapshotInbox(conversationId);
     expect(inbox?.items).toHaveLength(1);
@@ -141,6 +152,94 @@ describe("AutumnFlowDurableKernel (real SQLite WAL + pi-durable Session)", () =>
     }
 
     await kernel2.close();
+  });
+
+  it("prunes persisted permissions once their 24-hour TTL elapses and clears them on explicit cancellation", async () => {
+    const dir = await makeTempDir();
+    const dbPath = path.join(dir, "perm-ttl.sqlite");
+    const toolOutputsDir = path.join(dir, "tool-outputs");
+    let clock = 1_700_000_000_000;
+
+    const kernel1 = await AutumnFlowDurableKernel.open({
+      dbPath,
+      toolOutputsDir,
+      now: () => clock,
+    });
+    try {
+      const { conversationId: convExpire } = await kernel1.createConversation({
+        agentId: "codex",
+        cwd: "/repo",
+      });
+      const { conversationId: convCancel } = await kernel1.createConversation({
+        agentId: "codex",
+        cwd: "/repo",
+      });
+
+      const turn1 = await kernel1.beginTurn(convExpire, {
+        text: "Run migration",
+        blocks: [{ type: "text", text: "Run migration" }],
+      });
+      await kernel1.addPermission(convExpire, {
+        permissionId: "perm-24h",
+        agentId: "codex",
+        sessionId: "s-exp",
+        kind: "permission",
+        nonAutoApprovable: false,
+        securityWarning: null,
+        toolCall: { title: "systemctl restart api.service" },
+        options: [{ optionId: "allow", name: "Allow" }],
+        createdAt: clock,
+      });
+      await kernel1.settleTurn(convExpire, {
+        turnId: turn1.turnId,
+        status: "interrupted",
+        preservePendingPermissions: true,
+      });
+
+      // Still valid at 23h 59m
+      clock += DEFAULT_PERMISSION_TTL_MS - 60_000;
+      expect(await kernel1.pruneExpiredPermissions()).toEqual([]);
+      expect((await kernel1.snapshotInteractions(convExpire))?.permissions).toHaveLength(1);
+      expect(
+        (await kernel1.snapshotInteractions(convExpire))?.permissions[0]?.persistenceState,
+      ).toBe("persisted");
+
+      // Explicit user cancellation immediately clears permissions on convCancel
+      const turn2 = await kernel1.beginTurn(convCancel, {
+        text: "Another op",
+        blocks: [{ type: "text", text: "Another op" }],
+      });
+      await kernel1.addPermission(convCancel, {
+        permissionId: "perm-cancel",
+        agentId: "codex",
+        sessionId: "s-can",
+        kind: "permission",
+        nonAutoApprovable: false,
+        securityWarning: null,
+        toolCall: { title: "rm -rf /tmp/x" },
+        options: [{ optionId: "allow", name: "Allow" }],
+        createdAt: clock,
+      });
+      await kernel1.settleTurn(convCancel, {
+        turnId: turn2.turnId,
+        status: "cancelled",
+      });
+      expect((await kernel1.snapshotInteractions(convCancel))?.permissions).toHaveLength(0);
+      expect((await kernel1.snapshotCatalog())?.byId[String(convCancel)]?.awaitingInteraction).toBe(
+        false,
+      );
+
+      // Advance past 24h: pruneExpiredPermissions removes perm-24h and resets awaitingInteraction
+      clock += 61_000;
+      const pruned = await kernel1.pruneExpiredPermissions();
+      expect(pruned).toEqual([{ conversationId: convExpire, permissionId: "perm-24h" }]);
+      expect((await kernel1.snapshotInteractions(convExpire))?.permissions).toHaveLength(0);
+      expect((await kernel1.snapshotCatalog())?.byId[String(convExpire)]?.awaitingInteraction).toBe(
+        false,
+      );
+    } finally {
+      await kernel1.close();
+    }
   });
 
   it("repairs unfiled conversations by adopting transcript cwd and pruning empty placeholders", async () => {

@@ -422,6 +422,11 @@ export type InboxState = {
   items: InboxItemState[];
 };
 
+/** Maximum durable lifetime for a pending permission confirmation (24 hours). */
+export const DEFAULT_PERMISSION_TTL_MS = 24 * 60 * 60 * 1000;
+
+export type PermissionPersistenceState = "live" | "persisted";
+
 export type PendingPermissionSecurityWarning = {
   title: string | null;
   message: string | null;
@@ -440,7 +445,32 @@ export type PendingPermissionState = {
   /** Structured provider/dialect questions (e.g. AskUserQuestion / cursor/ask_question). */
   questions?: JsonValue[];
   createdAt: number;
+  /** Epoch ms when this pending permission expires (defaults to `createdAt + 24h`). */
+  expiresAt?: number;
+  /**
+   * `"live"` while the original in-process ACP promise is awaiting a response;
+   * `"persisted"` after process exit, app update, or crash until the user decides or TTL elapses.
+   */
+  persistenceState?: PermissionPersistenceState;
 };
+
+export function resolvePermissionExpiresAt(
+  permission: Pick<PendingPermissionState, "createdAt" | "expiresAt">,
+  defaultTtlMs = DEFAULT_PERMISSION_TTL_MS,
+): number {
+  if (typeof permission.expiresAt === "number" && Number.isFinite(permission.expiresAt)) {
+    return permission.expiresAt;
+  }
+  return permission.createdAt + defaultTtlMs;
+}
+
+export function isPendingPermissionExpired(
+  permission: Pick<PendingPermissionState, "createdAt" | "expiresAt">,
+  nowMs: number,
+  defaultTtlMs = DEFAULT_PERMISSION_TTL_MS,
+): boolean {
+  return nowMs >= resolvePermissionExpiresAt(permission, defaultTtlMs);
+}
 
 export type PendingElicitationState = {
   elicitationId: string;

@@ -48,12 +48,17 @@ test.describe("ACP reverse interactions", () => {
     });
   }
 
-  test("dismissing permission cancels the request without granting access", async () => {
+  test("pressing Escape keeps the permission open until explicitly rejected", async () => {
     const { page } = launched;
     await send("E2E_PERMISSION");
-    await page.getByRole("button", { name: "Dismiss", exact: true }).click();
+    const panel = page.getByRole("dialog", { name: "等待你的选择" });
+    await expect(panel).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeVisible();
+    await expect(page.getByText("ACP_PERMISSION_RESULT", { exact: false })).toHaveCount(0);
+    await panel.getByRole("button", { name: "拒绝本次操作", exact: true }).click();
     const result = page.getByText("ACP_PERMISSION_RESULT", { exact: false });
-    await expect(result).toContainText('"outcome":"cancelled"');
+    await expect(result).toContainText('"optionId":"reject"');
     await expect(result).toContainText("session=e2e-session-1");
   });
 

@@ -796,7 +796,7 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(sidebar.locator('[data-session-liveness="awaiting"]').first()).toBeVisible({
       timeout: 10_000,
     });
-    await permDialog.getByRole("button", { name: /Allow|批准执行/ }).first().click();
+    await permDialog.getByRole("button", { name: /Allow|批准执行|允许一次/ }).first().click();
     await expect(page.locator('[data-from="assistant"]').last()).toContainText("allow", {
       timeout: 15_000,
     });
@@ -867,6 +867,43 @@ test.describe("AutumnFlow full-stack web E2E (Chromium + Gateway + Chord Daemon 
     await expect(sidebar.locator('[data-session-liveness="attached"]').first()).toBeVisible({
       timeout: 10_000,
     });
+  });
+
+  test("persists pending permission across daemon restart without auto-dismissing on Escape and resumes when approved", async () => {
+    const { page } = stack;
+    const input = page.locator("textarea").first();
+    const sidebar = page.locator("aside").first();
+    await expect(input).toBeVisible({ timeout: 15_000 });
+
+    await input.fill("trigger_permission");
+    await input.press("Enter");
+    const permDialog = page.getByRole("dialog", { name: "等待你的选择" });
+    await expect(permDialog).toBeVisible({ timeout: 15_000 });
+    await expect(permDialog.getByRole("button", { name: "Dismiss" })).toHaveCount(0);
+
+    // Pressing Escape must never dismiss or cancel the permission.
+    await page.keyboard.press("Escape");
+    await expect(permDialog).toBeVisible();
+
+    // Restart the daemon cleanly (simulating app update / restart) and reload browser.
+    await stack.restartDaemon({ drain: false });
+    await page.reload({ waitUntil: "domcontentloaded" });
+
+    // Permission survives restart with persisted badge and sidebar awaiting status.
+    const persistedDialog = page.getByRole("dialog", { name: "等待你的选择" });
+    await expect(persistedDialog).toBeVisible({ timeout: 15_000 });
+    await expect(persistedDialog).toContainText("跨重启保留");
+    await expect(sidebar.locator('[data-session-liveness="awaiting"]').first()).toBeVisible({
+      timeout: 10_000,
+    });
+
+    // Approving after restart clears the dialog and runs the continuation turn.
+    await persistedDialog.getByRole("button", { name: /Allow|批准执行|允许一次/ }).first().click();
+    await expect(persistedDialog).toHaveCount(0, { timeout: 10_000 });
+    await expect(page.locator('[data-from="assistant"]').last()).toContainText(
+      "All stream segments delivered successfully.",
+      { timeout: 15_000 },
+    );
   });
 
   test("renders native thinking level selector, separates Reasoning from Tool calls, and renders Streamdown markdown", async () => {
