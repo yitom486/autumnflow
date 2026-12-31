@@ -430,6 +430,9 @@ export default function App() {
               onOpenProviders={() => s.setProvidersOpen(true)}
               onOpenChanges={() => s.setGitChangesOpen(true)}
               onOpenObservability={() => setObservabilityOpen(true)}
+              onOpenCommandPalette={() => s.setCommandPaletteOpen(true)}
+              onOpenSecrets={() => s.setSecretsOpen(true)}
+              onOpenPermissionRules={() => s.setPermissionRulesOpen(true)}
               onCloseSession={() => actions.handleNewSession()}
               onDeleteSession={() => setDeleteTargetId(activeConversationId)}
               onClearMessages={() => !view.isStreaming && actions.handleNewSession()}
@@ -484,6 +487,7 @@ export default function App() {
                         elicitations={s.authOpen ? [] : view.elicitations}
                         onRespondPermission={actions.handlePermRespond}
                         onTrustMcpTool={actions.handleTrustMcpTool}
+                        onRememberPermissionRule={actions.handleRememberPermissionRule}
                         onRespondElicitation={actions.handleElicRespond}
                         respondingId={s.respondingId}
                       />
@@ -630,6 +634,11 @@ export default function App() {
         gitDiffFile={s.gitDiffFile}
         modelsOpen={s.modelsOpen}
         observabilityOpen={observabilityOpen}
+        secretsOpen={s.secretsOpen}
+        permissionRulesOpen={s.permissionRulesOpen}
+        commandPaletteOpen={s.commandPaletteOpen}
+        conversations={Object.values(view.convList.catalog?.byId ?? {})}
+        recentWorkspaces={s.recentWorkspaces}
         onCloseAuth={() => s.setAuthOpen(false)}
         onCloseSettings={() => s.setSettingsOpen(false)}
         onCloseProviders={() => s.setProvidersOpen(false)}
@@ -637,6 +646,27 @@ export default function App() {
         onCloseGitChanges={() => s.setGitChangesOpen(false)}
         onCloseModels={() => s.setModelsOpen(false)}
         onCloseObservability={() => setObservabilityOpen(false)}
+        onCloseSecrets={() => s.setSecretsOpen(false)}
+        onClosePermissionRules={() => s.setPermissionRulesOpen(false)}
+        onCloseCommandPalette={() => s.setCommandPaletteOpen(false)}
+        onOpenConversation={(convId) => {
+          const row = view.convList.catalog?.byId[String(convId)];
+          useStudioStore.getState().setActiveConversationId(convId, {
+            agentId: row?.agentId || useStudioStore.getState().activeAgentId,
+            sessionId: row?.externalSessionId ?? null,
+          });
+        }}
+        onSelectWorkspace={actions.handleSelectWorkspace}
+        onNewSession={() => actions.handleNewSession()}
+        onCreateWorktreeSession={() => void actions.handleCreateWorktreeSession()}
+        onOpenSecrets={() => s.setSecretsOpen(true)}
+        onOpenPermissionRules={() => s.setPermissionRulesOpen(true)}
+        onOpenChanges={() => s.setGitChangesOpen(true)}
+        onToggleTerminal={() => s.setTerminalOpen(!s.terminalOpen)}
+        onOpenBrowser={() => useWorkbenchStore.getState().openBrowserTab()}
+        onOpenObservability={() => setObservabilityOpen(true)}
+        onOpenModels={() => s.setModelsOpen(true)}
+        onOpenSettings={() => s.setSettingsOpen(true)}
         onElicitationRespond={actions.handleElicRespond}
         onAuthenticated={actions.handleAuthenticated}
         onLogout={actions.handleLogout}

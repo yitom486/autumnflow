@@ -63,6 +63,7 @@ import {
   type GlobalMcpConfigResult,
   type McpTransportKind,
 } from "../universal/mcp-config";
+import { expandVaultSecretRefs } from "../universal/secrets-vault";
 import { TerminalAuthentication } from "../universal/terminal-auth";
 import { whichCommand } from "../universal/platform/spawn";
 import {
@@ -477,7 +478,13 @@ export class ManagedAgentRuntime {
   }
 
   private buildExtraEnv(): Record<string, string | undefined> {
-    const env: Record<string, string | undefined> = { ...this.profile.env };
+    const env: Record<string, string | undefined> = {};
+    for (const [key, val] of Object.entries(this.profile.env ?? {})) {
+      env[key] =
+        typeof val === "string"
+          ? expandVaultSecretRefs(val, { cwd: this.profile.defaultCwd ?? null })
+          : val;
+    }
     const provider = resolveAccountProvider(
       this.profile.id,
       this.profile.runtimeId,
@@ -743,6 +750,7 @@ export class ManagedAgentRuntime {
    * Always reads `~/.autumnflow/resources/mcp.json` fresh so edits take effect without reconnect.
    */
   async planSessionMcpServers(options: {
+    cwd?: string | null;
     mcpServers?: unknown[];
     mcpLayers?: { project?: unknown[]; session?: unknown[] };
     terminalAccessHeader?: OpenRuntimeSessionOptions["terminalAccessHeader"];
@@ -758,12 +766,14 @@ export class ManagedAgentRuntime {
       ? normalizeAcpMcpServers(options.mcpLayers.project, {
           source: "project",
           allowReserved: false,
+          workspaceCwd: options.cwd ?? null,
         })
       : { servers: [], lazyServers: [], warnings: [], filtered: [] };
     const rawSessionLayer = options.mcpLayers?.session ?? options.mcpServers ?? [];
     const sessionNorm = normalizeAcpMcpServers(rawSessionLayer, {
       source: "session",
       allowReserved: false,
+      workspaceCwd: options.cwd ?? null,
     });
 
     const warnings = [
@@ -1123,6 +1133,7 @@ export class ManagedAgentRuntime {
     const useNativePtc = Boolean(options.codeMode) && nativePtc;
     const useStudioCodeMode = Boolean(options.codeMode) && !nativePtc;
     const mcpPlan = await this.planSessionMcpServers({
+      cwd: effectiveCwd,
       mcpServers: options.mcpServers,
       mcpLayers: options.mcpLayers,
       terminalAccessHeader: options.terminalAccessHeader,

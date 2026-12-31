@@ -18,6 +18,9 @@ import { searchRouter } from "./http/search";
 import { capabilitiesRouter } from "./http/capabilities";
 import { observabilityRouter } from "./http/observability";
 import { artifactsRouter } from "./http/artifacts";
+import { secretsRouter } from "./http/secrets";
+import { permissionRulesRouter } from "./http/permission-rules";
+import { conversationSearchRouter } from "./http/conversation-search";
 import { getMcpUiServerInfo } from "./mcp-ui-server";
 import { getStudioMcpHealthSnapshot } from "../runtime/mcp-health";
 import { getActiveDaemonClient } from "../daemon";
@@ -70,6 +73,12 @@ universal.all("/capabilities", proxyToDaemon);
 universal.all("/capabilities/*", proxyToDaemon);
 universal.all("/observability", proxyToDaemon);
 universal.all("/observability/*", proxyToDaemon);
+universal.all("/secrets", proxyToDaemon);
+universal.all("/secrets/*", proxyToDaemon);
+universal.all("/permission-rules", proxyToDaemon);
+universal.all("/permission-rules/*", proxyToDaemon);
+universal.all("/conversations", proxyToDaemon);
+universal.all("/conversations/*", proxyToDaemon);
 
 universal.route("/agents", agentsRouter);
 universal.route("/active-work", activeWorkRouter);
@@ -81,6 +90,9 @@ universal.route("/fs", filesRouter);
 universal.route("/capabilities", capabilitiesRouter);
 universal.route("/observability", observabilityRouter);
 universal.route("/artifacts", artifactsRouter);
+universal.route("/secrets", secretsRouter);
+universal.route("/permission-rules", permissionRulesRouter);
+universal.route("/conversations", conversationSearchRouter);
 universal.get("/mcp-info", async (c) => {
   const daemon = getActiveDaemonClient();
   if (daemon) {

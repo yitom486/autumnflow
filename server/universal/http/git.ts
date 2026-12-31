@@ -576,6 +576,7 @@ gitRouter.post(
     if (!value || value.includes("\0")) return invalid("请输入名称或提交说明");
     let args: string[];
     let success: string | undefined;
+    let worktreePath: string | undefined;
     if (action === "commit") {
       if (!index || (await readIndex(repo)).index !== index)
         return invalid("分支、HEAD 或暂存区已变化，请刷新并重新审查");
@@ -604,6 +605,7 @@ gitRouter.post(
 
         const folder =
           path.basename(repo) + "-" + value.replace(/[^a-zA-Z0-9_.-]/g, "-") + "-" + digest(value).slice(0, 6);
+        worktreePath = path.resolve(repo, "..", folder);
         success = "已在独立工作树中检出 " + value + "，可打开终端或新建会话。";
         args = existing
           ? ["worktree", "add", "--", "../" + folder, value]
@@ -620,7 +622,11 @@ gitRouter.post(
     }
     const result = await runGit(repo, args, undefined, args[0] === "worktree" ? 60_000 : 15_000);
     return result.ok
-      ? json({ ok: true, message: success ?? result.out.trim() })
+      ? json({
+          ok: true,
+          message: success ?? result.out.trim(),
+          ...(worktreePath ? { worktreePath } : {}),
+        })
       : invalid(result.out || "Git 操作未完成，请刷新后核对状态");
   },
 );

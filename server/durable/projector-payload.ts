@@ -11,6 +11,10 @@ import {
   type JsonValue,
 } from "../../shared/durable-types";
 import { DEFAULT_TOOL_OUTPUT_MAX_BYTES, type ToolOutputSpool } from "./output-spool";
+import {
+  redactVaultSecretsInJson,
+  redactVaultSecretsText,
+} from "../universal/secrets-vault";
 
 const MAX_TOOL_INPUT_BYTES = 16 * 1024;
 const MAX_TOOL_INPUT_FIELD_CHARS = 4 * 1024;
@@ -79,10 +83,10 @@ export function formatRetryStatusHint(
 }
 
 export function extractTextFromContent(value: unknown): string {
-  if (typeof value === "string") return value;
+  if (typeof value === "string") return redactVaultSecretsText(value);
   const rec = asRecord(value);
   if (rec) {
-    if (typeof rec.text === "string") return rec.text;
+    if (typeof rec.text === "string") return redactVaultSecretsText(rec.text);
     if (rec.content !== undefined) return extractTextFromContent(rec.content);
   }
   if (Array.isArray(value)) {
@@ -240,7 +244,7 @@ export function boundJsonField(value: JsonValue, maxFieldChars: number, depth = 
 }
 
 export function boundToolInput(raw: unknown): JsonValue {
-  const strict = toStrictJson(raw);
+  const strict = redactVaultSecretsInJson(toStrictJson(raw));
   const serialized = JSON.stringify(strict);
   if (serialized.length <= MAX_TOOL_INPUT_BYTES) return strict;
   const bounded = boundJsonField(strict, MAX_TOOL_INPUT_FIELD_CHARS);
@@ -250,7 +254,7 @@ export function boundToolInput(raw: unknown): JsonValue {
 }
 
 export function boundToolError(raw: unknown): JsonValue {
-  const strict = toStrictJson(raw);
+  const strict = redactVaultSecretsInJson(toStrictJson(raw));
   const serialized = JSON.stringify(strict);
   if (serialized.length <= MAX_TOOL_ERROR_BYTES) return strict;
   if (typeof strict === "string") return truncateHeadTail(strict, MAX_TOOL_ERROR_BYTES);
@@ -259,7 +263,7 @@ export function boundToolError(raw: unknown): JsonValue {
 
 export function boundToolContentBlocks(raw: unknown[]): JsonValue[] {
   return raw.map((item) => {
-    const strict = toStrictJson(item);
+    const strict = redactVaultSecretsInJson(toStrictJson(item));
     const rec = asRecord(strict);
     if (!rec) return strict;
     if (rec.type === "content") {
@@ -312,14 +316,15 @@ export function boundToolRawOutput(
   callId: string,
 ): { value: JsonValue; overflow: DurableToolCall["outputOverflow"] } {
   if (typeof rawOutput === "string") {
+    const scrubbed = redactVaultSecretsText(rawOutput);
     if (isGenerative) {
-      return { value: rawOutput, overflow: null };
+      return { value: scrubbed, overflow: null };
     }
-    const snap = spool.channelFor(turnId, callId).setFull(rawOutput);
+    const snap = spool.channelFor(turnId, callId).setFull(scrubbed);
     return { value: snap.text, overflow: snap.overflow };
   }
 
-  const strict = toStrictJson(rawOutput);
+  const strict = redactVaultSecretsInJson(toStrictJson(rawOutput));
   if (isGenerative) {
     return { value: strict, overflow: null };
   }

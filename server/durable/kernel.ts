@@ -109,6 +109,8 @@ import {
 import {
   readKernelEntriesWindow,
   readKernelTurnUsageSamples,
+  searchKernelConversations,
+  type ConversationSearchHit,
 } from "./kernel-analytics";
 import {
   addPendingElicitation,
@@ -1202,6 +1204,14 @@ export class AutumnFlowDurableKernel {
     ctx: Context = BACKGROUND_CONTEXT,
   ): Promise<TurnUsageSample[]> {
     return readKernelTurnUsageSamples(this.session, windowStartMs, options, ctx);
+  }
+
+  searchConversations(
+    query: string,
+    options: { limit?: number; maxConversations?: number; maxEntriesPerConversation?: number } = {},
+    ctx: Context = BACKGROUND_CONTEXT,
+  ): Promise<ConversationSearchHit[]> {
+    return searchKernelConversations(this.session, query, options, ctx);
   }
 
   // ── Snapshots & Live Observers (Bridge into Chord Host Facets) ──

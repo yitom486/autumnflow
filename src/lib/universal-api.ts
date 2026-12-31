@@ -1427,3 +1427,29 @@ export async function gitOperation(
   if (!data.ok) throw new Error(data.error || "操作失败");
   return data.message as string | undefined;
 }
+
+export async function gitCreateWorktree(
+  cwd: string,
+  branchName: string,
+  existing = false,
+): Promise<{ message?: string; worktreePath: string }> {
+  const res = await apiFetch("/api/universal/git/action", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      cwd,
+      action: existing ? "worktree-existing" : "worktree",
+      value: branchName,
+    }),
+  });
+  const data = (await res.json()) as {
+    ok?: boolean;
+    error?: string;
+    message?: string;
+    worktreePath?: string;
+  };
+  if (!data.ok || !data.worktreePath) {
+    throw new Error(data.error || "创建独立工作树失败");
+  }
+  return { message: data.message, worktreePath: data.worktreePath };
+}

@@ -23,6 +23,9 @@ import { shutdownStudioCore, startStudioCore, type StudioCore } from "../studio-
 import { ensureAppHome, resolveAppHome } from "../universal/app-paths";
 import { agentsRouter } from "../universal/http/agents";
 import { capabilitiesRouter } from "../universal/http/capabilities";
+import { secretsRouter } from "../universal/http/secrets";
+import { permissionRulesRouter } from "../universal/http/permission-rules";
+import { conversationSearchRouter } from "../universal/http/conversation-search";
 import {
   observabilityRouter,
   resetObservabilityHostState,
@@ -214,6 +217,9 @@ export async function startStudioDaemonServer(
   app.route("/daemon/universal/agents", agentsRouter);
   app.route("/daemon/universal/capabilities", capabilitiesRouter);
   app.route("/daemon/universal/observability", observabilityRouter);
+  app.route("/daemon/universal/secrets", secretsRouter);
+  app.route("/daemon/universal/permission-rules", permissionRulesRouter);
+  app.route("/daemon/universal/conversations", conversationSearchRouter);
 
   app.notFound((c) =>
     json({ ok: false, error: `Unknown daemon route ${c.req.method} ${new URL(c.req.url).pathname}` }, 404),

@@ -4,6 +4,8 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import type { SessionSettings } from "@/components/universal/SessionSettingsModal";
 import type { AgentSummary, ConfigOptionLike, PendingElicitation } from "@/lib/universal-api";
+import type { ConversationCatalogRow } from "../../../shared/durable-types";
+import type { RecentWorkspace } from "@/stores/useStudioStore";
 
 type LazyModalComponent = React.ComponentType<Record<string, unknown>>;
 
@@ -46,6 +48,18 @@ const ObservabilityDashboard = lazyModal(
   "ObservabilityDashboard",
   () => import("@/components/universal/ObservabilityDashboard").then((m) => m.ObservabilityDashboard as unknown as LazyModalComponent),
 );
+const SecretsVaultModal = lazyModal(
+  "SecretsVaultModal",
+  () => import("@/components/universal/SecretsVaultModal").then((m) => m.SecretsVaultModal as unknown as LazyModalComponent),
+);
+const PermissionRulesModal = lazyModal(
+  "PermissionRulesModal",
+  () => import("@/components/universal/PermissionRulesModal").then((m) => m.PermissionRulesModal as unknown as LazyModalComponent),
+);
+const CommandPaletteModal = lazyModal(
+  "CommandPaletteModal",
+  () => import("@/components/universal/CommandPaletteModal").then((m) => m.CommandPaletteModal as unknown as LazyModalComponent),
+);
 
 function LazyModalFallback() {
   useBrowserOcclusion(true);
@@ -83,6 +97,11 @@ export interface StudioModalsProps {
   gitDiffFile: string | null;
   modelsOpen: boolean;
   observabilityOpen: boolean;
+  secretsOpen: boolean;
+  permissionRulesOpen: boolean;
+  commandPaletteOpen: boolean;
+  conversations: ConversationCatalogRow[];
+  recentWorkspaces: RecentWorkspace[];
   onCloseAuth: () => void;
   onCloseSettings: () => void;
   onCloseProviders: () => void;
@@ -90,6 +109,21 @@ export interface StudioModalsProps {
   onCloseGitChanges: () => void;
   onCloseModels: () => void;
   onCloseObservability: () => void;
+  onCloseSecrets: () => void;
+  onClosePermissionRules: () => void;
+  onCloseCommandPalette: () => void;
+  onOpenConversation: (conversationId: number) => void;
+  onSelectWorkspace: (path: string, name?: string) => void;
+  onNewSession: () => void;
+  onCreateWorktreeSession: () => void;
+  onOpenSecrets: () => void;
+  onOpenPermissionRules: () => void;
+  onOpenChanges: () => void;
+  onToggleTerminal: () => void;
+  onOpenBrowser: () => void;
+  onOpenObservability: () => void;
+  onOpenModels: () => void;
+  onOpenSettings: () => void;
   onElicitationRespond: (
     elic: PendingElicitation,
     result: import("@agentclientprotocol/sdk").CreateElicitationResponse,
@@ -194,6 +228,50 @@ export const StudioModals: React.FC<StudioModalsProps> = (p) => (
           isOpen={p.observabilityOpen}
           onClose={p.onCloseObservability}
           onDiagnose={p.onDiagnoseObservability}
+        />
+      </Suspense>
+    </MountOnFirstOpen>
+
+    <MountOnFirstOpen isOpen={p.secretsOpen}>
+      <Suspense fallback={p.secretsOpen ? <LazyModalFallback /> : null}>
+        <SecretsVaultModal
+          isOpen={p.secretsOpen}
+          onClose={p.onCloseSecrets}
+          currentWorkspace={p.effectiveCwd}
+        />
+      </Suspense>
+    </MountOnFirstOpen>
+
+    <MountOnFirstOpen isOpen={p.permissionRulesOpen}>
+      <Suspense fallback={p.permissionRulesOpen ? <LazyModalFallback /> : null}>
+        <PermissionRulesModal
+          isOpen={p.permissionRulesOpen}
+          onClose={p.onClosePermissionRules}
+          currentWorkspace={p.effectiveCwd}
+        />
+      </Suspense>
+    </MountOnFirstOpen>
+
+    <MountOnFirstOpen isOpen={p.commandPaletteOpen}>
+      <Suspense fallback={p.commandPaletteOpen ? <LazyModalFallback /> : null}>
+        <CommandPaletteModal
+          isOpen={p.commandPaletteOpen}
+          onClose={p.onCloseCommandPalette}
+          conversations={p.conversations}
+          recentWorkspaces={p.recentWorkspaces}
+          currentWorkspace={p.effectiveCwd}
+          onOpenConversation={p.onOpenConversation}
+          onSelectWorkspace={p.onSelectWorkspace}
+          onNewSession={p.onNewSession}
+          onCreateWorktreeSession={p.onCreateWorktreeSession}
+          onOpenSecrets={p.onOpenSecrets}
+          onOpenPermissionRules={p.onOpenPermissionRules}
+          onOpenChanges={p.onOpenChanges}
+          onToggleTerminal={p.onToggleTerminal}
+          onOpenBrowser={p.onOpenBrowser}
+          onOpenObservability={p.onOpenObservability}
+          onOpenModels={p.onOpenModels}
+          onOpenSettings={p.onOpenSettings}
         />
       </Suspense>
     </MountOnFirstOpen>

@@ -23,8 +23,10 @@ import {
   Globe,
   FolderTree,
   KeyRound,
+  Lock,
   Minimize2,
   RotateCcw,
+  Search,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
@@ -91,6 +93,9 @@ export interface StudioHeaderProps {
   onOpenProviders: () => void;
   onOpenChanges: () => void;
   onOpenObservability?: () => void;
+  onOpenCommandPalette?: () => void;
+  onOpenSecrets?: () => void;
+  onOpenPermissionRules?: () => void;
   onCloseSession: () => void;
   onDeleteSession: () => void;
   onClearMessages: () => void;
@@ -574,6 +579,9 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   onOpenProviders,
   onOpenChanges,
   onOpenObservability = () => {},
+  onOpenCommandPalette,
+  onOpenSecrets,
+  onOpenPermissionRules,
   onCloseSession,
   onDeleteSession,
   onClearMessages,
@@ -991,6 +999,49 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
                 <PlugZap className="w-3.5 h-3.5" />
                 <span>MCP 与技能</span>
               </button>
+
+              {onOpenCommandPalette && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenCommandPalette();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+                >
+                  <Search className="w-3.5 h-3.5" />
+                  <span className="flex-1">命令与全文检索</span>
+                  <span className="font-mono text-[10px] opacity-70">⌘K</span>
+                </button>
+              )}
+
+              {onOpenSecrets && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenSecrets();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>密钥与私钥中心</span>
+                </button>
+              )}
+
+              {onOpenPermissionRules && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    onOpenPermissionRules();
+                  }}
+                  className="w-full flex items-center gap-2 px-2.5 py-1.5 rounded-md text-left text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  <span>权限规则集</span>
+                </button>
+              )}
 
               <div className="my-1 border-t border-border/60" />
 

@@ -9,6 +9,9 @@ export interface UiSlice {
   settingsOpen: boolean;
   providersOpen: boolean;
   modelsOpen: boolean;
+  secretsOpen: boolean;
+  permissionRulesOpen: boolean;
+  commandPaletteOpen: boolean;
   respondingId: string | null;
   setBusy: (v: boolean) => void;
   setDiscovering: (v: boolean) => void;
@@ -16,6 +19,9 @@ export interface UiSlice {
   setSettingsOpen: (v: boolean) => void;
   setProvidersOpen: (v: boolean) => void;
   setModelsOpen: (v: boolean) => void;
+  setSecretsOpen: (v: boolean) => void;
+  setPermissionRulesOpen: (v: boolean) => void;
+  setCommandPaletteOpen: (v: boolean) => void;
   setRespondingId: (id: string | null) => void;
 }
 
@@ -26,6 +32,9 @@ export const createUiSlice: StateCreator<StudioState, [], [], UiSlice> = (set) =
   settingsOpen: false,
   providersOpen: false,
   modelsOpen: false,
+  secretsOpen: false,
+  permissionRulesOpen: false,
+  commandPaletteOpen: false,
   respondingId: null,
   setBusy: (v) => set({ busy: v }),
   setDiscovering: (v) => set({ discovering: v }),
@@ -33,5 +42,8 @@ export const createUiSlice: StateCreator<StudioState, [], [], UiSlice> = (set) =
   setSettingsOpen: (v) => set({ settingsOpen: v }),
   setProvidersOpen: (v) => set({ providersOpen: v }),
   setModelsOpen: (v) => set({ modelsOpen: v }),
+  setSecretsOpen: (v) => set({ secretsOpen: v }),
+  setPermissionRulesOpen: (v) => set({ permissionRulesOpen: v }),
+  setCommandPaletteOpen: (v) => set({ commandPaletteOpen: v }),
   setRespondingId: (id) => set({ respondingId: id }),
 });

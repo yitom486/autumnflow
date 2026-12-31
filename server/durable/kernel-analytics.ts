@@ -3,8 +3,19 @@ import type { EntryId, Session } from "@earendil-works/pi-durable";
 import { HISTORY_PAGE_SIZE, type HistoryDirection } from "../../shared/contracts";
 import type { TranscriptEntryView } from "../../shared/durable-types";
 import { ConversationCatalogDoc } from "./documents";
-import { AfTurnEntry, toTranscriptEntryView } from "./entries";
+import { AfTurnEntry, AfUserEntry, toTranscriptEntryView } from "./entries";
 import { asConversationId, asEntryId, type TurnUsageSample } from "./kernel-helpers";
+
+export interface ConversationSearchHit {
+  conversationId: number;
+  agentId: string;
+  title: string | null;
+  cwd: string | null;
+  entryId: number | null;
+  matchKind: "title" | "user" | "assistant" | "tool";
+  snippet: string;
+  timestampMs: number;
+}
 
 /**
  * Read an ordered ascending window of committed transcript entries for
@@ -179,4 +190,131 @@ export async function readKernelTurnUsageSamples(
   }, ctx);
 
   return samples;
+}
+
+function buildSearchSnippet(text: string, needleLower: string, maxLen = 140): string {
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat.length <= maxLen) return flat;
+  const idx = flat.toLowerCase().indexOf(needleLower);
+  if (idx < 0) return `${flat.slice(0, maxLen)}…`;
+  const start = Math.max(0, idx - Math.floor(maxLen * 0.35));
+  const end = Math.min(flat.length, start + maxLen);
+  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+}
+
+/**
+ * Fast bounded cross-conversation search across titles, user prompts, assistant
+ * responses, and tool call titles in Durable SQLite.
+ */
+export async function searchKernelConversations(
+  session: Session,
+  rawQuery: string,
+  options: { limit?: number; maxConversations?: number; maxEntriesPerConversation?: number } = {},
+  ctx: Context = BACKGROUND_CONTEXT,
+): Promise<ConversationSearchHit[]> {
+  const query = rawQuery.trim();
+  if (!query) return [];
+  const needle = query.toLowerCase();
+  const limit = Math.max(1, Math.min(options.limit ?? 30, 100));
+  const maxConversations = Math.max(1, Math.min(options.maxConversations ?? 150, 400));
+  const maxEntriesPerConversation = Math.max(
+    10,
+    Math.min(options.maxEntriesPerConversation ?? 120, 400),
+  );
+
+  const catalog = await session.snapshot(ConversationCatalogDoc, ctx);
+  if (!catalog) return [];
+
+  const rows = Object.values(catalog.byId)
+    .filter((row) => row.origin !== "subagent")
+    .sort((a, b) => (b.lastMessageAt ?? b.updatedAt) - (a.lastMessageAt ?? a.updatedAt))
+    .slice(0, maxConversations);
+
+  const hits: ConversationSearchHit[] = [];
+
+  await session.commit(async (tx) => {
+    for (const row of rows) {
+      if (hits.length >= limit) break;
+
+      // 1. Check conversation title match first.
+      if (row.title && row.title.toLowerCase().includes(needle)) {
+        hits.push({
+          conversationId: row.conversationId,
+          agentId: row.agentId,
+          title: row.title,
+          cwd: row.cwd,
+          entryId: null,
+          matchKind: "title",
+          snippet: buildSearchSnippet(row.title, needle),
+          timestampMs: row.lastMessageAt ?? row.updatedAt,
+        });
+        continue;
+      }
+
+      // 2. Scan recent transcript entries for content or tool title matches.
+      const convId = asConversationId(row.conversationId);
+      const page = await tx.scanEntries(
+        { conversationId: convId, order: "descending" },
+        maxEntriesPerConversation,
+      );
+
+      for (const rec of page.items) {
+        if (AfUserEntry.is(rec)) {
+          if (
+            rec.data.requestId?.startsWith("auto-resume-") ||
+            rec.data.requestId?.startsWith("perm-resume-")
+          ) {
+            continue;
+          }
+          const body = rec.data.displayText || rec.data.text;
+          if (body.toLowerCase().includes(needle)) {
+            hits.push({
+              conversationId: row.conversationId,
+              agentId: row.agentId,
+              title: row.title,
+              cwd: row.cwd,
+              entryId: Number(rec.id),
+              matchKind: "user",
+              snippet: buildSearchSnippet(body, needle),
+              timestampMs: rec.data.createdAt,
+            });
+            break;
+          }
+        } else if (AfTurnEntry.is(rec)) {
+          const reply = [rec.data.text, rec.data.progressText ?? ""].filter(Boolean).join("\n");
+          if (reply.toLowerCase().includes(needle)) {
+            hits.push({
+              conversationId: row.conversationId,
+              agentId: row.agentId,
+              title: row.title,
+              cwd: row.cwd,
+              entryId: Number(rec.id),
+              matchKind: "assistant",
+              snippet: buildSearchSnippet(reply, needle),
+              timestampMs: rec.data.completedAt || rec.data.startedAt,
+            });
+            break;
+          }
+          const matchedTool = rec.data.toolCalls.find((tc) =>
+            `${tc.title} ${tc.name ?? ""}`.toLowerCase().includes(needle),
+          );
+          if (matchedTool) {
+            hits.push({
+              conversationId: row.conversationId,
+              agentId: row.agentId,
+              title: row.title,
+              cwd: row.cwd,
+              entryId: Number(rec.id),
+              matchKind: "tool",
+              snippet: buildSearchSnippet(matchedTool.title || matchedTool.name || "tool", needle),
+              timestampMs: rec.data.completedAt || rec.data.startedAt,
+            });
+            break;
+          }
+        }
+      }
+    }
+  }, ctx);
+
+  return hits;
 }

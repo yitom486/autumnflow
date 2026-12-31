@@ -14,6 +14,10 @@ import { ElicitationCard } from "@/components/universal/ElicitationCard";
 import type { PendingElicitation, PendingPermission } from "@/lib/universal-api";
 import type { CreateElicitationResponse } from "@agentclientprotocol/sdk";
 import { analyzePermissionOpsRisk } from "../../../shared/ops-risk";
+import {
+  deriveSuggestedAllowRule,
+  type SuggestedPermissionRule,
+} from "../../../shared/permission-rules";
 
 export interface InteractionPanelProps {
   permissions: PendingPermission[];
@@ -26,6 +30,8 @@ export interface InteractionPanelProps {
   onRespondElicitation: (e: PendingElicitation, result: CreateElicitationResponse) => void;
   /** Optional one-click trusted MCP tool allowlist callback (`setSessionTrustedMcpTools`). */
   onTrustMcpTool?: (p: PendingPermission, serverName: string, toolName: string) => void;
+  /** Optional one-click "remember allow rule" callback saving a fine-grained rule & approving. */
+  onRememberPermissionRule?: (p: PendingPermission, rule: SuggestedPermissionRule) => void;
   respondingId: string | null;
 }
 
@@ -159,6 +165,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
   onRespondPermission,
   onRespondElicitation,
   onTrustMcpTool,
+  onRememberPermissionRule,
   respondingId,
 }) => {
   const panelRef = React.useRef<HTMLElement | null>(null);
@@ -228,6 +235,7 @@ export const InteractionPanel: React.FC<InteractionPanelProps> = ({
             busy={respondingId === p.permissionId}
             onRespond={onRespondPermission}
             onTrustMcpTool={onTrustMcpTool}
+            onRememberPermissionRule={onRememberPermissionRule}
           />
         ))}
         {elicitations.map((e) => (
@@ -436,12 +444,14 @@ function PermissionPrompt({
   nowMs,
   onRespond,
   onTrustMcpTool,
+  onRememberPermissionRule,
   busy,
 }: {
   p: PendingPermission;
   nowMs: number;
   onRespond: InteractionPanelProps["onRespondPermission"];
   onTrustMcpTool?: InteractionPanelProps["onTrustMcpTool"];
+  onRememberPermissionRule?: InteractionPanelProps["onRememberPermissionRule"];
   busy: boolean;
 }) {
   const [pendingHighRiskChoice, setPendingHighRiskChoice] = useState<{
@@ -487,6 +497,13 @@ function PermissionPrompt({
   const isHighRisk = opsRisk?.level === "high";
   const mcpParts =
     !p.nonAutoApprovable && !isHighRisk && !isQuestion ? extractMcpToolParts(tool) : null;
+  const suggestedRule = useMemo(
+    () =>
+      !p.nonAutoApprovable && !isHighRisk && !isQuestion && !mcpParts
+        ? deriveSuggestedAllowRule(tool)
+        : null,
+    [p.nonAutoApprovable, isHighRisk, isQuestion, mcpParts, tool],
+  );
 
   const toolName = typeof tool?.name === "string" && tool.name ? tool.name : undefined;
   const commandText =
@@ -850,6 +867,25 @@ function PermissionPrompt({
           >
             <ShieldCheck className="w-3.5 h-3.5 text-success" />
             本会话信任并批准
+          </Button>
+        </div>
+      )}
+
+      {suggestedRule && onRememberPermissionRule && (
+        <div className="flex items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-3 py-1.5 text-xs">
+          <span className="truncate text-muted-foreground">
+            快捷规则：<span className="font-mono text-foreground">{suggestedRule.pattern}</span>
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            disabled={busy}
+            onClick={() => onRememberPermissionRule(p, suggestedRule)}
+            className="h-7 gap-1 text-xs shrink-0"
+          >
+            <ShieldCheck className="size-3.5 text-success" />
+            {suggestedRule.label}
           </Button>
         </div>
       )}

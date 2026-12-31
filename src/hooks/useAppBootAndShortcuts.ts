@@ -57,6 +57,12 @@ export function useAppBootAndShortcuts({
 
   useEffect(() => {
     const handleKeyDown = async (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && (e.key === "k" || e.key === "K")) {
+        e.preventDefault();
+        const cur = useStudioStore.getState();
+        cur.setCommandPaletteOpen(!cur.commandPaletteOpen);
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "D" || e.key === "d")) {
         e.preventDefault();
         const cur = useStudioStore.getState();

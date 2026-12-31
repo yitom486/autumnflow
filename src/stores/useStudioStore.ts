@@ -60,6 +60,9 @@ export const useStudioStore = create<StudioState>()((set, get, api) => ({
       settingsOpen: false,
       providersOpen: false,
       modelsOpen: false,
+      secretsOpen: false,
+      permissionRulesOpen: false,
+      commandPaletteOpen: false,
       respondingId: null,
       gitChangesOpen: false,
       gitDiffFile: null,
@@ -91,6 +94,9 @@ const STUDIO_SHALLOW_SELECTOR = (s: StudioState) => {
     settingsOpen: s.settingsOpen,
     providersOpen: s.providersOpen,
     modelsOpen: s.modelsOpen,
+    secretsOpen: s.secretsOpen,
+    permissionRulesOpen: s.permissionRulesOpen,
+    commandPaletteOpen: s.commandPaletteOpen,
     respondingId: s.respondingId,
     // workspace & desktop drawers
     currentWorkspace: s.currentWorkspace,
@@ -108,6 +114,9 @@ const STUDIO_SHALLOW_SELECTOR = (s: StudioState) => {
     setSettingsOpen: s.setSettingsOpen,
     setProvidersOpen: s.setProvidersOpen,
     setModelsOpen: s.setModelsOpen,
+    setSecretsOpen: s.setSecretsOpen,
+    setPermissionRulesOpen: s.setPermissionRulesOpen,
+    setCommandPaletteOpen: s.setCommandPaletteOpen,
     setAttachments: s.setAttachments,
   };
 };

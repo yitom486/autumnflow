@@ -13,6 +13,7 @@
 import * as crypto from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
+import { expandVaultSecretRefs } from "./secrets-vault";
 
 export const RESERVED_MCP_SERVER_NAMES = new Set(["studio-ui"]);
 
@@ -374,12 +375,15 @@ export function normalizeAcpMcpServers(
   options: {
     source?: string;
     allowReserved?: boolean;
+    workspaceCwd?: string | null;
     expand?: (raw: string) => string;
   } = {},
 ): NormalizedMcpServersResult {
   const source = options.source ?? "mcpServers";
   const allowReserved = options.allowReserved ?? false;
-  const expand = options.expand ?? ((v: string) => v);
+  const userExpand = options.expand ?? ((v: string) => v);
+  const expand = (raw: string) =>
+    expandVaultSecretRefs(userExpand(raw), { cwd: options.workspaceCwd });
   const warnings: string[] = [];
   const filtered: FilteredMcpServerEntry[] = [];
 

@@ -16,6 +16,7 @@ interface Props {
   name: string;
   setName: (name: string) => void;
   action: (action: GitAction, value: string, question: string) => void;
+  onCreateWorktreeAndOpen?: (branchName: string) => void;
   manage: (tree: Tree, operation: "lock" | "unlock" | "remove", question: string) => void;
   warn: (message: string) => void;
   onClose: () => void;
@@ -29,6 +30,7 @@ export function GitBranchesPanel({
   name,
   setName,
   action,
+  onCreateWorktreeAndOpen,
   manage,
   warn,
   onClose,
@@ -77,6 +79,18 @@ export function GitBranchesPanel({
           <GitFork />
           新建独立工作树
         </Button>
+        {onCreateWorktreeAndOpen && (
+          <Button
+            size="sm"
+            variant="secondary"
+            disabled={busy || existing}
+            onClick={() => onCreateWorktreeAndOpen(name)}
+            title="创建独立 Worktree 分支并立即切换到该工作树开启新会话（留空分支名将自动生成）"
+          >
+            <GitFork />
+            隔离工作树并开会话
+          </Button>
+        )}
         {existing && <span className="text-muted-foreground">分支已存在，请在下方选择。</span>}
       </div>
       <section aria-label="工作树列表">

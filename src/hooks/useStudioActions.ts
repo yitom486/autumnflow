@@ -12,12 +12,15 @@ import { expandPromptCommand } from "@/lib/slash-commands";
 import { isSameCwd } from "@/lib/threads";
 import {
   findConfigOption,
+  gitCreateWorktree,
   isAuthRequiredError,
   logoutAgent,
   type Attachment,
   type PendingElicitation,
   type PendingPermission,
 } from "@/lib/universal-api";
+import { savePermissionRule } from "@/lib/permission-rules-api";
+import type { SuggestedPermissionRule } from "../../shared/permission-rules";
 import { useStudioStore, sessionOf } from "@/stores/useStudioStore";
 import { AgentRuntime, ConversationView } from "../../shared/contracts";
 import {
@@ -718,6 +721,49 @@ export function useStudioActions({
     [convView],
   );
 
+  const handleRememberPermissionRule = useCallback(
+    async (perm: PendingPermission, rule: SuggestedPermissionRule) => {
+      useStudioStore.getState().setRespondingId(perm.permissionId);
+      try {
+        await savePermissionRule({
+          effect: "allow",
+          matcherType: rule.matcherType,
+          pattern: rule.pattern,
+          scope: "global",
+          note: "从权限确认弹窗一键记住",
+        });
+        const allowOpt =
+          perm.options.find((o) => o.kind === "allow_once") ??
+          perm.options.find((o) => o.kind === "allow_always") ??
+          perm.options[0];
+        if (allowOpt) {
+          await convView.respondPermission(perm.permissionId, {
+            outcome: "selected",
+            optionId: allowOpt.optionId,
+          });
+        }
+      } catch (err) {
+        reportError("RememberPermissionRule", err);
+      } finally {
+        useStudioStore.getState().setRespondingId(null);
+      }
+    },
+    [convView],
+  );
+
+  const handleCreateWorktreeSession = useCallback(async () => {
+    if (!effectiveCwd) return;
+    const branch = `wt/task-${new Date().toISOString().slice(11, 19).replace(/:/g, "")}`;
+    try {
+      const created = await gitCreateWorktree(effectiveCwd, branch, false);
+      useStudioStore.getState().setWorkspace(created.worktreePath);
+      setSystemBanner(created.message ?? `已在独立工作树 ${branch} 开启新会话`);
+    } catch (err) {
+      reportError("CreateWorktreeSession", err);
+      setSystemBanner(err instanceof Error ? err.message : String(err));
+    }
+  }, [effectiveCwd, setSystemBanner]);
+
   const handleElicRespond = useCallback(
     async (
       elic: PendingElicitation,
@@ -1091,6 +1137,8 @@ export function useStudioActions({
     handleSteerQueued,
     handlePermRespond,
     handleTrustMcpTool,
+    handleRememberPermissionRule,
+    handleCreateWorktreeSession,
     handleElicRespond,
     handleSetConfig,
     handleSelectModelVariant,

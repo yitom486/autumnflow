@@ -6,6 +6,8 @@ import {
   type AcpPermissionOutcome,
 } from "@yitom/acp-client";
 import { analyzePermissionOpsRisk } from "../../shared/ops-risk";
+import { matchElevatedPrivateKeyInCommand } from "../universal/secrets-vault";
+import { evaluateStoredPermissionRules } from "../universal/permission-rules-store";
 import {
   DEFAULT_PERMISSION_TTL_MS,
   toStrictJson,
@@ -81,6 +83,25 @@ export function isAutoApprovableMcpElicitation(
   if (isStudioUiServerName(serverName)) return true;
   if (approvalMode === "auto_all" && approvalKind === "mcp_tool_call") return true;
   return false;
+}
+
+export function pickRejectOptionId(params: Record<string, unknown>): string | null {
+  const rawOptions = Array.isArray(params.options) ? params.options : [];
+  for (const item of rawOptions) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    const id =
+      typeof rec.optionId === "string"
+        ? rec.optionId
+        : typeof rec.id === "string"
+          ? rec.id
+          : null;
+    if (!id) continue;
+    const kind = typeof rec.kind === "string" ? rec.kind.toLowerCase() : "";
+    if (kind === "reject_once" || kind === "reject_always") return id;
+    if (/^(?:reject|deny|cancel|refuse|decline|abort)/i.test(id)) return id;
+  }
+  return null;
 }
 
 /** Pick an allow option ID from an ACP `session/request_permission` payload. */
@@ -236,11 +257,27 @@ export class InteractionBroker {
           message: payload.securityWarning.message ?? null,
         }
       : null;
-    const opsRisk = analyzePermissionOpsRisk({
-      title:
-        (typeof toolRec?.title === "string" && toolRec.title) ||
-        (typeof toolRec?.name === "string" && toolRec.name) ||
-        permissionId,
+    const meta = await this.kernel.snapshotMeta(convId);
+    const titleStr =
+      (typeof toolRec?.title === "string" && toolRec.title) ||
+      (typeof toolRec?.name === "string" && toolRec.name) ||
+      permissionId;
+    const rawCommandText = [
+      titleStr,
+      typeof toolRec?.command === "string" ? toolRec.command : "",
+      toolRec?.rawInput && typeof toolRec.rawInput === "object"
+        ? JSON.stringify(toolRec.rawInput)
+        : "",
+    ]
+      .filter(Boolean)
+      .join("\n");
+    const elevatedKey =
+      requestKind === "permission"
+        ? matchElevatedPrivateKeyInCommand(rawCommandText, { cwd: meta?.cwd ?? null })
+        : null;
+
+    let opsRisk = analyzePermissionOpsRisk({
+      title: titleStr,
       kind: typeof toolRec?.kind === "string" ? toolRec.kind : null,
       requestKind,
       rawInput: toolRec?.rawInput ?? toolRec,
@@ -250,6 +287,26 @@ export class InteractionBroker {
       securityWarning,
     });
 
+    if (elevatedKey) {
+      opsRisk = {
+        level: "high",
+        actionLabel: opsRisk
+          ? `${opsRisk.actionLabel}（管理员私钥：${elevatedKey.label}）`
+          : `管理员私钥提权操作（${elevatedKey.label}）`,
+        targetHost: opsRisk?.targetHost ?? elevatedKey.hostAlias ?? elevatedKey.keyName,
+        impactScope: opsRisk
+          ? `${opsRisk.impactScope}；涉及已登记高权限私钥 ${elevatedKey.filePath}`
+          : `涉及已登记的管理员私钥或高权限主机身份（${elevatedKey.filePath}）`,
+        rollbackHint:
+          opsRisk?.rollbackHint ?? "建议先以只读身份核对目标状态后再执行变更",
+        requiresConfirmTap: true,
+        matchedSignals: [
+          ...(opsRisk?.matchedSignals ?? []),
+          `vault-admin-key:${elevatedKey.keyName}`,
+        ],
+      };
+    }
+
     const hasSecurityWarning = Boolean(securityWarning?.title || securityWarning?.message);
     const hardBlocked =
       requestKind === "question" ||
@@ -257,10 +314,56 @@ export class InteractionBroker {
       hasSecurityWarning ||
       opsRisk?.level === "high";
 
-    // Enforce per-conversation Host Approval Strategy (`auto_all` / `auto_readonly` / `ask`),
+    const rawInputRec =
+      toolRec?.rawInput && typeof toolRec.rawInput === "object" && !Array.isArray(toolRec.rawInput)
+        ? (toolRec.rawInput as Record<string, unknown>)
+        : null;
+    const extractedCmd =
+      (typeof toolRec?.command === "string" && toolRec.command) ||
+      (typeof rawInputRec?.command === "string" && rawInputRec.command) ||
+      null;
+    const extractedPath =
+      (typeof toolRec?.path === "string" && toolRec.path) ||
+      (typeof rawInputRec?.path === "string" && rawInputRec.path) ||
+      (Array.isArray(toolRec?.locations) &&
+      toolRec.locations[0] &&
+      typeof (toolRec.locations[0] as { path?: unknown }).path === "string"
+        ? (toolRec.locations[0] as { path: string }).path
+        : null);
+    const extractedToolName =
+      (typeof toolRec?.name === "string" && toolRec.name) || null;
+
+    // 1. Fine-grained Allow / Deny Rulebook evaluation (deny always wins; allow never bypasses redlines).
+    const ruleEval = evaluateStoredPermissionRules({
+      command: extractedCmd,
+      path: extractedPath,
+      toolName: extractedToolName,
+      title: titleStr,
+      cwd: meta?.cwd ?? null,
+      isHighRisk: opsRisk?.level === "high",
+      isQuestion: requestKind === "question",
+      hasSecurityWarning,
+    });
+    if (ruleEval?.decision === "deny") {
+      await this.kernel
+        .appendSystem(convId, {
+          kind: "permission",
+          text: `已按拒绝规则拦截（${ruleEval.rule.matcherType}: ${ruleEval.rule.pattern}）：${titleStr.slice(0, 120)}`,
+        })
+        .catch(() => {});
+      const rejectId = pickRejectOptionId(rawParams);
+      return rejectId ? { outcome: "selected", optionId: rejectId } : { outcome: "cancelled" };
+    }
+    if (!hardBlocked && ruleEval?.decision === "allow") {
+      const allowOptionId = pickAutoApproveOptionId(rawParams);
+      if (allowOptionId) {
+        return { outcome: "selected", optionId: allowOptionId };
+      }
+    }
+
+    // 2. Enforce per-conversation Host Approval Strategy (`auto_all` / `auto_readonly` / `ask`),
     // mirroring tele-bot: never auto-approve questions, security warnings, or high-risk ops.
     if (!hardBlocked) {
-      const meta = await this.kernel.snapshotMeta(convId);
       const approvalMode: HostApprovalMode = meta?.approvalMode ?? "ask";
       const allowOptionId = pickAutoApproveOptionId(rawParams);
       if (allowOptionId) {

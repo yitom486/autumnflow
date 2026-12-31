@@ -1,7 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { GitRemotePanel } from "./GitRemotePanel";
 import { useMutation, useQueryClient, useQuery, useIsMutating } from "@tanstack/react-query";
-import { X, RefreshCw, FileDiff, Columns2, AlignLeft, Plus, Undo2 } from "lucide-react";
+import { X, RefreshCw, FileDiff, Columns2, AlignLeft, Plus, Undo2, MessageSquarePlus, Send, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { GitBranchesPanel } from "./GitBranchesPanel";
 import { Textarea } from "@/components/ui/textarea";
@@ -11,6 +11,11 @@ import { openFile } from "@/lib/workbench-actions";
 import { Badge } from "@/components/ui/badge";
 import { DiffLines, createLinesFromText, parseUnifiedDiff } from "@/components/primitives/FileDiff";
 import {
+  formatDiffReviewPrompt,
+  type DiffReviewComment,
+} from "../../../shared/diff-review";
+import {
+  gitCreateWorktree,
   gitStage,
   gitOperation,
   gitWorkspace,
@@ -68,6 +73,9 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
   const draft = drafts[cwd ?? ""] ?? "";
   const setDraft = (text: string) => setDrafts((prev) => ({ ...prev, [cwd ?? ""]: text }));
   const [name, setName] = useState("");
+  const [reviewComments, setReviewComments] = useState<DiffReviewComment[]>([]);
+  const [commentTargetKey, setCommentTargetKey] = useState<string | null>(null);
+  const [commentDraft, setCommentDraft] = useState("");
   const workspace = useQuery({
     queryKey: ["universal", "git", "workspace", cwd],
     queryFn: () => gitWorkspace(cwd!),
@@ -118,6 +126,48 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
     const state = useStudioStore.getState();
     state.setDraft([sessionOf(state).draft, text].filter(Boolean).join("\n"));
     onClose();
+  };
+  const addReviewComment = (file: string, hunkLabel: string | null, snippet: string | null) => {
+    const trimmed = commentDraft.trim();
+    if (!trimmed) return;
+    setReviewComments((prev) => [
+      ...prev,
+      {
+        id: `rev-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        file,
+        scope,
+        hunkLabel,
+        snippet,
+        comment: trimmed,
+        createdAt: Date.now(),
+      },
+    ]);
+    setCommentDraft("");
+    setCommentTargetKey(null);
+  };
+  const sendReviewCommentsToAgent = () => {
+    const prompt = formatDiffReviewPrompt(reviewComments);
+    if (!prompt) return;
+    setReviewComments([]);
+    setCommentTargetKey(null);
+    setCommentDraft("");
+    askAgent(prompt);
+  };
+  const createWorktreeAndOpen = (branchName: string) => {
+    if (!cwd || busy) return;
+    if (useWorkbenchStore.getState().tabs.some(isDirty)) {
+      setMsg("请先保存编辑器中的修改。");
+      return;
+    }
+    const cleanBranch =
+      branchName.trim() || `wt/task-${new Date().toISOString().slice(11, 19).replace(/:/g, "")}`;
+    run(async () => {
+      const created = await gitCreateWorktree(cwd, cleanBranch, false);
+      setName("");
+      useStudioStore.getState().setWorkspace(created.worktreePath);
+      onClose();
+      return created.message ?? `已在独立工作树 ${cleanBranch} 开启会话`;
+    });
   };
   const changed = (file: GitFileChange, kind: typeof scope) => (kind === "staged" ? file.staged : !!file.worktree);
   const select = (file: GitFileChange, kind: typeof scope) => {
@@ -302,6 +352,7 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
             busy={busy}
             external={external}
             action={action}
+            onCreateWorktreeAndOpen={createWorktreeAndOpen}
             warn={setMsg}
             onClose={onClose}
             manage={(tree, operation, question) =>
@@ -489,11 +540,61 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
               </div>
             </div>
             <div className="min-h-0 min-w-0 flex-1 overflow-auto rounded-xl border border-border bg-background/60 p-2">
+              {reviewComments.length > 0 && (
+                <div
+                  data-testid="diff-review-bar"
+                  className="mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/35 bg-primary/10 px-2.5 py-1.5 text-xs"
+                >
+                  <span className="font-medium text-foreground">
+                    已收集{" "}
+                    <span className="font-mono font-semibold tabular-nums">
+                      {reviewComments.length}
+                    </span>{" "}
+                    条代码审查批注（涉及{" "}
+                    <span className="font-mono tabular-nums">
+                      {new Set(reviewComments.map((c) => c.file)).size}
+                    </span>{" "}
+                    个文件）
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => setReviewComments([])}
+                    >
+                      清空
+                    </Button>
+                    <Button
+                      size="xs"
+                      disabled={external}
+                      title={external ? "请在该工作树中开启会话后再发送批注" : undefined}
+                      onClick={sendReviewCommentsToAgent}
+                      className="gap-1"
+                    >
+                      <Send className="size-3" />
+                      发给智能体修改
+                    </Button>
+                  </div>
+                </div>
+              )}
               {selected && (
                 <div className="mb-2 flex flex-wrap items-center gap-2 text-muted-foreground">
                   <span className="truncate font-mono">
                     {scope === "working" ? "暂存区 → 工作区" : "HEAD → 暂存区"} · {selected}
                   </span>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    onClick={() => {
+                      const targetKey = `${selected}::file`;
+                      setCommentTargetKey((prev) => (prev === targetKey ? null : targetKey));
+                      setCommentDraft("");
+                    }}
+                    className="gap-1"
+                  >
+                    <MessageSquarePlus className="size-3" />
+                    批注此文件
+                  </Button>
                   {!external && files.find((f) => f.path === selected)?.conflict && (
                     <Button
                       size="xs"
@@ -508,6 +609,49 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
                   )}
                 </div>
               )}
+              {selected && commentTargetKey === `${selected}::file` && (
+                <div className="mb-2 space-y-1.5 rounded-lg border border-border bg-card p-2">
+                  <Textarea
+                    value={commentDraft}
+                    onChange={(e) => setCommentDraft(e.target.value)}
+                    placeholder={`对 ${selected} 写一条修改批注…`}
+                    className="min-h-14 text-xs"
+                  />
+                  <div className="flex justify-end gap-1.5">
+                    <Button size="xs" variant="ghost" onClick={() => setCommentTargetKey(null)}>
+                      取消
+                    </Button>
+                    <Button
+                      size="xs"
+                      disabled={!commentDraft.trim()}
+                      onClick={() => addReviewComment(selected, null, null)}
+                    >
+                      添加批注
+                    </Button>
+                  </div>
+                </div>
+              )}
+              {selected &&
+                reviewComments
+                  .filter((c) => c.file === selected && c.hunkLabel === null)
+                  .map((c) => (
+                    <div
+                      key={c.id}
+                      className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-border bg-card px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="text-foreground">{c.comment}</span>
+                      <button
+                        type="button"
+                        aria-label="删除批注"
+                        onClick={() =>
+                          setReviewComments((prev) => prev.filter((item) => item.id !== c.id))
+                        }
+                        className="text-muted-foreground hover:text-destructive cursor-pointer"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
+                    </div>
+                  ))}
               {modeChange && (
                 <p className="mb-2 font-mono">
                   文件模式 {modeChange[1]} → {modeChange[2]}
@@ -534,11 +678,33 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
                       !truncated && group[0]?.type === "hunk" && detail.hunks?.[i]?.label === group[0]?.content
                         ? detail.hunks[i]
                         : undefined;
+                    const hunkKey = h ? `${detail.file}::${h.label}` : null;
+                    const hunkComments = h
+                      ? reviewComments.filter((c) => c.file === detail.file && c.hunkLabel === h.label)
+                      : [];
+                    const hunkSnippet = h
+                      ? group
+                          .slice(1, 13)
+                          .map((l) => `${l.type === "added" ? "+" : l.type === "removed" ? "-" : " "}${l.content}`)
+                          .join("\n")
+                      : null;
                     return (
                       <section key={h?.id ?? i} className="mb-2">
                         {h && (
                           <div className="mb-1 flex items-center gap-1 rounded bg-muted/50 px-2">
                             <span className="mr-auto truncate font-mono">{h.label}</span>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => {
+                                setCommentTargetKey((prev) => (prev === hunkKey ? null : hunkKey));
+                                setCommentDraft("");
+                              }}
+                              className="gap-1"
+                            >
+                              <MessageSquarePlus className="size-3" />
+                              批注此块
+                            </Button>
                             <Button
                               size="xs"
                               variant="ghost"
@@ -573,6 +739,46 @@ export const GitChangesModal: React.FC<GitChangesModalProps> = ({
                             )}
                           </div>
                         )}
+                        {h && hunkKey && commentTargetKey === hunkKey && (
+                          <div className="mb-1.5 space-y-1.5 rounded-lg border border-border bg-card p-2">
+                            <Textarea
+                              value={commentDraft}
+                              onChange={(e) => setCommentDraft(e.target.value)}
+                              placeholder={`针对 ${h.label} 填写修改意见…`}
+                              className="min-h-14 text-xs"
+                            />
+                            <div className="flex justify-end gap-1.5">
+                              <Button size="xs" variant="ghost" onClick={() => setCommentTargetKey(null)}>
+                                取消
+                              </Button>
+                              <Button
+                                size="xs"
+                                disabled={!commentDraft.trim()}
+                                onClick={() => addReviewComment(detail.file, h.label, hunkSnippet)}
+                              >
+                                添加批注
+                              </Button>
+                            </div>
+                          </div>
+                        )}
+                        {hunkComments.map((c) => (
+                          <div
+                            key={c.id}
+                            className="mb-1 flex items-start justify-between gap-2 rounded-lg border border-primary/30 bg-card px-2.5 py-1.5 text-xs"
+                          >
+                            <span className="text-foreground">{c.comment}</span>
+                            <button
+                              type="button"
+                              aria-label="删除批注"
+                              onClick={() =>
+                                setReviewComments((prev) => prev.filter((item) => item.id !== c.id))
+                              }
+                              className="text-muted-foreground hover:text-destructive cursor-pointer"
+                            >
+                              <Trash2 className="size-3.5" />
+                            </button>
+                          </div>
+                        ))}
                         <DiffLines
                           lines={h ? group.slice(1) : group}
                           language={guessLanguage(detail.file)}
