@@ -7,11 +7,17 @@
  * - 手动“检查更新”一定给结果（已是最新 / 正在自动下载 / 有新版 / 出错）；自动检查与下载可在设置里关掉。
  * - 窗口不在前台时，下载完成（或仅支持手动下载的平台发现新版）发系统通知，点通知打开“设置 → 关于”。
  */
-import { app, autoUpdater as nativeUpdater, BrowserWindow, dialog, ipcMain, Notification, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Notification, shell } from "electron";
 import { autoUpdater } from "electron-updater";
-import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import {
+  consumePendingLinuxUpdateFailure,
+  formatPendingLinuxUpdateFailure,
+  isManagedLinuxPackageType,
+  pendingUpdateResultPath,
+  spawnDetachedLinuxElevatedUpdate,
+} from "./linux-elevated-update";
 import {
   canAutoInstall,
   formatUpdateError,
@@ -94,22 +100,6 @@ export interface UpdaterOptions {
   onInstallFailed?: () => void;
   /** Recreate a window when an update notification is clicked while resident. */
   onOpenWindow?: () => void;
-}
-
-// Electron #55528: app.relaunch() on Linux can set NoNewPrivs on the new
-// instance. Start as the same user after the gateway and windows have closed.
-function restartLinuxOnQuit() {
-  app.once("quit", (_event, code) => {
-    if (code !== 0) return;
-    app.releaseSingleInstanceLock();
-    try {
-      const child = spawn(process.execPath, [], { detached: true, stdio: "ignore", cwd: app.getPath("home") });
-      child.on("error", (err) => console.error("[updater] Could not restart AutumnFlow", err));
-      child.unref();
-    } catch (err) {
-      console.error("[updater] Could not restart AutumnFlow", err);
-    }
-  });
 }
 
 export function initUpdater(options: UpdaterOptions = {}) {
@@ -212,7 +202,6 @@ export function initUpdater(options: UpdaterOptions = {}) {
   });
   function installFailed(error: unknown) {
     installing = false;
-    if (elevated) nativeUpdater.removeListener("before-quit-for-update", restartLinuxOnQuit);
     options.onInstallFailed?.();
     broadcast({ type: "error", message: formatUpdateError(error, capability.installMode), manual: true });
   }
@@ -254,9 +243,25 @@ export function initUpdater(options: UpdaterOptions = {}) {
     setImmediate(() => {
       if (!installing) return;
       try {
-        // BaseUpdater emits this native event only after a successful install.
-        if (elevated) nativeUpdater.once("before-quit-for-update", restartLinuxOnQuit);
-        autoUpdater.quitAndInstall(true, !elevated);
+        if (elevated && isManagedLinuxPackageType(capability.linuxPackageType)) {
+          const packagePath = downloadedFile;
+          if (!packagePath || !fs.existsSync(packagePath)) {
+            installFailed(new Error("未找到已下载的安装包，请重新检查更新。"));
+            return;
+          }
+          spawnDetachedLinuxElevatedUpdate({
+            oldPid: process.pid,
+            execPath: process.execPath,
+            packageType: capability.linuxPackageType,
+            packagePath,
+            resultFile: pendingUpdateResultPath(app.getPath("userData")),
+            targetVersion: downloadedVersion ?? activeVersion ?? "",
+            homeDir: app.getPath("home"),
+          });
+          app.quit();
+          return;
+        }
+        autoUpdater.quitAndInstall(true, true);
       } catch (err) {
         installFailed(err);
       }
@@ -265,6 +270,17 @@ export function initUpdater(options: UpdaterOptions = {}) {
   ipcMain.handle("update:openReleases", () => shell.openExternal(RELEASES_URL));
 
   if (!enabled) return;
+
+  if (elevated) {
+    const pendingFailure = consumePendingLinuxUpdateFailure(app.getPath("userData"));
+    if (pendingFailure) {
+      broadcast({
+        type: "error",
+        message: formatPendingLinuxUpdateFailure(pendingFailure),
+        manual: true,
+      });
+    }
+  }
 
   autoUpdater.autoDownload = autoDownloadEnabled();
   autoUpdater.autoInstallOnAppQuit = capability.autoInstallOnAppQuit;
