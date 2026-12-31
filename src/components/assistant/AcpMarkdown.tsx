@@ -15,7 +15,7 @@ import {
   normalizeDisplayMath,
   normalizeLooseEmphasis,
 } from "@/lib/markdown-preprocess";
-import { extractOpenMermaidTail } from "@/lib/streaming-markdown";
+import { createIncrementalOpenMermaidTail } from "@/lib/streaming-markdown";
 import { useSmoothStreamText } from "@/hooks/useSmoothStreamText";
 import { cn } from "@/lib/utils";
 import { AcpImageView, isSafeLinkHref, isSafeMediaSrc } from "@/components/assistant/AcpMedia";
@@ -567,12 +567,14 @@ const AcpMermaidDiagram = lazy(() => import("./AcpMermaidDiagram"));
 
 interface StreamingMarkdownContextValue {
   readonly isStreaming: boolean;
-  readonly openMermaidTail: string | null;
+  readonly hasOpenMermaid: boolean;
+  readonly getOpenMermaidTail: () => string | null;
 }
 
 const StreamingMarkdownContext = React.createContext<StreamingMarkdownContextValue>({
   isStreaming: false,
-  openMermaidTail: null,
+  hasOpenMermaid: false,
+  getOpenMermaidTail: () => null,
 });
 
 const MermaidStreamingPlaceholder: React.FC = () => (
@@ -587,7 +589,8 @@ const MermaidStreamingPlaceholder: React.FC = () => (
 );
 
 const MermaidBlock: React.FC<{ code: string }> = ({ code }) => {
-  const { isStreaming, openMermaidTail } = useContext(StreamingMarkdownContext);
+  const { isStreaming, hasOpenMermaid, getOpenMermaidTail } = useContext(StreamingMarkdownContext);
+  const openMermaidTail = hasOpenMermaid ? getOpenMermaidTail() : null;
   if (isStreaming && openMermaidTail !== null && code.trim() === openMermaidTail) {
     return <MermaidStreamingPlaceholder />;
   }
@@ -685,8 +688,15 @@ export function preloadStreamdownMath(): Promise<void> {
 function useStreamdownPlugins(normalized: string, options?: { loadCode?: boolean }): PluginConfig {
   const [, setPluginTick] = useState(0);
   const loadCode = options?.loadCode !== false;
-  const needsCode = loadCode && (normalized.includes("```") || normalized.includes("~~~"));
-  const needsMath = useMemo(() => hasMath(normalized), [normalized]);
+  const codeLoaded = Boolean(cachedStreamdownPlugins.code);
+  const mathLoaded = Boolean(cachedStreamdownPlugins.math);
+  // Skip O(N) full-string & regex scans on 60–120fps streaming frames once plugins are already loaded.
+  const needsCode =
+    loadCode && !codeLoaded && (normalized.includes("```") || normalized.includes("~~~"));
+  const needsMath = useMemo(
+    () => !mathLoaded && hasMath(normalized),
+    [mathLoaded, normalized],
+  );
 
   useEffect(() => {
     let cancelled = false;
@@ -707,7 +717,7 @@ function useStreamdownPlugins(normalized: string, options?: { loadCode?: boolean
     if (loadCode && cachedStreamdownPlugins.code) out.code = cachedStreamdownPlugins.code;
     if (cachedStreamdownPlugins.math) out.math = cachedStreamdownPlugins.math;
     return out;
-  }, [loadCode, Boolean(cachedStreamdownPlugins.code), Boolean(cachedStreamdownPlugins.math)]);
+  }, [loadCode, codeLoaded, mathLoaded]);
 }
 
 const [defaultHardenFn, defaultHardenOpts] = Array.isArray(defaultRehypePlugins.harden)
@@ -832,7 +842,7 @@ const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>[
   },
   code: function StreamdownAcpCode(props: React.ComponentProps<typeof defaultComponents.code>) {
     const incomplete = useIsCodeFenceIncomplete();
-    const { isStreaming, openMermaidTail } = useContext(StreamingMarkdownContext);
+    const { isStreaming, hasOpenMermaid, getOpenMermaidTail } = useContext(StreamingMarkdownContext);
     const isBlock = (props as Record<string, unknown>)["data-block"] === "true";
     const className = typeof props.className === "string" ? props.className : "";
     const langMatch = /language-([-\w]+)/.exec(className);
@@ -841,6 +851,7 @@ const streamdownComponents: NonNullable<React.ComponentProps<typeof Streamdown>[
     if (isBlock && lang) {
       const rawCode = extractNodeText(props.children).replace(/\n$/, "");
       if (lang === "mermaid") {
+        const openMermaidTail = hasOpenMermaid ? getOpenMermaidTail() : null;
         if (incomplete || (isStreaming && openMermaidTail !== null && rawCode.trim() === openMermaidTail)) {
           return <MermaidStreamingPlaceholder />;
         }
@@ -928,13 +939,24 @@ const AcpMarkdownContent = memo(() => {
   );
   const activePlugins = useStreamdownPlugins(normalized);
 
+  const incrementalMermaidRef = useRef<((md: string) => string | null) | null>(null);
+  if (incrementalMermaidRef.current === null) {
+    incrementalMermaidRef.current = createIncrementalOpenMermaidTail();
+  }
   const openMermaidTail = useMemo(
-    () => (isVisuallyStreaming ? extractOpenMermaidTail(smoothText) : null),
+    () => (isVisuallyStreaming ? incrementalMermaidRef.current!(smoothText) : null),
     [isVisuallyStreaming, smoothText],
   );
+  const openMermaidTailRef = useRef<string | null>(openMermaidTail);
+  openMermaidTailRef.current = openMermaidTail;
+  const hasOpenMermaid = openMermaidTail !== null;
   const streamCtx = useMemo<StreamingMarkdownContextValue>(
-    () => ({ isStreaming: isVisuallyStreaming, openMermaidTail }),
-    [isVisuallyStreaming, openMermaidTail],
+    () => ({
+      isStreaming: isVisuallyStreaming,
+      hasOpenMermaid,
+      getOpenMermaidTail: () => openMermaidTailRef.current,
+    }),
+    [isVisuallyStreaming, hasOpenMermaid],
   );
 
   const everStreamedRef = useRef(isVisuallyStreaming);

@@ -288,3 +288,94 @@ export function extractOpenMermaidTail(markdown: string): string | null {
   if (!open || !open.isMermaid) return null;
   return markdown.slice(open.bodyStart).trim();
 }
+
+interface OpenFenceState {
+  readonly markerChar: string;
+  readonly markerLen: number;
+  readonly isMermaid: boolean;
+  readonly bodyStart: number;
+}
+
+/**
+ * Incremental O(delta) version of `extractOpenMermaidTail` for 60–120fps
+ * streaming frames: commits completed lines so messages with earlier completed
+ * Mermaid diagrams never re-split and re-scan the entire message on every chunk.
+ */
+export function createIncrementalOpenMermaidTail(): (markdown: string) => string | null {
+  let prevText = "";
+  let prevResult: string | null = null;
+  let scannedThrough = 0;
+  let openAtScanned: OpenFenceState | null = null;
+
+  const advanceRange = (
+    markdown: string,
+    from: number,
+    to: number,
+    initialOpen: OpenFenceState | null,
+  ): OpenFenceState | null => {
+    let open = initialOpen;
+    let lineStart = from;
+    while (lineStart < to) {
+      const nl = markdown.indexOf("\n", lineStart);
+      const lineEnd = nl === -1 || nl >= to ? to : nl + 1;
+      const textEnd =
+        nl !== -1 && nl < to
+          ? nl > lineStart && markdown.charCodeAt(nl - 1) === 13
+            ? nl - 1
+            : nl
+          : to;
+      const lineText = markdown.slice(lineStart, textEnd);
+      if (!open) {
+        const m = lineText.match(FENCE_OPEN_RE);
+        if (m) {
+          const marker = m[1];
+          const info = (m[2] ?? "").trim().split(/\s+/)[0]?.toLowerCase() ?? "";
+          open = {
+            markerChar: marker[0],
+            markerLen: marker.length,
+            isMermaid: info === "mermaid",
+            bodyStart: lineEnd,
+          };
+        }
+      } else if (isClosingFence(lineText, open.markerChar, open.markerLen)) {
+        open = null;
+      }
+      lineStart = lineEnd;
+    }
+    return open;
+  };
+
+  return (markdown: string): string | null => {
+    if (!markdown) {
+      prevText = "";
+      prevResult = null;
+      scannedThrough = 0;
+      openAtScanned = null;
+      return null;
+    }
+    if (markdown === prevText) return prevResult;
+
+    if (!markdown.startsWith(prevText)) {
+      scannedThrough = 0;
+      openAtScanned = null;
+    }
+
+    // Commit only complete lines ending in `\n` so partial trailing fence lines
+    // (e.g. ```` `` ```` becoming ```` ``` ```` on the next char) are re-checked cleanly.
+    const lastNewline = markdown.lastIndexOf("\n");
+    const completeEnd = lastNewline >= scannedThrough ? lastNewline + 1 : scannedThrough;
+    if (completeEnd > scannedThrough) {
+      openAtScanned = advanceRange(markdown, scannedThrough, completeEnd, openAtScanned);
+      scannedThrough = completeEnd;
+    }
+
+    const finalOpen =
+      markdown.length > scannedThrough
+        ? advanceRange(markdown, scannedThrough, markdown.length, openAtScanned)
+        : openAtScanned;
+
+    prevText = markdown;
+    prevResult = finalOpen && finalOpen.isMermaid ? markdown.slice(finalOpen.bodyStart).trim() : null;
+    return prevResult;
+  };
+}

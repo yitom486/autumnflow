@@ -27,6 +27,7 @@ export function closeOpenFences(text: string): string {
 /** $$…$$、\[…\]、\(…\) 或成对的 $x$（不匹配价格如 $5 / $10） */
 export function hasMath(text: string): boolean {
   if (!text) return false;
+  if (!text.includes("$") && !text.includes("\\[") && !text.includes("\\(")) return false;
   if (/\$\$[\s\S]+?\$\$/.test(text) || /\\\[[\s\S]+?\\\]/.test(text) || /\\\([\s\S]+?\\\)/.test(text)) return true;
   return /(^|[^\\$\w])\$(?!\s)[^$\n]*[^\s$\d][^$\n]*?(?<!\s)\$(?![\w$])/.test(text);
 }

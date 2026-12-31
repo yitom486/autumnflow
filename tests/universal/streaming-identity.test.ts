@@ -1,7 +1,17 @@
 import { describe, it, expect } from "vitest";
 import { convertAcpMessage, convertAcpMessages } from "@/lib/acp-assistant";
+import { projectLiveMessage } from "@/lib/durable-view-adapter";
+import {
+  createIncrementalOpenMermaidTail,
+  extractOpenMermaidTail,
+} from "@/lib/streaming-markdown";
+import {
+  clearStreamdownCodeCache,
+  createStreamdownCodePlugin,
+} from "@/lib/streamdown-code-plugin";
 import { mergeAssistantTurns } from "@/lib/threads";
 import type { Message } from "@/lib/message-types";
+import type { LiveTurnState } from "../../shared/durable-types";
 import type { ThreadMessageLike } from "@assistant-ui/react";
 
 function contentParts(content: ThreadMessageLike["content"]) {
@@ -113,5 +123,160 @@ describe("streaming identity stability", () => {
     expect(merged.length).toBe(1);
     expect(merged[0]).toBe(withTool);
     expect(merged[0].toolCalls).toBe(withTool.toolCalls);
+  });
+
+  it("projectLiveMessage preserves plan, images, usage, toolCalls, and thoughtTiming references across pure text deltas", () => {
+    const sharedPlan: LiveTurnState["plan"] = [
+      { content: "Step 1", priority: "high", status: "in_progress" },
+    ];
+    const sharedImages: LiveTurnState["images"] = [
+      { src: "data:image/png;base64,AA", mimeType: "image/png", name: null },
+    ];
+    const sharedUsage: LiveTurnState["usage"] = {
+      usedTokens: 1200,
+      maxTokens: 128000,
+      inputTokens: 1000,
+      outputTokens: 200,
+      totalTokens: 1200,
+      thoughtTokens: null,
+      cachedReadTokens: 800,
+      cachedWriteTokens: null,
+      promptTokens: 1000,
+      costUsd: 0.01,
+      currency: "USD",
+    };
+    const sharedThoughtTiming: LiveTurnState["thoughtTiming"] = {
+      startedAt: 1000,
+      completedAt: 2000,
+    };
+    const sharedTools: LiveTurnState["toolCalls"] = [
+      {
+        id: "tc-1",
+        title: "Read file",
+        kind: "read",
+        name: "read_file",
+        status: "completed",
+        startedAt: 1100,
+        completedAt: 1200,
+        rawInput: null,
+        locations: [],
+        rawOutput: null,
+        rawError: null,
+        content: [],
+        outputOverflow: null,
+        exitCode: null,
+        subagentId: null,
+        subagentLabel: null,
+      },
+    ];
+
+    const live1: LiveTurnState = {
+      active: true,
+      turnId: "turn-1",
+      externalTurnId: null,
+      submissionId: null,
+      userEntryId: 1,
+      status: "running",
+      startedAt: 1000,
+      text: "Hello",
+      progressText: "",
+      focusSummary: null,
+      thought: "thinking...",
+      thoughtTiming: sharedThoughtTiming,
+      toolCalls: sharedTools,
+      plan: sharedPlan,
+      contentBlocks: [],
+      artifacts: [],
+      images: sharedImages,
+      subagents: {},
+      usage: sharedUsage,
+      model: "gpt-test",
+      mode: "code",
+      statusHint: null,
+      retryNotice: null,
+    };
+    // Simulate Chord structural sharing: only `live.text` changed
+    const live2: LiveTurnState = { ...live1, text: "Hello, streaming world!" };
+
+    const m1 = projectLiveMessage(live1);
+    const m2 = projectLiveMessage(live2);
+    expect(m1).not.toBeNull();
+    expect(m2).not.toBeNull();
+    expect(m2!.content).toBe("Hello, streaming world!");
+    expect(m2!.toolCalls).toBe(m1!.toolCalls);
+    expect(m2!.plan).toBe(m1!.plan);
+    expect(m2!.images).toBe(m1!.images);
+    expect(m2!.usage).toBe(m1!.usage);
+    expect(m2!.thoughtTiming).toBe(m1!.thoughtTiming);
+
+    const c1 = convertAcpMessage(m1!);
+    const c2 = convertAcpMessage(m2!);
+    const r1 = contentParts(c1.content).find((p) => p.type === "reasoning") as
+      | { timing?: unknown }
+      | undefined;
+    const r2 = contentParts(c2.content).find((p) => p.type === "reasoning") as
+      | { timing?: unknown }
+      | undefined;
+    expect(r2?.timing).toBe(r1?.timing);
+  });
+
+  it("createIncrementalOpenMermaidTail matches extractOpenMermaidTail on every character step and rollback", () => {
+    const full = [
+      "Intro paragraph.",
+      "```mermaid",
+      "graph TD",
+      "  A --> B",
+      "```",
+      "Middle prose after closed diagram.",
+      "```ts",
+      "const mermaid = true;",
+      "```",
+      "```mermaid",
+      "sequenceDiagram",
+      "  Alice->>Bob: Hi",
+      "```",
+      "Final line.",
+    ].join("\n");
+
+    const incremental = createIncrementalOpenMermaidTail();
+    for (let i = 0; i <= full.length; i += 1) {
+      const slice = full.slice(0, i);
+      expect(incremental(slice)).toBe(extractOpenMermaidTail(slice));
+    }
+
+    // Rollback (non-append) transparently resets state and stays exact
+    const shorter = "```mermaid\ngraph LR\n  X --> Y";
+    expect(incremental(shorter)).toBe("graph LR\n  X --> Y");
+    expect(incremental("")).toBeNull();
+  });
+
+  it("streamdownCodePlugin reuses 1-slot incomplete HighlightResult reference on unchanged re-renders", async () => {
+    clearStreamdownCodeCache();
+    const plugin = createStreamdownCodePlugin();
+    const themes = plugin.getThemes();
+    const code1 = "const a = 1;\nconst b = ";
+
+    const first = await new Promise<ReturnType<typeof plugin.highlight>>((resolve) => {
+      const sync = plugin.highlight({ code: code1, language: "ts", themes, isIncomplete: true }, (res) => {
+        resolve(res);
+      });
+      if (sync) resolve(sync);
+    });
+    expect(first).not.toBeNull();
+
+    // Identical incomplete re-render returns exact same result reference synchronously
+    const repeated = plugin.highlight({ code: code1, language: "ts", themes, isIncomplete: true });
+    expect(repeated).toBe(first);
+
+    // Appending intra-line characters produces updated tokens synchronously via prefix cache
+    const grown = plugin.highlight({
+      code: `${code1}42;`,
+      language: "ts",
+      themes,
+      isIncomplete: true,
+    });
+    expect(grown).not.toBeNull();
+    expect(grown).not.toBe(first);
+    expect(grown!.tokens).toHaveLength(2);
   });
 });

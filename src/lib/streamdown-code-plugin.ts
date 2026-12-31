@@ -42,6 +42,11 @@ interface PrefixCacheEntry {
 const tokenCache = new Map<string, TokenCacheEntry>();
 let totalTokenCacheCost = 0;
 const prefixCache = new Map<string, PrefixCacheEntry[]>();
+let lastIncompleteEntry: {
+  readonly bucketKey: string;
+  readonly code: string;
+  readonly result: HighlightResult;
+} | null = null;
 
 function estimateCost(code: string, result: HighlightResult): number {
   let cost = result.tokens.length + Math.ceil(code.length / CHARS_PER_COST_UNIT);
@@ -81,12 +86,12 @@ function putCachedTokens(key: string, code: string, result: HighlightResult): vo
   }
 }
 
-function takePrefixEntry(bucketKey: string, code: string): PrefixCacheEntry | undefined {
+function findPrefixEntry(bucketKey: string, code: string): { list: PrefixCacheEntry[]; idx: number; entry: PrefixCacheEntry } | undefined {
   const list = prefixCache.get(bucketKey);
   if (!list) return undefined;
   const idx = list.findIndex((entry) => code.startsWith(entry.prefix));
   if (idx === -1) return undefined;
-  return list.splice(idx, 1)[0];
+  return { list, idx, entry: list[idx]! };
 }
 
 function pushPrefixEntry(bucketKey: string, entry: PrefixCacheEntry): void {
@@ -115,15 +120,17 @@ function tokenizeIncremental(
   code: string,
   lang: string,
   themes: { light: string; dark: string },
+  bucketKey: string,
 ): HighlightResult {
-  const bucketKey = `${lang}:${themes.light}:${themes.dark}`;
-  const prev = takePrefixEntry(bucketKey, code);
+  const found = findPrefixEntry(bucketKey, code);
+  const prev = found?.entry;
   let prefix = prev ? prev.prefix : "";
   let rows = prev ? prev.rows : [];
   let grammarState = prev?.grammarState;
 
   const lastNewlineEnd = code.lastIndexOf("\n") + 1;
   if (lastNewlineEnd > prefix.length) {
+    if (found) found.list.splice(found.idx, 1);
     const completed = hl.codeToTokens(code.slice(prefix.length, lastNewlineEnd), {
       lang,
       themes,
@@ -137,8 +144,6 @@ function tokenizeIncremental(
     grammarState = completed.grammarState;
     prefix = code.slice(0, lastNewlineEnd);
     pushPrefixEntry(bucketKey, { prefix, rows, grammarState });
-  } else if (prev) {
-    pushPrefixEntry(bucketKey, prev);
   }
 
   const tail = hl.codeToTokens(code.slice(lastNewlineEnd), {
@@ -164,6 +169,7 @@ export function clearStreamdownCodeCache(): void {
   tokenCache.clear();
   prefixCache.clear();
   totalTokenCacheCost = 0;
+  lastIncompleteEntry = null;
 }
 
 export function createStreamdownCodePlugin(): CodeHighlighterPlugin {
@@ -185,10 +191,24 @@ export function createStreamdownCodePlugin(): CodeHighlighterPlugin {
       const normalized = normalizeShikiLanguage(options.language);
       const lang = isSupportedShikiLanguage(normalized) ? normalized : "plaintext";
       const themes = RESOLVED_THEMES;
-      const cacheKey = `${lang}:${themes.light}:${themes.dark}\n${options.code}`;
+      const bucketKey = `${lang}:${themes.light}:${themes.dark}`;
 
-      const cached = getCachedTokens(cacheKey);
-      if (cached) return cached;
+      // Streaming (incomplete) blocks are never stored in `tokenCache`; skip allocating &
+      // hashing a multi-KB cache key string every frame and reuse the 1-slot hit when unchanged.
+      let cacheKey: string | null = null;
+      if (options.isIncomplete) {
+        if (
+          lastIncompleteEntry &&
+          lastIncompleteEntry.bucketKey === bucketKey &&
+          lastIncompleteEntry.code === options.code
+        ) {
+          return lastIncompleteEntry.result;
+        }
+      } else {
+        cacheKey = `${bucketKey}\n${options.code}`;
+        const cached = getCachedTokens(cacheKey);
+        if (cached) return cached;
+      }
 
       const syncHl = getLoadedHighlighterSync();
       if (syncHl) {
@@ -197,8 +217,12 @@ export function createStreamdownCodePlugin(): CodeHighlighterPlugin {
           (typeof syncHl.getLoadedLanguages === "function" &&
             syncHl.getLoadedLanguages().includes(lang));
         if (loaded) {
-          const result = tokenizeIncremental(syncHl, options.code, lang, themes);
-          if (!options.isIncomplete) putCachedTokens(cacheKey, options.code, result);
+          const result = tokenizeIncremental(syncHl, options.code, lang, themes, bucketKey);
+          if (options.isIncomplete) {
+            lastIncompleteEntry = { bucketKey, code: options.code, result };
+          } else if (cacheKey !== null) {
+            putCachedTokens(cacheKey, options.code, result);
+          }
           return result;
         }
       }
@@ -207,13 +231,21 @@ export function createStreamdownCodePlugin(): CodeHighlighterPlugin {
         try {
           const hl = await getHighlighter();
           const resolvedLang = await ensureLanguage(hl, lang);
-          const alreadyCached = getCachedTokens(cacheKey);
-          if (alreadyCached) {
-            callback?.(alreadyCached);
-            return;
+          const resolvedBucketKey = `${resolvedLang}:${themes.light}:${themes.dark}`;
+          const resolvedCacheKey = options.isIncomplete ? null : `${resolvedBucketKey}\n${options.code}`;
+          if (resolvedCacheKey !== null) {
+            const alreadyCached = getCachedTokens(resolvedCacheKey);
+            if (alreadyCached) {
+              callback?.(alreadyCached);
+              return;
+            }
           }
-          const result = tokenizeIncremental(hl, options.code, resolvedLang, themes);
-          if (!options.isIncomplete) putCachedTokens(cacheKey, options.code, result);
+          const result = tokenizeIncremental(hl, options.code, resolvedLang, themes, resolvedBucketKey);
+          if (options.isIncomplete) {
+            lastIncompleteEntry = { bucketKey: resolvedBucketKey, code: options.code, result };
+          } else if (resolvedCacheKey !== null) {
+            putCachedTokens(resolvedCacheKey, options.code, result);
+          }
           callback?.(result);
         } catch (err) {
           console.error("[Streamdown Code] Failed to highlight code:", err);

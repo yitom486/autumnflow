@@ -162,6 +162,11 @@ export function convertAcpMessage(msg: Message): ThreadMessageLike {
   > = [];
 
   if (msg.thought) {
+    const timing = msg.thoughtTiming;
+    const hasStartedAt = (
+      value: Message["thoughtTiming"],
+    ): value is { startedAt: number; completedAt?: number } =>
+      Boolean(value && typeof value.startedAt === "number" && value.startedAt > 0);
     content.push({
       type: "reasoning",
       // 稳定 part id：assistant-ui 用 `${type}:${id}` 作为 part 的渲染/存储键。
@@ -169,7 +174,7 @@ export function convertAcpMessage(msg: Message): ThreadMessageLike {
       // 正文 part 的键就会漂移，导致流式平滑状态丢失重挂。
       id: "thought",
       text: msg.thought,
-      ...(msg.thoughtTiming?.startedAt ? { timing: { ...msg.thoughtTiming, startedAt: msg.thoughtTiming.startedAt } } : {}),
+      ...(hasStartedAt(timing) ? { timing } : {}),
     });
   }
 

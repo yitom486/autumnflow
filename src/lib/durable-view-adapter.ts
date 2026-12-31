@@ -107,12 +107,66 @@ export function durableUsageToUsageState(usage: DurableUsage | null | undefined)
 }
 
 type ProjectedToolCall = NonNullable<Message["toolCalls"]>[number];
+type ProjectedPlanEntry = NonNullable<Message["plan"]>[number];
+type ProjectedImage = NonNullable<Message["images"]>[number];
+type ProjectedThoughtTiming = NonNullable<Message["thoughtTiming"]>;
 
 const toolCallCache = new WeakMap<DurableToolCall, ProjectedToolCall>();
 const toolCallListCache = new WeakMap<readonly DurableToolCall[], ProjectedToolCall[]>();
+const planListCache = new WeakMap<LiveTurnState["plan"], ProjectedPlanEntry[]>();
+const imageListCache = new WeakMap<readonly DurableImage[], ProjectedImage[] | undefined>();
+const usageStateCache = new WeakMap<DurableUsage, UsageState | null>();
+const thoughtTimingCache = new WeakMap<
+  NonNullable<LiveTurnState["thoughtTiming"]>,
+  ProjectedThoughtTiming
+>();
 const entryMessageCache = new WeakMap<TranscriptEntryView, Message>();
 const transcriptMessagesCache = new WeakMap<TranscriptWindowDto, Message[]>();
 const liveMessageCache = new WeakMap<LiveTurnState, Message | null>();
+
+function mapDurablePlanCached(plan: LiveTurnState["plan"]): ProjectedPlanEntry[] {
+  const cached = planListCache.get(plan);
+  if (cached) return cached;
+  const mapped: ProjectedPlanEntry[] = plan.map((p) => ({
+    content: p.content,
+    priority: p.priority ?? undefined,
+    status: p.status ?? undefined,
+  }));
+  planListCache.set(plan, mapped);
+  return mapped;
+}
+
+function mapDurableImagesCached(
+  images: readonly DurableImage[],
+): ProjectedImage[] | undefined {
+  if (imageListCache.has(images)) return imageListCache.get(images);
+  const mapped =
+    images.length > 0 ? images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined;
+  imageListCache.set(images, mapped);
+  return mapped;
+}
+
+function mapDurableUsageCached(usage: DurableUsage | null | undefined): UsageState | undefined {
+  if (!usage) return undefined;
+  if (usageStateCache.has(usage)) return usageStateCache.get(usage) ?? undefined;
+  const mapped = durableUsageToUsageState(usage);
+  usageStateCache.set(usage, mapped);
+  return mapped ?? undefined;
+}
+
+function mapThoughtTimingCached(
+  timing: LiveTurnState["thoughtTiming"],
+): ProjectedThoughtTiming | undefined {
+  if (!timing) return undefined;
+  const cached = thoughtTimingCache.get(timing);
+  if (cached) return cached;
+  const mapped: ProjectedThoughtTiming = {
+    startedAt: timing.startedAt,
+    completedAt: timing.completedAt ?? undefined,
+  };
+  thoughtTimingCache.set(timing, mapped);
+  return mapped;
+}
 
 function mapDurableToolCallCached(tc: DurableToolCall): ProjectedToolCall {
   const cached = toolCallCache.get(tc);
@@ -218,24 +272,15 @@ function entryToMessage(entry: TranscriptEntryView): Message {
         progressContent: d.progressText ?? undefined,
         focusSummary: d.focusSummary ?? undefined,
         thought: d.thought ?? undefined,
-        thoughtTiming: d.thoughtTiming
-          ? {
-              startedAt: d.thoughtTiming.startedAt,
-              completedAt: d.thoughtTiming.completedAt ?? undefined,
-            }
-          : undefined,
+        thoughtTiming: mapThoughtTimingCached(d.thoughtTiming),
         toolCalls: mapDurableToolCalls(d.toolCalls),
-        plan: d.plan.map((p) => ({
-          content: p.content,
-          priority: p.priority ?? undefined,
-          status: p.status ?? undefined,
-        })),
+        plan: mapDurablePlanCached(d.plan),
         contentBlocks:
           d.contentBlocks.length > 0 ? (d.contentBlocks as unknown as ContentBlock[]) : undefined,
         artifacts:
           d.artifacts.length > 0 ? (d.artifacts as unknown as SessionArtifact[]) : undefined,
-        images: d.images.length > 0 ? d.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
-        usage: durableUsageToUsageState(d.usage) ?? undefined,
+        images: mapDurableImagesCached(d.images),
+        usage: mapDurableUsageCached(d.usage),
         model: d.model ?? undefined,
         mode: d.mode ?? undefined,
         stopReason: d.stopReason,
@@ -350,27 +395,17 @@ export function projectLiveMessage(live: LiveTurnState | undefined): Message | n
     progressContent: live.progressText || undefined,
     focusSummary: live.focusSummary ?? undefined,
     thought: live.thought || undefined,
-    thoughtTiming: live.thoughtTiming
-      ? {
-          startedAt: live.thoughtTiming.startedAt,
-          completedAt: live.thoughtTiming.completedAt ?? undefined,
-        }
-      : undefined,
+    thoughtTiming: mapThoughtTimingCached(live.thoughtTiming),
     toolCalls: mapDurableToolCalls(live.toolCalls),
-    plan: live.plan.map((p) => ({
-      content: p.content,
-      priority: p.priority ?? undefined,
-      status: p.status ?? undefined,
-    })),
+    plan: mapDurablePlanCached(live.plan),
     contentBlocks:
       live.contentBlocks.length > 0
         ? (live.contentBlocks as unknown as ContentBlock[])
         : undefined,
     artifacts:
       live.artifacts.length > 0 ? (live.artifacts as unknown as SessionArtifact[]) : undefined,
-    images:
-      live.images.length > 0 ? live.images.map((i) => ({ src: i.src, mimeType: i.mimeType })) : undefined,
-    usage: durableUsageToUsageState(live.usage) ?? undefined,
+    images: mapDurableImagesCached(live.images),
+    usage: mapDurableUsageCached(live.usage),
     model: live.model ?? undefined,
     mode: live.mode ?? undefined,
     timestamp: formatTime(live.startedAt ?? Date.now()),
