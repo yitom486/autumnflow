@@ -12,6 +12,20 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.4.1] - 2026-12-31
+
+### Fixed
+- **根治 Linux 系统包（deb/rpm/pacman）「重启并更新」窗口消失不重启问题**：
+  - 绕开 `electron-updater` 在 Electron 主线程内阻塞调用 `spawnSync("pkexec", ...)` 的更新路径，改由独立 `systemd-run --user --scope` 中的脱离式 POSIX `/bin/sh` 更新助手接管安装与重启（Windows / macOS / AppImage 保持原路径不变）。
+  - 点击「重启并更新」并确认活动任务后，旧 AutumnFlow 立即优雅退出（停止 Gateway/Agent、释放 `SingletonLock`、关闭窗口，避免主线程冻结触发桌面无响应检测或边运行边覆盖二进制）；独立助手等待旧 PID 退出后再弹 `pkexec` 安装已校验 SHA-512 的安装包（路径通过位置参数安全传递），随后无论安装成功或取消/失败均在干净用户作用域拉起应用（保持 `NoNewPrivs=0`），并将失败/取消原因回传至启动后的界面提示。
+
+### Changed
+- **流式渲染热路径深度性能优化**：
+  - `useStreamdownPlugins` 在代码/公式插件已加载后跳过每帧（60–120 FPS）的全文字符串与回溯正则扫描，`hasMath` 增加快速字符守卫。
+  - 新增增量 `O(delta)` 的 `createIncrementalOpenMermaidTail` 扫描器冻结前序已闭合行，并将 `StreamingMarkdownContext` 依赖收敛至 `[isVisuallyStreaming, hasOpenMermaid]`，避免流式 Mermaid 期间触发同消息内其他代码块重渲染。
+  - `streamdownCodePlugin` 对未闭合流式代码块跳过每帧全串 `cacheKey` 拼接与 `prefixCache` 数组抖动，并新增 1-slot 复用缓存。
+  - `projectLiveMessage` 为 `plan` / `images` / `usage` / `thoughtTiming` 补齐 `WeakMap` 结构共享缓存，纯文本流式 delta 期间彻底保持引用稳定，避免触发 `TodoList`、用量条与思考计时无效重渲染。
+
 ## [0.4.0] - 2026-12-31
 
 ### Added
