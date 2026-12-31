@@ -18,6 +18,24 @@ export const RESERVED_MCP_SERVER_NAMES = new Set(["studio-ui"]);
 
 export type McpTransportKind = "stdio" | "http" | "sse";
 
+/** Minimum MCP protocol revision that uses the 2026-07-28+ stateless negotiation era. */
+export const MODERN_MCP_MIN_PROTOCOL_VERSION = "2026-07-28";
+
+export type McpVersionNegotiationMode =
+  | { kind: "auto" }
+  | { kind: "legacy" }
+  | { kind: "pin"; protocolVersion: string };
+
+export interface McpVersionNegotiationProbeConfig {
+  timeoutMs?: number;
+  maxRetries?: number;
+}
+
+export interface McpVersionNegotiationConfig {
+  mode: McpVersionNegotiationMode;
+  probe?: McpVersionNegotiationProbeConfig;
+}
+
 export type AcpMcpServerEntry =
   | {
       name: string;
@@ -31,6 +49,15 @@ export type AcpMcpServerEntry =
       url: string;
       headers: Array<{ name: string; value: string }>;
     };
+
+/** On-demand (lazy) MCP server entry owned by AutumnFlow's built-in MCP client. */
+export type LazyMcpServerEntry = AcpMcpServerEntry & {
+  versionNegotiation?: McpVersionNegotiationConfig;
+};
+
+export function isModernMcpProtocolVersion(version: string): boolean {
+  return /^\d{4}-\d{2}-\d{2}$/.test(version) && version >= MODERN_MCP_MIN_PROTOCOL_VERSION;
+}
 
 export interface SanitizedMcpServerMeta {
   name: string;
@@ -51,7 +78,7 @@ export interface FilteredMcpServerEntry {
 export interface NormalizedMcpServersResult {
   servers: AcpMcpServerEntry[];
   /** On-demand MCP servers (`lazy: true` / `onDemand: true`) bridged via `studio-ui` instead of eagerly spawned per session. */
-  lazyServers: AcpMcpServerEntry[];
+  lazyServers: LazyMcpServerEntry[];
   warnings: string[];
   filtered: FilteredMcpServerEntry[];
 }
@@ -99,6 +126,140 @@ export function normalizeNameValueList(
 interface ParsedNormalizedServer {
   entry: AcpMcpServerEntry;
   lazy: boolean;
+  versionNegotiation?: McpVersionNegotiationConfig;
+}
+
+function parseNegotiationModeValue(
+  raw: unknown,
+  fieldLabel: string,
+  name: string,
+  source: string,
+  warnings: string[],
+): McpVersionNegotiationMode | null {
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    const lower = trimmed.toLowerCase();
+    if (!trimmed) return null;
+    if (lower === "auto") return { kind: "auto" };
+    if (lower === "legacy") return { kind: "legacy" };
+    if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+      return isModernMcpProtocolVersion(trimmed)
+        ? { kind: "pin", protocolVersion: trimmed }
+        : { kind: "legacy" };
+    }
+    warnings.push(
+      `${source} 中的 MCP "${name}" 配置了无效的 ${fieldLabel} ("${trimmed}")，已回退默认协议协商`,
+    );
+    return null;
+  }
+  if (isRecord(raw) && typeof raw.pin === "string") {
+    const pinned = raw.pin.trim();
+    if (isModernMcpProtocolVersion(pinned)) {
+      return { kind: "pin", protocolVersion: pinned };
+    }
+    warnings.push(
+      `${source} 中的 MCP "${name}" 配置了非现代版本的 ${fieldLabel}.pin ("${pinned}")，固定版本仅支持 >= ${MODERN_MCP_MIN_PROTOCOL_VERSION}，已回退默认协议协商`,
+    );
+    return null;
+  }
+  warnings.push(`${source} 中的 MCP "${name}" 的 ${fieldLabel} 格式无效，已回退默认协议协商`);
+  return null;
+}
+
+function parseProbeConfig(
+  rawProbe: unknown,
+  name: string,
+  source: string,
+  warnings: string[],
+): McpVersionNegotiationProbeConfig | undefined {
+  if (rawProbe === undefined) return undefined;
+  if (!isRecord(rawProbe)) {
+    warnings.push(`${source} 中的 MCP "${name}" 的 versionNegotiation.probe 格式无效，已忽略`);
+    return undefined;
+  }
+  const probe: McpVersionNegotiationProbeConfig = {};
+  if (rawProbe.timeoutMs !== undefined) {
+    if (
+      typeof rawProbe.timeoutMs === "number" &&
+      Number.isFinite(rawProbe.timeoutMs) &&
+      rawProbe.timeoutMs > 0
+    ) {
+      probe.timeoutMs = Math.floor(rawProbe.timeoutMs);
+    } else {
+      warnings.push(
+        `${source} 中的 MCP "${name}" 的 versionNegotiation.probe.timeoutMs 必须为正数，已忽略`,
+      );
+    }
+  }
+  if (rawProbe.maxRetries !== undefined) {
+    if (
+      typeof rawProbe.maxRetries === "number" &&
+      Number.isInteger(rawProbe.maxRetries) &&
+      rawProbe.maxRetries >= 0
+    ) {
+      probe.maxRetries = rawProbe.maxRetries;
+    } else {
+      warnings.push(
+        `${source} 中的 MCP "${name}" 的 versionNegotiation.probe.maxRetries 必须为非负整数，已忽略`,
+      );
+    }
+  }
+  return probe.timeoutMs !== undefined || probe.maxRetries !== undefined ? probe : undefined;
+}
+
+function parseMcpVersionNegotiation(
+  rawEntry: Record<string, unknown>,
+  name: string,
+  source: string,
+  warnings: string[],
+): McpVersionNegotiationConfig | undefined {
+  const rawNeg = rawEntry.versionNegotiation;
+  const rawProto = rawEntry.protocolVersion;
+
+  let mode: McpVersionNegotiationMode | null = null;
+  let probe: McpVersionNegotiationProbeConfig | undefined;
+
+  if (rawNeg !== undefined) {
+    if (typeof rawNeg === "string") {
+      mode = parseNegotiationModeValue(rawNeg, "versionNegotiation", name, source, warnings);
+    } else if (isRecord(rawNeg)) {
+      probe = parseProbeConfig(rawNeg.probe, name, source, warnings);
+      if (rawNeg.mode !== undefined) {
+        mode = parseNegotiationModeValue(
+          rawNeg.mode,
+          "versionNegotiation.mode",
+          name,
+          source,
+          warnings,
+        );
+      } else if (rawNeg.pin !== undefined) {
+        mode = parseNegotiationModeValue(
+          { pin: rawNeg.pin },
+          "versionNegotiation",
+          name,
+          source,
+          warnings,
+        );
+      } else if (probe === undefined) {
+        warnings.push(
+          `${source} 中的 MCP "${name}" 的 versionNegotiation 缺少 mode/pin，已回退默认协议协商`,
+        );
+      }
+    } else {
+      warnings.push(
+        `${source} 中的 MCP "${name}" 的 versionNegotiation 格式无效，已回退默认协议协商`,
+      );
+    }
+  }
+
+  if (mode === null && rawProto !== undefined) {
+    mode = parseNegotiationModeValue(rawProto, "protocolVersion", name, source, warnings);
+  }
+
+  if (mode === null) {
+    return probe ? { mode: { kind: "auto" }, probe } : undefined;
+  }
+  return probe ? { mode, probe } : { mode };
 }
 
 function parseSingleNormalizedServer(
@@ -130,6 +291,7 @@ function parseSingleNormalizedServer(
   }
 
   const lazy = rawEntry.lazy === true || rawEntry.onDemand === true;
+  const versionNegotiation = parseMcpVersionNegotiation(rawEntry, name, source, warnings);
 
   if (!allowReserved && RESERVED_MCP_SERVER_NAMES.has(name)) {
     const reason = "与内置 studio-ui 服务重名，禁止覆盖";
@@ -167,6 +329,7 @@ function parseSingleNormalizedServer(
     const headers = normalizeNameValueList(rawEntry.headers, expand);
     return {
       lazy,
+      ...(versionNegotiation ? { versionNegotiation } : {}),
       entry: {
         name,
         type: transport,
@@ -184,6 +347,7 @@ function parseSingleNormalizedServer(
     const env = normalizeNameValueList(rawEntry.env, expand);
     return {
       lazy,
+      ...(versionNegotiation ? { versionNegotiation } : {}),
       entry: {
         name,
         command,
@@ -227,12 +391,15 @@ export function normalizeAcpMcpServers(
   }
 
   const byName = new Map<string, AcpMcpServerEntry>();
-  const lazyByName = new Map<string, AcpMcpServerEntry>();
+  const lazyByName = new Map<string, LazyMcpServerEntry>();
   const recordParsed = (parsed: ParsedNormalizedServer | null) => {
     if (!parsed) return;
     if (parsed.lazy) {
       byName.delete(parsed.entry.name);
-      lazyByName.set(parsed.entry.name, parsed.entry);
+      const lazyEntry: LazyMcpServerEntry = parsed.versionNegotiation
+        ? { ...parsed.entry, versionNegotiation: parsed.versionNegotiation }
+        : parsed.entry;
+      lazyByName.set(parsed.entry.name, lazyEntry);
     } else {
       lazyByName.delete(parsed.entry.name);
       byName.set(parsed.entry.name, parsed.entry);

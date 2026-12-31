@@ -56,10 +56,14 @@ export function registerLazyMcpTools(registerStudioTool: RegisterStudioToolFn): 
               structuredContent: { servers: list },
             };
           }
-          const lines = list.map(
-            (s) =>
-              `- ${s.name} (${s.transport}) · 状态: ${s.status === "running" ? `运行中${s.toolCount != null ? ` (${s.toolCount} tools)` : ""}` : "未启动 (0 MB)"}`,
-          );
+          const lines = list.map((s) => {
+            const proto = s.protocolVersion ? ` · 协议 ${s.protocolVersion}` : "";
+            const state =
+              s.status === "running"
+                ? `运行中${s.toolCount != null ? ` (${s.toolCount} tools)` : ""}${proto}`
+                : "未启动 (0 MB)";
+            return `- ${s.name} (${s.transport}) · 状态: ${state}`;
+          });
           return {
             content: [
               {
@@ -76,16 +80,19 @@ export function registerLazyMcpTools(registerStudioTool: RegisterStudioToolFn): 
           const desc = t.description ? ` — ${t.description.slice(0, 140)}` : "";
           return `- ${t.name}${summarizeInputKeys(t.inputSchema)}${desc}`;
         });
+        const protoLabel = inspected.protocolVersion ? ` · 协议 ${inspected.protocolVersion}` : "";
         return {
           content: [
             {
               type: "text",
-              text: `# 按需 MCP [${inspected.server}] (${inspected.tools.length} 个工具)\n${toolLines.join("\n") || "(无工具)"}\n\n使用 mcp_lazy_call({ server: "${inspected.server}", tool: "<name>", arguments: { ... } }) 调用。`,
+              text: `# 按需 MCP [${inspected.server}] (${inspected.tools.length} 个工具${protoLabel})\n${toolLines.join("\n") || "(无工具)"}\n\n使用 mcp_lazy_call({ server: "${inspected.server}", tool: "<name>", arguments: { ... } }) 调用。`,
             },
           ],
           structuredContent: {
             server: inspected.server,
             transport: inspected.transport,
+            protocolVersion: inspected.protocolVersion,
+            protocolEra: inspected.protocolEra,
             tools: inspected.tools,
           },
         };

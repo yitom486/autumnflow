@@ -11,17 +11,21 @@
  * 3. Idle lazy servers are automatically closed after `idleTtlMs` (default 5m)
  *    so heavy Node MCP servers (e.g. `shadcn`, `magicui`) never linger in RAM.
  */
+import * as crypto from "node:crypto";
 import type { CallToolResult } from "@modelcontextprotocol/server";
 import {
   Client,
   SSEClientTransport,
   StreamableHTTPClientTransport,
+  UnsupportedProtocolVersionError,
+  type ProtocolEra,
+  type VersionNegotiationOptions,
 } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { errorMessage } from "./errors";
 import {
   readGlobalMcpServers,
-  type AcpMcpServerEntry,
+  type LazyMcpServerEntry,
   type McpTransportKind,
 } from "./mcp-config";
 import {
@@ -45,6 +49,8 @@ export interface LazyMcpServerSummary {
   name: string;
   transport: McpTransportKind;
   status: "idle" | "running";
+  protocolVersion: string | null;
+  protocolEra: ProtocolEra | null;
   toolCount: number | null;
   idleForMs: number | null;
 }
@@ -52,10 +58,14 @@ export interface LazyMcpServerSummary {
 export interface LazyMcpInspectResult {
   server: string;
   transport: McpTransportKind;
+  protocolVersion: string | null;
+  protocolEra: ProtocolEra | null;
   tools: LazyMcpToolSummary[];
 }
 
 export interface LazyMcpConnectionHandle {
+  protocolVersion?: string | null;
+  protocolEra?: ProtocolEra | null;
   listTools: () => Promise<LazyMcpToolSummary[]>;
   callTool: (name: string, args: Record<string, unknown>) => Promise<CallToolResult>;
   close: () => Promise<void>;
@@ -71,12 +81,13 @@ export interface LazyMcpManagerOptions {
   /** Clock override for deterministic tests. */
   now?: () => number;
   /** Custom connector override for unit tests. */
-  connectFactory?: (entry: AcpMcpServerEntry) => Promise<LazyMcpConnectionHandle>;
+  connectFactory?: (entry: LazyMcpServerEntry) => Promise<LazyMcpConnectionHandle>;
 }
 
 interface LiveLazyServer {
   name: string;
   transport: McpTransportKind;
+  fingerprint: string;
   handle: LazyMcpConnectionHandle;
   tools: LazyMcpToolSummary[] | null;
   lastUsedAt: number;
@@ -89,8 +100,74 @@ function readPositiveIntEnv(raw: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
 }
 
-function transportKindOf(entry: AcpMcpServerEntry): McpTransportKind {
+function transportKindOf(entry: LazyMcpServerEntry): McpTransportKind {
   return "url" in entry ? entry.type : "stdio";
+}
+
+function computeLazyEntryFingerprint(entry: LazyMcpServerEntry): string {
+  const canonical =
+    "url" in entry
+      ? {
+          name: entry.name,
+          type: entry.type,
+          url: entry.url,
+          headers: [...entry.headers].sort((a, b) => a.name.localeCompare(b.name)),
+          versionNegotiation: entry.versionNegotiation ?? null,
+        }
+      : {
+          name: entry.name,
+          command: entry.command,
+          args: entry.args,
+          env: [...entry.env].sort((a, b) => a.name.localeCompare(b.name)),
+          versionNegotiation: entry.versionNegotiation ?? null,
+        };
+  return crypto.createHash("sha256").update(JSON.stringify(canonical)).digest("hex");
+}
+
+/**
+ * Resolve the `@modelcontextprotocol/client` v2 `versionNegotiation` policy for a
+ * lazy MCP server entry:
+ * - Respects explicit per-server `versionNegotiation` / `protocolVersion` in `mcp.json`.
+ * - Defaults Streamable HTTP (`type: "http"`) to `mode: "auto"` so MCP 2026-07-28 pure
+ *   stateless servers (including `legacy: "reject"`) connect via `server/discover` with
+ *   automatic fallback to the 2025 `initialize` handshake on legacy HTTP servers.
+ * - Keeps deprecated SSE and stdio on `mode: "legacy"` by default (avoiding a sibling
+ *   double-spawn on heavy stdio servers); stdio automatically retries once with `auto`
+ *   if a modern-only server rejects `initialize` with `-32022`.
+ */
+export function resolveLazyClientVersionNegotiation(
+  entry: LazyMcpServerEntry,
+): VersionNegotiationOptions {
+  const explicit = entry.versionNegotiation;
+  if (explicit) {
+    const probe = explicit.probe;
+    switch (explicit.mode.kind) {
+      case "auto":
+        return probe ? { mode: "auto", probe } : { mode: "auto" };
+      case "legacy":
+        return { mode: "legacy" };
+      case "pin":
+        return probe
+          ? { mode: { pin: explicit.mode.protocolVersion }, probe }
+          : { mode: { pin: explicit.mode.protocolVersion } };
+      default: {
+        const _exhaustive: never = explicit.mode;
+        return _exhaustive;
+      }
+    }
+  }
+  if ("url" in entry && entry.type === "http") {
+    return { mode: "auto" };
+  }
+  return { mode: "legacy" };
+}
+
+function isUnsupportedProtocolVersionFailure(err: unknown): boolean {
+  if (err instanceof UnsupportedProtocolVersionError) return true;
+  if (err && typeof err === "object" && "code" in err && (err as { code?: unknown }).code === -32022) {
+    return true;
+  }
+  return /unsupported protocol version/i.test(errorMessage(err));
 }
 
 function buildStdioEnv(
@@ -117,24 +194,14 @@ function buildHeaders(
   return out;
 }
 
-async function defaultConnectLazyServer(
-  entry: AcpMcpServerEntry,
+async function connectStdioClient(
+  entry: Extract<LazyMcpServerEntry, { command: string }>,
+  versionNegotiation: VersionNegotiationOptions,
 ): Promise<LazyMcpConnectionHandle> {
-  const client = new Client({ name: "autumnflow-lazy-mcp", version: "1.0.0" });
-  if ("url" in entry) {
-    const reqHeaders = buildHeaders(entry.headers);
-    const transport =
-      entry.type === "sse"
-        ? new SSEClientTransport(new URL(entry.url), {
-            requestInit: { headers: reqHeaders },
-          })
-        : new StreamableHTTPClientTransport(new URL(entry.url), {
-            requestInit: { headers: reqHeaders },
-          });
-    await client.connect(transport);
-    return wrapMcpClient(client);
-  }
-
+  const client = new Client(
+    { name: "autumnflow-lazy-mcp", version: "1.0.0" },
+    { versionNegotiation },
+  );
   const wrapped = wrapCommandForLinuxScope(entry.command, entry.args, {
     label: `AutumnFlow Lazy MCP (${entry.name})`,
   });
@@ -144,13 +211,63 @@ async function defaultConnectLazyServer(
     env: buildStdioEnv(entry.env),
     stderr: "pipe",
   });
-  await client.connect(transport);
-  deprioritizeSubprocess(transport.pid ?? undefined);
-  return wrapMcpClient(client);
+  try {
+    await client.connect(transport);
+    deprioritizeSubprocess(transport.pid ?? undefined);
+    return wrapMcpClient(client);
+  } catch (err) {
+    await client.close().catch(() => {});
+    await transport.close().catch(() => {});
+    throw err;
+  }
+}
+
+async function defaultConnectLazyServer(
+  entry: LazyMcpServerEntry,
+): Promise<LazyMcpConnectionHandle> {
+  const versionNegotiation = resolveLazyClientVersionNegotiation(entry);
+  if ("url" in entry) {
+    const client = new Client(
+      { name: "autumnflow-lazy-mcp", version: "1.0.0" },
+      { versionNegotiation },
+    );
+    const reqHeaders = buildHeaders(entry.headers);
+    const transport =
+      entry.type === "sse"
+        ? new SSEClientTransport(new URL(entry.url), {
+            requestInit: { headers: reqHeaders },
+          })
+        : new StreamableHTTPClientTransport(new URL(entry.url), {
+            requestInit: { headers: reqHeaders },
+          });
+    try {
+      await client.connect(transport);
+      return wrapMcpClient(client);
+    } catch (err) {
+      await client.close().catch(() => {});
+      await transport.close().catch(() => {});
+      throw err;
+    }
+  }
+
+  try {
+    return await connectStdioClient(entry, versionNegotiation);
+  } catch (err) {
+    // If stdio defaulted to legacy and hit a modern-only (`legacy: "reject"`) server,
+    // transparently retry once using modern auto-negotiation without requiring manual config.
+    if (!entry.versionNegotiation && isUnsupportedProtocolVersionFailure(err)) {
+      return connectStdioClient(entry, { mode: "auto" });
+    }
+    throw err;
+  }
 }
 
 function wrapMcpClient(client: Client): LazyMcpConnectionHandle {
+  const protocolVersion = client.getNegotiatedProtocolVersion() ?? null;
+  const protocolEra = client.getProtocolEra() ?? null;
   return {
+    protocolVersion,
+    protocolEra,
     async listTools() {
       const res = await client.listTools();
       return (res.tools ?? []).map((t) => ({
@@ -183,8 +300,15 @@ function wrapMcpClient(client: Client): LazyMcpConnectionHandle {
             return item;
           })
         : [{ type: "text" as const, text: JSON.stringify(raw) }];
+      const structuredContent =
+        raw.structuredContent &&
+        typeof raw.structuredContent === "object" &&
+        !Array.isArray(raw.structuredContent)
+          ? (raw.structuredContent as Record<string, unknown>)
+          : undefined;
       return {
         content: content as CallToolResult["content"],
+        ...(structuredContent ? { structuredContent } : {}),
         ...(raw.isError ? { isError: true } : {}),
       };
     },
@@ -202,7 +326,7 @@ export class LazyMcpManager {
   private readonly resourcesDir: () => string;
   private readonly idleTtlMs: number;
   private readonly now: () => number;
-  private readonly connectFactory: (entry: AcpMcpServerEntry) => Promise<LazyMcpConnectionHandle>;
+  private readonly connectFactory: (entry: LazyMcpServerEntry) => Promise<LazyMcpConnectionHandle>;
   private readonly live = new Map<string, LiveLazyServer>();
   private readonly connecting = new Map<string, Promise<LiveLazyServer>>();
   private sweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -227,9 +351,9 @@ export class LazyMcpManager {
     }
   }
 
-  private async loadConfiguredLazyMap(): Promise<Map<string, AcpMcpServerEntry>> {
+  private async loadConfiguredLazyMap(): Promise<Map<string, LazyMcpServerEntry>> {
     const cfg = await readGlobalMcpServers(this.resourcesDir());
-    const map = new Map<string, AcpMcpServerEntry>();
+    const map = new Map<string, LazyMcpServerEntry>();
     for (const entry of cfg.lazyServers) {
       map.set(entry.name, entry);
     }
@@ -246,6 +370,8 @@ export class LazyMcpManager {
         name,
         transport: transportKindOf(entry),
         status: running ? "running" : "idle",
+        protocolVersion: running?.handle.protocolVersion ?? null,
+        protocolEra: running?.handle.protocolEra ?? null,
         toolCount: running?.tools ? running.tools.length : null,
         idleForMs: running ? Math.max(0, now - running.lastUsedAt) : null,
       });
@@ -255,29 +381,37 @@ export class LazyMcpManager {
 
   private ensureConnected(serverName: string): Promise<LiveLazyServer> {
     if (this.disposed) return Promise.reject(new Error("按需 MCP 管理器已关闭。"));
-    const existing = this.live.get(serverName);
-    if (existing) {
-      existing.lastUsedAt = this.now();
-      return Promise.resolve(existing);
-    }
     const inflight = this.connecting.get(serverName);
     if (inflight) return inflight;
 
     // Register the in-flight promise synchronously BEFORE awaiting disk reads so
-    // concurrent callers for the same lazy server always share a single process.
+    // concurrent callers for the same lazy server always share a single connection
+    // while still detecting `mcp.json` changes (URL / headers / protocolVersion).
     const promise = (async () => {
       const configured = await this.loadConfiguredLazyMap();
       const entry = configured.get(serverName);
       if (!entry) {
+        await this.stopServer(serverName);
         const available = [...configured.keys()];
         throw new Error(
           `未找到按需 MCP 服务 "${serverName}"。当前可用按需服务：${available.length ? available.join(", ") : "（无）"}`,
         );
       }
+      const nextFingerprint = computeLazyEntryFingerprint(entry);
+      const existing = this.live.get(entry.name);
+      if (existing && existing.fingerprint === nextFingerprint) {
+        existing.lastUsedAt = this.now();
+        return existing;
+      }
+      if (existing) {
+        this.live.delete(entry.name);
+        await existing.handle.close();
+      }
       const handle = await this.connectFactory(entry);
       const liveEntry: LiveLazyServer = {
         name: entry.name,
         transport: transportKindOf(entry),
+        fingerprint: nextFingerprint,
         handle,
         tools: null,
         lastUsedAt: this.now(),
@@ -287,11 +421,12 @@ export class LazyMcpManager {
       return liveEntry;
     })();
     this.connecting.set(serverName, promise);
-    void promise.finally(() => {
+    const clearInflight = () => {
       if (this.connecting.get(serverName) === promise) {
         this.connecting.delete(serverName);
       }
-    });
+    };
+    promise.then(clearInflight, clearInflight);
     return promise;
   }
 
@@ -309,6 +444,8 @@ export class LazyMcpManager {
       return {
         server: live.name,
         transport: live.transport,
+        protocolVersion: live.handle.protocolVersion ?? null,
+        protocolEra: live.handle.protocolEra ?? null,
         tools: live.tools,
       };
     } catch (err) {
