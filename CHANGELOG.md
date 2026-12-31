@@ -12,8 +12,6 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
-## [0.4.1] - 2026-12-31
-
 ### Fixed
 - **根治 Linux 系统包（deb/rpm/pacman）「重启并更新」窗口消失不重启问题**：
   - 绕开 `electron-updater` 在 Electron 主线程内阻塞调用 `spawnSync("pkexec", ...)` 的更新路径，改由独立 `systemd-run --user --scope` 中的脱离式 POSIX `/bin/sh` 更新助手接管安装与重启（Windows / macOS / AppImage 保持原路径不变）。
