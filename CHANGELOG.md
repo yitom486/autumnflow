@@ -12,6 +12,18 @@
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
 
+## [0.3.25] - 2026-12-31
+
+### Added
+- **按需外部 MCP 客户端支持 MCP `2026-07-28` 纯无状态协议与灵活协商配置**：
+  - `LazyMcpManager` 对 Streamable HTTP（`type: "http"`）按需服务默认启用 `@modelcontextprotocol/client` v2 的 `versionNegotiation: { mode: "auto" }`，通过 `server/discover` 自动协商 `2026-07-28` 纯无状态协议（兼容禁用旧版 `initialize` 握手的 `legacy: "reject"` 服务端），并在旧版 2025 HTTP MCP 上无缝自动回退；`stdio` 服务首连保持单进程，遇到 `-32022` 拒绝旧版握手时自动以新版模式重试一次。
+  - 在 `~/.autumnflow/resources/mcp.json` 的 `lazy: true` 配置项上新增可选 `protocolVersion`（`"auto"` / `"legacy"` / `"2026-07-28"`）与 `versionNegotiation`（含 `mode`、`pin`、`probe`）支持，且严格隔离于按需客户端侧，绝不向 ACP 上游 `mcpServers` 泄漏非标准字段。
+  - `mcp_lazy_list` 输出与结构化返回新增实际协商到的 `protocolVersion` / `protocolEra`；`callTool` 完整透传 MCP 2.x `structuredContent`；按需连接缓存增加配置指纹对比，修改 `mcp.json` 后自动热重建连接。
+
+### Fixed
+- **修复按需 MCP 连接失败时的未捕获 Promise Rejection**：
+  - 修复 `LazyMcpManager.ensureConnected` 使用 `void promise.finally(...)` 清理并发连接表时在连接异常路径派生未处理拒绝的问题。
+
 ## [0.3.24] - 2026-12-30
 
 ### Added
