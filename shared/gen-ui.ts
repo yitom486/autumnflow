@@ -10,11 +10,72 @@
  * 3. Supports incremental patching (`GenUiPatch`) for `patch_gen_ui` live updates.
  */
 
+import {
+  GEN_UI_MAX_ARRAY_ITEMS,
+  GEN_UI_MAX_OBJECT_FIELDS,
+  GEN_UI_MAX_TEXT_CHARS,
+  buildGenUiPrompt,
+  createGenUiLibrary,
+  genUiExample,
+  repairGenUiSpec,
+  type GenUiArrayTruncation,
+  type GenUiLimitOptions,
+  type GenUiRepair,
+  type GenUiTruncation,
+} from "@yitom/genui-core";
+
+export {
+  GEN_UI_MAX_ARRAY_ITEMS,
+  GEN_UI_MAX_OBJECT_FIELDS,
+  GEN_UI_MAX_TEXT_CHARS,
+  buildGenUiPrompt,
+  createGenUiLibrary,
+  genUiExample,
+  repairGenUiSpec,
+  type GenUiArrayTruncation,
+  type GenUiLimitOptions,
+  type GenUiRepair,
+  type GenUiTruncation,
+};
+
+/** AutumnFlow's canonical `@yitom/genui-core` component library (33 built-ins + Heatmap). */
+export const AUTUMNFLOW_GEN_UI_LIBRARY = createGenUiLibrary({
+  Heatmap: {
+    description: "2D numeric matrix heatmap with diverging or sequential color scales",
+    props: {
+      values: { type: "array" },
+      title: { type: "string", optional: true },
+      rowLabels: { type: "array", optional: true },
+      colLabels: { type: "array", optional: true },
+      scale: { type: "string", optional: true },
+      caption: { type: "string", optional: true },
+    },
+  },
+});
+
+export function repairAndValidateGenUiSpec(spec: GenUiSpec): {
+  spec: GenUiSpec;
+  repairs: GenUiRepair[];
+  issues: GenUiDiagnostic[];
+} {
+  const repaired = repairGenUiSpec(spec);
+  const issues = AUTUMNFLOW_GEN_UI_LIBRARY.validate(repaired.spec);
+  return { spec: repaired.spec, repairs: repaired.repairs, issues };
+}
+
+export class GenUiArrayLimitError extends Error {
+  readonly diagnostic: GenUiArrayTruncation;
+  constructor(path: string, originalCount: number) {
+    super(`输入 ${originalCount} 项，超过 ${GEN_UI_MAX_ARRAY_ITEMS} 项上限。请先汇总或分页。`);
+    this.diagnostic = { code: "ARRAY_TRUNCATED", path, originalCount, retainedCount: 0,
+      limit: GEN_UI_MAX_ARRAY_ITEMS, message: this.message };
+  }
+}
+
 export const GEN_UI_MAX_BYTES = 96 * 1024;
 export const GEN_UI_MAX_ELEMENTS = 250;
 export const GEN_UI_MAX_DEPTH = 14;
 export const GEN_UI_MAX_ID_CHARS = 80;
-export const GEN_UI_MAX_TEXT_CHARS = 8000;
 export const GEN_UI_MAX_CODE_CHARS = 24 * 1024;
 export const GEN_UI_MAX_SVG_BYTES = 48 * 1024;
 export const GEN_UI_MAX_SUBMIT_BYTES = 8 * 1024;
@@ -202,6 +263,7 @@ export function sanitizeGenUiValue(
   value: unknown,
   depth = 0,
   maxTextChars = GEN_UI_MAX_TEXT_CHARS,
+  path = "$",
 ): unknown {
   if (depth > 16) return null;
   if (value === null || value === undefined) return undefined;
@@ -212,14 +274,15 @@ export function sanitizeGenUiValue(
   }
   if (Array.isArray(value)) {
     const out: unknown[] = [];
-    for (let i = 0; i < Math.min(value.length, 400); i += 1) {
-      const item = sanitizeGenUiValue(value[i], depth + 1, maxTextChars);
+    if (value.length > GEN_UI_MAX_ARRAY_ITEMS) throw new GenUiArrayLimitError(path, value.length);
+    for (let i = 0; i < value.length; i += 1) {
+      const item = sanitizeGenUiValue(value[i], depth + 1, maxTextChars, path + "[" + i + "]");
       if (item !== undefined) out.push(item);
     }
     return out;
   }
   if (isPlainGenUiObject(value)) {
-    return sanitizeGenUiRecord(value, depth + 1);
+    return sanitizeGenUiRecord(value, depth + 1, undefined, path);
   }
   return undefined;
 }
@@ -228,13 +291,14 @@ export function sanitizeGenUiRecord(
   input: Record<string, unknown>,
   depth = 0,
   keyMaxTextChars?: Readonly<Record<string, number>>,
+  path = "state",
 ): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if (depth > 16) return out;
   for (const [key, val] of Object.entries(input)) {
     if (!key || FORBIDDEN_GEN_UI_KEYS.has(key)) continue;
     const limit = depth === 0 ? (keyMaxTextChars?.[key] ?? GEN_UI_MAX_TEXT_CHARS) : GEN_UI_MAX_TEXT_CHARS;
-    const clean = sanitizeGenUiValue(val, depth + 1, limit);
+    const clean = sanitizeGenUiValue(val, depth + 1, limit, path + "." + key);
     if (clean !== undefined) out[key] = clean;
   }
   return out;
@@ -248,8 +312,8 @@ const ELEMENT_PROP_TEXT_LIMITS: Readonly<Record<string, Readonly<Record<string, 
   Diagram: { code: GEN_UI_MAX_CODE_CHARS, mermaid: GEN_UI_MAX_CODE_CHARS, content: GEN_UI_MAX_CODE_CHARS },
 };
 
-function normalizeElementProps(type: string, rawProps: Record<string, unknown>, rawNode: Record<string, unknown>): Record<string, unknown> {
-  const props = sanitizeGenUiRecord(rawProps, 0, ELEMENT_PROP_TEXT_LIMITS[type]);
+function normalizeElementProps(type: string, rawProps: Record<string, unknown>, rawNode: Record<string, unknown>, path: string): Record<string, unknown> {
+  const props = sanitizeGenUiRecord(rawProps, 0, ELEMENT_PROP_TEXT_LIMITS[type], path + ".props");
   const rawTypeLower = typeof rawNode.type === "string" ? rawNode.type.trim().toLowerCase() : "";
   if (type === "Stack" && props.direction === undefined) {
     if (rawTypeLower === "hstack" || rawTypeLower === "row") props.direction = "horizontal";
@@ -326,7 +390,7 @@ export function flattenGenUiElementIntoMap(
     Object.assign(mergedRawProps, rawEl.props);
   }
 
-  const props = normalizeElementProps(canonicalType, mergedRawProps, rawEl);
+  const props = normalizeElementProps(canonicalType, mergedRawProps, rawEl, path);
   const visibleWhenRaw = rawEl.visibleWhen ?? rawEl.visible_when;
   const visibleWhen =
     typeof visibleWhenRaw === "string" && visibleWhenRaw.trim().length > 0
@@ -473,6 +537,15 @@ function validateTreeAcyclicAndDepth(
  * into a safe, bounded `GenUiSpec`.
  */
 export function normalizeGenUiSpec(raw: unknown): GenUiNormalizeResult {
+  try {
+    return normalizeDocument(raw);
+  } catch (error) {
+    if (!(error instanceof GenUiArrayLimitError)) throw error;
+    return { ok: false, error: error.message, diagnostics: [error.diagnostic] };
+  }
+}
+
+function normalizeDocument(raw: unknown): GenUiNormalizeResult {
   const diagnostics: GenUiDiagnostic[] = [];
   const warnings: GenUiDiagnostic[] = [];
 

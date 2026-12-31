@@ -8,8 +8,14 @@
  *    with automatic escaping of unescaped literal newlines/tabs inside JSON strings so
  *    multi-line `SvgVisual` or `CodeBlock` values never break JSON parsing.
  */
+export {
+  createGenUiStreamParser,
+  toInlinePresentGenUi,
+  type GenUiStreamParser,
+} from "@yitom/genui-core";
 import {
   FORBIDDEN_GEN_UI_KEYS,
+  GenUiArrayLimitError,
   GEN_UI_MAX_EXPR_CHARS,
   GEN_UI_MAX_ID_CHARS,
   flattenGenUiElementIntoMap,
@@ -185,6 +191,18 @@ export function parseGenUiStream(
   raw: string,
   options: ParseGenUiStreamOptions = {},
 ): GenUiStreamResult {
+  try {
+    return parseDocument(raw, options);
+  } catch (error) {
+    if (!(error instanceof GenUiArrayLimitError)) throw error;
+    return {
+      spec: null, title: options.defaultTitle ?? GEN_UI_DEFAULT_INLINE_TITLE, elementCount: 0,
+      appliedLines: 0, diagnostics: [error.diagnostic], failed: options.closed ?? true,
+    };
+  }
+}
+
+function parseDocument(raw: string, options: ParseGenUiStreamOptions): GenUiStreamResult {
   const closed = options.closed ?? true;
   const defaultTitle = options.defaultTitle ?? GEN_UI_DEFAULT_INLINE_TITLE;
   const trimmed = raw.trim();

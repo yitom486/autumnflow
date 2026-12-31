@@ -1,5 +1,6 @@
 @import "tailwindcss";
 @import "streamdown/styles.css";
+@import "@yitom/genui-react/styles.css";
 @import "tw-animate-css";
 @import "tw-shimmer";
 @import "@fontsource-variable/geist";
@@ -367,6 +368,13 @@
 
     --titlebar-bg: 0 0% 9%;
     --titlebar-border: 0 0% 15%;
+
+    /* Interactive chart palette for @yitom/genui-react */
+    --chart-1: hsl(217 91% 65%);
+    --chart-2: hsl(152 62% 52%);
+    --chart-3: hsl(40 96% 58%);
+    --chart-4: hsl(262 83% 70%);
+    --chart-5: hsl(355 85% 66%);
   }
 
   [data-theme="oled"] {
@@ -400,6 +408,12 @@
 
     --titlebar-bg: 0 0% 3%;
     --titlebar-border: 0 0% 12%;
+
+    --chart-1: hsl(217 95% 68%);
+    --chart-2: hsl(152 66% 54%);
+    --chart-3: hsl(40 98% 60%);
+    --chart-4: hsl(262 86% 72%);
+    --chart-5: hsl(355 88% 68%);
   }
 
   [data-theme="dim"] {
@@ -433,6 +447,12 @@
 
     --titlebar-bg: 0 0% 12.5%;
     --titlebar-border: 0 0% 21%;
+
+    --chart-1: hsl(217 86% 68%);
+    --chart-2: hsl(152 58% 56%);
+    --chart-3: hsl(40 92% 62%);
+    --chart-4: hsl(262 78% 74%);
+    --chart-5: hsl(355 80% 68%);
   }
 
   [data-theme="light"] {
@@ -466,6 +486,12 @@
 
     --titlebar-bg: 0 0% 98.7%;
     --titlebar-border: 0 0% 89.6%;
+
+    --chart-1: hsl(221 83% 50%);
+    --chart-2: hsl(152 68% 36%);
+    --chart-3: hsl(35 92% 44%);
+    --chart-4: hsl(262 72% 52%);
+    --chart-5: hsl(354 78% 48%);
 
     /* Beautiful UI tokens — light mode */
     --page: oklch(0.985 0.001 286.376);

@@ -1,16 +1,24 @@
 /**
- * Declarative Generative UI Card, Inline Streaming Block, and Wide Canvas Dialog.
+ * AutumnFlow Declarative Generative UI Host Shell powered by `@yitom/genui-react`
+ * & `@yitom/genui-core` (0.1.9).
  *
- * Features:
- * - 0ms local `computed` evaluation + `visibleWhen` conditional visibility + `{{expr}}` bindings
- * - `sharedScope` 0ms synchronization across cards within the same message
- * - ErrorBoundary isolation so malformed specs never break the chat thread
- * - Wide-canvas expansion dialog for dense dashboards / comparison tables
+ * Bridges AutumnFlow's message host features cleanly onto the standalone package:
+ * - 33 built-in components + 14 interactive SVG charts + AutumnFlow extensions (`Heatmap`, BeUI `Slider`, 48KB `SvgVisual` export, option-card `Compare`, Mermaid `Diagram`)
+ * - 0ms bidirectional `sharedScope` sync across inline cards & Wide Canvas Dialog via `@yitom/genui-react/scope`
+ * - `patch_gen_ui` auto-collapse of superseded cards
+ * - Auto-repair (`repairGenUiSpec`) + strict calculation diagnostics (`strictComputed`)
+ * - Historical v0.3.9 truncated SVG recovery from `rawInput`
  */
-import React, { Component, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronDown, ChevronRight, LayoutGrid, Maximize2, RotateCcw } from "lucide-react";
+import React, { useCallback, useEffect, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { ChevronDown, ChevronRight, LayoutGrid, Maximize2 } from "lucide-react";
+import "katex/dist/katex.min.css";
+import {
+  GenUiCard as PackageGenUiCard,
+  type GenUiSubmission,
+  type PresentGenUi as PackagePresentGenUi,
+} from "@yitom/genui-react";
+import { useGenUiScope } from "@yitom/genui-react/scope";
 import { cn } from "@/lib/utils";
-import { Button } from "@/components/ui/button";
 import {
   Dialog,
   DialogContent,
@@ -18,17 +26,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { useBrowserOcclusion } from "@/hooks/useBrowserOcclusion";
 import {
-  GEN_UI_MAX_DEPTH,
   GEN_UI_MAX_SUBMIT_BYTES,
   normalizeGenUiChrome,
   normalizeGenUiSpec,
+  repairAndValidateGenUiSpec,
   type GenUiSpec,
 } from "../../../../shared/gen-ui";
 import {
   evaluateGenUiComputed,
-  evaluateGenUiCondition,
-  resolveGenUiValue,
+  hasExtendedGenUiExprSyntax,
 } from "../../../../shared/gen-ui-expr";
 import { parseGenUiStream } from "../../../../shared/gen-ui-stream";
 import {
@@ -37,73 +45,24 @@ import {
   type GenerativeCardAction,
   type PresentGenUi,
 } from "@/lib/present-result";
-import { renderGenUiElement, type GenUiRenderRuntime } from "./gen-ui-catalog";
-import { useGenUiHost, useGenUiSuperseded, useSharedGenUiScope } from "./gen-ui-scope";
+import {
+  AUTUMNFLOW_FRAMED_TYPES,
+  AUTUMNFLOW_GEN_UI_CATALOG,
+  renderAutumnFlowMermaid,
+} from "./gen-ui-autumnflow-catalog";
+import { useGenUiHost, useGenUiSuperseded } from "./gen-ui-scope";
 
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
-
-function resolvePropsDeep(
-  value: unknown,
-  scope: Record<string, unknown>,
-  depth = 0,
-  xmlEscapeKeys?: ReadonlySet<string>,
-): unknown {
-  if (depth > 8) return value;
-  if (typeof value === "string") return resolveGenUiValue(value, scope);
-  if (Array.isArray(value)) return value.map((item) => resolvePropsDeep(item, scope, depth + 1));
-  if (isPlainRecord(value)) {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (depth === 0 && typeof v === "string" && xmlEscapeKeys?.has(k)) {
-        out[k] = resolveGenUiValue(v, scope, { escapeXml: true });
-      } else {
-        out[k] = resolvePropsDeep(v, scope, depth + 1);
-      }
-    }
-    return out;
-  }
-  return value;
-}
-
-const SVG_XML_ESCAPE_KEYS = new Set(["svg", "content"]);
-
-function collectInitialState(spec: GenUiSpec): Record<string, unknown> {
-  const initial: Record<string, unknown> = { ...(spec.state ?? {}) };
-  for (const [elId, el] of Object.entries(spec.elements)) {
-    const p = el.props ?? {};
-    const fieldId = typeof p.id === "string" && p.id.trim() ? p.id.trim() : elId;
-    if (fieldId in initial) continue;
-    if (p.defaultValue !== undefined) {
-      initial[fieldId] = p.defaultValue;
-    } else if (el.type === "Switch") {
-      initial[fieldId] = false;
-    } else if (el.type === "Slider") {
-      initial[fieldId] = typeof p.min === "number" ? p.min : 0;
-    } else if (el.type === "Checklist" && Array.isArray(p.items)) {
-      const checked = p.items
-        .map((it, idx) => {
-          if (!isPlainRecord(it)) return null;
-          return it.checked === true ? String(it.id ?? `item-${idx}`) : null;
-        })
-        .filter((v): v is string => v !== null);
-      initial[fieldId] = checked;
-    }
-  }
-  return initial;
-}
-
-function collectFieldLabels(spec: GenUiSpec): Map<string, string> {
-  const labels = new Map<string, string>();
-  for (const [elId, el] of Object.entries(spec.elements)) {
-    const p = el.props ?? {};
-    const fieldId = typeof p.id === "string" && p.id.trim() ? p.id.trim() : elId;
-    if (typeof p.label === "string" && p.label.trim()) {
-      labels.set(fieldId, p.label.trim());
-    }
-  }
-  return labels;
+export interface GenUiCardProps {
+  result: PresentGenUi;
+  /** Optional id of an earlier GenUI card superseded by this `patch_gen_ui` card. */
+  patchedFromId?: string;
+  streaming?: boolean;
+  onAction?: (action: GenerativeCardAction) => void | Promise<void>;
+  /** Override `spec.sharedScope` (used by Wide Canvas Dialog to stay synced with inline card). */
+  scopeOverride?: string;
+  /** True when rendered inside the Wide Canvas Dialog (disables nested expand button). */
+  inCanvas?: boolean;
+  className?: string;
 }
 
 export function buildGenUiAction(
@@ -157,181 +116,186 @@ export function buildGenUiAction(
   };
 }
 
-class GenUiErrorBoundary extends Component<
-  { children: ReactNode; fallbackTitle: string },
-  { error: string | null }
-> {
-  state: { error: string | null } = { error: null };
+const EMPTY_RECORD: Record<string, unknown> = Object.freeze({});
 
-  static getDerivedStateFromError(error: unknown): { error: string } {
-    return { error: error instanceof Error ? error.message : String(error) };
+function shallowEqualRecords(
+  a: Record<string, unknown>,
+  b: Record<string, unknown>,
+): boolean {
+  const aKeys = Object.keys(a);
+  const bKeys = Object.keys(b);
+  if (aKeys.length !== bKeys.length) return false;
+  for (const k of aKeys) {
+    if (!Object.is(a[k], b[k])) return false;
   }
-
-  render() {
-    if (this.state.error) {
-      return (
-        <div
-          role="alert"
-          className="rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2.5 text-xs text-destructive"
-        >
-          {this.props.fallbackTitle} 渲染异常：{this.state.error}
-        </div>
-      );
-    }
-    return this.props.children;
-  }
+  return true;
 }
 
-export interface GenUiCardProps {
-  result: PresentGenUi;
-  onAction?: (action: GenerativeCardAction) => void | Promise<void>;
-  /** Hide expand-to-canvas button when already rendered inside the wide canvas dialog. */
-  inCanvas?: boolean;
-  /** Optional ID of an earlier GenUI card superseded by this `patch_gen_ui` card. */
-  patchedFromId?: string;
-  /** Internal scope key forwarded when expanding a card into the wide canvas dialog. */
-  scopeOverride?: string;
-  streaming?: boolean;
-  className?: string;
+function stripKeys(
+  rec: Record<string, unknown>,
+  excluded: ReadonlySet<string>,
+): Record<string, unknown> {
+  if (excluded.size === 0) return rec;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(rec)) {
+    if (!excluded.has(k)) out[k] = v;
+  }
+  return out;
 }
 
 export const GenUiCard: React.FC<GenUiCardProps> = ({
   result,
-  onAction,
-  inCanvas = false,
   patchedFromId,
-  scopeOverride,
   streaming = false,
+  onAction,
+  scopeOverride,
+  inCanvas = false,
   className,
 }) => {
   const host = useGenUiHost();
+  const packageScopeStore = useGenUiScope();
   const instanceId = useId();
   const effectiveOnAction = onAction ?? host.onGenerativeAction;
-  const initial = useMemo(() => collectInitialState(result.spec), [result.spec]);
-  const fieldLabels = useMemo(() => collectFieldLabels(result.spec), [result.spec]);
+  const [showSuperseded, setShowSuperseded] = useState(false);
 
-  // Register patch_gen_ui cards so earlier snapshots of the same card collapse automatically.
+  // Register `patch_gen_ui` replacement so earlier instances of the same card id collapse cleanly.
   useEffect(() => {
     if (inCanvas || !patchedFromId) return;
     return host.scopeStore.registerPatchInstance(patchedFromId, instanceId);
   }, [host.scopeStore, inCanvas, patchedFromId, instanceId]);
 
   const isSuperseded = useGenUiSuperseded(result.id, instanceId, inCanvas);
-  const [showSuperseded, setShowSuperseded] = useState(false);
 
-  const initialKey = useMemo(() => {
-    try {
-      return `${result.id}::${JSON.stringify(initial)}`;
-    } catch {
-      return result.id;
-    }
-  }, [result.id, initial]);
-
-  // Use an implicit per-card scope key when `sharedScope` is omitted so the inline card
-  // and its Wide Canvas dialog synchronize state bidirectionally in 0ms without colliding
-  // across distinct `patch_gen_ui` state revisions.
-  const effectiveScope = scopeOverride ?? result.spec.sharedScope ?? `__card__:${initialKey}`;
-  const { sharedState, seedShared, patchShared } = useSharedGenUiScope(effectiveScope);
-  const [localState, setLocalState] = useState<Record<string, unknown>>(initial);
-  const appliedInitialKeyRef = useRef<string>(initialKey);
-
-  useEffect(() => {
-    if (appliedInitialKeyRef.current !== initialKey) {
-      appliedInitialKeyRef.current = initialKey;
-      setLocalState(initial);
-    }
-    seedShared(initial);
-  }, [initialKey, initial, seedShared]);
-
-  const mergedState = useMemo(
-    () => ({ ...localState, ...sharedState }),
-    [localState, sharedState],
-  );
-
-  const scope = useMemo(
-    () => evaluateGenUiComputed(mergedState, result.spec.computed),
-    [mergedState, result.spec.computed],
-  );
-
-  const setStateValue = useCallback(
-    (key: string, value: unknown) => {
-      setLocalState((prev) => ({ ...prev, [key]: value }));
-      patchShared({ [key]: value });
-    },
-    [patchShared],
-  );
-
-  const resetState = useCallback(() => {
-    setLocalState(initial);
-    patchShared(initial);
-  }, [initial, patchShared]);
-
-  const submit = useCallback(
-    (extraPayload?: Record<string, unknown>, buttonLabel?: string) => {
-      if (!effectiveOnAction) return;
-      const action = buildGenUiAction(result, scope, fieldLabels, extraPayload, buttonLabel);
-      void effectiveOnAction(action);
-    },
-    [effectiveOnAction, result, scope, fieldLabels],
-  );
-
-  const renderNode = useCallback(
-    (id: string, depth: number): React.ReactNode => {
-      if (depth > GEN_UI_MAX_DEPTH) return null;
-      const el = result.spec.elements[id];
-      if (!el) return null;
-      if (!evaluateGenUiCondition(el.visibleWhen, scope)) return null;
-
-      const resolvedProps = el.props
-        ? (resolvePropsDeep(
-            el.props,
-            scope,
-            0,
-            el.type === "SvgVisual" ? SVG_XML_ESCAPE_KEYS : undefined,
-          ) as Record<string, unknown>)
-        : {};
-      const runtime: GenUiRenderRuntime = {
-        state: mergedState,
-        scope,
-        setStateValue,
-        resetState,
-        submit,
-        renderChild: renderNode,
-      };
-      return (
-        <React.Fragment key={id}>
-          {renderGenUiElement({
-            id,
-            type: el.type,
-            props: resolvedProps,
-            children: el.children ?? [],
-            depth,
-            runtime,
-          })}
-        </React.Fragment>
-      );
-    },
-    [result.spec.elements, scope, mergedState, setStateValue, resetState, submit],
-  );
-
-  const chrome = result.chrome ?? "card";
-  const hasStateControls = Object.keys(initial).length > 0;
   const elementCount = Object.keys(result.spec.elements).length;
   const canExpand = !inCanvas && elementCount >= 3;
 
-  const content = (
-    <GenUiErrorBoundary fallbackTitle={result.title}>
-      <div className="min-w-0 space-y-3">
-        {renderNode(result.spec.root, 0)}
-        {result.submitLabel && (
-          <div className="flex justify-end pt-1">
-            <Button size="sm" onClick={() => submit(undefined, result.submitLabel)}>
-              {result.submitLabel}
-            </Button>
-          </div>
-        )}
-      </div>
-    </GenUiErrorBoundary>
+  // Bind a deterministic card-level sharedScope when expandable so Wide Canvas Dialog
+  // and inline card remain 0ms bidirectionally synchronized via `@yitom/genui-react/scope`.
+  const effectiveScope =
+    scopeOverride ??
+    result.spec.sharedScope ??
+    (canExpand ? `af_card:${result.id}` : undefined);
+
+  // Detect AutumnFlow extended computed syntax (`**`, `===`, `??`, `Math.*`, `pct()`, `at()`, `pick()`, etc.)
+  // beyond `@yitom/genui-core/expression`, so legacy/math-heavy specs evaluate with 0ms reactivity
+  // while standard specs run natively through `@yitom/genui-react` with `strictComputed` diagnostics.
+  const usesExtendedComputed = useMemo(
+    () =>
+      Boolean(
+        result.spec.computed &&
+          Object.values(result.spec.computed).some(hasExtendedGenUiExprSyntax),
+      ),
+    [result.spec.computed],
+  );
+  const extendedComputedKeySet = useMemo(
+    () =>
+      usesExtendedComputed && result.spec.computed
+        ? new Set(Object.keys(result.spec.computed))
+        : new Set<string>(),
+    [usesExtendedComputed, result.spec.computed],
+  );
+  const [liveInputState, setLiveInputState] = useState<Record<string, unknown>>({});
+
+  const subscribePackageScope = useCallback(
+    (onStoreChange: () => void) =>
+      usesExtendedComputed && packageScopeStore && effectiveScope
+        ? packageScopeStore.subscribe(effectiveScope, onStoreChange)
+        : () => {},
+    [usesExtendedComputed, packageScopeStore, effectiveScope],
+  );
+  const getPackageScopeSnapshot = useCallback(
+    () =>
+      usesExtendedComputed && packageScopeStore && effectiveScope
+        ? packageScopeStore.getSnapshot(effectiveScope)
+        : EMPTY_RECORD,
+    [usesExtendedComputed, packageScopeStore, effectiveScope],
+  );
+  const sharedScopeSnapshot = useSyncExternalStore(
+    subscribePackageScope,
+    getPackageScopeSnapshot,
+    getPackageScopeSnapshot,
+  );
+
+  const handleStateChange = useCallback(
+    (nextState: Record<string, unknown>) => {
+      if (!usesExtendedComputed) return;
+      const filtered = stripKeys(nextState, extendedComputedKeySet);
+      setLiveInputState((prev) => (shallowEqualRecords(prev, filtered) ? prev : filtered));
+    },
+    [usesExtendedComputed, extendedComputedKeySet],
+  );
+
+  const extendedComputedValues = useMemo(() => {
+    if (!usesExtendedComputed || !result.spec.computed) return null;
+    const baseInputs: Record<string, unknown> = {
+      ...(result.spec.state ?? {}),
+      ...liveInputState,
+      ...stripKeys(sharedScopeSnapshot, extendedComputedKeySet),
+    };
+    const evaluated = evaluateGenUiComputed(baseInputs, result.spec.computed);
+    const out: Record<string, unknown> = {};
+    for (const key of extendedComputedKeySet) {
+      if (key in evaluated) out[key] = evaluated[key];
+    }
+    return out;
+  }, [
+    usesExtendedComputed,
+    result.spec.computed,
+    result.spec.state,
+    liveInputState,
+    sharedScopeSnapshot,
+    extendedComputedKeySet,
+  ]);
+
+  const scopedResult = useMemo<PackagePresentGenUi>(() => {
+    let nextSpec: GenUiSpec = result.spec;
+    if (effectiveScope && nextSpec.sharedScope !== effectiveScope) {
+      nextSpec = { ...nextSpec, sharedScope: effectiveScope };
+    }
+    if (extendedComputedValues) {
+      const { computed: _omitted, ...rest } = nextSpec;
+      nextSpec = {
+        ...rest,
+        state: { ...(nextSpec.state ?? {}), ...extendedComputedValues },
+      };
+    }
+    return {
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      kind: "gen-ui",
+      id: result.id,
+      title: result.title,
+      ...(result.summary ? { summary: result.summary } : {}),
+      ...(result.chrome ? { chrome: result.chrome } : {}),
+      ...(result.submitLabel ? { submitLabel: result.submitLabel } : {}),
+      spec: nextSpec,
+    };
+  }, [effectiveScope, extendedComputedValues, result]);
+
+  const handleSubmit = useCallback(
+    async (submission: GenUiSubmission) => {
+      if (!effectiveOnAction) return;
+      const cleanState = usesExtendedComputed
+        ? stripKeys(submission.state, extendedComputedKeySet)
+        : submission.state;
+      const action = buildGenUiAction(
+        result,
+        cleanState,
+        submission.fieldLabels,
+        submission.extraPayload,
+        submission.buttonLabel,
+      );
+      await effectiveOnAction(action);
+    },
+    [effectiveOnAction, extendedComputedKeySet, result, usesExtendedComputed],
+  );
+
+  const handleCustomAction = useCallback(
+    (actionName: string, payload?: Record<string, unknown>) => {
+      if (!effectiveOnAction) return;
+      const action = buildGenUiAction(result, {}, new Map(), payload, actionName);
+      void effectiveOnAction(action);
+    },
+    [effectiveOnAction, result],
   );
 
   if (isSuperseded && !showSuperseded) {
@@ -351,7 +315,7 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
         <button
           type="button"
           onClick={() => setShowSuperseded(true)}
-          className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
+          className="inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[11px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
         >
           <ChevronRight className="size-3" />
           <span>查看旧版</span>
@@ -360,86 +324,60 @@ export const GenUiCard: React.FC<GenUiCardProps> = ({
     );
   }
 
-  if (chrome === "bare") {
-    return (
-      <div data-gen-ui-card={result.id} className={cn("my-2 min-w-0", className)}>
-        {content}
-      </div>
-    );
-  }
+  const renderHeaderActions =
+    isSuperseded || canExpand
+      ? () => (
+          <>
+            {isSuperseded && (
+              <button
+                type="button"
+                onClick={() => setShowSuperseded(false)}
+                className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+              >
+                <ChevronDown className="size-3" />
+                <span>收起旧版</span>
+              </button>
+            )}
+            {canExpand && (
+              <button
+                type="button"
+                onClick={() =>
+                  host.openCanvas({
+                    card: result,
+                    scopeOverride: effectiveScope,
+                    onAction: effectiveOnAction,
+                  })
+                }
+                title="在宽画布中展开"
+                className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+              >
+                <Maximize2 className="size-3.5" />
+              </button>
+            )}
+          </>
+        )
+      : undefined;
 
   return (
-    <section
-      data-gen-ui-card={result.id}
-      aria-label={result.title}
-      className={cn(
-        "my-2.5 min-w-0 overflow-hidden rounded-xl border border-border/80 bg-card/85 shadow-xs",
-        chrome === "minimal" && "border-border/50 bg-card/50 shadow-none",
-        className,
-      )}
-    >
-      <header className="flex items-start justify-between gap-2 border-b border-border/60 bg-muted/25 px-3.5 py-2.5">
-        <div className="flex min-w-0 items-start gap-2">
-          <LayoutGrid className="mt-0.5 size-3.5 shrink-0 text-primary" />
-          <div className="min-w-0">
-            <h3 className="truncate text-xs font-semibold text-foreground">{result.title}</h3>
-            {result.summary && (
-              <p className="mt-0.5 line-clamp-2 text-[11px] text-muted-foreground">
-                {result.summary}
-              </p>
-            )}
-          </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-1">
-          {isSuperseded && (
-            <button
-              type="button"
-              onClick={() => setShowSuperseded(false)}
-              className="inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10px] text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <ChevronDown className="size-3" />
-              <span>收起旧版</span>
-            </button>
-          )}
-          {streaming && (
-            <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] text-primary">
-              生成中…
-            </span>
-          )}
-          {hasStateControls && (
-            <button
-              type="button"
-              onClick={resetState}
-              title="重置控件状态"
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <RotateCcw className="size-3.5" />
-            </button>
-          )}
-          {canExpand && (
-            <button
-              type="button"
-              onClick={() =>
-                host.openCanvas({
-                  card: result,
-                  scopeOverride: effectiveScope,
-                  onAction: effectiveOnAction,
-                })
-              }
-              title="在宽画布中展开"
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-muted hover:text-foreground"
-            >
-              <Maximize2 className="size-3.5" />
-            </button>
-          )}
-        </div>
-      </header>
-      <div className="p-3.5">{content}</div>
-    </section>
+    <div data-gen-ui-card={result.id} className={cn("my-2.5 min-w-0", className)}>
+      <PackageGenUiCard
+        result={scopedResult}
+        streaming={streaming}
+        strictComputed={!usesExtendedComputed}
+        onStateChange={usesExtendedComputed ? handleStateChange : undefined}
+        catalog={AUTUMNFLOW_GEN_UI_CATALOG}
+        framedTypes={AUTUMNFLOW_FRAMED_TYPES}
+        renderMermaid={renderAutumnFlowMermaid}
+        zoomable={false}
+        renderHeaderActions={renderHeaderActions}
+        onSubmit={effectiveOnAction ? handleSubmit : undefined}
+        onAction={effectiveOnAction ? handleCustomAction : undefined}
+      />
+    </div>
   );
 };
 
-/** Lazy entry point for MCP `present_gen_ui` / `patch_gen_ui` tool payloads so `shared/gen-ui` stays out of the initial JS bundle. */
+/** Lazy entry point for MCP `present_gen_ui` / `patch_gen_ui` tool payloads so GenUI stays out of the initial JS bundle. */
 export const GenUiToolCard: React.FC<{
   rawCandidate: Record<string, unknown>;
   fallbackTitle: string;
@@ -468,7 +406,12 @@ export const GenUiToolCard: React.FC<{
       // leave for forgiving diagnostic
     }
   }
-  const normalized = useMemo(() => normalizeGenUiSpec(parsedSpec), [parsedSpec]);
+  const normalized = useMemo(() => {
+    const res = normalizeGenUiSpec(parsedSpec);
+    if (!res.ok) return res;
+    const { spec } = repairAndValidateGenUiSpec(res.value);
+    return { ...res, value: spec };
+  }, [parsedSpec]);
   const title =
     (typeof rawCandidate.title === "string" && rawCandidate.title.trim()) || fallbackTitle;
 
@@ -528,13 +471,18 @@ export const GenUiToolCard: React.FC<{
   );
 };
 
-/** Renders a fenced ```gen-ui block progressively as JSONL or complete JSON arrives. */
+/** Renders a fenced ```gen-ui block progressively as JSONL or complete JSON arrives, with auto-repair on close. */
 export const GenUiInlineCard: React.FC<{
   raw: string;
   streaming?: boolean;
   className?: string;
 }> = ({ raw, streaming = false, className }) => {
-  const parsed = useMemo(() => parseGenUiStream(raw, { closed: !streaming }), [raw, streaming]);
+  const parsed = useMemo(() => {
+    const res = parseGenUiStream(raw, { closed: !streaming });
+    if (!res.spec || streaming) return res;
+    const { spec } = repairAndValidateGenUiSpec(res.spec);
+    return spec === res.spec ? res : { ...res, spec };
+  }, [raw, streaming]);
 
   if (!parsed.spec) {
     if (streaming && !parsed.failed) {
@@ -577,6 +525,8 @@ export const GenUiInlineCard: React.FC<{
 /** Wide-canvas dialog for inspecting dense GenUI dashboards without leaving the thread. */
 export const GenUiCanvasDialog: React.FC = () => {
   const { activeCanvas, closeCanvas } = useGenUiHost();
+  useBrowserOcclusion(Boolean(activeCanvas));
+
   return (
     <Dialog
       open={Boolean(activeCanvas)}

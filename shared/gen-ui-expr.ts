@@ -1,7 +1,14 @@
 /**
  * Zero-eval, zero-`new Function` safe expression evaluator for declarative GenUI.
  * Powers 0ms local `computed` formulas, `visibleWhen` conditions, and `{{expr}}` bindings.
+ * Re-exports `@yitom/genui-core/expression` detailed diagnostics alongside AutumnFlow's
+ * extended math/power/XML-escape syntax.
  */
+export {
+  evaluateGenUiComputedDetailed,
+  evaluateGenUiExprDetailed,
+  type GenUiExpressionDiagnostic,
+} from "@yitom/genui-core/expression";
 
 const MAX_TOKENS = 1024;
 const MAX_DEPTH = 64;
@@ -786,6 +793,18 @@ export function evaluateGenUiComputed(
     if (!changed) break;
   }
   return scope;
+}
+
+const EXTENDED_EXPR_SYNTAX_RE =
+  /\*\*|===|!==|\?\?|\bMath\b|\b(?:pow|sqrt|cbrt|log|log2|log10|exp|sin|cos|tan|trunc|sign|fixed|format|fmt|pct|at|pick)\s*\(|\.[A-Za-z_$][A-Za-z0-9_$]*\s*\(|\d[eE][+-]?\d/;
+
+/**
+ * Returns true when `expr` uses AutumnFlow extended syntax beyond
+ * `@yitom/genui-core/expression` (`**`, `===`, `??`, `Math.*`, `pct()`, `at()`,
+ * `pick()`, scientific notation, or safe method calls like `.toLocaleString()`).
+ */
+export function hasExtendedGenUiExprSyntax(expr: string): boolean {
+  return EXTENDED_EXPR_SYNTAX_RE.test(expr);
 }
 
 const EXACT_BINDING_RE = /^\{\{([^{}]+)\}\}$/;

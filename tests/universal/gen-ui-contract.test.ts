@@ -5,17 +5,35 @@ import {
   GEN_UI_MAX_SVG_BYTES,
   applyGenUiPatch,
   normalizeGenUiSpec,
+  repairAndValidateGenUiSpec,
   type PresentGenUiSpecEnvelope,
 } from "../../shared/gen-ui";
 import {
   evaluateGenUiComputed,
+  evaluateGenUiComputedDetailed,
   evaluateGenUiCondition,
+  hasExtendedGenUiExprSyntax,
   resolveGenUiValue,
 } from "../../shared/gen-ui-expr";
 import { parseGenUiStream } from "../../shared/gen-ui-stream";
 import { compileReactArtifactSource } from "../../server/universal/react-artifact-compiler";
 
 describe("GenUI contract & forgiving parser", () => {
+  it("accepts 500 items and rejects partial inputs for tools, streams and patches", () => {
+    const flags = Array(500).fill(0);
+    const full = normalizeGenUiSpec({ type: "Text", state: { flags } });
+    if (!full.ok) throw new Error(full.error);
+    expect(full.value.state?.flags).toHaveLength(500);
+    const state = { flags: [...flags, 1] };
+    const issue = { code: "ARRAY_TRUNCATED", originalCount: 501, limit: 500 };
+    expect(normalizeGenUiSpec({ type: "Table", props: { rows: state.flags } }))
+      .toMatchObject({ ok: false, diagnostics: [issue] });
+    const stream = JSON.stringify({ state }) + '\n{"type":"Text"}';
+    expect(parseGenUiStream(stream)).toMatchObject({ failed: true, spec: null, diagnostics: [issue] });
+    const base: PresentGenUiSpecEnvelope = { title: "统计", id: "stats", spec: full.value };
+    expect(applyGenUiPatch(base, { state })).toMatchObject({ ok: false, diagnostics: [issue] });
+  });
+
   it("normalizes nested trees, canonicalizes aliases, and strips prototype pollution keys", () => {
     const raw = JSON.parse(
       JSON.stringify({
@@ -413,6 +431,53 @@ describe("GenUI safe expression evaluator", () => {
     if (hm.ok) {
       expect(hm.value.elements.h?.type).toBe("Heatmap");
     }
+  });
+
+  it("auto-repairs specs via @yitom/genui-core 0.1.9 while validating custom Heatmap cleanly", () => {
+    const raw = normalizeGenUiSpec({
+      root: "grid",
+      elements: {
+        grid: { type: "Grid", props: { columns: "auto" }, children: ["ch", "hm"] },
+        ch: {
+          type: "Chart",
+          props: {
+            chartType: "column",
+            xKey: "Month",
+            yKey: "Value",
+            data: [
+              { month: "Jan", value: 12 },
+              { month: "Feb", value: 28 },
+            ],
+          },
+        },
+        hm: {
+          type: "Heatmap",
+          props: { values: [[1, -1], [0, 2]], title: "残差" },
+        },
+      },
+    });
+    expect(raw.ok).toBe(true);
+    if (!raw.ok) return;
+
+    const { spec, repairs, issues } = repairAndValidateGenUiSpec(raw.value);
+    expect(repairs.length).toBeGreaterThanOrEqual(3);
+    expect(spec.elements.grid?.props?.columns).toBe(2);
+    expect(spec.elements.ch?.props?.chartType).toBe("bar");
+    expect(spec.elements.ch?.props?.xKey).toBe("month");
+    expect(spec.elements.ch?.props?.yKey).toBe("value");
+    expect(issues).toHaveLength(0);
+
+    const detailed = evaluateGenUiComputedDetailed({ bad: "10 / 0", ok: "2 + 3" }, {});
+    expect(detailed.scope.ok).toBe(5);
+    expect(detailed.diagnostics).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ code: "DIVISION_BY_ZERO", path: "computed.bad" }),
+      ]),
+    );
+
+    expect(hasExtendedGenUiExprSyntax("2**bits")).toBe(true);
+    expect(hasExtendedGenUiExprSyntax("pct(a, b, 1)")).toBe(true);
+    expect(hasExtendedGenUiExprSyntax("workers * 50")).toBe(false);
   });
 });
 

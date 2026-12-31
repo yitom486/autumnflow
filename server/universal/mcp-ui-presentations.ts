@@ -7,6 +7,7 @@ import {
   applyGenUiPatch,
   normalizeGenUiChrome,
   normalizeGenUiSpec,
+  repairAndValidateGenUiSpec,
   type PresentGenUiSpecEnvelope,
 } from "../../shared/gen-ui";
 import {
@@ -153,11 +154,12 @@ export function registerPresentationTools(registerStudioTool: RegisterStudioTool
         };
       }
 
+      const { spec: finalSpec, repairs, issues } = repairAndValidateGenUiSpec(normalized.value);
       const cleanTitle = title.trim() || "交互视图";
       const cleanSummary = summary?.trim() || undefined;
       const cleanChrome = normalizeGenUiChrome(chrome);
       const cleanSubmitLabel = submitLabel?.trim() || undefined;
-      const canonical = JSON.stringify({ title: cleanTitle, spec: normalized.value });
+      const canonical = JSON.stringify({ title: cleanTitle, spec: finalSpec });
       const id = presentResultId("gen-ui", canonical);
 
       const envelope: PresentGenUiSpecEnvelope = {
@@ -166,7 +168,7 @@ export function registerPresentationTools(registerStudioTool: RegisterStudioTool
         summary: cleanSummary,
         chrome: cleanChrome,
         submitLabel: cleanSubmitLabel,
-        spec: normalized.value,
+        spec: finalSpec,
       };
       cacheGenUiEnvelope(envelope);
 
@@ -176,16 +178,27 @@ export function registerPresentationTools(registerStudioTool: RegisterStudioTool
         ...envelope,
       };
 
-      const warningsNote =
-        normalized.warnings && normalized.warnings.length > 0
-          ? `（注意：${normalized.warnings.slice(0, 3).map((w) => w.message).join("；")}）`
-          : "";
+      const notes: string[] = [];
+      if (normalized.warnings && normalized.warnings.length > 0) {
+        notes.push(...normalized.warnings.slice(0, 3).map((w) => w.message));
+      }
+      if (repairs.length > 0) {
+        notes.push(`已自动修正 ${repairs.length} 处展示配置`);
+      }
+      if (issues.length > 0) {
+        notes.push(
+          ...issues
+            .slice(0, 2)
+            .map((issue) => `${issue.path}: ${issue.message}${issue.hint ? `（${issue.hint}）` : ""}`),
+        );
+      }
+      const warningsNote = notes.length > 0 ? `（注意：${notes.join("；")}）` : "";
 
       return {
         content: [
           {
             type: "text",
-            text: `[Present: gen-ui] 声明式交互视图已生成（id=${id}，标题="${cleanTitle}"，共 ${Object.keys(normalized.value.elements).length} 个组件）${warningsNote}。如需局部更新，请调用 patch_gen_ui({ id: "${id}", ... })。`,
+            text: `[Present: gen-ui] 声明式交互视图已生成（id=${id}，标题="${cleanTitle}"，共 ${Object.keys(finalSpec.elements).length} 个组件）${warningsNote}。如需局部更新，请调用 patch_gen_ui({ id: "${id}", ... })。`,
           },
         ],
         structuredContent: presentPayload,
@@ -253,18 +266,27 @@ export function registerPresentationTools(registerStudioTool: RegisterStudioTool
         };
       }
 
-      cacheGenUiEnvelope(patched.value);
+      const { spec: repairedSpec, repairs: patchRepairs } = repairAndValidateGenUiSpec(
+        patched.value.spec,
+      );
+      const updatedEnvelope: PresentGenUiSpecEnvelope = {
+        ...patched.value,
+        spec: repairedSpec,
+      };
+      cacheGenUiEnvelope(updatedEnvelope);
       const presentPayload = {
         schemaVersion: PRESENT_SCHEMA_VERSION,
         kind: "gen-ui",
         patchedFromId: id,
-        ...patched.value,
+        ...updatedEnvelope,
       };
+      const repairNote =
+        patchRepairs.length > 0 ? `（已自动修正 ${patchRepairs.length} 处展示配置）` : "";
       return {
         content: [
           {
             type: "text",
-            text: `[Present: gen-ui] 已增量更新交互视图（id=${id}，标题="${patched.value.title}"，共 ${Object.keys(patched.value.spec.elements).length} 个组件）。`,
+            text: `[Present: gen-ui] 已增量更新交互视图（id=${id}，标题="${updatedEnvelope.title}"，共 ${Object.keys(repairedSpec.elements).length} 个组件）${repairNote}。`,
           },
         ],
         structuredContent: presentPayload,

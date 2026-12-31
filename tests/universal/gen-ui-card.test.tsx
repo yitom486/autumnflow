@@ -550,4 +550,153 @@ describe("Declarative GenUI rendering & interactions", () => {
       root.unmount();
     });
   });
+
+  it("supports @yitom/genui-react 0.1.9 dynamic Chart.chartType switching, Tabs inline content, strictComputed diagnostics, and AutumnFlow extended computed math", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+
+    const dynamicChartCard: PresentGenUi = {
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      id: "present-gen-ui-019-dynamic",
+      kind: "gen-ui",
+      title: "0.1.9 动态图表与内联标签页",
+      spec: {
+        root: "main",
+        state: { view: "bar" },
+        elements: {
+          main: { type: "Stack", children: ["mode", "chart", "tabs"] },
+          mode: {
+            type: "Segmented",
+            props: {
+              id: "view",
+              label: "图型切换",
+              options: [
+                { value: "bar", label: "柱状图" },
+                { value: "radar", label: "雷达图" },
+                { value: "donut", label: "环形图" },
+              ],
+            },
+          },
+          chart: {
+            type: "Chart",
+            props: {
+              chartType: "{{view}}",
+              title: "性能指标",
+              xKey: "name",
+              yKey: "score",
+              data: [
+                { name: "吞吐", score: 88 },
+                { name: "延迟", score: 92 },
+                { name: "稳定", score: 96 },
+              ],
+            },
+          },
+          tabs: {
+            type: "Tabs",
+            props: {
+              items: [
+                { id: "overview", label: "概览", content: "内联概览内容" },
+                { id: "notes", label: "备注", content: "内联备注详情" },
+              ],
+            },
+          },
+        },
+      },
+    };
+
+    const strictErrorCard: PresentGenUi = {
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      id: "present-gen-ui-019-strict",
+      kind: "gen-ui",
+      title: "除零诊断测试",
+      spec: {
+        root: "m",
+        state: { divisor: 0 },
+        computed: { ratio: "100 / divisor" },
+        elements: {
+          m: { type: "Metric", props: { label: "比值", value: "{{ratio}}" } },
+        },
+      },
+    };
+
+    const extendedMathCard: PresentGenUi = {
+      schemaVersion: PRESENT_SCHEMA_VERSION,
+      id: "present-gen-ui-019-math",
+      kind: "gen-ui",
+      title: "色深模拟器",
+      spec: {
+        root: "stack",
+        state: { bits: 8 },
+        computed: {
+          levels: "2**bits",
+          depthRatio: "pct(bits, 16, 0)",
+          logCheck: "Math.log2(levels)",
+        },
+        elements: {
+          stack: { type: "Stack", children: ["seg", "m1", "m2"] },
+          seg: {
+            type: "Segmented",
+            props: { id: "bits", label: "位深", options: ["8", "10"] },
+          },
+          m1: { type: "Metric", props: { label: "灰阶数", value: "{{levels}} 级" } },
+          m2: { type: "Metric", props: { label: "占比与对数", value: "{{depthRatio}} / {{logCheck}}" } },
+        },
+      },
+    };
+
+    await act(async () => {
+      root.render(
+        <GenUiHostProvider messageId="m-019">
+          <GenUiCard result={dynamicChartCard} />
+          <GenUiCard result={strictErrorCard} />
+          <GenUiCard result={extendedMathCard} />
+        </GenUiHostProvider>,
+      );
+    });
+
+    // 1. Dynamic Chart starts as bar chart & Tabs inline content renders
+    expect(host.querySelector('[data-slot="bar-chart"] svg')).not.toBeNull();
+    expect(host.textContent).toContain("内联概览内容");
+
+    // Switch chart type to radar via Segmented
+    const radarBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "雷达图",
+    );
+    expect(radarBtn).toBeDefined();
+    await act(async () => {
+      radarBtn!.click();
+    });
+    expect(host.querySelector('[data-slot="gen-ui-chart"] svg')).not.toBeNull();
+
+    // Switch Tabs to second inline tab
+    const notesTab = Array.from(host.querySelectorAll('[role="tab"]')).find((t) =>
+      t.textContent?.includes("备注"),
+    ) as HTMLElement | undefined;
+    expect(notesTab).toBeDefined();
+    await act(async () => {
+      notesTab!.click();
+    });
+    expect(host.textContent).toContain("内联备注详情");
+
+    // 2. strictComputed surfaces division-by-zero diagnostic clearly
+    expect(host.textContent).toContain("除数或取模的基数为零");
+
+    // 3. Extended math (`2**bits`, `pct()`, `Math.log2()`) evaluates at 0ms & updates on click
+    expect(host.textContent).toContain("256 级");
+    expect(host.textContent).toContain("50% / 8");
+    const tenBitBtn = Array.from(host.querySelectorAll("button")).find(
+      (b) => b.textContent?.trim() === "10",
+    );
+    expect(tenBitBtn).toBeDefined();
+    await act(async () => {
+      tenBitBtn!.click();
+    });
+    expect(host.textContent).toContain("1024 级");
+    expect(host.textContent).toContain("63% / 10");
+
+    await act(async () => {
+      root.unmount();
+    });
+  });
 });
