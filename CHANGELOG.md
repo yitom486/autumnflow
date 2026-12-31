@@ -11,6 +11,10 @@
 
 ### Added
 <!-- 日常开发把条目写在这里（- 开头一行一条），发版时自动归档；注释行不计入归档 -->
+
+## [0.4.1] - 2026-12-31
+
+### Added
 - **升级至 `@yitom/genui-core@0.2.0` 与 `@yitom/genui-react@0.2.0`**：
   - 接入宿主扩展按需配置与模型提示词自动裁剪：`shared/gen-ui.ts` 导出 `selectGenUiDefinitions`、`createAutumnFlowGenUiLibrary` 与 `buildAutumnFlowGenUiPrompt`，`present_gen_ui` MCP 工具说明改为自动派生自 `AUTUMNFLOW_GEN_UI_LIBRARY.toolDescription`，消除手工同步清单。
   - `Heatmap` 扩展组件抽离为独立懒加载 chunk（`createLazyGenUiCatalog` + `preloadAutumnFlowGenUiExtensions`），主 GenUI 卡片加载时不阻塞首屏，命中热力图时自动预加载与并发去重。
@@ -908,7 +912,7 @@
   本轮横切另含安全加固、agent 异步按需安装、SSE 发送互斥、前端懒加载拆分，
   细节见各专项条目（此处仅汇总，不编造版本号）。
 
-[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.3.23...HEAD
+[Unreleased]: https://github.com/yitom486/autumnflow/compare/v0.4.1...HEAD
 [0.1.0]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.0
 [0.1.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.1
 [0.1.2]: https://github.com/yitom486/autumnflow/releases/tag/v0.1.2
@@ -955,3 +959,4 @@
 [0.3.18]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.18
 [0.3.22]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.22
 [0.3.23]: https://github.com/yitom486/autumnflow/releases/tag/v0.3.23
+[0.4.1]: https://github.com/yitom486/autumnflow/releases/tag/v0.4.1
