@@ -449,8 +449,9 @@ export class LazyMcpManager {
         tools: live.tools,
       };
     } catch (err) {
-      // Evict broken handle so next attempt can cleanly reconnect.
-      await this.stopServer(trimmed);
+      // Evict only the connection this operation used. A hot-reloaded handle
+      // under the same name may already have replaced it.
+      await this.stopServerIfCurrent(trimmed, live);
       throw new Error(`连接按需 MCP "${trimmed}" 获取工具失败：${errorMessage(err)}`);
     } finally {
       live.inFlight = Math.max(0, live.inFlight - 1);
@@ -475,7 +476,7 @@ export class LazyMcpManager {
       live.lastUsedAt = this.now();
       return result;
     } catch (err) {
-      await this.stopServer(trimmedServer);
+      await this.stopServerIfCurrent(trimmedServer, live);
       throw new Error(
         `调用按需 MCP "${trimmedServer}.${trimmedTool}" 失败：${errorMessage(err)}`,
       );
@@ -485,8 +486,15 @@ export class LazyMcpManager {
   }
 
   async stopServer(serverName: string): Promise<boolean> {
+    return this.stopServerIfCurrent(serverName);
+  }
+
+  private async stopServerIfCurrent(
+    serverName: string,
+    expected?: LiveLazyServer,
+  ): Promise<boolean> {
     const live = this.live.get(serverName);
-    if (!live) return false;
+    if (!live || (expected && live !== expected)) return false;
     this.live.delete(serverName);
     await live.handle.close();
     return true;
